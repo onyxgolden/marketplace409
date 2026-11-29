@@ -2,8 +2,11 @@ import { describe, expect, it } from "vitest";
 import {
   buildRentecFinancialHistoryImportPreview,
   compositeSourceRecordId,
+  maxRentecEventDate,
+  resolveImportCutoffDate,
   RENTEC_HISTORY_SOURCE_SYSTEM,
 } from "./rentecFinancialHistoryImportPreview.js";
+import { buildRentecFinancialHistoryImportBatchPlan } from "./rentecFinancialHistoryImportBatchPlan.js";
 
 const property = new Map([["10", "1218 Wagner St"]]);
 const WAGNER_SLUG = "1218-wagner-st";
@@ -355,6 +358,108 @@ describe("buildRentecFinancialHistoryImportPreview", () => {
       expect(keys).not.toContain(forbidden);
     }
   });
+
+  describe("date cutoff (delta import)", () => {
+    // Boundary is strictly after: a row dated exactly on the cutoff is excluded — a filter,
+    // not proof a prior import covered it (a partial approval can leave same-date rows behind).
+    const CUTOFF = "2026-08-23";
+
+    it("excludes a row dated exactly on the cutoff as skippedByCutoff", () => {
+      const preview = buildRentecFinancialHistoryImportPreview({
+        rentecTransactions: [rentecRow({ transactionDate: "2026-08-23" })],
+        existingFinancialEvents: [],
+        propertyLabelById: property,
+        cutoffDate: CUTOFF,
+      });
+      expect(preview.cutoffDate).toBe(CUTOFF);
+      expect(preview.classificationCounts).toMatchObject({ skippedByCutoff: 1, safeMissing: 0, alreadyRepresented: 0 });
+      expect(preview.items[0].classification).toBe("skippedByCutoff");
+      expect(preview.items[0].reason).toContain(CUTOFF);
+      expect(preview.items[0].financialEventRow).toBeUndefined();
+    });
+
+    it("includes a row dated the day after the cutoff as safe missing", () => {
+      const preview = buildRentecFinancialHistoryImportPreview({
+        rentecTransactions: [rentecRow({ transactionDate: "2026-08-24" })],
+        existingFinancialEvents: [],
+        propertyLabelById: property,
+        cutoffDate: CUTOFF,
+      });
+      expect(preview.classificationCounts).toMatchObject({ skippedByCutoff: 0, safeMissing: 1 });
+      expect(preview.items[0].classification).toBe("safeMissing");
+    });
+
+    it("counts pre-cutoff rows as skippedByCutoff even when they would otherwise classify as already represented", () => {
+      const preview = buildRentecFinancialHistoryImportPreview({
+        rentecTransactions: [rentecRow({ transactionDate: "2020-03-01" })],
+        existingFinancialEvents: [csvEvent()],
+        propertyLabelById: property,
+        cutoffDate: CUTOFF,
+      });
+      expect(preview.classificationCounts).toMatchObject({ skippedByCutoff: 1, alreadyRepresented: 0, safeMissing: 0 });
+    });
+
+    it("reports per-year skipped totals, split by income/expense", () => {
+      const preview = buildRentecFinancialHistoryImportPreview({
+        rentecTransactions: [
+          rentecRow({ transactionId: "500", transactionDate: "2026-08-01", amountCents: 100000 }),
+          rentecRow({ transactionId: "501", transactionDate: "2025-05-01", amountCents: -20000, categoryName: "Repairs", categoryId: "4" }),
+          rentecRow({ transactionId: "502", transactionDate: "2026-09-01", amountCents: 50000 }),
+        ],
+        existingFinancialEvents: [],
+        propertyLabelById: property,
+        cutoffDate: CUTOFF,
+      });
+      expect(preview.classificationCounts).toMatchObject({ skippedByCutoff: 2, safeMissing: 1 });
+      expect(preview.skippedByCutoffTotalsByYear["2026"]).toMatchObject({ count: 1, incomeCents: 100000, expensesCents: 0 });
+      expect(preview.skippedByCutoffTotalsByYear["2025"]).toMatchObject({ count: 1, incomeCents: 0, expensesCents: 20000 });
+    });
+
+    it("does not let skipped rows inflate expected post-import totals", () => {
+      const preview = buildRentecFinancialHistoryImportPreview({
+        rentecTransactions: [rentecRow({ transactionDate: "2026-08-01", amountCents: 100000 })],
+        existingFinancialEvents: [],
+        propertyLabelById: property,
+        cutoffDate: CUTOFF,
+      });
+      expect(preview.expectedPostImportTotalsByYear["2026"]).toBeUndefined();
+    });
+
+    it("throws on an invalid cutoff format", () => {
+      for (const bad of ["23-08-2026", "2026-8-23", "2026-13-01", "2026-02-30", "Aug 2026", "2026/08/23"]) {
+        expect(() => buildRentecFinancialHistoryImportPreview({
+          rentecTransactions: [], existingFinancialEvents: [], propertyLabelById: property, cutoffDate: bad,
+        })).toThrow(/cutoffDate/);
+      }
+    });
+
+    it("applies no cutoff when cutoffDate is omitted — existing behavior preserved", () => {
+      const preview = buildRentecFinancialHistoryImportPreview({
+        rentecTransactions: [rentecRow({ transactionDate: "2026-08-23" })],
+        existingFinancialEvents: [],
+        propertyLabelById: property,
+      });
+      expect(preview.cutoffDate).toBeNull();
+      expect(preview.classificationCounts).toMatchObject({ skippedByCutoff: 0, safeMissing: 1 });
+    });
+
+    it("batch plan contains post-cutoff rows only", () => {
+      const preview = buildRentecFinancialHistoryImportPreview({
+        rentecTransactions: [
+          rentecRow({ transactionId: "500", transactionDate: "2026-08-23" }),
+          rentecRow({ transactionId: "501", transactionDate: "2026-08-24" }),
+          rentecRow({ transactionId: "502", transactionDate: "2026-09-15" }),
+        ],
+        existingFinancialEvents: [],
+        propertyLabelById: property,
+        cutoffDate: CUTOFF,
+      });
+      const batchPlan = buildRentecFinancialHistoryImportBatchPlan(preview.items);
+      expect(batchPlan.eligibleByYear).toHaveLength(1);
+      expect(batchPlan.eligibleByYear[0].sourceRecordIds).toEqual(["501:none", "502:none"]);
+      expect(batchPlan.eligibleByYear[0].count).toBe(2);
+    });
+  });
 });
 
 describe("property alias resolution in evidence matching", () => {
@@ -418,5 +523,221 @@ describe("property alias resolution in evidence matching", () => {
       propertyLabelById: dewittLabels,
     });
     expect(preview.classificationCounts).toMatchObject({ alreadyRepresented: 0, safeMissing: 1 });
+  });
+});
+
+describe("invalid transaction dates are quarantined, never guessed (fix round 1, P1.3)", () => {
+  // The Rentec client slices transaction_time to 10 chars (or null when missing), so a date
+  // arriving here is either YYYY-MM-DD or garbage — a bad slice must never be coerced into a
+  // comparison, an evidence key, or an RPC row. These all settle as invalidDate before every
+  // other check, including the cutoff.
+  it.each([
+    ["alphabetic", "unknown"],
+    ["not-a-date", "not-a-date"],
+    ["impossible month/day", "2026-99-99"],
+    ["impossible February day", "2026-02-30"],
+    ["non-leap February 29", "2023-02-29"],
+    ["timestamp suffix", "2026-08-24T10:00:00Z"],
+    ["datetime with a space", "2026-08-24 10:00:00"],
+    ["wrong separator", "2026/08/24"],
+    ["short year", "26-08-24"],
+  ])("quarantines a %s transaction date (%s) as invalidDate", (_label, badDate) => {
+    const preview = buildRentecFinancialHistoryImportPreview({
+      rentecTransactions: [rentecRow({ transactionDate: badDate })],
+      existingFinancialEvents: [],
+      propertyLabelById: property,
+    });
+    expect(preview.classificationCounts).toMatchObject({ invalidDate: 1, safeMissing: 0 });
+    expect(preview.items[0].classification).toBe("invalidDate");
+    expect(preview.items[0].financialEventRow).toBeUndefined();
+  });
+
+  it.each([[null], [undefined], [""]])("quarantines a missing transaction date (%s) as invalidDate", (missing) => {
+    const preview = buildRentecFinancialHistoryImportPreview({
+      rentecTransactions: [rentecRow({ transactionDate: missing })],
+      existingFinancialEvents: [],
+      propertyLabelById: property,
+    });
+    expect(preview.classificationCounts).toMatchObject({ invalidDate: 1, safeMissing: 0 });
+    expect(preview.items[0].financialEventRow).toBeUndefined();
+  });
+
+  it("accepts a real leap day (2024-02-29) as a valid date", () => {
+    const preview = buildRentecFinancialHistoryImportPreview({
+      rentecTransactions: [rentecRow({ transactionDate: "2024-02-29" })],
+      existingFinancialEvents: [],
+      propertyLabelById: property,
+    });
+    expect(preview.classificationCounts).toMatchObject({ invalidDate: 0, safeMissing: 1 });
+  });
+
+  it("keeps a valid post-cutoff row safe-missing in the same batch as invalid rows, and the invalid rows never reach the batch plan", () => {
+    const preview = buildRentecFinancialHistoryImportPreview({
+      rentecTransactions: [
+        rentecRow({ transactionId: "500", transactionDate: "2026-08-24" }),
+        rentecRow({ transactionId: "501", transactionDate: "2026-99-99" }),
+        rentecRow({ transactionId: "502", transactionDate: null }),
+      ],
+      existingFinancialEvents: [],
+      propertyLabelById: property,
+      cutoffDate: "2026-08-23",
+    });
+    expect(preview.classificationCounts).toMatchObject({ safeMissing: 1, invalidDate: 2 });
+    const batchPlan = buildRentecFinancialHistoryImportBatchPlan(preview.items);
+    expect(batchPlan.eligibleByYear).toHaveLength(1);
+    expect(batchPlan.eligibleByYear[0].sourceRecordIds).toEqual(["500:none"]);
+  });
+});
+
+describe("explicit cutoff validation is type-strict (fix round 1, P1.3)", () => {
+  it.each([
+    ["array", ["2026-08-23"]],
+    ["number", 20260823],
+    ["object", { date: "2026-08-23" }],
+    ["boolean", true],
+    ["blank string", ""],
+    ["whitespace only", "   "],
+  ])("rejects a %s cutoffDate (%s) instead of coercing it", (_label, bad) => {
+    expect(() => buildRentecFinancialHistoryImportPreview({
+      rentecTransactions: [], existingFinancialEvents: [], propertyLabelById: property, cutoffDate: bad,
+    })).toThrow(/cutoffDate/);
+  });
+
+  it("resolveImportCutoffDate treats null/undefined as omitted but a blank string as invalid", () => {
+    expect(resolveImportCutoffDate({ cutoffDate: null, existingFinancialEvents: [] })).toBeNull();
+    expect(resolveImportCutoffDate({ existingFinancialEvents: [] })).toBeNull();
+    expect(() => resolveImportCutoffDate({ cutoffDate: "", existingFinancialEvents: [] })).toThrow(/cutoffDate/);
+    expect(() => resolveImportCutoffDate({ cutoffDate: ["2026-08-23"], existingFinancialEvents: [] })).toThrow(/cutoffDate/);
+  });
+
+  it("maxRentecEventDate skips stored rows whose event_date is not a real calendar date", () => {
+    const events = [
+      csvEvent({ id: "bad", event_date: "2026-99-99" }),
+      csvEvent({ id: "good", event_date: "2026-08-23" }),
+      csvEvent({ id: "older", event_date: "2026-06-21" }),
+    ];
+    expect(maxRentecEventDate(events)).toBe("2026-08-23");
+    expect(maxRentecEventDate([csvEvent({ id: "only-bad", event_date: "2026-99-99" })])).toBeNull();
+  });
+});
+
+describe("cutoff is a filter, not proof of coverage (fix round 1, P1.1)", () => {
+  const CUTOFF = "2026-08-23";
+
+  it("labels skipped rows 'excluded by selected cutoff', never 'already covered'", () => {
+    const preview = buildRentecFinancialHistoryImportPreview({
+      rentecTransactions: [rentecRow({ transactionDate: "2026-08-23" })],
+      existingFinancialEvents: [],
+      propertyLabelById: property,
+      cutoffDate: CUTOFF,
+    });
+    expect(preview.items[0].reason).toContain("excluded by the selected cutoff");
+    expect(preview.items[0].reason).not.toContain("already covered");
+  });
+
+  it("documents the backdated / on-cutoff / incomplete-history limitations in the preview notes", () => {
+    const preview = buildRentecFinancialHistoryImportPreview({
+      rentecTransactions: [rentecRow({ transactionDate: "2026-08-23" })],
+      existingFinancialEvents: [],
+      propertyLabelById: property,
+      cutoffDate: CUTOFF,
+    });
+    expect(preview.notes).toEqual(expect.arrayContaining([
+      expect.stringContaining("not proof of coverage"),
+      expect.stringContaining("earlier explicit cutoff"),
+      expect.stringContaining("edited in Rentec after import"),
+    ]));
+  });
+
+  it("labels skipped totals as raw source-sign totals, not verified income/expense", () => {
+    const preview = buildRentecFinancialHistoryImportPreview({
+      rentecTransactions: [rentecRow({ transactionDate: "2026-08-01" })],
+      existingFinancialEvents: [],
+      propertyLabelById: property,
+      cutoffDate: CUTOFF,
+    });
+    expect(preview.notes).toEqual(expect.arrayContaining([
+      expect.stringContaining("source-sign"),
+    ]));
+  });
+
+  it("notes that expected post-import totals include held-back rows the batch plan excludes", () => {
+    const preview = buildRentecFinancialHistoryImportPreview({
+      rentecTransactions: [rentecRow({ transactionDate: "2026-09-01", categoryName: "Commissions (Purchase Price)", categoryId: "1", amountCents: -11250000 })],
+      existingFinancialEvents: [],
+      propertyLabelById: property,
+      cutoffDate: CUTOFF,
+    });
+    expect(preview.notes).toEqual(expect.arrayContaining([
+      expect.stringContaining("held back"),
+    ]));
+  });
+
+  it("a deliberate earlier cutoff recovers a same-date sibling a partial approval left behind", () => {
+    // Two identical same-date rows; one was already approved (now a rentec_api row). A fresh
+    // preview with the ORIGINAL cutoff still shows the sibling as safe missing — the suggested
+    // default would have advanced past it (max stored date is now the same date), so recovery
+    // depends on the explicit earlier cutoff, not the default.
+    const approvedRow = {
+      id: "evt-approved", source_system: "rentec_api", source_record_id: "500:none",
+      property_id: WAGNER_SLUG, event_date: "2026-08-24", amount: 1000,
+      transaction_kind: "income", normalized_category: "rental_income", status: "active", is_deleted: false,
+    };
+    const preview = buildRentecFinancialHistoryImportPreview({
+      rentecTransactions: [
+        rentecRow({ transactionId: "500", transactionDate: "2026-08-24" }),
+        rentecRow({ transactionId: "501", transactionDate: "2026-08-24" }),
+      ],
+      existingFinancialEvents: [approvedRow],
+      propertyLabelById: property,
+      cutoffDate: CUTOFF,
+    });
+    expect(preview.classificationCounts).toMatchObject({ alreadyRepresented: 1, safeMissing: 1 });
+    expect(preview.items.find((item) => item.transactionId === "501").classification).toBe("safeMissing");
+    // And the default, if recomputed from stored history now, would silently exclude it:
+    expect(maxRentecEventDate([approvedRow])).toBe("2026-08-24");
+  });
+});
+
+describe("mixed cutoff / holdback / invalid-date batch (fix round 1, section 5)", () => {
+  it("classifies on/before/after rows, holdbacks, and invalid dates in one batch without leaking any of them into the wrong bucket", () => {
+    const CUTOFF = "2026-08-23";
+    // One legacy row matches the 2026-08-24 group, so of the two same-group rows exactly one
+    // is represented and the other is genuinely missing.
+    const existing = csvEvent({ event_date: "2026-08-24" });
+    const preview = buildRentecFinancialHistoryImportPreview({
+      rentecTransactions: [
+        rentecRow({ transactionId: "500", transactionDate: "2026-08-22" }),
+        rentecRow({ transactionId: "501", transactionDate: "2026-08-23" }),
+        rentecRow({ transactionId: "502", transactionDate: "2026-08-24" }),
+        rentecRow({ transactionId: "503", transactionDate: "2026-08-24" }),
+        rentecRow({ transactionId: "504", transactionDate: "2026-08-25", categoryName: "Commissions (Purchase Price)", categoryId: "1", amountCents: -11250000 }),
+        rentecRow({ transactionId: "505", transactionDate: "2026-08-25", amountCents: 0 }),
+        rentecRow({ transactionId: "506", transactionDate: "2026-99-99" }),
+        rentecRow({ transactionId: "507", transactionDate: null }),
+        rentecRow({ transactionId: "508", transactionDate: "2026-08-26" }),
+      ],
+      existingFinancialEvents: [existing],
+      propertyLabelById: property,
+      cutoffDate: CUTOFF,
+    });
+    expect(preview.classificationCounts).toMatchObject({
+      skippedByCutoff: 2, alreadyRepresented: 1, safeMissing: 4, invalidDate: 2,
+    });
+    expect(preview.items.find((item) => item.transactionId === "502").classification).not.toBe(
+      preview.items.find((item) => item.transactionId === "503").classification,
+    );
+    for (const id of ["506", "507"]) {
+      expect(preview.items.find((item) => item.transactionId === id).financialEventRow).toBeUndefined();
+    }
+    const batchPlan = buildRentecFinancialHistoryImportBatchPlan(preview.items);
+    expect(batchPlan.heldBackCommissions).toEqual({ count: 1, amountCents: 11250000 });
+    expect(batchPlan.excludedZeroAmountCount).toBe(1);
+    expect(batchPlan.eligibleByYear).toHaveLength(1);
+    expect(batchPlan.eligibleByYear[0].count).toBe(2);
+    // The held-back Commissions row IS in the expected post-import totals (a reporting
+    // caveat, documented in the notes) even though the batch plan excludes it.
+    expect(preview.expectedPostImportTotalsByYear["2026"].expensesCents).toBe(11250000);
+    expect(batchPlan.eligibleByYear[0].expenseCents).toBe(0);
   });
 });
