@@ -338,13 +338,20 @@ describe("RentecFinancialHistoryImportPanel pinned cutoff (fix round 1, P1.2)", 
     expect(JSON.parse(approveCall[1].body).cutoffDate).toBe("2026-08-23");
   });
 
-  it("a fresh preview re-pins the cutoff, and the next approval sends the new one", async () => {
+  it("a fresh preview keeps the retained session cutoff, and the next approval sends the original one", async () => {
+    // FR2 (P1.2a): the old expectation — a fresh preview re-pins to the server's moved
+    // default — is wrong. The session cutoff is retained; only an intentional reset (or an
+    // explicitly typed date) changes it. The mock's default moves between previews (history
+    // advanced), so a panel that re-took the default would send Sep 15 on the second call.
     let previewCalls = 0;
-    const fetchMock = vi.fn((url) => {
+    const previewBodies = [];
+    const fetchMock = vi.fn((url, options = {}) => {
       const href = String(url);
       if (href.includes("rentec-financial-history-import-preview")) {
         previewCalls += 1;
-        const cutoffDate = previewCalls === 1 ? "2026-08-23" : "2026-09-15";
+        const body = options.body ? JSON.parse(options.body) : {};
+        previewBodies.push(body);
+        const cutoffDate = body.cutoffDate || (previewCalls === 1 ? "2026-08-23" : "2026-09-15");
         return Promise.resolve({ ok: true, json: async () => previewBody({ cutoffDate, eligibleByYear: [{ year: "2019", count: 2, incomeCents: 100000, expenseCents: 20000, otherCents: 0, sourceRecordIds: ["1:none", "2:none"] }] }) });
       }
       if (href.includes("rentec-financial-history-import-approve")) {
@@ -357,10 +364,12 @@ describe("RentecFinancialHistoryImportPanel pinned cutoff (fix round 1, P1.2)", 
     await flush();
     await clickButtonAndFlush(findButtonByText(mounted.container, "Run preview"));
     await clickButtonAndFlush(findButtonByText(mounted.container, "Run fresh preview"));
+    expect(previewBodies[1]).toEqual({ cutoffDate: "2026-08-23" });
+    expect(mounted.container.textContent).toContain("Aug 23, 2026");
     await clickButtonAndFlush(findButtonByText(mounted.container, "Approve 2019"));
     await clickButtonAndFlush(findButtonByText(mounted.container, "Confirm approval"));
     const approveCall = fetchMock.mock.calls.find(([url]) => String(url).includes("rentec-financial-history-import-approve"));
-    expect(JSON.parse(approveCall[1].body).cutoffDate).toBe("2026-09-15");
+    expect(JSON.parse(approveCall[1].body).cutoffDate).toBe("2026-08-23");
   });
 
   it("editing the cutoff invalidates the preview and its confirmation", async () => {
@@ -428,5 +437,361 @@ describe("RentecFinancialHistoryImportPanel pinned cutoff (fix round 1, P1.2)", 
     await clickButtonAndFlush(findButtonByText(mounted.container, "Run fresh preview"));
     expect(findButtonByText(mounted.container, "Approve 2019").disabled).toBe(false);
     expect(mounted.container.textContent).toContain("Previously imported 1");
+  });
+});
+
+describe("RentecFinancialHistoryImportPanel session cutoff + race safety (fix round 2, P1.2)", () => {
+  let mounted;
+  afterEach(() => {
+    if (mounted) { unmountPanel(mounted); mounted = null; }
+    vi.unstubAllGlobals();
+  });
+
+  const singleYearPreview = previewBody({ eligibleByYear: [{ year: "2019", count: 2, incomeCents: 100000, expenseCents: 20000, otherCents: 0, sourceRecordIds: ["1:none", "2:none"] }] });
+  const approvedTwo = { success: true, importBatchId: "batch_1", requestedCount: 2, insertedCount: 2, skippedCount: 0, rejected: [], incomeCents: 100000, expenseCents: 20000 };
+
+  function deferred() {
+    let resolve;
+    let reject;
+    const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+    return { promise, resolve, reject };
+  }
+
+  // Resolves a deferred fetch response and flushes the panel's continuation
+  // (response.json() + state updates) inside act.
+  async function resolveFetchAndFlush(pending, response) {
+    await act(async () => {
+      pending.resolve(response);
+      await pending.promise;
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+  }
+
+  // Stateful Rentec mock whose server-side default cutoff MOVES after an insert: the stored
+  // max advances from Aug 23 to Aug 24 once the first Aug 24 row is inserted. Rows are dated
+  // Aug 24, so a caller that re-takes the moved default excludes the remaining sibling; a
+  // caller that retains its session cutoff keeps it eligible. The approve handler rejects
+  // 501 once (transiently) and inserts it on the retry.
+  // Options: failPreviewCall (1-based preview call number that fails with a 500).
+  function movingDefaultFetch({ failPreviewCall = null } = {}) {
+    const inserted = new Set();
+    const previewBodies = [];
+    const approveBodies = [];
+    let previewCalls = 0;
+    let approveCalls = 0;
+    const fetchMock = vi.fn((url, options = {}) => {
+      const href = String(url);
+      if (href.includes("rentec-financial-history-import-preview")) {
+        previewCalls += 1;
+        const body = options.body ? JSON.parse(options.body) : {};
+        previewBodies.push(body);
+        if (previewCalls === failPreviewCall) {
+          return Promise.resolve({ ok: false, json: async () => ({ error: "Rentec API request failed with HTTP 500." }) });
+        }
+        const cutoff = body.cutoffDate || (inserted.size > 0 ? "2026-08-24" : "2026-08-23");
+        const remaining = ["500:none", "501:none"].filter((id) => !inserted.has(id) && "2026-08-24" > cutoff);
+        return Promise.resolve({ ok: true, json: async () => previewBody({
+          cutoffDate: cutoff,
+          eligibleByYear: remaining.length > 0
+            ? [{ year: "2026", count: remaining.length, incomeCents: 100000 * remaining.length, expenseCents: 0, otherCents: 0, sourceRecordIds: remaining }]
+            : [],
+        }) });
+      }
+      if (href.includes("rentec-financial-history-import-approve")) {
+        approveCalls += 1;
+        const body = JSON.parse(options.body);
+        approveBodies.push(body);
+        const rejected = [];
+        let insertedCount = 0;
+        for (const id of body.sourceRecordIds) {
+          if (approveCalls === 1 && id === "501:none") {
+            rejected.push({ sourceRecordId: id, reason: "Temporarily unavailable — retry." });
+            continue;
+          }
+          if (!inserted.has(id)) { inserted.add(id); insertedCount += 1; }
+        }
+        return Promise.resolve({ ok: true, json: async () => ({
+          success: true, importBatchId: "batch_1", requestedCount: body.sourceRecordIds.length,
+          insertedCount, skippedCount: 0, rejected,
+          incomeCents: 100000 * insertedCount, expenseCents: 0,
+        }) });
+      }
+      throw new Error(`Unexpected fetch: ${href}`);
+    });
+    return { fetchMock, previewBodies, approveBodies };
+  }
+
+  it("a fresh preview after a partial approval keeps the original session cutoff, and the remaining same-date sibling stays eligible and approvable", async () => {
+    const mock = movingDefaultFetch();
+    vi.stubGlobal("fetch", mock.fetchMock);
+    mounted = mountPanel(<RentecFinancialHistoryImportPanel />);
+    await flush();
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Run preview"));
+    expect(mock.previewBodies[0]).toEqual({});
+    expect(mounted.container.textContent).toContain("Aug 23, 2026");
+    expect(findButtonByText(mounted.container, "Approve 2026").disabled).toBe(false);
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Approve 2026"));
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Confirm approval"));
+    expect(mounted.container.textContent).toContain("1 not imported");
+    expect(mounted.container.textContent).not.toContain("Done —");
+    // The server default has now moved to Aug 24 (row 500 inserted), but the refresh must
+    // send the retained Aug 23 session cutoff — otherwise the remaining Aug 24 sibling is
+    // excluded by the moved default and can never be retried.
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Run fresh preview"));
+    expect(mock.previewBodies[1]).toEqual({ cutoffDate: "2026-08-23" });
+    expect(findButtonByText(mounted.container, "Approve 2026").disabled).toBe(false);
+    expect(mounted.container.textContent).toContain("Previously imported 1");
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Approve 2026"));
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Confirm approval"));
+    expect(mock.approveBodies[1].cutoffDate).toBe("2026-08-23");
+    expect(mock.approveBodies[1].sourceRecordIds).toEqual(["501:none"]);
+    expect(mounted.container.textContent).toContain("Done — 2 imported");
+  });
+
+  it("a failed refresh after a partial approval keeps the original session cutoff for the retry", async () => {
+    const mock = movingDefaultFetch({ failPreviewCall: 2 });
+    vi.stubGlobal("fetch", mock.fetchMock);
+    mounted = mountPanel(<RentecFinancialHistoryImportPanel />);
+    await flush();
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Run preview"));
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Approve 2026"));
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Confirm approval"));
+    expect(mounted.container.textContent).toContain("1 not imported");
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Run fresh preview"));
+    expect(mounted.container.textContent).toContain("Rentec API request failed with HTTP 500.");
+    expect(mounted.container.textContent).not.toContain("Approve 2026");
+    // The session cutoff survives the failed refresh and is shown, not re-derived.
+    expect(mounted.container.textContent).toContain("Session cutoff: Aug 23, 2026");
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Run preview"));
+    expect(mock.previewBodies[2]).toEqual({ cutoffDate: "2026-08-23" });
+    expect(findButtonByText(mounted.container, "Approve 2026").disabled).toBe(false);
+  });
+
+  it("resetting the session cutoff is intentional: only the reset button clears it, and the next preview takes the fresh suggested default", async () => {
+    const previewBodies = [];
+    let previewCalls = 0;
+    const fetchMock = vi.fn((url, options = {}) => {
+      const href = String(url);
+      if (href.includes("rentec-financial-history-import-preview")) {
+        previewCalls += 1;
+        const body = options.body ? JSON.parse(options.body) : {};
+        previewBodies.push(body);
+        // The server default has moved to Sep 15 since the first preview (history advanced).
+        const cutoffDate = body.cutoffDate || (previewCalls === 1 ? "2026-08-23" : "2026-09-15");
+        return Promise.resolve({ ok: true, json: async () => previewBody({ cutoffDate, eligibleByYear: [{ year: "2019", count: 2, incomeCents: 100000, expenseCents: 20000, otherCents: 0, sourceRecordIds: ["1:none", "2:none"] }] }) });
+      }
+      if (href.includes("rentec-financial-history-import-approve")) {
+        return Promise.resolve({ ok: true, json: async () => approvedTwo });
+      }
+      throw new Error(`Unexpected fetch: ${href}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    mounted = mountPanel(<RentecFinancialHistoryImportPanel />);
+    await flush();
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Run preview"));
+    expect(mounted.container.textContent).toContain("Session cutoff: Aug 23, 2026");
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Use latest suggested cutoff"));
+    expect(mounted.container.textContent).not.toContain("Session cutoff:");
+    expect(mounted.container.querySelector('input[type="date"]').value).toBe("");
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Run preview"));
+    expect(previewBodies[1]).toEqual({});
+    expect(mounted.container.textContent).toContain("Sep 15, 2026");
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Approve 2019"));
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Confirm approval"));
+    const approveCall = fetchMock.mock.calls.find(([url]) => String(url).includes("rentec-financial-history-import-approve"));
+    expect(JSON.parse(approveCall[1].body).cutoffDate).toBe("2026-09-15");
+  });
+
+  it("editing the cutoff while a preview is pending discards the stale response instead of installing its plan", async () => {
+    const firstPreview = deferred();
+    let previewCalls = 0;
+    const fetchMock = vi.fn((url, options = {}) => {
+      const href = String(url);
+      if (href.includes("rentec-financial-history-import-preview")) {
+        previewCalls += 1;
+        if (previewCalls === 1) return firstPreview.promise;
+        const body = options.body ? JSON.parse(options.body) : {};
+        const cutoffDate = body.cutoffDate || "2026-08-23";
+        return Promise.resolve({ ok: true, json: async () => previewBody({ cutoffDate, eligibleByYear: [{ year: "2019", count: 2, incomeCents: 100000, expenseCents: 20000, otherCents: 0, sourceRecordIds: ["1:none", "2:none"] }] }) });
+      }
+      throw new Error(`Unexpected fetch: ${href}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    mounted = mountPanel(<RentecFinancialHistoryImportPanel />);
+    await flush();
+    // Start a preview for the default cutoff and leave it pending.
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Run preview"));
+    expect(mounted.container.textContent).toContain("Running preview…");
+    // Edit the date while the fetch is pending — the stale Aug 23 response must not install.
+    const input = mounted.container.querySelector('input[type="date"]');
+    expect(input).not.toBeNull();
+    setInputValue(input, "2026-09-15");
+    await flush();
+    await resolveFetchAndFlush(firstPreview, { ok: true, json: async () => singleYearPreview });
+    expect(mounted.container.textContent).not.toContain("Approve 2019");
+    expect(mounted.container.textContent).not.toContain("Aug 23, 2026");
+    expect(findButtonByText(mounted.container, "Run preview")).toBeTruthy();
+    // The next preview sends the edited date, not the stale one.
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Run preview"));
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({ cutoffDate: "2026-09-15" });
+    expect(mounted.container.textContent).toContain("Sep 15, 2026");
+  });
+
+  it("starting a fresh preview clears the open confirmation and disables approval until the refresh lands", async () => {
+    const refresh = deferred();
+    let previewCalls = 0;
+    const fetchMock = vi.fn((url) => {
+      const href = String(url);
+      if (href.includes("rentec-financial-history-import-preview")) {
+        previewCalls += 1;
+        if (previewCalls === 1) return Promise.resolve({ ok: true, json: async () => singleYearPreview });
+        return refresh.promise;
+      }
+      if (href.includes("rentec-financial-history-import-approve")) {
+        return Promise.resolve({ ok: true, json: async () => approvedTwo });
+      }
+      throw new Error(`Unexpected fetch: ${href}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    mounted = mountPanel(<RentecFinancialHistoryImportPanel />);
+    await flush();
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Run preview"));
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Approve 2019"));
+    expect(mounted.container.textContent).toContain("Confirm: import 2 rows for 2019");
+    // Start the refresh and leave it pending: the confirmation must clear immediately and
+    // approval must stay disabled until the new plan lands — no Confirm click can overlap it.
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Run fresh preview"));
+    expect(mounted.container.textContent).not.toContain("Confirm: import 2 rows for 2019");
+    expect(findButtonByText(mounted.container, "Approve 2019").disabled).toBe(true);
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).includes("approve"))).toHaveLength(0);
+    // The refresh lands with the same year: approval is possible again, against the new plan.
+    await resolveFetchAndFlush(refresh, { ok: true, json: async () => singleYearPreview });
+    expect(findButtonByText(mounted.container, "Approve 2019").disabled).toBe(false);
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Approve 2019"));
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Confirm approval"));
+    expect(mounted.container.textContent).toContain("Done — 2 imported");
+  });
+
+  it("while an approval is in flight the preview button and the cutoff input are disabled, so no refresh can overlap it", async () => {
+    const approval = deferred();
+    const fetchMock = vi.fn((url) => {
+      const href = String(url);
+      if (href.includes("rentec-financial-history-import-preview")) return Promise.resolve({ ok: true, json: async () => singleYearPreview });
+      if (href.includes("rentec-financial-history-import-approve")) return approval.promise;
+      throw new Error(`Unexpected fetch: ${href}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    mounted = mountPanel(<RentecFinancialHistoryImportPanel />);
+    await flush();
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Run preview"));
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Approve 2019"));
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Confirm approval"));
+    // Approval in flight: nothing else can start or change context until it settles.
+    expect(findButtonByText(mounted.container, "Run fresh preview").disabled).toBe(true);
+    expect(mounted.container.querySelector('input[type="date"]').disabled).toBe(true);
+    expect(mounted.container.textContent).toContain("Approving…");
+    await resolveFetchAndFlush(approval, { ok: true, json: async () => approvedTwo });
+    expect(mounted.container.textContent).toContain("Done — 2 imported");
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).includes("preview"))).toHaveLength(1);
+  });
+
+  it("session totals accumulate across a retry: a transiently rejected row that later imports counts once, and the year totals both attempts", async () => {
+    let previewCalls = 0;
+    let approveCalls = 0;
+    const fetchMock = vi.fn((url, options = {}) => {
+      const href = String(url);
+      if (href.includes("rentec-financial-history-import-preview")) {
+        previewCalls += 1;
+        const rows = previewCalls === 1 ? ["500:none", "501:none"] : ["501:none"];
+        return Promise.resolve({ ok: true, json: async () => previewBody({ eligibleByYear: [{ year: "2019", count: rows.length, incomeCents: 100000 * rows.length, expenseCents: 0, otherCents: 0, sourceRecordIds: rows }] }) });
+      }
+      if (href.includes("rentec-financial-history-import-approve")) {
+        approveCalls += 1;
+        const body = JSON.parse(options.body);
+        const rejected = approveCalls === 1 ? [{ sourceRecordId: "501:none", reason: "Temporarily unavailable — retry." }] : [];
+        const insertedCount = body.sourceRecordIds.length - rejected.length;
+        return Promise.resolve({ ok: true, json: async () => ({
+          success: true, importBatchId: "batch_1", requestedCount: body.sourceRecordIds.length,
+          insertedCount, skippedCount: 0, rejected,
+          incomeCents: 100000 * insertedCount, expenseCents: 0,
+        }) });
+      }
+      throw new Error(`Unexpected fetch: ${href}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    mounted = mountPanel(<RentecFinancialHistoryImportPanel />);
+    await flush();
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Run preview"));
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Approve 2019"));
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Confirm approval"));
+    expect(mounted.container.textContent).toContain("1 not imported");
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Run fresh preview"));
+    expect(mounted.container.textContent).toContain("Previously imported 1");
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Approve 2019"));
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Confirm approval"));
+    // Both attempts count: 1 + 1 = 2 imported, and the transient rejection is resolved, so
+    // the year is Done — not "1 imported" from the latest attempt alone.
+    expect(mounted.container.textContent).toContain("Done — 2 imported");
+    expect(mounted.container.textContent).not.toContain("not imported");
+  });
+
+  it("a permanently rejected row stays counted as not imported in the session total, even after the other rows import", async () => {
+    let previewCalls = 0;
+    const fetchMock = vi.fn((url, options = {}) => {
+      const href = String(url);
+      if (href.includes("rentec-financial-history-import-preview")) {
+        previewCalls += 1;
+        const rows = previewCalls === 1 ? ["500:none", "501:none", "502:none"] : [];
+        return Promise.resolve({ ok: true, json: async () => previewBody({ eligibleByYear: rows.length ? [{ year: "2019", count: rows.length, incomeCents: 100000 * rows.length, expenseCents: 0, otherCents: 0, sourceRecordIds: rows }] : [] }) });
+      }
+      if (href.includes("rentec-financial-history-import-approve")) {
+        const body = JSON.parse(options.body);
+        return Promise.resolve({ ok: true, json: async () => ({
+          success: true, importBatchId: "batch_1", requestedCount: body.sourceRecordIds.length,
+          insertedCount: 2, skippedCount: 0,
+          rejected: [{ sourceRecordId: "502:none", reason: "This row is now classified as \"conflict\"." }],
+          incomeCents: 200000, expenseCents: 0,
+        }) });
+      }
+      throw new Error(`Unexpected fetch: ${href}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    mounted = mountPanel(<RentecFinancialHistoryImportPanel />);
+    await flush();
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Run preview"));
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Approve 2019"));
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Confirm approval"));
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Run fresh preview"));
+    expect(mounted.container.textContent).toContain("Imported 2 — 1 not imported");
+    expect(mounted.container.textContent).toContain("conflict");
+    expect(mounted.container.textContent).not.toContain("Done —");
+  });
+
+  it("labels dollar totals as amounts requested when some rows were already inserted by another import", async () => {
+    const fetchMock = vi.fn((url) => {
+      const href = String(url);
+      if (href.includes("rentec-financial-history-import-preview")) return Promise.resolve({ ok: true, json: async () => previewBody({ eligibleByYear: [{ year: "2019", count: 3, incomeCents: 300000, expenseCents: 0, otherCents: 0, sourceRecordIds: ["1:none", "2:none", "3:none"] }] }) });
+      if (href.includes("rentec-financial-history-import-approve")) {
+        return Promise.resolve({ ok: true, json: async () => ({
+          success: true, importBatchId: "batch_1", requestedCount: 3,
+          insertedCount: 1, skippedCount: 2, rejected: [],
+          incomeCents: 300000, expenseCents: 0,
+        }) });
+      }
+      throw new Error(`Unexpected fetch: ${href}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    mounted = mountPanel(<RentecFinancialHistoryImportPanel />);
+    await flush();
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Run preview"));
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Approve 2019"));
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Confirm approval"));
+    expect(mounted.container.textContent).toContain("Done — 1 imported");
+    expect(mounted.container.textContent).toContain("amounts requested");
+    expect(mounted.container.textContent).toContain("2 rows");
   });
 });

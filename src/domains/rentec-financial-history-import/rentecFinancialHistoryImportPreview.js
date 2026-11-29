@@ -180,10 +180,10 @@ function mapToObject(map) {
 export function buildRentecFinancialHistoryImportPreview({
   rentecTransactions = [], existingFinancialEvents = [], propertyLabelById = new Map(),
   // Optional delta-import cutoff (YYYY-MM-DD). Rows dated on or before it are excluded from
-  // candidates as skippedByCutoff — the boundary is strictly after, because a prior import
-  // already covered history through that date. Omitted means no cutoff (full-history preview);
-  // the routes compute the default (newest stored Rentec event_date) and fail closed when
-  // there is no prior history to default from.
+  // candidates as skippedByCutoff — the boundary is strictly after. That is a filter, not proof
+  // of prior coverage: a partial approval or a failed batch can leave rows dated on the cutoff
+  // un-imported. Omitted means no cutoff (full-history preview); the routes compute the default
+  // (newest stored Rentec event_date) and fail closed when there is no prior history to default from.
   cutoffDate,
   // rentec_api must count as a safe existing source for both income and expense - it's this
   // importer's own source_system, and omitting it here would make a rerun's "existing" and

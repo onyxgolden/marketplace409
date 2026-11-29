@@ -360,8 +360,8 @@ describe("buildRentecFinancialHistoryImportPreview", () => {
   });
 
   describe("date cutoff (delta import)", () => {
-    // Boundary is strictly after: a row dated exactly on the cutoff is already covered by a
-    // prior import through that date, so it is excluded — not a candidate.
+    // Boundary is strictly after: a row dated exactly on the cutoff is excluded — a filter,
+    // not proof a prior import covered it (a partial approval can leave same-date rows behind).
     const CUTOFF = "2026-08-23";
 
     it("excludes a row dated exactly on the cutoff as skippedByCutoff", () => {

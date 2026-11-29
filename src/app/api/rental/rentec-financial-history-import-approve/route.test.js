@@ -455,6 +455,65 @@ describe("rentec financial history import approve route", () => {
       expect(db.rpc).toHaveBeenCalledTimes(2);
     });
 
+    it("multi-chunk partial success then failure: the committed first chunk advances the stored max, but retrying with the ORIGINAL cutoff still inserts the remaining same-date row", async () => {
+      // FR2 (P1.2a, route level): the earlier test only failed the first RPC with no committed
+      // rows. Here chunk 1 (1000 rows) genuinely commits — the shared stored-events list gains
+      // 1000 rentec_api rows dated 2026-08-24, so the stored max advances past the Aug 23
+      // cutoff — and chunk 2 (1 row) fails. The retry sends the ORIGINAL pinned cutoff and
+      // must still insert the one remaining Aug 24 row instead of stranding it behind the
+      // moved max. The range-respecting mock below is required: fetchAllOwnerFinancialEvents
+      // paginates (1000/page) and the shared mockDatabase ignores range, which would loop
+      // forever once the stored list exceeds one page.
+      const sharedEvents = [...priorHistory];
+      let failNextSingle = true;
+      const rpc = vi.fn(async (_name, params) => {
+        const rows = params.p_rows;
+        if (rows.length === 1 && failNextSingle) {
+          failNextSingle = false;
+          return { data: null, error: new Error("boom") };
+        }
+        for (const row of rows) {
+          sharedEvents.push({
+            id: `evt-${row.source_record_id}`, property_id: row.property_id, event_date: row.event_date,
+            description: row.description, amount: row.amount, transaction_kind: row.transaction_kind,
+            normalized_category: row.normalized_category, source_system: "rentec_api",
+            source_record_id: row.source_record_id, status: "active", is_deleted: false,
+          });
+        }
+        return { data: { status: "applied", insertedCount: rows.length, skippedCount: 0 }, error: null };
+      });
+      const db = {
+        from: (table) => {
+          if (table !== "financial_events") throw new Error(`Unexpected table: ${table}`);
+          return { select: () => ({ eq: () => ({ range: (start, end) => Promise.resolve({ data: sharedEvents.slice(start, end + 1), error: null }) }) }) };
+        },
+        rpc,
+      };
+      createAuthenticatedForgeApplication.mockResolvedValue({ ...authenticated, supabaseClient: db });
+      inventory.mockResolvedValue(oneProperty);
+      const rows = Array.from({ length: 1001 }, (_, index) => rentecRow({ transactionId: String(500 + index), transactionDate: "2026-08-24" }));
+      financialHistoryTransactions.mockResolvedValue({ page: 1, moreRecords: false, transactions: rows });
+      const allIds = rows.map((row) => `${row.transactionId}:none`);
+
+      const failed = await POST(request({ sourceRecordIds: allIds, cutoffDate: "2026-08-23" }));
+      expect(failed.status).toBe(500);
+      expect(db.rpc).toHaveBeenCalledTimes(2);
+      expect(db.rpc.mock.calls[0][1].p_rows).toHaveLength(1000);
+      expect(db.rpc.mock.calls[1][1].p_rows).toHaveLength(1);
+      // Chunk 1 committed: the stored max is now 2026-08-24, past the Aug 23 cutoff.
+      expect(Math.max(...sharedEvents.map((event) => Date.parse(event.event_date)))).toBe(Date.parse("2026-08-24"));
+
+      const retried = await POST(request({ sourceRecordIds: allIds, cutoffDate: "2026-08-23" }));
+      const body = await retried.json();
+      expect(retried.status).toBe(200);
+      expect(body.cutoffDate).toBe("2026-08-23");
+      expect(body.insertedCount).toBe(1);
+      expect(body.rejected).toHaveLength(1000);
+      expect(body.rejected[0].reason).toMatch(/alreadyRepresented/);
+      expect(db.rpc).toHaveBeenCalledTimes(3);
+      expect(db.rpc.mock.calls[2][1].p_rows.map((row) => row.source_record_id)).toEqual(["1500:none"]);
+    });
+
     it("rejects an invalid-date row and never sends it to the RPC, while approving the valid row in the same batch", async () => {
       const rpc = vi.fn(async () => ({ data: { status: "applied", insertedCount: 1, skippedCount: 0 }, error: null }));
       const db = mockDatabase({ financialEvents: priorHistory, rpcImpl: rpc });

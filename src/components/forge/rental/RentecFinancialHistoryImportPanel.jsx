@@ -1,5 +1,5 @@
 "use client";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { goldControlClassName } from "@/components/forge/forgeMetallicTheme";
 
 // no-blank-screens verdict: N/A — no mount-time fetch. Previews and approvals
@@ -53,12 +53,16 @@ function sumSkippedTotals(totalsByYear = {}) {
 //
 // Date cutoff (delta import): the preview resolves an effective cutoff — the newest Rentec
 // transaction already stored for this owner, unless the operator enters an earlier date — and
-// the panel PINS that exact validated cutoff in preview state. Every approval/retry sends the
-// pinned cutoff unchanged, so the server never silently recomputes a different default between
-// preview and approval (another import, or a partially committed earlier approval, moving the
-// cutoff after the operator previewed would strand same-date rows). Editing the cutoff, a
-// failed preview refresh, or any context change invalidates the pinned preview: the operator
-// must re-preview before approving again. The cutoff is a filter, not proof of coverage — the
+// the panel keeps that chosen cutoff for the whole import SESSION (sessionCutoffDate). A blank
+// input on a fresh preview reuses the session cutoff, never a freshly recomputed default, so a
+// partial approval can never strand same-date siblings by advancing the default. The server
+// default is looked up only when the session starts or when the operator intentionally resets
+// it ("Use latest suggested cutoff"). Editing the cutoff, a failed preview refresh, or any
+// context change invalidates the pinned preview: the operator must re-preview before approving
+// again. Preview, approval, and date edits are serialized: a refresh clears the open
+// confirmation and disables approval immediately, the date input is disabled during operations,
+// and a generation guard discards any stale preview response or approval result that lands
+// after a newer operation superseded it. The cutoff is a filter, not proof of coverage — the
 // preview's notes say so, and an earlier explicit date recovers rows a partial import missed.
 export default function RentecFinancialHistoryImportPanel() {
   const [loadingPreview, setLoadingPreview] = useState(false);
@@ -69,13 +73,35 @@ export default function RentecFinancialHistoryImportPanel() {
   const [confirmingYear, setConfirmingYear] = useState(null);
   const [approvingYear, setApprovingYear] = useState(null);
   // Populated only when confirmApprove() succeeds for that year — this session's own record of what
-  // it approved, kept displayed with its result even after a fresh preview no longer lists that year
-  // (because it now has nothing left eligible).
-  const [approvedYearResults, setApprovedYearResults] = useState({}); // { [year]: { insertedCount, skippedCount, rejectedCount, rejected: [{ reason }], incomeCents, expenseCents } }
-  // The cutoff the operator typed ("" = use the server-suggested default) and the effective
-  // cutoff the last successful preview resolved and pinned. Approvals send the pinned value.
+  // it approved, ACCUMULATED across attempts for the same year (inserted/skipped/dollar totals
+  // sum — the RPC counts only newly inserted rows per call, so summing never double-counts — and
+  // rejections accumulate by sourceRecordId, dropping rows a later attempt resolved). Kept
+  // displayed with its result even after a fresh preview no longer lists that year (because it
+  // now has nothing left eligible). Completed approvals are facts, not preview state, and stay
+  // through invalidations.
+  const [approvedYearResults, setApprovedYearResults] = useState({}); // { [year]: { insertedCount, skippedCount, rejectedCount, rejected: [{ sourceRecordId, reason }], incomeCents, expenseCents } }
+  // The cutoff the operator typed ("" = use the session cutoff, or the server-suggested default
+  // when no session cutoff exists yet) and the effective cutoff the last successful preview
+  // resolved and pinned. Approvals send the pinned value.
   const [cutoffInput, setCutoffInput] = useState("");
   const [pinnedCutoffDate, setPinnedCutoffDate] = useState(null);
+  // The cutoff chosen for this import SESSION — set from the first successful preview (the
+  // operator's explicit date, or the server-suggested default) and kept for the whole session,
+  // across refreshes, partial approvals, and failed refreshes. It is NOT preview state: a
+  // failed or invalidated preview never moves it. Only an explicitly typed date (on the next
+  // successful preview) or the intentional "Use latest suggested cutoff" reset changes it.
+  // The server default is therefore looked up only when the session starts or on reset.
+  const [sessionCutoffDate, setSessionCutoffDate] = useState(null);
+  // Generation counter: bumped on every preview start, approval start, and invalidation. An
+  // async response/result only touches state when its generation is still current — a stale
+  // preview response (e.g. one that lands after the operator edited the date) or a stale
+  // approval result (one that lands after a refresh started) is discarded, never installed
+  // over the newer operation's state.
+  const generationRef = useRef(0);
+  // Generation of the preview currently in flight (null when none): only that generation's
+  // completion clears the loading flag, so an older response can never switch the button back
+  // to idle while a newer preview is still running.
+  const loadingPreviewGenerationRef = useRef(null);
   const [skippedTotalsByYear, setSkippedTotalsByYear] = useState(null);
   const [previewNotes, setPreviewNotes] = useState([]);
 
@@ -83,9 +109,22 @@ export default function RentecFinancialHistoryImportPanel() {
   // cutoff, and any open confirmation. Used when the cutoff is edited, when a preview refresh
   // fails, or whenever the preview's context changes: nothing may be approved against a stale
   // preview. Completed approvals (approvedYearResults) are facts, not preview state, and stay.
+  // Bumping the generation discards any in-flight preview/approval result: it may no longer
+  // install a plan or mutate the (now cleared) preview state. The session cutoff is NOT
+  // cleared here — it is session state, not preview state.
   function invalidatePreview() {
+    generationRef.current += 1;
     setBatchPlan(null); setClassificationCounts(null); setPinnedCutoffDate(null);
     setSkippedTotalsByYear(null); setPreviewNotes([]); setConfirmingYear(null);
+  }
+
+  // Intentional reset only: clears the retained session cutoff (and the typed input) so the
+  // NEXT preview looks the server-suggested default up again. Never automatic — a partial
+  // approval, a failed refresh, or an invalidated preview never resets it.
+  function resetSessionCutoff() {
+    setSessionCutoffDate(null);
+    setCutoffInput("");
+    invalidatePreview();
   }
 
   function onCutoffInputChange(value) {
@@ -94,28 +133,55 @@ export default function RentecFinancialHistoryImportPanel() {
   }
 
   async function runPreview() {
+    const generation = generationRef.current + 1;
+    generationRef.current = generation;
+    loadingPreviewGenerationRef.current = generation;
     setLoadingPreview(true); setError("");
+    // The confirmation belongs to the preview being replaced: clear it immediately, before
+    // the fetch, so no Confirm click can overlap the refresh.
+    setConfirmingYear(null);
     try {
+      // The session cutoff wins over a fresh server default: a blank input reuses the cutoff
+      // this session already chose (explicitly typed, or the default from the first preview).
+      // Only a session start (no session cutoff yet) or an explicit reset sends no cutoff
+      // and lets the server suggest a fresh default.
+      const effectiveCutoff = cutoffInput ? cutoffInput : sessionCutoffDate;
       const response = await fetch("/api/rental/rentec-financial-history-import-preview", {
         method: "POST", headers: { "content-type": "application/json" },
-        body: JSON.stringify(cutoffInput ? { cutoffDate: cutoffInput } : {}),
+        body: JSON.stringify(effectiveCutoff ? { cutoffDate: effectiveCutoff } : {}),
       });
       const body = await response.json();
       if (!response.ok) throw new Error(body.error);
+      // Stale response: a newer operation (edit, reset, or another preview) superseded this
+      // one — discard it entirely instead of installing its plan and pin over newer state.
+      if (generationRef.current !== generation) return;
+      const resolvedCutoff = body.cutoffDate || body.preview?.cutoffDate || null;
       setBatchPlan(body.batchPlan);
       setClassificationCounts(body.preview.classificationCounts);
-      setPinnedCutoffDate(body.cutoffDate || body.preview?.cutoffDate || null);
+      setPinnedCutoffDate(resolvedCutoff);
       setSkippedTotalsByYear(body.preview.skippedByCutoffTotalsByYear || null);
       setPreviewNotes(Array.isArray(body.preview.notes) ? body.preview.notes : []);
+      // Retain the chosen cutoff for the session: an explicitly typed date becomes the
+      // session cutoff; a default preview pins the session on first use and never moves it.
+      if (cutoffInput) setSessionCutoffDate(resolvedCutoff);
+      else setSessionCutoffDate((current) => current ?? resolvedCutoff);
       setConfirmingYear(null);
       if (!importBatchId) setImportBatchId(`rentec_financial_history_ui_${crypto.randomUUID()}`);
     } catch (caught) {
       // A failed refresh invalidates the stale preview — never approve against a preview
-      // the server just refused to reproduce.
+      // the server just refused to reproduce. Only when this generation is still current:
+      // a newer operation already owns the UI and must not be cleared by this stale failure.
+      // The session cutoff is kept either way, so the retry reuses the exact same cutoff.
+      if (generationRef.current !== generation) return;
       invalidatePreview();
       setError(caught.message);
     }
-    finally { setLoadingPreview(false); }
+    finally {
+      if (loadingPreviewGenerationRef.current === generation) {
+        loadingPreviewGenerationRef.current = null;
+        setLoadingPreview(false);
+      }
+    }
   }
 
   const pendingByYear = batchPlan?.eligibleByYear || [];
@@ -133,6 +199,8 @@ export default function RentecFinancialHistoryImportPanel() {
   function cancelConfirm() { setConfirmingYear(null); }
 
   async function confirmApprove(batch) {
+    const generation = generationRef.current + 1;
+    generationRef.current = generation;
     setApprovingYear(batch.year); setConfirmingYear(null); setError("");
     try {
       const response = await fetch("/api/rental/rentec-financial-history-import-approve", {
@@ -141,21 +209,45 @@ export default function RentecFinancialHistoryImportPanel() {
       });
       const body = await response.json();
       if (!response.ok) throw new Error(body.error);
-      setApprovedYearResults((current) => ({
-        ...current,
-        [batch.year]: {
-          insertedCount: body.insertedCount, skippedCount: body.skippedCount,
-          rejectedCount: (body.rejected || []).length, rejected: body.rejected || [],
-          incomeCents: body.incomeCents, expenseCents: body.expenseCents,
-        },
-      }));
+      // Guard the handler, not just the UI: if a refresh, edit, or reset superseded this
+      // approval while it was in flight, its result must not mutate the new plan — the newer
+      // preview is the source of truth, and a fresh preview shows the approval's effect.
+      if (generationRef.current !== generation) return;
+      // Session aggregate, not the latest attempt: inserted/skipped/dollar totals accumulate
+      // across retries (the RPC counts only newly inserted rows per call, so summing never
+      // double-counts), and rejections accumulate by sourceRecordId — except a row this
+      // attempt resolved (requested and not rejected) drops out of the rejected list, since
+      // it is now imported whether this call or a concurrent one inserted it.
+      setApprovedYearResults((current) => {
+        const prior = current[batch.year];
+        const rejectedIds = new Set((body.rejected || []).map((entry) => entry.sourceRecordId));
+        const stillRejected = (prior?.rejected || []).filter((entry) => !batch.sourceRecordIds.includes(entry.sourceRecordId) || rejectedIds.has(entry.sourceRecordId));
+        const bySourceRecordId = new Map();
+        for (const entry of [...stillRejected, ...(body.rejected || [])]) bySourceRecordId.set(entry.sourceRecordId, entry);
+        const rejected = [...bySourceRecordId.values()];
+        return {
+          ...current,
+          [batch.year]: {
+            insertedCount: (prior?.insertedCount || 0) + body.insertedCount,
+            skippedCount: (prior?.skippedCount || 0) + body.skippedCount,
+            rejected,
+            rejectedCount: rejected.length,
+            incomeCents: (prior?.incomeCents || 0) + body.incomeCents,
+            expenseCents: (prior?.expenseCents || 0) + body.expenseCents,
+          },
+        };
+      });
       // The approval response is authoritative for what was requested: the year's requested
       // rows are resolved (inserted, concurrently-inserted, or rejected), so the batch leaves
       // the local plan. A fresh preview re-derives what's still eligible — including leftover
       // rows for this same year — and only that fresh preview can make the year approvable
       // again. Keeping the stale batch would show "Ready" for rows that no longer exist.
       setBatchPlan((current) => current ? { ...current, eligibleByYear: current.eligibleByYear.filter((candidate) => candidate.year !== batch.year) } : current);
-    } catch (caught) { setError(caught.message); }
+    } catch (caught) {
+      // A stale failure must not overwrite the newer operation's error state (or clear a
+      // newer plan's error); only the current generation reports its own failure.
+      if (generationRef.current === generation) setError(caught.message);
+    }
     finally { setApprovingYear(null); }
   }
 
@@ -175,10 +267,17 @@ export default function RentecFinancialHistoryImportPanel() {
 
       <div className="mt-5">
         <label htmlFor="rentec-cutoff-date" className="block text-sm font-black text-slate-700 dark:text-slate-300">Import transactions after (optional)</label>
-        <input id="rentec-cutoff-date" type="date" value={cutoffInput} onChange={(event) => onCutoffInputChange(event.target.value)}
-          className="mt-1 rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm font-bold text-slate-900 dark:border-slate-600 dark:bg-slate-800 dark:text-white" />
+        <input id="rentec-cutoff-date" type="date" value={cutoffInput} disabled={loadingPreview || approvingYear !== null} onChange={(event) => onCutoffInputChange(event.target.value)}
+          className="mt-1 rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm font-bold text-slate-900 disabled:opacity-50 dark:border-slate-600 dark:bg-slate-800 dark:text-white" />
+        {sessionCutoffDate ? <p className="mt-2 text-sm font-bold text-slate-700 dark:text-slate-300">
+          Session cutoff: {formatCutoffDate(sessionCutoffDate)} — kept for this import session, so a fresh preview reuses it instead of taking the newest stored date.{" "}
+          <button type="button" disabled={loadingPreview || approvingYear !== null} onClick={resetSessionCutoff} className="font-black text-sky-700 underline disabled:opacity-50 dark:text-sky-400">Use latest suggested cutoff</button>
+        </p> : null}
         <p className="mt-1 max-w-3xl text-xs text-slate-500 dark:text-slate-400">
-          Leave blank to use the suggested cutoff — the newest Rentec transaction already in FORGE. An earlier date recovers rows a partial import missed; rows already stored are still never re-imported. If this is the first import, enter a date — without prior history the preview needs one. Changing the date clears the current preview; run it again before approving.
+          {sessionCutoffDate
+            ? "Blank reuses this session's cutoff (shown above) — a fresh preview does not take the newest stored date. "
+            : "Leave blank to use the suggested cutoff — the newest Rentec transaction already in FORGE. "}
+          An earlier date recovers rows a partial import missed; rows already stored are still never re-imported. If this is the first import, enter a date — without prior history the preview needs one. Changing the date clears the current preview; run it again before approving.
         </p>
       </div>
 
@@ -260,6 +359,9 @@ export default function RentecFinancialHistoryImportPanel() {
                   {rejectionGroups.length > 0 ? <span className="mt-1 block text-xs text-slate-500 dark:text-slate-400">
                     {rejectionGroups.map(({ reason, count }) => <span key={reason} className="block">{count} row{count === 1 ? "" : "s"}: {reason}</span>)}
                   </span> : null}
+                  {result && result.skippedCount > 0 ? <span className="mt-1 block text-xs font-bold text-slate-500 dark:text-slate-400">
+                    Dollar totals are amounts requested — {result.skippedCount} row{result.skippedCount === 1 ? "" : "s"} {result.skippedCount === 1 ? "was" : "were"} already inserted by another import.
+                  </span> : null}
                 </td>
                 <td className="p-2">
                   {isDone || !batch ? null : isConfirming ? (
@@ -267,12 +369,12 @@ export default function RentecFinancialHistoryImportPanel() {
                       <p className="font-black text-red-900 dark:text-red-200">Confirm: import {batch.count} row{batch.count === 1 ? "" : "s"} for {year} ({money(batch.incomeCents)} income / {money(batch.expenseCents)} expense)?</p>
                       <p className="mt-1 text-xs text-red-800 dark:text-red-300">Cutoff: {formatCutoffDate(pinnedCutoffDate)} — transactions on or before this date are excluded by the selected cutoff. The server recomputes this batch fresh from Rentec immediately before writing — a row that&apos;s no longer safe is rejected, not imported.</p>
                       <div className="mt-2 flex gap-2">
-                        <button type="button" disabled={isApproving} onClick={() => confirmApprove(batch)} className="rounded-lg bg-red-700 px-4 py-2 text-xs font-black text-white transition hover:bg-red-800 disabled:opacity-50">Confirm approval</button>
+                        <button type="button" disabled={isApproving || loadingPreview} onClick={() => confirmApprove(batch)} className="rounded-lg bg-red-700 px-4 py-2 text-xs font-black text-white transition hover:bg-red-800 disabled:opacity-50">Confirm approval</button>
                         <button type="button" disabled={isApproving} onClick={cancelConfirm} className="rounded-lg border border-slate-300 px-4 py-2 text-xs font-black text-slate-700 transition hover:bg-slate-50 dark:border-slate-600 dark:text-slate-300 dark:hover:bg-slate-800">Cancel</button>
                       </div>
                     </div>
                   ) : (
-                    <button type="button" disabled={!isNext || approvingYear !== null || !pinnedCutoffDate} onClick={() => startConfirm(year)}
+                    <button type="button" disabled={!isNext || approvingYear !== null || !pinnedCutoffDate || loadingPreview} onClick={() => startConfirm(year)}
                       className={`rounded-lg px-4 py-2 text-xs font-black transition disabled:opacity-50 ${goldControlClassName}`}>
                       Approve {year}
                     </button>
