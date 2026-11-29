@@ -121,9 +121,15 @@ export async function POST(request) {
       // must stay uncertain, never be labelled "not imported" (fix round 5, P1).
       const rowDate = parseCalendarDate(fresh.transactionDate);
       if (!rowDate) {
+        // Structured outcome "invalidDate", parallel to "excludedByCutoff": an
+        // invalid date is a current-attempt refusal, not evidence the row was
+        // never imported — a row already uncertain must keep its uncertainty
+        // instead of clearing to "not imported" (fix round 6, nonblocking
+        // parallel improvement). The panel must tell this apart from a
+        // genuinely unsafe rejection without parsing the reason string.
         rejected.push({
           sourceRecordId,
-          outcome: "rejected",
+          outcome: "invalidDate",
           reason: "This row has a missing or invalid transaction date and cannot be approved.",
         });
         continue;

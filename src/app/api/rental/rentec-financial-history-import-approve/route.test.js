@@ -535,7 +535,7 @@ describe("rentec financial history import approve route", () => {
       const body = await response.json();
       expect(response.status).toBe(200);
       expect(body.insertedCount).toBe(1);
-      expect(body.rejected).toEqual([{ sourceRecordId: "500:none", outcome: "rejected", reason: expect.stringMatching(/invalid.*date/i) }]);
+      expect(body.rejected).toEqual([{ sourceRecordId: "500:none", outcome: "invalidDate", reason: expect.stringMatching(/invalid.*date/i) }]);
       const [, params] = db.rpc.mock.calls[0];
       expect(params.p_rows.map((row) => row.source_record_id)).toEqual(["501:none"]);
     });
