@@ -5,6 +5,7 @@ import { buildRentecFinancialHistoryImportPreview, parseCutoffDate, resolveImpor
 import { fetchAllRentecFinancialHistoryTransactions } from "@/domains/rentec-financial-history-import/fetchAllRentecFinancialHistoryTransactions";
 import { buildRentecFinancialHistoryImportBatchPlan } from "@/domains/rentec-financial-history-import/rentecFinancialHistoryImportBatchPlan";
 import { fetchAllOwnerFinancialEvents } from "@/domains/rentec-financial-history-import/fetchAllOwnerFinancialEvents";
+import { parseJsonObjectBody } from "@/domains/rentec-financial-history-import/parseJsonObjectBody";
 
 // Read-only, end to end — never writes anything, mirrors the "preview only" contract already used
 // by rentec-payment-import-preview/route.js and reconciliation-preview/route.js. Unlike the payment
@@ -27,15 +28,39 @@ export async function POST(request) {
     const ownerId = authenticated.user.id;
     const database = authenticated.supabaseClient;
 
-    // Optional delta-import cutoff (YYYY-MM-DD) in the request body. An invalid explicit
-    // cutoff is refused 400 before Rentec is ever called.
-    let body = {};
-    try { body = await request.json(); } catch { body = {}; }
+    // Optional delta-import cutoff (YYYY-MM-DD) in the request body. A malformed or
+    // non-object body is refused 400 (never silently a default preview), and an invalid
+    // explicit cutoff is refused 400 before Rentec is ever called. Blank/null rule (one
+    // consistent rule everywhere): null/undefined means "omitted"; a present-but-blank
+    // string is invalid input, not an omission.
+    let body;
+    try {
+      body = await parseJsonObjectBody(request);
+    } catch (error) {
+      return NextResponse.json({ error: error.message }, { status: 400 });
+    }
     const requestedCutoff = body?.cutoffDate;
-    if (requestedCutoff !== undefined && requestedCutoff !== null && String(requestedCutoff).trim() !== "") {
+    if (requestedCutoff !== undefined && requestedCutoff !== null) {
       try { parseCutoffDate(requestedCutoff); } catch (error) {
         return NextResponse.json({ error: error.message }, { status: 400 });
       }
+    }
+
+    // Stored history is resolved BEFORE any Rentec call: the suggested cutoff (and the
+    // fail-closed no-history refusal) is decided from what FORGE already holds, so a
+    // provider failure can never surface as the no-history case, and a no-history owner
+    // is refused without a wasted external fetch.
+    const existingFinancialEvents = await fetchAllOwnerFinancialEvents(database, ownerId);
+
+    // Default cutoff: the newest Rentec event_date already stored for this owner. That date
+    // is a SUGGESTED cutoff, not proof of coverage — a partial approval, a same-date partial,
+    // or a failed batch can leave real transactions un-imported even after it advances (the
+    // preview's notes say so, and an earlier explicit cutoff recovers them). Fail closed
+    // when there is no prior Rentec history at all and no explicit cutoff: refusing is safer
+    // than silently previewing a full-history import the caller never asked for.
+    const cutoffDate = resolveImportCutoffDate({ cutoffDate: requestedCutoff, existingFinancialEvents });
+    if (!cutoffDate) {
+      return NextResponse.json({ error: "No prior Rentec import found for this owner — pass an explicit cutoffDate (YYYY-MM-DD) to preview a full-history import." }, { status: 400 });
     }
 
     const client = createRentecApiClient();
@@ -44,17 +69,6 @@ export async function POST(request) {
 
     const { rentecTransactions, fetchSummary: bareFetchSummary } = await fetchAllRentecFinancialHistoryTransactions(client, inventory.propertyIds);
     const fetchSummary = bareFetchSummary.map((entry) => ({ ...entry, label: propertyLabelById.get(entry.rentecPropertyId) || null }));
-
-    const existingFinancialEvents = await fetchAllOwnerFinancialEvents(database, ownerId);
-
-    // Default cutoff: the newest Rentec event_date already stored for this owner (delta
-    // import — only transactions after the last import are candidates). Fail closed when
-    // there is no prior Rentec history at all and no explicit cutoff: refusing is safer
-    // than silently previewing a full-history import the caller never asked for.
-    const cutoffDate = resolveImportCutoffDate({ cutoffDate: requestedCutoff, existingFinancialEvents });
-    if (!cutoffDate) {
-      return NextResponse.json({ error: "No prior Rentec import found for this owner — pass an explicit cutoffDate (YYYY-MM-DD) to preview a full-history import." }, { status: 400 });
-    }
 
     const preview = buildRentecFinancialHistoryImportPreview({
       rentecTransactions,

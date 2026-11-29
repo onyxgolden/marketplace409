@@ -24,6 +24,10 @@ function requestWithoutCutoff(body) {
   return new NextRequest("https://forge.test/api/rental/rentec-financial-history-import-approve", { method: "POST", body: JSON.stringify(body) });
 }
 
+function requestRaw(text) {
+  return new NextRequest("https://forge.test/api/rental/rentec-financial-history-import-approve", { method: "POST", body: text });
+}
+
 function mockDatabase({ financialEvents = [], rpcImpl } = {}) {
   const rpc = vi.fn(rpcImpl || (async () => ({ data: { status: "applied", insertedCount: 1, skippedCount: 0 }, error: null })));
   return {
@@ -331,7 +335,7 @@ describe("rentec financial history import approve route", () => {
       createAuthenticatedForgeApplication.mockResolvedValueOnce({ ...authenticated, supabaseClient: mockDatabase({ financialEvents: priorHistory, rpcImpl: rpc }) });
       inventory.mockResolvedValueOnce(oneProperty);
       financialHistoryTransactions.mockResolvedValueOnce({ page: 1, moreRecords: false, transactions: [rentecRow({ transactionDate: "2026-08-23" })] });
-      const response = await POST(requestWithoutCutoff({ sourceRecordIds: ["500:none"] }));
+      const response = await POST(request({ sourceRecordIds: ["500:none"], cutoffDate: "2026-08-23" }));
       const body = await response.json();
       expect(response.status).toBe(200);
       expect(body.insertedCount).toBe(0);
@@ -351,22 +355,19 @@ describe("rentec financial history import approve route", () => {
       expect(body.cutoffDate).toBe("2026-08-01");
     });
 
-    it("uses the computed default cutoff when the request omits cutoffDate", async () => {
-      const rpc = vi.fn(async () => ({ data: { status: "applied", insertedCount: 1, skippedCount: 0 }, error: null }));
+    it("requires the explicit cutoffDate from the preview — omitting it is a 400, never a silent recompute of the default", async () => {
+      const rpc = vi.fn();
       createAuthenticatedForgeApplication.mockResolvedValueOnce({ ...authenticated, supabaseClient: mockDatabase({ financialEvents: priorHistory, rpcImpl: rpc }) });
-      inventory.mockResolvedValueOnce(oneProperty);
-      financialHistoryTransactions.mockResolvedValueOnce({ page: 1, moreRecords: false, transactions: [rentecRow({ transactionDate: "2026-08-24" })] });
       const response = await POST(requestWithoutCutoff({ sourceRecordIds: ["500:none"] }));
+      expect(response.status).toBe(400);
       const body = await response.json();
-      expect(response.status).toBe(200);
-      expect(body.insertedCount).toBe(1);
-      expect(body.cutoffDate).toBe("2026-08-23");
+      expect(body.error).toMatch(/cutoffDate/);
+      expect(inventory).not.toHaveBeenCalled();
+      expect(rpc).not.toHaveBeenCalled();
     });
 
     it("fails closed with 400 when the owner has no prior Rentec history and no explicit cutoff", async () => {
       createAuthenticatedForgeApplication.mockResolvedValueOnce({ ...authenticated, supabaseClient: mockDatabase() });
-      inventory.mockResolvedValueOnce(oneProperty);
-      financialHistoryTransactions.mockResolvedValueOnce({ page: 1, moreRecords: false, transactions: [rentecRow()] });
       const response = await POST(requestWithoutCutoff({ sourceRecordIds: ["500:none"] }));
       expect(response.status).toBe(400);
       const body = await response.json();
@@ -378,6 +379,101 @@ describe("rentec financial history import approve route", () => {
       const response = await POST(request({ sourceRecordIds: ["500:none"], cutoffDate: "not-a-date" }));
       expect(response.status).toBe(400);
       expect(inventory).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("strict request-body and cutoff validation (fix round 1, P1.3)", () => {
+    it("rejects malformed JSON with 400, not a 500", async () => {
+      createAuthenticatedForgeApplication.mockResolvedValueOnce({ ...authenticated, supabaseClient: mockDatabase() });
+      const response = await POST(requestRaw("{not json"));
+      expect(response.status).toBe(400);
+      expect(inventory).not.toHaveBeenCalled();
+    });
+
+    it("rejects a JSON array body with 400", async () => {
+      createAuthenticatedForgeApplication.mockResolvedValueOnce({ ...authenticated, supabaseClient: mockDatabase() });
+      const response = await POST(requestRaw("[{\"sourceRecordIds\":[\"500:none\"]}]"));
+      expect(response.status).toBe(400);
+      expect(inventory).not.toHaveBeenCalled();
+    });
+
+    it("rejects an array cutoffDate instead of coercing it", async () => {
+      createAuthenticatedForgeApplication.mockResolvedValueOnce({ ...authenticated, supabaseClient: mockDatabase() });
+      const response = await POST(request({ sourceRecordIds: ["500:none"], cutoffDate: ["2026-08-23"] }));
+      expect(response.status).toBe(400);
+      expect(inventory).not.toHaveBeenCalled();
+    });
+
+    it("rejects a blank cutoffDate instead of treating it as omitted", async () => {
+      createAuthenticatedForgeApplication.mockResolvedValueOnce({ ...authenticated, supabaseClient: mockDatabase() });
+      const response = await POST(request({ sourceRecordIds: ["500:none"], cutoffDate: "" }));
+      expect(response.status).toBe(400);
+      expect(inventory).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("pinned-cutoff approval (fix round 1, P1.1/P1.2)", () => {
+    const priorHistory = [
+      { id: "evt-api", property_id: "1218-wagner-st", event_date: "2026-08-23", description: "Rental Income", amount: 500, transaction_kind: "income", normalized_category: "rental_income", source_system: "rentec_api", source_record_id: "other:none", status: "active", is_deleted: false },
+    ];
+
+    it("approves only the requested subset of same-date rows — the unapproved sibling stays eligible under the same pinned cutoff", async () => {
+      const rpc = vi.fn(async () => ({ data: { status: "applied", insertedCount: 1, skippedCount: 0 }, error: null }));
+      const db = mockDatabase({ financialEvents: priorHistory, rpcImpl: rpc });
+      createAuthenticatedForgeApplication.mockResolvedValueOnce({ ...authenticated, supabaseClient: db });
+      inventory.mockResolvedValueOnce(oneProperty);
+      financialHistoryTransactions.mockResolvedValueOnce({
+        page: 1, moreRecords: false,
+        transactions: [rentecRow({ transactionId: "500", transactionDate: "2026-08-24" }), rentecRow({ transactionId: "501", transactionDate: "2026-08-24" })],
+      });
+      const response = await POST(request({ sourceRecordIds: ["500:none"], cutoffDate: "2026-08-23" }));
+      const body = await response.json();
+      expect(response.status).toBe(200);
+      expect(body.insertedCount).toBe(1);
+      expect(body.rejected).toEqual([]);
+      const [, params] = db.rpc.mock.calls[0];
+      expect(params.p_rows.map((row) => row.source_record_id)).toEqual(["500:none"]);
+    });
+
+    it("a failed RPC chunk retried with the ORIGINAL pinned cutoff does not advance past un-imported rows", async () => {
+      const rpc = vi.fn()
+        .mockResolvedValueOnce({ data: null, error: new Error("boom") })
+        .mockResolvedValueOnce({ data: { status: "applied", insertedCount: 1, skippedCount: 0 }, error: null });
+      const db = mockDatabase({ financialEvents: priorHistory, rpcImpl: rpc });
+      createAuthenticatedForgeApplication.mockResolvedValue({ ...authenticated, supabaseClient: db });
+      inventory.mockResolvedValue(oneProperty);
+      financialHistoryTransactions.mockResolvedValue({ page: 1, moreRecords: false, transactions: [rentecRow({ transactionDate: "2026-08-24" })] });
+
+      const failed = await POST(request({ sourceRecordIds: ["500:none"], cutoffDate: "2026-08-23" }));
+      expect(failed.status).toBe(500);
+
+      const retried = await POST(request({ sourceRecordIds: ["500:none"], cutoffDate: "2026-08-23" }));
+      const body = await retried.json();
+      expect(retried.status).toBe(200);
+      expect(body.insertedCount).toBe(1);
+      expect(body.cutoffDate).toBe("2026-08-23");
+      expect(db.rpc).toHaveBeenCalledTimes(2);
+    });
+
+    it("rejects an invalid-date row and never sends it to the RPC, while approving the valid row in the same batch", async () => {
+      const rpc = vi.fn(async () => ({ data: { status: "applied", insertedCount: 1, skippedCount: 0 }, error: null }));
+      const db = mockDatabase({ financialEvents: priorHistory, rpcImpl: rpc });
+      createAuthenticatedForgeApplication.mockResolvedValueOnce({ ...authenticated, supabaseClient: db });
+      inventory.mockResolvedValueOnce(oneProperty);
+      financialHistoryTransactions.mockResolvedValueOnce({
+        page: 1, moreRecords: false,
+        transactions: [
+          rentecRow({ transactionId: "500", transactionDate: "2026-99-99" }),
+          rentecRow({ transactionId: "501", transactionDate: "2026-08-24" }),
+        ],
+      });
+      const response = await POST(request({ sourceRecordIds: ["500:none", "501:none"], cutoffDate: "2026-08-23" }));
+      const body = await response.json();
+      expect(response.status).toBe(200);
+      expect(body.insertedCount).toBe(1);
+      expect(body.rejected).toEqual([{ sourceRecordId: "500:none", reason: expect.stringMatching(/invalid.*date/i) }]);
+      const [, params] = db.rpc.mock.calls[0];
+      expect(params.p_rows.map((row) => row.source_record_id)).toEqual(["501:none"]);
     });
   });
 });

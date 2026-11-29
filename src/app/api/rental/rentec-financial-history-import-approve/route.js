@@ -1,10 +1,11 @@
 import { NextResponse } from "next/server";
 import { createAuthenticatedForgeApplication } from "@/lib/supabase/createAuthenticatedForgeApplication";
 import { createRentecApiClient } from "@/domains/rentec-rental-migration/rentec-api.client";
-import { buildRentecFinancialHistoryImportPreview, parseCutoffDate, resolveImportCutoffDate } from "@/domains/rentec-financial-history-import/rentecFinancialHistoryImportPreview";
+import { buildRentecFinancialHistoryImportPreview, parseCalendarDate, parseCutoffDate } from "@/domains/rentec-financial-history-import/rentecFinancialHistoryImportPreview";
 import { fetchAllRentecFinancialHistoryTransactions } from "@/domains/rentec-financial-history-import/fetchAllRentecFinancialHistoryTransactions";
 import { isCommissionsCategory, isZeroOrNegativeAmount } from "@/domains/rentec-financial-history-import/rentecFinancialHistoryImportBatchPlan";
 import { fetchAllOwnerFinancialEvents } from "@/domains/rentec-financial-history-import/fetchAllOwnerFinancialEvents";
+import { parseJsonObjectBody } from "@/domains/rentec-financial-history-import/parseJsonObjectBody";
 
 // The one route in this workflow that writes anything — deliberately separate from the preview
 // route, same reasoning as rentec-payment-import-approve/route.js and rentec-commit/route.js. A
@@ -17,6 +18,15 @@ import { fetchAllOwnerFinancialEvents } from "@/domains/rentec-financial-history
 // called. approve_rentec_financial_history_import() then independently revalidates every row's
 // shape/semantics and is idempotent via financial_events' own unique index, so a retried or
 // concurrently-resubmitted batch can never insert a duplicate.
+//
+// The approval is BOUND to the cutoff the caller previewed: cutoffDate is required in the body
+// (the UI pins the exact validated cutoff from its preview and sends it unchanged with every
+// approval/retry), and this route NEVER recomputes a default from stored history. Recomputing
+// would let another import — or a partially committed earlier approval — silently move the
+// cutoff after the preview the operator acted on, and a partial approval could then strand
+// same-date rows forever. A retry therefore replays the ORIGINAL pinned cutoff, and a
+// deliberate earlier cutoff (recovery) is honored as sent, with the existing evidence/ID
+// protections still deciding each row.
 //
 // The fetch itself shares fetchAllRentecFinancialHistoryTransactions() with the preview route so the
 // two paths can never apply a different (or missing) pagination safety cap — approval must never act
@@ -31,18 +41,31 @@ export async function POST(request) {
   const authenticated = await createAuthenticatedForgeApplication();
   if (authenticated.response) return authenticated.response;
   try {
-    const body = await request.json();
+    // A malformed or non-object body is refused 400, never a 500 and never a silent default.
+    let body;
+    try {
+      body = await parseJsonObjectBody(request);
+    } catch (error) {
+      return NextResponse.json({ error: error.message }, { status: 400 });
+    }
     const importBatchId = String(body?.importBatchId || "").trim() || `rentec_financial_history_batch_${crypto.randomUUID()}`;
     const requestedSourceRecordIds = Array.isArray(body?.sourceRecordIds)
       ? [...new Set(body.sourceRecordIds.filter((id) => typeof id === "string" && id.trim() !== ""))]
       : [];
-    // Optional delta-import cutoff (YYYY-MM-DD). An invalid explicit cutoff is refused 400
-    // before anything else happens.
+    // The effective cutoff is REQUIRED and must be the one the caller previewed — this route
+    // never recomputes a default from stored history (see the header comment). An invalid
+    // explicit cutoff is refused 400 before anything else happens. Blank/null rule (one
+    // consistent rule everywhere): null/undefined means "omitted" — and an omitted cutoff is
+    // a refusal here, not a default; a present-but-blank string is invalid input.
     const requestedCutoff = body?.cutoffDate;
-    if (requestedCutoff !== undefined && requestedCutoff !== null && String(requestedCutoff).trim() !== "") {
-      try { parseCutoffDate(requestedCutoff); } catch (error) {
-        return NextResponse.json({ error: error.message }, { status: 400 });
-      }
+    if (requestedCutoff === undefined || requestedCutoff === null) {
+      return NextResponse.json({ error: "cutoffDate is required: approve only against the cutoff shown in the preview (YYYY-MM-DD)." }, { status: 400 });
+    }
+    let cutoffDate;
+    try {
+      cutoffDate = parseCutoffDate(requestedCutoff);
+    } catch (error) {
+      return NextResponse.json({ error: error.message }, { status: 400 });
     }
     if (requestedSourceRecordIds.length === 0) {
       return NextResponse.json({ error: "At least one approved sourceRecordId is required." }, { status: 400 });
@@ -59,14 +82,9 @@ export async function POST(request) {
 
     const existingFinancialEvents = await fetchAllOwnerFinancialEvents(database, ownerId);
 
-    // Same cutoff resolution as the preview route: explicit wins, otherwise the newest
-    // stored Rentec event_date. Fail closed with no prior history and no explicit cutoff —
-    // approving without a cutoff would be a silent full-history import.
-    const cutoffDate = resolveImportCutoffDate({ cutoffDate: requestedCutoff, existingFinancialEvents });
-    if (!cutoffDate) {
-      return NextResponse.json({ error: "No prior Rentec import found for this owner — pass an explicit cutoffDate (YYYY-MM-DD) to approve a full-history import." }, { status: 400 });
-    }
-
+    // The cutoff above is the pinned one from the caller's preview — never recomputed here.
+    // (No no-history refusal is needed on this route: an explicit cutoff is required, so a
+    // first-run approval carries one by construction.)
     const freshPreview = buildRentecFinancialHistoryImportPreview({
       rentecTransactions,
       existingFinancialEvents,
@@ -87,13 +105,23 @@ export async function POST(request) {
         continue;
       }
       // Defense in depth, enforced here and not just in the classifier: the classifier
-      // already excludes pre-cutoff rows from safeMissing, so this can only trigger on a
-      // hand-constructed or stale request — but a date cutoff must never be bypassable by
-      // naming a row directly. The fresh-recompute + RPC idempotency stays as the backstop.
-      if (String(fresh.transactionDate || "").slice(0, 10) <= cutoffDate) {
+      // already excludes pre-cutoff rows from safeMissing and quarantines invalid dates, so
+      // these can only trigger on a hand-constructed or stale request — but a date cutoff
+      // must never be bypassable by naming a row directly, and a row with no real calendar
+      // date must never reach the RPC (which requires event_date). Both use the same
+      // canonical calendar parser as the classifier, never a slice-and-compare.
+      const rowDate = parseCalendarDate(fresh.transactionDate);
+      if (!rowDate) {
         rejected.push({
           sourceRecordId,
-          reason: `This row is dated ${fresh.transactionDate}, on or before the import cutoff ${cutoffDate}. It is already covered by a prior import.`,
+          reason: "This row has a missing or invalid transaction date and cannot be approved.",
+        });
+        continue;
+      }
+      if (rowDate <= cutoffDate) {
+        rejected.push({
+          sourceRecordId,
+          reason: `This row is dated ${fresh.transactionDate}, on or before the selected import cutoff ${cutoffDate}; excluded by the selected cutoff.`,
         });
         continue;
       }

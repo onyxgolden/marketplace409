@@ -28,12 +28,18 @@ async function clickButtonAndFlush(button) {
   await act(async () => { button.click(); await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
 }
 
-function previewBody({ eligibleByYear = [], heldBackCommissions = { count: 0, amountCents: 0 }, excludedZeroAmountCount = 0 } = {}) {
+function previewBody({ eligibleByYear = [], heldBackCommissions = { count: 0, amountCents: 0 }, excludedZeroAmountCount = 0, cutoffDate = "2026-08-23", skippedByCutoffTotalsByYear = {}, notes = [] } = {}) {
   return {
     success: true, status: "preview_only",
-    preview: { classificationCounts: { alreadyRepresented: 4128, safeMissing: 1290, ambiguous: 0, conflict: 63, unsupported: 199 } },
+    cutoffDate,
+    preview: { cutoffDate, notes, classificationCounts: { alreadyRepresented: 4128, safeMissing: 1290, ambiguous: 0, conflict: 63, unsupported: 199, skippedByCutoff: 0 }, skippedByCutoffTotalsByYear },
     batchPlan: { eligibleByYear, heldBackCommissions, excludedZeroAmountCount },
   };
+}
+
+function setInputValue(input, value) {
+  const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
+  act(() => { setter.call(input, value); input.dispatchEvent(new Event("input", { bubbles: true })); });
 }
 
 function fetchRouter({ preview, approve } = {}) {
@@ -258,5 +264,169 @@ describe("RentecFinancialHistoryImportPanel approval flow", () => {
     await flush();
     await clickButtonAndFlush(findButtonByText(mounted.container, "Run preview"));
     expect(mounted.container.textContent).toContain("Rentec API request failed with HTTP 500.");
+  });
+});
+
+describe("RentecFinancialHistoryImportPanel pinned cutoff (fix round 1, P1.2)", () => {
+  let mounted;
+  afterEach(() => {
+    if (mounted) { unmountPanel(mounted); mounted = null; }
+    vi.unstubAllGlobals();
+  });
+
+  const singleYearPreview = previewBody({ eligibleByYear: [{ year: "2019", count: 2, incomeCents: 100000, expenseCents: 20000, otherCents: 0, sourceRecordIds: ["1:none", "2:none"] }] });
+
+  it("shows the resolved cutoff date and the skipped totals after a preview", async () => {
+    const fetchMock = fetchRouter({
+      preview: previewBody({
+        eligibleByYear: [{ year: "2019", count: 1, incomeCents: 100000, expenseCents: 0, otherCents: 0, sourceRecordIds: ["1:none"] }],
+        skippedByCutoffTotalsByYear: { 2026: { count: 3, incomeCents: 50000, expensesCents: 20000 } },
+        notes: ["The cutoff is a filter, not proof of coverage."],
+      }),
+    });
+    // Classification counts in the helper default skippedByCutoff to 0; surface the skipped
+    // count through the totals instead — the panel sums them.
+    vi.stubGlobal("fetch", fetchMock);
+    mounted = mountPanel(<RentecFinancialHistoryImportPanel />);
+    await flush();
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Run preview"));
+    expect(mounted.container.textContent).toContain("Aug 23, 2026");
+    expect(mounted.container.textContent).toContain("3 rows");
+    expect(mounted.container.textContent).toContain("excluded by the selected cutoff");
+    expect(mounted.container.textContent).toContain("source-signed");
+    expect(mounted.container.textContent).toContain("not proof of coverage");
+  });
+
+  it("sends the pinned cutoff from the preview with the approval, unchanged", async () => {
+    const fetchMock = fetchRouter({
+      preview: singleYearPreview,
+      approve: { success: true, importBatchId: "batch_1", requestedCount: 2, insertedCount: 2, skippedCount: 0, rejected: [], incomeCents: 100000, expenseCents: 20000 },
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    mounted = mountPanel(<RentecFinancialHistoryImportPanel />);
+    await flush();
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Run preview"));
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Approve 2019"));
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Confirm approval"));
+    const approveCall = fetchMock.mock.calls.find(([url]) => String(url).includes("rentec-financial-history-import-approve"));
+    expect(approveCall).toBeTruthy();
+    expect(JSON.parse(approveCall[1].body).cutoffDate).toBe("2026-08-23");
+  });
+
+  it("the pinned cutoff does not move between preview and approval even when a newer preview exists", async () => {
+    let previewCalls = 0;
+    const fetchMock = vi.fn((url) => {
+      const href = String(url);
+      if (href.includes("rentec-financial-history-import-preview")) {
+        previewCalls += 1;
+        const cutoffDate = previewCalls === 1 ? "2026-08-23" : "2026-09-15";
+        return Promise.resolve({ ok: true, json: async () => previewBody({ cutoffDate, eligibleByYear: [{ year: "2019", count: 2, incomeCents: 100000, expenseCents: 20000, otherCents: 0, sourceRecordIds: ["1:none", "2:none"] }] }) });
+      }
+      if (href.includes("rentec-financial-history-import-approve")) {
+        return Promise.resolve({ ok: true, json: async () => ({ success: true, importBatchId: "batch_1", requestedCount: 2, insertedCount: 2, skippedCount: 0, rejected: [], incomeCents: 100000, expenseCents: 20000 }) });
+      }
+      throw new Error(`Unexpected fetch: ${href}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    mounted = mountPanel(<RentecFinancialHistoryImportPanel />);
+    await flush();
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Run preview"));
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Approve 2019"));
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Confirm approval"));
+    expect(previewCalls).toBe(1);
+    const approveCall = fetchMock.mock.calls.find(([url]) => String(url).includes("rentec-financial-history-import-approve"));
+    expect(JSON.parse(approveCall[1].body).cutoffDate).toBe("2026-08-23");
+  });
+
+  it("a fresh preview re-pins the cutoff, and the next approval sends the new one", async () => {
+    let previewCalls = 0;
+    const fetchMock = vi.fn((url) => {
+      const href = String(url);
+      if (href.includes("rentec-financial-history-import-preview")) {
+        previewCalls += 1;
+        const cutoffDate = previewCalls === 1 ? "2026-08-23" : "2026-09-15";
+        return Promise.resolve({ ok: true, json: async () => previewBody({ cutoffDate, eligibleByYear: [{ year: "2019", count: 2, incomeCents: 100000, expenseCents: 20000, otherCents: 0, sourceRecordIds: ["1:none", "2:none"] }] }) });
+      }
+      if (href.includes("rentec-financial-history-import-approve")) {
+        return Promise.resolve({ ok: true, json: async () => ({ success: true, importBatchId: "batch_1", requestedCount: 2, insertedCount: 2, skippedCount: 0, rejected: [], incomeCents: 100000, expenseCents: 20000 }) });
+      }
+      throw new Error(`Unexpected fetch: ${href}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    mounted = mountPanel(<RentecFinancialHistoryImportPanel />);
+    await flush();
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Run preview"));
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Run fresh preview"));
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Approve 2019"));
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Confirm approval"));
+    const approveCall = fetchMock.mock.calls.find(([url]) => String(url).includes("rentec-financial-history-import-approve"));
+    expect(JSON.parse(approveCall[1].body).cutoffDate).toBe("2026-09-15");
+  });
+
+  it("editing the cutoff invalidates the preview and its confirmation", async () => {
+    const fetchMock = fetchRouter({ preview: singleYearPreview });
+    vi.stubGlobal("fetch", fetchMock);
+    mounted = mountPanel(<RentecFinancialHistoryImportPanel />);
+    await flush();
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Run preview"));
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Approve 2019"));
+    expect(mounted.container.textContent).toContain("Confirm: import 2 rows for 2019");
+    const input = mounted.container.querySelector('input[type="date"]');
+    expect(input).not.toBeNull();
+    setInputValue(input, "2026-01-01");
+    await flush();
+    expect(mounted.container.textContent).not.toContain("Confirm: import 2 rows for 2019");
+    expect(mounted.container.textContent).not.toContain("Approve 2019");
+    expect(findButtonByText(mounted.container, "Run preview")).toBeTruthy();
+  });
+
+  it("a failed preview invalidates the stale plan instead of leaving it approvable", async () => {
+    let previewCalls = 0;
+    const fetchMock = vi.fn((url) => {
+      const href = String(url);
+      if (href.includes("rentec-financial-history-import-preview")) {
+        previewCalls += 1;
+        if (previewCalls === 1) return Promise.resolve({ ok: true, json: async () => singleYearPreview });
+        return Promise.resolve({ ok: false, json: async () => ({ error: "Rentec API request failed with HTTP 500." }) });
+      }
+      throw new Error(`Unexpected fetch: ${href}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    mounted = mountPanel(<RentecFinancialHistoryImportPanel />);
+    await flush();
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Run preview"));
+    expect(mounted.container.textContent).toContain("Approve 2019");
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Run fresh preview"));
+    expect(mounted.container.textContent).toContain("Rentec API request failed with HTTP 500.");
+    expect(mounted.container.textContent).not.toContain("Approve 2019");
+  });
+
+  it("a partially rejected approval is not Done, shows the reasons, and stays retryable after a fresh preview", async () => {
+    let previewCalls = 0;
+    const leftoverPreview = previewBody({ eligibleByYear: [{ year: "2019", count: 1, incomeCents: 0, expenseCents: 20000, otherCents: 0, sourceRecordIds: ["2:none"] }] });
+    const fetchMock = vi.fn((url) => {
+      const href = String(url);
+      if (href.includes("rentec-financial-history-import-preview")) {
+        previewCalls += 1;
+        return Promise.resolve({ ok: true, json: async () => (previewCalls === 1 ? singleYearPreview : leftoverPreview) });
+      }
+      if (href.includes("rentec-financial-history-import-approve")) {
+        return Promise.resolve({ ok: true, json: async () => ({ success: true, importBatchId: "batch_1", requestedCount: 2, insertedCount: 1, skippedCount: 0, rejected: [{ sourceRecordId: "2:none", reason: "This row is now classified as \"conflict\"." }], incomeCents: 100000, expenseCents: 0 }) });
+      }
+      throw new Error(`Unexpected fetch: ${href}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    mounted = mountPanel(<RentecFinancialHistoryImportPanel />);
+    await flush();
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Run preview"));
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Approve 2019"));
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Confirm approval"));
+    expect(mounted.container.textContent).not.toContain("Done —");
+    expect(mounted.container.textContent).toContain("1 not imported");
+    expect(mounted.container.textContent).toContain("conflict");
+    expect(mounted.container.textContent).not.toContain("2:none");
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Run fresh preview"));
+    expect(findButtonByText(mounted.container, "Approve 2019").disabled).toBe(false);
+    expect(mounted.container.textContent).toContain("Previously imported 1");
   });
 });
