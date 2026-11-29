@@ -95,11 +95,16 @@ export async function POST(request) {
 
     const rejected = [];
     const approvedRows = [];
+    // Parallel to approvedRows: the sourceRecordId of each row sent to the RPC, in chunk
+    // order. Needed so a partial RPC failure can name exactly which rows are still
+    // unknown (the ones in chunks that never ran) instead of leaving the panel to guess.
+    const approvedIds = [];
     for (const sourceRecordId of requestedSourceRecordIds) {
       const fresh = freshBySourceRecordId.get(sourceRecordId);
       if (!fresh) {
         rejected.push({
           sourceRecordId,
+          outcome: "rejected",
           reason: "This row is no longer present in a fresh Rentec fetch. Re-preview before approving.",
         });
         continue;
@@ -114,6 +119,7 @@ export async function POST(request) {
       if (!rowDate) {
         rejected.push({
           sourceRecordId,
+          outcome: "rejected",
           reason: "This row has a missing or invalid transaction date and cannot be approved.",
         });
         continue;
@@ -121,13 +127,19 @@ export async function POST(request) {
       if (rowDate <= cutoffDate) {
         rejected.push({
           sourceRecordId,
+          outcome: "rejected",
           reason: `This row is dated ${fresh.transactionDate}, on or before the selected import cutoff ${cutoffDate}; excluded by the selected cutoff.`,
         });
         continue;
       }
       if (fresh.classification !== "safeMissing") {
+        // Structured outcome, from the classifier's enum — never a parse of the human
+        // reason string. A caller (the UI) must be able to tell "already represented, no
+        // write needed" apart from "genuinely unsafe" without substring matching, or a
+        // multi-chunk retry misreports committed rows as not imported.
         rejected.push({
           sourceRecordId,
+          outcome: fresh.classification === "alreadyRepresented" ? "alreadyRepresented" : "rejected",
           reason: `This row is now classified as "${fresh.classification}", not safe to import automatically. Re-preview before approving.`,
         });
         continue;
@@ -138,7 +150,7 @@ export async function POST(request) {
       // duplicate, miscategorized financial_events row. Enforced here (not just batchPlan/the UI) so
       // a request built by hand can never bypass the exclusion.
       if (isCommissionsCategory(fresh.categoryName)) {
-        rejected.push({ sourceRecordId, reason: "This row's category (\"Commissions\") is held back from automatic import — it may already be recorded as a real-estate purchase under a different category. Requires manual review." });
+        rejected.push({ sourceRecordId, outcome: "rejected", reason: "This row's category (\"Commissions\") is held back from automatic import — it may already be recorded as a real-estate purchase under a different category. Requires manual review." });
         continue;
       }
       // A $0 (or negative) row has no financial impact to record, and the approval RPC correctly
@@ -147,25 +159,43 @@ export async function POST(request) {
       // requested alongside it. Filtered out here (not just batchPlan) so a request built by hand
       // can't reintroduce it and take down an entire batch.
       if (isZeroOrNegativeAmount(fresh.financialEventRow.amount)) {
-        rejected.push({ sourceRecordId, reason: "This row has no positive amount (a $0 or negative transaction) and carries no financial impact to record." });
+        rejected.push({ sourceRecordId, outcome: "rejected", reason: "This row has no positive amount (a $0 or negative transaction) and carries no financial impact to record." });
         continue;
       }
       approvedRows.push(fresh.financialEventRow);
+      approvedIds.push(sourceRecordId);
     }
 
     const requestedIncomeCents = approvedRows.filter((row) => row.transaction_kind === "income").reduce((sum, row) => sum + Math.round(row.amount * 100), 0);
     const requestedExpenseCents = approvedRows.filter((row) => row.transaction_kind === "expense").reduce((sum, row) => sum + Math.round(row.amount * 100), 0);
 
+    // Rows the fresh reclassification already covers: resolved with no write needed.
+    // A separate count (and the per-entry structured outcome above) so a caller can
+    // show them as "already represented" instead of lumping them with genuinely
+    // unsafe rejections as "not imported".
+    const alreadyRepresentedCount = rejected.filter((entry) => entry.outcome === "alreadyRepresented").length;
+
     if (approvedRows.length === 0) {
       return NextResponse.json({
         success: true, importBatchId, cutoffDate, requestedCount: requestedSourceRecordIds.length,
-        insertedCount: 0, skippedCount: 0, rejected,
+        insertedCount: 0, skippedCount: 0, alreadyRepresentedCount, rejected,
         incomeCents: 0, expenseCents: 0,
       });
     }
 
+    // Chunked RPC writes. A chunk that fails AFTER earlier chunks committed must not
+    // come back as a bare 500 that loses the committed counts: the caller needs the
+    // truthful partial outcome — what committed, what is still unknown — to report the
+    // recovery path honestly and to retry the same batch without mislabeling the
+    // committed rows as not imported. The failed chunk's own rows are unknown (the RPC
+    // may have partially committed before failing), never assumed imported or missing.
     let insertedCount = 0;
     let skippedCount = 0;
+    let committedIncomeCents = 0;
+    let committedExpenseCents = 0;
+    const chunkReceipts = [];
+    let committedRowCount = 0;
+    let rpcError = null;
     for (let start = 0; start < approvedRows.length; start += MAX_ROWS_PER_RPC_CALL) {
       const chunk = approvedRows.slice(start, start + MAX_ROWS_PER_RPC_CALL);
       const { data, error } = await database.rpc("approve_rentec_financial_history_import", {
@@ -173,15 +203,38 @@ export async function POST(request) {
         p_import_batch_id: importBatchId,
         p_rows: chunk,
       });
-      if (error) throw error;
+      if (error) { rpcError = error; break; }
       insertedCount += data.insertedCount;
       skippedCount += data.skippedCount;
+      committedRowCount += chunk.length;
+      committedIncomeCents += chunk.filter((row) => row.transaction_kind === "income").reduce((sum, row) => sum + Math.round(row.amount * 100), 0);
+      committedExpenseCents += chunk.filter((row) => row.transaction_kind === "expense").reduce((sum, row) => sum + Math.round(row.amount * 100), 0);
+      chunkReceipts.push({ chunkIndex: chunkReceipts.length, rowCount: chunk.length, insertedCount: data.insertedCount, skippedCount: data.skippedCount });
+    }
+    if (rpcError) {
+      return NextResponse.json({
+        error: rpcError instanceof Error ? rpcError.message : "Unable to approve the Rentec financial history import.",
+        // Truthful partial outcome, not a bare failure: the completed chunks ARE
+        // committed (the RPC said so); the remaining rows' outcome is unknown.
+        partialFailure: true,
+        success: false, importBatchId, cutoffDate,
+        requestedCount: requestedSourceRecordIds.length,
+        insertedCount, skippedCount,
+        unknownCount: approvedRows.length - committedRowCount,
+        unknownSourceRecordIds: approvedIds.slice(committedRowCount),
+        committedSourceRecordIds: approvedIds.slice(0, committedRowCount),
+        chunkReceipts,
+        // Dollar totals of the rows in the COMPLETED chunks only (amounts requested in
+        // those chunks, not verified inserted amounts) — the failed/unknown rows'
+        // dollars are not in here.
+        incomeCents: committedIncomeCents, expenseCents: committedExpenseCents,
+      }, { status: 500 });
     }
 
     return NextResponse.json({
       success: true, importBatchId, cutoffDate,
       requestedCount: requestedSourceRecordIds.length,
-      insertedCount, skippedCount, rejected,
+      insertedCount, skippedCount, alreadyRepresentedCount, rejected,
       // Dollar totals of the rows actually sent to the RPC (== actually inserted, in the normal
       // sequential-approval flow; a nonzero skippedCount means a small part of this reflects rows a
       // concurrent request already inserted, not this call).

@@ -92,7 +92,7 @@ describe("rentec financial history import approve route", () => {
     const body = await response.json();
     expect(response.status).toBe(200);
     expect(body.insertedCount).toBe(0);
-    expect(body.rejected).toEqual([{ sourceRecordId: "500:none", reason: expect.stringContaining("alreadyRepresented") }]);
+    expect(body.rejected).toEqual([{ sourceRecordId: "500:none", outcome: "alreadyRepresented", reason: expect.stringContaining("alreadyRepresented") }]);
   });
 
   // RENTEC-01-FIX #1: 2 Rentec rows against 1 existing legacy row - only one is genuinely missing.
@@ -235,7 +235,7 @@ describe("rentec financial history import approve route", () => {
       expect(response.status).toBe(200);
       expect(body.insertedCount).toBe(0);
       expect(rpc).not.toHaveBeenCalled();
-      expect(body.rejected).toEqual([{ sourceRecordId: "500:none", reason: expect.stringContaining("Commissions") }]);
+      expect(body.rejected).toEqual([{ sourceRecordId: "500:none", outcome: "rejected", reason: expect.stringContaining("Commissions") }]);
     });
 
     it("approves a non-Commissions row in the same batch while rejecting the Commissions one", async () => {
@@ -252,7 +252,7 @@ describe("rentec financial history import approve route", () => {
       const response = await POST(request({ sourceRecordIds: ["500:none", "501:none"] }));
       const body = await response.json();
       expect(body.insertedCount).toBe(1);
-      expect(body.rejected).toEqual([{ sourceRecordId: "500:none", reason: expect.stringContaining("Commissions") }]);
+      expect(body.rejected).toEqual([{ sourceRecordId: "500:none", outcome: "rejected", reason: expect.stringContaining("Commissions") }]);
       const [, params] = rpc.mock.calls[0];
       expect(params.p_rows).toHaveLength(1);
       expect(params.p_rows[0].source_record_id).toBe("501:none");
@@ -298,7 +298,7 @@ describe("rentec financial history import approve route", () => {
       expect(response.status).toBe(200);
       expect(body.insertedCount).toBe(0);
       expect(rpc).not.toHaveBeenCalled();
-      expect(body.rejected).toEqual([{ sourceRecordId: "500:none", reason: expect.stringContaining("no positive amount") }]);
+      expect(body.rejected).toEqual([{ sourceRecordId: "500:none", outcome: "rejected", reason: expect.stringContaining("no positive amount") }]);
     });
 
     it("approves the rest of a batch while excluding only the $0.00 row within it", async () => {
@@ -315,7 +315,7 @@ describe("rentec financial history import approve route", () => {
       const response = await POST(request({ sourceRecordIds: ["500:none", "501:none"] }));
       const body = await response.json();
       expect(body.insertedCount).toBe(1);
-      expect(body.rejected).toEqual([{ sourceRecordId: "500:none", reason: expect.stringContaining("no positive amount") }]);
+      expect(body.rejected).toEqual([{ sourceRecordId: "500:none", outcome: "rejected", reason: expect.stringContaining("no positive amount") }]);
       const [, params] = rpc.mock.calls[0];
       expect(params.p_rows).toHaveLength(1);
       expect(params.p_rows[0].source_record_id).toBe("501:none");
@@ -340,7 +340,7 @@ describe("rentec financial history import approve route", () => {
       expect(response.status).toBe(200);
       expect(body.insertedCount).toBe(0);
       expect(rpc).not.toHaveBeenCalled();
-      expect(body.rejected).toEqual([{ sourceRecordId: "500:none", reason: expect.stringContaining("cutoff") }]);
+      expect(body.rejected).toEqual([{ sourceRecordId: "500:none", outcome: "rejected", reason: expect.stringContaining("cutoff") }]);
     });
 
     it("an explicit cutoff earlier than the row's date lets the row through", async () => {
@@ -530,9 +530,154 @@ describe("rentec financial history import approve route", () => {
       const body = await response.json();
       expect(response.status).toBe(200);
       expect(body.insertedCount).toBe(1);
-      expect(body.rejected).toEqual([{ sourceRecordId: "500:none", reason: expect.stringMatching(/invalid.*date/i) }]);
+      expect(body.rejected).toEqual([{ sourceRecordId: "500:none", outcome: "rejected", reason: expect.stringMatching(/invalid.*date/i) }]);
       const [, params] = db.rpc.mock.calls[0];
       expect(params.p_rows.map((row) => row.source_record_id)).toEqual(["501:none"]);
+    });
+  });
+
+  describe("structured alreadyRepresented outcome + truthful partial-failure reporting (fix round 3, residual P1)", () => {
+    const priorHistory = [
+      { id: "evt-api", property_id: "1218-wagner-st", event_date: "2026-08-23", description: "Rental Income", amount: 500, transaction_kind: "income", normalized_category: "rental_income", source_system: "rentec_api", source_record_id: "other:none", status: "active", is_deleted: false },
+    ];
+
+    // Shared 1001-row mock: chunk 1 (1000 rows) commits, chunk 2 (1 row) fails — the
+    // exact shape the FR2 verdict's proof uses. The range-respecting mock is required:
+    // fetchAllOwnerFinancialEvents paginates (1000/page) and the shared mockDatabase
+    // ignores range, which would loop forever once the stored list exceeds one page.
+    function multiChunkDb() {
+      const sharedEvents = [...priorHistory];
+      let failNextSingle = true;
+      const rpc = vi.fn(async (_name, params) => {
+        const rows = params.p_rows;
+        if (rows.length === 1 && failNextSingle) {
+          failNextSingle = false;
+          return { data: null, error: new Error("boom") };
+        }
+        for (const row of rows) {
+          sharedEvents.push({
+            id: `evt-${row.source_record_id}`, property_id: row.property_id, event_date: row.event_date,
+            description: row.description, amount: row.amount, transaction_kind: row.transaction_kind,
+            normalized_category: row.normalized_category, source_system: "rentec_api",
+            source_record_id: row.source_record_id, status: "active", is_deleted: false,
+          });
+        }
+        return { data: { status: "applied", insertedCount: rows.length, skippedCount: 0 }, error: null };
+      });
+      const db = {
+        from: (table) => {
+          if (table !== "financial_events") throw new Error(`Unexpected table: ${table}`);
+          return { select: () => ({ eq: () => ({ range: (start, end) => Promise.resolve({ data: sharedEvents.slice(start, end + 1), error: null }) }) }) };
+        },
+        rpc,
+      };
+      return { db, sharedEvents };
+    }
+
+    it("rejected entries carry a structured outcome: alreadyRepresented for rows the fresh reclassification already covers, rejected for a genuinely unsafe row", async () => {
+      const existingA = { id: "a", property_id: "1218-wagner-st", event_date: "2021-04-01", description: "Rental Income", amount: 1000, transaction_kind: "income", normalized_category: "rental_income", source_system: "rentec", source_record_id: "rentec-a", status: "active", is_deleted: false };
+      createAuthenticatedForgeApplication.mockResolvedValueOnce({ ...authenticated, supabaseClient: mockDatabase({ financialEvents: [existingA] }) });
+      inventory.mockResolvedValueOnce(oneProperty);
+      financialHistoryTransactions.mockResolvedValueOnce({
+        page: 1, moreRecords: false,
+        transactions: [rentecRow({ transactionId: "500" }), rentecRow({ transactionId: "501" })],
+      });
+      const response = await POST(request({ sourceRecordIds: ["500:none", "501:none"] }));
+      const body = await response.json();
+      expect(response.status).toBe(200);
+      expect(body.insertedCount).toBe(1);
+      expect(body.alreadyRepresentedCount).toBe(1);
+      expect(body.rejected).toHaveLength(1);
+      // The outcome is the classifier's structured classification, not a parse of the
+      // human reason string — a caller must be able to tell "already represented" from
+      // "genuinely unsafe" without substring matching.
+      expect(body.rejected[0].outcome).toBe("alreadyRepresented");
+      expect(body.rejected[0].sourceRecordId).toMatch(/:none$/);
+    });
+
+    it("a conflict rejection carries outcome rejected, never alreadyRepresented", async () => {
+      createAuthenticatedForgeApplication.mockResolvedValueOnce({ ...authenticated, supabaseClient: mockDatabase() });
+      inventory.mockResolvedValueOnce(oneProperty);
+      financialHistoryTransactions.mockResolvedValueOnce({ page: 1, moreRecords: false, transactions: [rentecRow({ amountCents: -50000 })] });
+      const response = await POST(request({ sourceRecordIds: ["500:none"] }));
+      const body = await response.json();
+      expect(body.insertedCount).toBe(0);
+      expect(body.alreadyRepresentedCount).toBe(0);
+      expect(body.rejected).toHaveLength(1);
+      expect(body.rejected[0].outcome).toBe("rejected");
+      expect(body.rejected[0].reason).toContain("conflict");
+    });
+
+    it("a partial RPC failure returns the committed chunk receipt and the unknown rows instead of a bare 500", async () => {
+      const { db } = multiChunkDb();
+      createAuthenticatedForgeApplication.mockResolvedValue({ ...authenticated, supabaseClient: db });
+      inventory.mockResolvedValue(oneProperty);
+      const rows = Array.from({ length: 1001 }, (_, index) => rentecRow({ transactionId: String(500 + index), transactionDate: "2026-08-24" }));
+      financialHistoryTransactions.mockResolvedValue({ page: 1, moreRecords: false, transactions: rows });
+      const allIds = rows.map((row) => `${row.transactionId}:none`);
+
+      const failed = await POST(request({ sourceRecordIds: allIds, cutoffDate: "2026-08-23" }));
+      const body = await failed.json();
+      expect(failed.status).toBe(500);
+      // Truthful partial outcome: chunk 1's 1000 rows ARE committed (the RPC said so);
+      // the 1 remaining row's outcome is unknown — the response must say that, not
+      // silently drop the committed count the way a bare 500 did.
+      expect(body.partialFailure).toBe(true);
+      expect(body.insertedCount).toBe(1000);
+      expect(body.skippedCount).toBe(0);
+      expect(body.unknownCount).toBe(1);
+      expect(body.unknownSourceRecordIds).toEqual(["1500:none"]);
+      // The committed IDs let the panel tell "this session inserted these" apart from
+      // "already present before this session" when the retry reports them as
+      // alreadyRepresented — without them the same rows would land in two buckets.
+      expect(body.committedSourceRecordIds).toHaveLength(1000);
+      expect(body.committedSourceRecordIds[0]).toBe("500:none");
+      expect(body.committedSourceRecordIds[999]).toBe("1499:none");
+      expect(body.committedSourceRecordIds).not.toContain("1500:none");
+      expect(body.chunkReceipts).toEqual([{ chunkIndex: 0, rowCount: 1000, insertedCount: 1000, skippedCount: 0 }]);
+      expect(body.incomeCents).toBe(1000 * 100000);
+      expect(body.expenseCents).toBe(0);
+    });
+
+    it("the retry after a partial failure reports the committed rows as alreadyRepresented with the structured outcome", async () => {
+      const { db } = multiChunkDb();
+      createAuthenticatedForgeApplication.mockResolvedValue({ ...authenticated, supabaseClient: db });
+      inventory.mockResolvedValue(oneProperty);
+      const rows = Array.from({ length: 1001 }, (_, index) => rentecRow({ transactionId: String(500 + index), transactionDate: "2026-08-24" }));
+      financialHistoryTransactions.mockResolvedValue({ page: 1, moreRecords: false, transactions: rows });
+      const allIds = rows.map((row) => `${row.transactionId}:none`);
+
+      const failed = await POST(request({ sourceRecordIds: allIds, cutoffDate: "2026-08-23" }));
+      expect(failed.status).toBe(500);
+
+      const retried = await POST(request({ sourceRecordIds: allIds, cutoffDate: "2026-08-23" }));
+      const body = await retried.json();
+      expect(retried.status).toBe(200);
+      expect(body.insertedCount).toBe(1);
+      expect(body.alreadyRepresentedCount).toBe(1000);
+      expect(body.rejected).toHaveLength(1000);
+      expect(body.rejected.every((entry) => entry.outcome === "alreadyRepresented")).toBe(true);
+      expect(db.rpc).toHaveBeenCalledTimes(3);
+      expect(db.rpc.mock.calls[2][1].p_rows.map((row) => row.source_record_id)).toEqual(["1500:none"]);
+    });
+
+    it("a failure on the first chunk reports zero committed and every requested row unknown", async () => {
+      const rpc = vi.fn(async () => ({ data: null, error: new Error("boom") }));
+      createAuthenticatedForgeApplication.mockResolvedValueOnce({ ...authenticated, supabaseClient: mockDatabase({ financialEvents: priorHistory, rpcImpl: rpc }) });
+      inventory.mockResolvedValueOnce(oneProperty);
+      financialHistoryTransactions.mockResolvedValueOnce({
+        page: 1, moreRecords: false,
+        transactions: [rentecRow({ transactionId: "500", transactionDate: "2026-08-24" }), rentecRow({ transactionId: "501", transactionDate: "2026-08-24" })],
+      });
+      const response = await POST(request({ sourceRecordIds: ["500:none", "501:none"], cutoffDate: "2026-08-23" }));
+      const body = await response.json();
+      expect(response.status).toBe(500);
+      expect(body.partialFailure).toBe(true);
+      expect(body.insertedCount).toBe(0);
+      expect(body.unknownCount).toBe(2);
+      expect(body.unknownSourceRecordIds).toEqual(["500:none", "501:none"]);
+      expect(body.committedSourceRecordIds).toEqual([]);
+      expect(body.chunkReceipts).toEqual([]);
     });
   });
 });

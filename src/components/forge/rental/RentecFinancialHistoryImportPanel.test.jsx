@@ -28,11 +28,11 @@ async function clickButtonAndFlush(button) {
   await act(async () => { button.click(); await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
 }
 
-function previewBody({ eligibleByYear = [], heldBackCommissions = { count: 0, amountCents: 0 }, excludedZeroAmountCount = 0, cutoffDate = "2026-08-23", skippedByCutoffTotalsByYear = {}, notes = [] } = {}) {
+function previewBody({ eligibleByYear = [], heldBackCommissions = { count: 0, amountCents: 0 }, excludedZeroAmountCount = 0, cutoffDate = "2026-08-23", skippedByCutoffTotalsByYear = {}, notes = [], items = [] } = {}) {
   return {
     success: true, status: "preview_only",
     cutoffDate,
-    preview: { cutoffDate, notes, classificationCounts: { alreadyRepresented: 4128, safeMissing: 1290, ambiguous: 0, conflict: 63, unsupported: 199, skippedByCutoff: 0 }, skippedByCutoffTotalsByYear },
+    preview: { cutoffDate, notes, classificationCounts: { alreadyRepresented: 4128, safeMissing: 1290, ambiguous: 0, conflict: 63, unsupported: 199, skippedByCutoff: 0 }, skippedByCutoffTotalsByYear, items },
     batchPlan: { eligibleByYear, heldBackCommissions, excludedZeroAmountCount },
   };
 }
@@ -793,5 +793,336 @@ describe("RentecFinancialHistoryImportPanel session cutoff + race safety (fix ro
     expect(mounted.container.textContent).toContain("Done — 1 imported");
     expect(mounted.container.textContent).toContain("amounts requested");
     expect(mounted.container.textContent).toContain("2 rows");
+  });
+});
+
+describe("RentecFinancialHistoryImportPanel multi-chunk retry reporting (fix round 3, residual P1)", () => {
+  let mounted;
+  afterEach(() => {
+    if (mounted) { unmountPanel(mounted); mounted = null; }
+    vi.unstubAllGlobals();
+  });
+
+  const THOUSAND_IDS = Array.from({ length: 1000 }, (_, index) => `${500 + index}:none`); // 500..1499
+  const REMAINING_ID = "1500:none";
+  const UNSAFE_ID = "1501:none";
+  const ALL_IDS = [...THOUSAND_IDS, REMAINING_ID, UNSAFE_ID];
+
+  // The actual approve-route response shapes (see route.test.js): a 500 partial failure
+  // carrying the committed chunk receipt + the unknown rows, and a retry success whose
+  // rejected entries carry the structured outcome — never a reason-string parse.
+  function partialFailureBody({ unknownSourceRecordIds = [REMAINING_ID, UNSAFE_ID] } = {}) {
+    return {
+      error: "boom",
+      partialFailure: true,
+      importBatchId: "batch_1",
+      cutoffDate: "2026-08-23",
+      requestedCount: ALL_IDS.length,
+      insertedCount: 1000,
+      skippedCount: 0,
+      unknownCount: unknownSourceRecordIds.length,
+      unknownSourceRecordIds,
+      committedSourceRecordIds: THOUSAND_IDS,
+      chunkReceipts: [{ chunkIndex: 0, rowCount: 1000, insertedCount: 1000, skippedCount: 0 }],
+      incomeCents: 1000 * 100000,
+      expenseCents: 0,
+    };
+  }
+
+  function retrySuccessBody() {
+    return {
+      success: true, importBatchId: "batch_1", requestedCount: ALL_IDS.length,
+      insertedCount: 1, skippedCount: 0,
+      alreadyRepresentedCount: 1000,
+      rejected: [
+        ...THOUSAND_IDS.map((sourceRecordId) => ({ sourceRecordId, outcome: "alreadyRepresented", reason: "This row is now classified as \"alreadyRepresented\", not safe to import automatically. Re-preview before approving." })),
+        { sourceRecordId: UNSAFE_ID, outcome: "rejected", reason: "This row is now classified as \"conflict\"." },
+      ],
+      incomeCents: 100000, expenseCents: 0,
+    };
+  }
+
+  function multiChunkFetch({ approveSecond = retrySuccessBody } = {}) {
+    let approveCalls = 0;
+    const fetchMock = vi.fn((url, options = {}) => {
+      const href = String(url);
+      if (href.includes("rentec-financial-history-import-preview")) {
+        return Promise.resolve({ ok: true, json: async () => previewBody({
+          eligibleByYear: [{ year: "2026", count: ALL_IDS.length, incomeCents: 100000 * ALL_IDS.length, expenseCents: 0, otherCents: 0, sourceRecordIds: ALL_IDS }],
+        }) });
+      }
+      if (href.includes("rentec-financial-history-import-approve")) {
+        approveCalls += 1;
+        if (approveCalls === 1) return Promise.resolve({ ok: false, json: async () => partialFailureBody() });
+        return Promise.resolve({ ok: true, json: async () => approveSecond() });
+      }
+      throw new Error(`Unexpected fetch: ${href}`);
+    });
+    return { fetchMock, get approveCalls() { return approveCalls; } };
+  }
+
+  async function runPreviewApprove(mounted) {
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Run preview"));
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Approve 2026"));
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Confirm approval"));
+  }
+
+  it("a partial RPC failure flags the unknown rows as uncertain — never as not imported — and never marks the year Done", async () => {
+    const mock = multiChunkFetch();
+    vi.stubGlobal("fetch", mock.fetchMock);
+    mounted = mountPanel(<RentecFinancialHistoryImportPanel />);
+    await flush();
+    await runPreviewApprove(mounted);
+    // The 1000 committed rows are confirmed inserted; the 2 remaining rows are UNKNOWN,
+    // not "not imported" — the panel must say so, and the year must not read Done.
+    expect(mounted.container.textContent).toContain("Previously imported 1000");
+    expect(mounted.container.textContent).toContain("unknown outcome");
+    expect(mounted.container.textContent).not.toContain("Done —");
+    expect(mounted.container.textContent).not.toContain("1000 not imported");
+    expect(mounted.container.textContent).not.toContain("2 not imported");
+  });
+
+  it("retrying the same batch after a partial failure shows 0 false not-imported, and the genuinely unsafe sibling stays unresolved", async () => {
+    const mock = multiChunkFetch();
+    vi.stubGlobal("fetch", mock.fetchMock);
+    mounted = mountPanel(<RentecFinancialHistoryImportPanel />);
+    await flush();
+    await runPreviewApprove(mounted);
+    expect(mock.approveCalls).toBe(1);
+    // The batch stays in the plan after the 500, so the same batch is retried as-is.
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Approve 2026"));
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Confirm approval"));
+    expect(mock.approveCalls).toBe(2);
+    // Session truth: 1000 committed by the first attempt + 1 inserted by the retry =
+    // 1001 imported; the 1000 are already counted as inserted this session, so they
+    // must NOT also appear as "not imported" — only the genuinely unsafe sibling is.
+    expect(mounted.container.textContent).toContain("Imported 1001 — 1 not imported");
+    expect(mounted.container.textContent).toContain("conflict");
+    expect(mounted.container.textContent).not.toContain("1000 not imported");
+    expect(mounted.container.textContent).not.toContain("Done —");
+    expect(mounted.container.textContent).not.toContain("unknown outcome");
+  });
+
+  it("a fresh preview after the 500 reconciles the unknown rows: the committed rows stay counted, the remaining row stays eligible, and approving it reaches a truthful Done", async () => {
+    // No unsafe sibling here: the only unknown row is the remaining one, which the
+    // fresh preview finds still eligible (safeMissing) while the committed rows show
+    // as alreadyRepresented in the preview items.
+    let previewCalls = 0;
+    let approveCalls = 0;
+    const fetchMock = vi.fn((url) => {
+      const href = String(url);
+      if (href.includes("rentec-financial-history-import-preview")) {
+        previewCalls += 1;
+        if (previewCalls === 1) {
+          // No unsafe sibling in this test: the batch is the 1000 committed rows plus
+          // the one remaining row.
+          return Promise.resolve({ ok: true, json: async () => previewBody({
+            eligibleByYear: [{ year: "2026", count: 1001, incomeCents: 100000 * 1001, expenseCents: 0, otherCents: 0, sourceRecordIds: [...THOUSAND_IDS, REMAINING_ID] }],
+          }) });
+        }
+        return Promise.resolve({ ok: true, json: async () => previewBody({
+          eligibleByYear: [{ year: "2026", count: 1, incomeCents: 100000, expenseCents: 0, otherCents: 0, sourceRecordIds: [REMAINING_ID] }],
+          items: [
+            ...THOUSAND_IDS.map((sourceRecordId) => ({ sourceRecordId, classification: "alreadyRepresented", reason: "Already imported in a prior run of this importer." })),
+            { sourceRecordId: REMAINING_ID, classification: "safeMissing", reason: "" },
+          ],
+        }) });
+      }
+      if (href.includes("rentec-financial-history-import-approve")) {
+        approveCalls += 1;
+        if (approveCalls === 1) return Promise.resolve({ ok: false, json: async () => partialFailureBody({ unknownSourceRecordIds: [REMAINING_ID] }) });
+        return Promise.resolve({ ok: true, json: async () => ({
+          success: true, importBatchId: "batch_1", requestedCount: 1,
+          insertedCount: 1, skippedCount: 0, alreadyRepresentedCount: 0, rejected: [],
+          incomeCents: 100000, expenseCents: 0,
+        }) });
+      }
+      throw new Error(`Unexpected fetch: ${href}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    mounted = mountPanel(<RentecFinancialHistoryImportPanel />);
+    await flush();
+    await runPreviewApprove(mounted);
+    expect(mounted.container.textContent).toContain("unknown outcome");
+    // The fresh preview reconciles: the committed 1000 are already counted as imported
+    // this session, and the remaining row is proven still eligible — no unknown outcome
+    // may survive into the Done line.
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Run fresh preview"));
+    expect(mounted.container.textContent).not.toContain("unknown outcome");
+    expect(mounted.container.textContent).toContain("Previously imported 1000");
+    expect(findButtonByText(mounted.container, "Approve 2026").disabled).toBe(false);
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Approve 2026"));
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Confirm approval"));
+    expect(mounted.container.textContent).toContain("Done — 1001 imported");
+    expect(mounted.container.textContent).not.toContain("not imported");
+    expect(mounted.container.textContent).not.toContain("unknown outcome");
+  });
+
+  it("rows already represented before this session show as a separate already-represented count, not as not imported", async () => {
+    const fetchMock = vi.fn((url) => {
+      const href = String(url);
+      if (href.includes("rentec-financial-history-import-preview")) {
+        return Promise.resolve({ ok: true, json: async () => previewBody({
+          eligibleByYear: [{ year: "2019", count: 3, incomeCents: 300000, expenseCents: 0, otherCents: 0, sourceRecordIds: ["1:none", "2:none", "3:none"] }],
+        }) });
+      }
+      if (href.includes("rentec-financial-history-import-approve")) {
+        return Promise.resolve({ ok: true, json: async () => ({
+          success: true, importBatchId: "batch_1", requestedCount: 3,
+          insertedCount: 1, skippedCount: 0, alreadyRepresentedCount: 2,
+          rejected: [
+            { sourceRecordId: "2:none", outcome: "alreadyRepresented", reason: "This row is now classified as \"alreadyRepresented\"." },
+            { sourceRecordId: "3:none", outcome: "alreadyRepresented", reason: "This row is now classified as \"alreadyRepresented\"." },
+          ],
+          incomeCents: 100000, expenseCents: 0,
+        }) });
+      }
+      throw new Error(`Unexpected fetch: ${href}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    mounted = mountPanel(<RentecFinancialHistoryImportPanel />);
+    await flush();
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Run preview"));
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Approve 2019"));
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Confirm approval"));
+    expect(mounted.container.textContent).toContain("Done — 1 imported");
+    expect(mounted.container.textContent).toContain("2 already represented");
+    expect(mounted.container.textContent).not.toContain("not imported");
+  });
+
+  it("dollar totals are labelled cumulative amounts requested across attempts, not unique financial amounts", async () => {
+    let previewCalls = 0;
+    let approveCalls = 0;
+    const fetchMock = vi.fn((url, options = {}) => {
+      const href = String(url);
+      if (href.includes("rentec-financial-history-import-preview")) {
+        previewCalls += 1;
+        const rows = previewCalls === 1 ? ["500:none", "501:none"] : ["501:none"];
+        return Promise.resolve({ ok: true, json: async () => previewBody({ eligibleByYear: [{ year: "2019", count: rows.length, incomeCents: 100000 * rows.length, expenseCents: 0, otherCents: 0, sourceRecordIds: rows }] }) });
+      }
+      if (href.includes("rentec-financial-history-import-approve")) {
+        approveCalls += 1;
+        const body = JSON.parse(options.body);
+        const rejected = approveCalls === 1 ? [{ sourceRecordId: "501:none", outcome: "rejected", reason: "Temporarily unavailable — retry." }] : [];
+        const insertedCount = body.sourceRecordIds.length - rejected.length;
+        return Promise.resolve({ ok: true, json: async () => ({
+          success: true, importBatchId: "batch_1", requestedCount: body.sourceRecordIds.length,
+          insertedCount, skippedCount: 0, alreadyRepresentedCount: 0, rejected,
+          incomeCents: 100000 * body.sourceRecordIds.length, expenseCents: 0,
+        }) });
+      }
+      throw new Error(`Unexpected fetch: ${href}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    mounted = mountPanel(<RentecFinancialHistoryImportPanel />);
+    await flush();
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Run preview"));
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Approve 2019"));
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Confirm approval"));
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Run fresh preview"));
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Approve 2019"));
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Confirm approval"));
+    // Row 501's dollars were requested in BOTH attempts ($1000 + $1000), so the session
+    // dollar total ($3000) repeats a retried row — the label must say so instead of
+    // presenting it as unique financial amounts.
+    expect(mounted.container.textContent).toContain("Done — 2 imported");
+    expect(mounted.container.textContent).toContain("cumulative");
+    expect(mounted.container.textContent).toContain("not unique financial amounts");
+  });
+});
+
+describe("RentecFinancialHistoryImportPanel synchronous operation guard (fix round 3, P1.2b note)", () => {
+  let mounted;
+  afterEach(() => {
+    if (mounted) { unmountPanel(mounted); mounted = null; }
+    vi.unstubAllGlobals();
+  });
+
+  const singleYearPreview = previewBody({ eligibleByYear: [{ year: "2019", count: 2, incomeCents: 100000, expenseCents: 20000, otherCents: 0, sourceRecordIds: ["1:none", "2:none"] }] });
+  const approvedTwo = { success: true, importBatchId: "batch_1", requestedCount: 2, insertedCount: 2, skippedCount: 0, alreadyRepresentedCount: 0, rejected: [], incomeCents: 100000, expenseCents: 20000 };
+
+  function deferred() {
+    let resolve;
+    let reject;
+    const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+    return { promise, resolve, reject };
+  }
+
+  async function resolveFetchAndFlush(pending, response) {
+    await act(async () => {
+      pending.resolve(response);
+      await pending.promise;
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+  }
+
+  // Both clicks fire inside one synchronous act batch, before React re-renders the
+  // disabled state from the first click — so only the handler-level synchronous guard
+  // can refuse the second dispatch. The UI disabling alone cannot stop this pair.
+  async function clickTwoInOneTick(first, second) {
+    await act(async () => { first.click(); second.click(); await Promise.resolve(); });
+  }
+
+  it("a Confirm click landing in the same tick as a fresh preview dispatches only the preview", async () => {
+    const refresh = deferred();
+    let previewCalls = 0;
+    const fetchMock = vi.fn((url) => {
+      const href = String(url);
+      if (href.includes("rentec-financial-history-import-preview")) {
+        previewCalls += 1;
+        if (previewCalls === 1) return Promise.resolve({ ok: true, json: async () => singleYearPreview });
+        return refresh.promise;
+      }
+      if (href.includes("rentec-financial-history-import-approve")) {
+        return Promise.resolve({ ok: true, json: async () => approvedTwo });
+      }
+      throw new Error(`Unexpected fetch: ${href}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    mounted = mountPanel(<RentecFinancialHistoryImportPanel />);
+    await flush();
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Run preview"));
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Approve 2019"));
+    expect(mounted.container.textContent).toContain("Confirm: import 2 rows for 2019");
+    await clickTwoInOneTick(
+      findButtonByText(mounted.container, "Run fresh preview"),
+      findButtonByText(mounted.container, "Confirm approval"),
+    );
+    expect(previewCalls).toBe(2);
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).includes("approve"))).toHaveLength(0);
+    // The refused Confirm leaves the panel usable: the refresh lands and approval works.
+    await resolveFetchAndFlush(refresh, { ok: true, json: async () => singleYearPreview });
+    expect(findButtonByText(mounted.container, "Approve 2019").disabled).toBe(false);
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Approve 2019"));
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Confirm approval"));
+    expect(mounted.container.textContent).toContain("Done — 2 imported");
+  });
+
+  it("a fresh-preview click landing in the same tick as a Confirm dispatches only the approval", async () => {
+    const approval = deferred();
+    const fetchMock = vi.fn((url) => {
+      const href = String(url);
+      if (href.includes("rentec-financial-history-import-preview")) return Promise.resolve({ ok: true, json: async () => singleYearPreview });
+      if (href.includes("rentec-financial-history-import-approve")) return approval.promise;
+      throw new Error(`Unexpected fetch: ${href}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    mounted = mountPanel(<RentecFinancialHistoryImportPanel />);
+    await flush();
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Run preview"));
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Approve 2019"));
+    await clickTwoInOneTick(
+      findButtonByText(mounted.container, "Confirm approval"),
+      findButtonByText(mounted.container, "Run fresh preview"),
+    );
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).includes("preview"))).toHaveLength(1);
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).includes("approve"))).toHaveLength(1);
+    await resolveFetchAndFlush(approval, { ok: true, json: async () => approvedTwo });
+    expect(mounted.container.textContent).toContain("Done — 2 imported");
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).includes("preview"))).toHaveLength(1);
   });
 });
