@@ -4,6 +4,7 @@ import {
   compositeSourceRecordId,
   RENTEC_HISTORY_SOURCE_SYSTEM,
 } from "./rentecFinancialHistoryImportPreview.js";
+import { buildRentecFinancialHistoryImportBatchPlan } from "./rentecFinancialHistoryImportBatchPlan.js";
 
 const property = new Map([["10", "1218 Wagner St"]]);
 const WAGNER_SLUG = "1218-wagner-st";
@@ -354,6 +355,108 @@ describe("buildRentecFinancialHistoryImportPreview", () => {
     for (const forbidden of ["rental_unit_id", "lease_id", "reconciliation_status", "approval_status", "charge_id"]) {
       expect(keys).not.toContain(forbidden);
     }
+  });
+
+  describe("date cutoff (delta import)", () => {
+    // Boundary is strictly after: a row dated exactly on the cutoff is already covered by a
+    // prior import through that date, so it is excluded — not a candidate.
+    const CUTOFF = "2026-08-23";
+
+    it("excludes a row dated exactly on the cutoff as skippedByCutoff", () => {
+      const preview = buildRentecFinancialHistoryImportPreview({
+        rentecTransactions: [rentecRow({ transactionDate: "2026-08-23" })],
+        existingFinancialEvents: [],
+        propertyLabelById: property,
+        cutoffDate: CUTOFF,
+      });
+      expect(preview.cutoffDate).toBe(CUTOFF);
+      expect(preview.classificationCounts).toMatchObject({ skippedByCutoff: 1, safeMissing: 0, alreadyRepresented: 0 });
+      expect(preview.items[0].classification).toBe("skippedByCutoff");
+      expect(preview.items[0].reason).toContain(CUTOFF);
+      expect(preview.items[0].financialEventRow).toBeUndefined();
+    });
+
+    it("includes a row dated the day after the cutoff as safe missing", () => {
+      const preview = buildRentecFinancialHistoryImportPreview({
+        rentecTransactions: [rentecRow({ transactionDate: "2026-08-24" })],
+        existingFinancialEvents: [],
+        propertyLabelById: property,
+        cutoffDate: CUTOFF,
+      });
+      expect(preview.classificationCounts).toMatchObject({ skippedByCutoff: 0, safeMissing: 1 });
+      expect(preview.items[0].classification).toBe("safeMissing");
+    });
+
+    it("counts pre-cutoff rows as skippedByCutoff even when they would otherwise classify as already represented", () => {
+      const preview = buildRentecFinancialHistoryImportPreview({
+        rentecTransactions: [rentecRow({ transactionDate: "2020-03-01" })],
+        existingFinancialEvents: [csvEvent()],
+        propertyLabelById: property,
+        cutoffDate: CUTOFF,
+      });
+      expect(preview.classificationCounts).toMatchObject({ skippedByCutoff: 1, alreadyRepresented: 0, safeMissing: 0 });
+    });
+
+    it("reports per-year skipped totals, split by income/expense", () => {
+      const preview = buildRentecFinancialHistoryImportPreview({
+        rentecTransactions: [
+          rentecRow({ transactionId: "500", transactionDate: "2026-08-01", amountCents: 100000 }),
+          rentecRow({ transactionId: "501", transactionDate: "2025-05-01", amountCents: -20000, categoryName: "Repairs", categoryId: "4" }),
+          rentecRow({ transactionId: "502", transactionDate: "2026-09-01", amountCents: 50000 }),
+        ],
+        existingFinancialEvents: [],
+        propertyLabelById: property,
+        cutoffDate: CUTOFF,
+      });
+      expect(preview.classificationCounts).toMatchObject({ skippedByCutoff: 2, safeMissing: 1 });
+      expect(preview.skippedByCutoffTotalsByYear["2026"]).toMatchObject({ count: 1, incomeCents: 100000, expensesCents: 0 });
+      expect(preview.skippedByCutoffTotalsByYear["2025"]).toMatchObject({ count: 1, incomeCents: 0, expensesCents: 20000 });
+    });
+
+    it("does not let skipped rows inflate expected post-import totals", () => {
+      const preview = buildRentecFinancialHistoryImportPreview({
+        rentecTransactions: [rentecRow({ transactionDate: "2026-08-01", amountCents: 100000 })],
+        existingFinancialEvents: [],
+        propertyLabelById: property,
+        cutoffDate: CUTOFF,
+      });
+      expect(preview.expectedPostImportTotalsByYear["2026"]).toBeUndefined();
+    });
+
+    it("throws on an invalid cutoff format", () => {
+      for (const bad of ["23-08-2026", "2026-8-23", "2026-13-01", "2026-02-30", "Aug 2026", "2026/08/23"]) {
+        expect(() => buildRentecFinancialHistoryImportPreview({
+          rentecTransactions: [], existingFinancialEvents: [], propertyLabelById: property, cutoffDate: bad,
+        })).toThrow(/cutoffDate/);
+      }
+    });
+
+    it("applies no cutoff when cutoffDate is omitted — existing behavior preserved", () => {
+      const preview = buildRentecFinancialHistoryImportPreview({
+        rentecTransactions: [rentecRow({ transactionDate: "2026-08-23" })],
+        existingFinancialEvents: [],
+        propertyLabelById: property,
+      });
+      expect(preview.cutoffDate).toBeNull();
+      expect(preview.classificationCounts).toMatchObject({ skippedByCutoff: 0, safeMissing: 1 });
+    });
+
+    it("batch plan contains post-cutoff rows only", () => {
+      const preview = buildRentecFinancialHistoryImportPreview({
+        rentecTransactions: [
+          rentecRow({ transactionId: "500", transactionDate: "2026-08-23" }),
+          rentecRow({ transactionId: "501", transactionDate: "2026-08-24" }),
+          rentecRow({ transactionId: "502", transactionDate: "2026-09-15" }),
+        ],
+        existingFinancialEvents: [],
+        propertyLabelById: property,
+        cutoffDate: CUTOFF,
+      });
+      const batchPlan = buildRentecFinancialHistoryImportBatchPlan(preview.items);
+      expect(batchPlan.eligibleByYear).toHaveLength(1);
+      expect(batchPlan.eligibleByYear[0].sourceRecordIds).toEqual(["501:none", "502:none"]);
+      expect(batchPlan.eligibleByYear[0].count).toBe(2);
+    });
   });
 });
 

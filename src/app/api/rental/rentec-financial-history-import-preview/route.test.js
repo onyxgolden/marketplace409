@@ -14,8 +14,16 @@ vi.mock("@/domains/rentec-rental-migration/rentec-api.client", () => ({
 
 import { POST } from "./route.js";
 
-function request() {
-  return new NextRequest("https://forge.test/api/rental/rentec-financial-history-import-preview", { method: "POST" });
+function request(body) {
+  const init = { method: "POST" };
+  if (body !== undefined) init.body = JSON.stringify(body);
+  return new NextRequest("https://forge.test/api/rental/rentec-financial-history-import-preview", init);
+}
+
+// Existing tests predate the cutoff: pin an early explicit cutoff so no test row is
+// filtered, keeping their expectations about classification intact.
+function requestWithEarlyCutoff(body = {}) {
+  return request({ cutoffDate: "1900-01-01", ...body });
 }
 
 function financialEventsChain(rows) {
@@ -36,7 +44,7 @@ describe("rentec financial history import preview route", () => {
 
   it("rejects unauthenticated callers, never calling Rentec", async () => {
     createAuthenticatedForgeApplication.mockResolvedValueOnce(unauthenticatedResponse);
-    const response = await POST(request());
+    const response = await POST(requestWithEarlyCutoff());
     expect(response.status).toBe(401);
     expect(inventory).not.toHaveBeenCalled();
   });
@@ -47,7 +55,7 @@ describe("rentec financial history import preview route", () => {
     inventory.mockResolvedValueOnce(oneProperty);
     financialHistoryTransactions.mockResolvedValueOnce({ page: 1, moreRecords: false, transactions: [] });
     expect(db.rpc).toBeUndefined();
-    const response = await POST(request());
+    const response = await POST(requestWithEarlyCutoff());
     expect(response.status).toBe(200);
   });
 
@@ -55,7 +63,7 @@ describe("rentec financial history import preview route", () => {
     createAuthenticatedForgeApplication.mockResolvedValueOnce({ ...authenticated, supabaseClient: mockDatabase() });
     inventory.mockResolvedValueOnce(oneProperty);
     financialHistoryTransactions.mockResolvedValueOnce({ page: 1, moreRecords: false, transactions: [] });
-    const response = await POST(request());
+    const response = await POST(requestWithEarlyCutoff());
     const body = await response.json();
     expect(body.status).toBe("preview_only");
     expect(body.success).toBe(true);
@@ -68,7 +76,7 @@ describe("rentec financial history import preview route", () => {
       propertyReferences: [{ id: "10", label: "1218 Wagner St" }, { id: "11", label: "42 Archived Ln" }],
     });
     financialHistoryTransactions.mockResolvedValue({ page: 1, moreRecords: false, transactions: [] });
-    const response = await POST(request());
+    const response = await POST(requestWithEarlyCutoff());
     const body = await response.json();
     expect(response.status).toBe(200);
     expect(body.propertiesScanned).toBe(2);
@@ -82,7 +90,7 @@ describe("rentec financial history import preview route", () => {
     financialHistoryTransactions
       .mockResolvedValueOnce({ page: 1, moreRecords: true, transactions: [] })
       .mockResolvedValueOnce({ page: 2, moreRecords: false, transactions: [] });
-    const response = await POST(request());
+    const response = await POST(requestWithEarlyCutoff());
     expect(response.status).toBe(200);
     expect(financialHistoryTransactions).toHaveBeenCalledTimes(2);
     expect(financialHistoryTransactions).toHaveBeenNthCalledWith(1, { propertyId: "10", page: 1 });
@@ -96,7 +104,7 @@ describe("rentec financial history import preview route", () => {
     createAuthenticatedForgeApplication.mockResolvedValueOnce({ ...authenticated, supabaseClient: mockDatabase() });
     inventory.mockResolvedValueOnce(oneProperty);
     financialHistoryTransactions.mockResolvedValue({ page: 1, moreRecords: true, transactions: [] });
-    const response = await POST(request());
+    const response = await POST(requestWithEarlyCutoff());
     expect(response.status).toBe(500);
     const body = await response.json();
     expect(body.error).toMatch(/50-page safety cap/);
@@ -108,7 +116,7 @@ describe("rentec financial history import preview route", () => {
     createAuthenticatedForgeApplication.mockResolvedValueOnce({ ...authenticated, supabaseClient: db });
     inventory.mockResolvedValueOnce(oneProperty);
     financialHistoryTransactions.mockResolvedValueOnce({ page: 1, moreRecords: false, transactions: [] });
-    await POST(request());
+    await POST(requestWithEarlyCutoff());
     expect(db.__financialEventsChain.__eqCalls).toContainEqual(["owner_id", "owner_1"]);
   });
 
@@ -119,7 +127,7 @@ describe("rentec financial history import preview route", () => {
       page: 1, moreRecords: false,
       transactions: [{ transactionId: "500", splitId: null, propertyId: "10", renterId: "7", amountCents: 100000, transactionDate: "2021-04-01", categoryId: "9", categoryName: "Rental Income", bankId: null, rentecOwnerId: null, vendorId: null, checkNum: null, pmtType: null, notes: null }],
     });
-    const response = await POST(request());
+    const response = await POST(requestWithEarlyCutoff());
     const body = await response.json();
     expect(response.status).toBe(200);
     expect(body.preview.classificationCounts.safeMissing).toBe(1);
@@ -137,7 +145,7 @@ describe("rentec financial history import preview route", () => {
       page: 1, moreRecords: false,
       transactions: [{ transactionId: "500", splitId: null, propertyId: "10", renterId: "7", amountCents: 100000, transactionDate: "2020-03-01", categoryId: "9", categoryName: "Rental Income", bankId: null, rentecOwnerId: null, vendorId: null, checkNum: null, pmtType: null, notes: null }],
     });
-    const response = await POST(request());
+    const response = await POST(requestWithEarlyCutoff());
     const body = await response.json();
     expect(body.preview.classificationCounts.alreadyRepresented).toBe(1);
   });
@@ -145,7 +153,7 @@ describe("rentec financial history import preview route", () => {
   it("returns an error response if the Rentec fetch throws, without writing anything", async () => {
     createAuthenticatedForgeApplication.mockResolvedValueOnce({ ...authenticated, supabaseClient: mockDatabase() });
     inventory.mockRejectedValueOnce(new Error("Rentec API request failed with HTTP 500."));
-    const response = await POST(request());
+    const response = await POST(requestWithEarlyCutoff());
     expect(response.status).toBe(500);
   });
 
@@ -157,7 +165,7 @@ describe("rentec financial history import preview route", () => {
         page: 1, moreRecords: false,
         transactions: [{ transactionId: "500", splitId: null, propertyId: "10", renterId: "7", amountCents: 100000, transactionDate: "2021-04-01", categoryId: "9", categoryName: "Rental Income", bankId: null, rentecOwnerId: null, vendorId: null, checkNum: null, pmtType: null, notes: null }],
       });
-      const response = await POST(request());
+      const response = await POST(requestWithEarlyCutoff());
       const body = await response.json();
       expect(body.batchPlan.eligibleByYear).toEqual([
         { year: "2021", count: 1, incomeCents: 100000, expenseCents: 0, otherCents: 0, sourceRecordIds: ["500:none"] },
@@ -172,7 +180,7 @@ describe("rentec financial history import preview route", () => {
         page: 1, moreRecords: false,
         transactions: [{ transactionId: "500", splitId: null, propertyId: "10", renterId: null, amountCents: -11250000, transactionDate: "2018-01-01", categoryId: "1", categoryName: "Commissions (Purchase Price)", bankId: null, rentecOwnerId: null, vendorId: null, checkNum: null, pmtType: null, notes: null }],
       });
-      const response = await POST(request());
+      const response = await POST(requestWithEarlyCutoff());
       const body = await response.json();
       expect(body.batchPlan.eligibleByYear).toEqual([]);
       expect(body.batchPlan.heldBackCommissions).toEqual({ count: 1, amountCents: 11250000 });
@@ -185,10 +193,72 @@ describe("rentec financial history import preview route", () => {
         page: 1, moreRecords: false,
         transactions: [{ transactionId: "500", splitId: null, propertyId: "10", renterId: null, amountCents: 0, transactionDate: "2019-01-01", categoryId: "9", categoryName: "Rental Income", bankId: null, rentecOwnerId: null, vendorId: null, checkNum: null, pmtType: null, notes: null }],
       });
-      const response = await POST(request());
+      const response = await POST(requestWithEarlyCutoff());
       const body = await response.json();
       expect(body.batchPlan.eligibleByYear).toEqual([]);
       expect(body.batchPlan.excludedZeroAmountCount).toBe(1);
+    });
+  });
+
+  describe("cutoffDate (delta import)", () => {
+    // Prior Rentec history anchoring the default cutoff: the newest stored Rentec
+    // transaction date is 2026-08-23 (rentec_api), with the legacy CSV import behind it.
+    const priorHistory = [
+      { id: "evt-api", property_id: "1218-wagner-st", event_date: "2026-08-23", description: "Rental Income", amount: 500, transaction_kind: "income", normalized_category: "rental_income", source_system: "rentec_api", source_record_id: "other:none", status: "active", is_deleted: false },
+      { id: "evt-csv", property_id: "1218-wagner-st", event_date: "2026-06-21", description: "Rental Income", amount: 300, transaction_kind: "income", normalized_category: "rental_income", source_system: "rentec", source_record_id: "rentec-2026-06-21-1-income", status: "active", is_deleted: false },
+    ];
+
+    function rentecTx(overrides = {}) {
+      return { transactionId: "500", splitId: null, propertyId: "10", renterId: "7", amountCents: 100000, transactionDate: "2026-08-23", categoryId: "9", categoryName: "Rental Income", bankId: null, rentecOwnerId: null, vendorId: null, checkNum: null, pmtType: null, notes: null, ...overrides };
+    }
+
+    it("defaults the cutoff to the newest stored Rentec event date and skips rows on/before it", async () => {
+      createAuthenticatedForgeApplication.mockResolvedValueOnce({ ...authenticated, supabaseClient: mockDatabase({ financialEvents: priorHistory }) });
+      inventory.mockResolvedValueOnce(oneProperty);
+      financialHistoryTransactions.mockResolvedValueOnce({
+        page: 1, moreRecords: false,
+        transactions: [rentecTx({ transactionId: "500", transactionDate: "2026-08-23" }), rentecTx({ transactionId: "501", transactionDate: "2026-08-24" })],
+      });
+      const response = await POST(request());
+      const body = await response.json();
+      expect(response.status).toBe(200);
+      expect(body.cutoffDate).toBe("2026-08-23");
+      expect(body.preview.cutoffDate).toBe("2026-08-23");
+      expect(body.preview.classificationCounts).toMatchObject({ skippedByCutoff: 1, safeMissing: 1 });
+      expect(body.batchPlan.eligibleByYear).toEqual([
+        { year: "2026", count: 1, incomeCents: 100000, expenseCents: 0, otherCents: 0, sourceRecordIds: ["501:none"] },
+      ]);
+    });
+
+    it("an explicit cutoffDate overrides the computed default", async () => {
+      createAuthenticatedForgeApplication.mockResolvedValueOnce({ ...authenticated, supabaseClient: mockDatabase({ financialEvents: priorHistory }) });
+      inventory.mockResolvedValueOnce(oneProperty);
+      financialHistoryTransactions.mockResolvedValueOnce({
+        page: 1, moreRecords: false,
+        transactions: [rentecTx({ transactionId: "500", transactionDate: "2021-06-01" })],
+      });
+      const response = await POST(request({ cutoffDate: "2021-01-01" }));
+      const body = await response.json();
+      expect(response.status).toBe(200);
+      expect(body.cutoffDate).toBe("2021-01-01");
+      expect(body.preview.classificationCounts).toMatchObject({ skippedByCutoff: 0, safeMissing: 1 });
+    });
+
+    it("fails closed with 400 when the owner has no prior Rentec history and no explicit cutoff", async () => {
+      createAuthenticatedForgeApplication.mockResolvedValueOnce({ ...authenticated, supabaseClient: mockDatabase() });
+      inventory.mockResolvedValueOnce(oneProperty);
+      financialHistoryTransactions.mockResolvedValueOnce({ page: 1, moreRecords: false, transactions: [rentecTx()] });
+      const response = await POST(request());
+      expect(response.status).toBe(400);
+      const body = await response.json();
+      expect(body.error).toMatch(/cutoffDate/);
+    });
+
+    it("fails closed with 400 on an invalid explicit cutoff, before calling Rentec", async () => {
+      createAuthenticatedForgeApplication.mockResolvedValueOnce({ ...authenticated, supabaseClient: mockDatabase() });
+      const response = await POST(request({ cutoffDate: "Aug 2026" }));
+      expect(response.status).toBe(400);
+      expect(inventory).not.toHaveBeenCalled();
     });
   });
 });

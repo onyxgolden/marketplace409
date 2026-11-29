@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { createAuthenticatedForgeApplication } from "@/lib/supabase/createAuthenticatedForgeApplication";
 import { createRentecApiClient } from "@/domains/rentec-rental-migration/rentec-api.client";
-import { buildRentecFinancialHistoryImportPreview } from "@/domains/rentec-financial-history-import/rentecFinancialHistoryImportPreview";
+import { buildRentecFinancialHistoryImportPreview, parseCutoffDate, resolveImportCutoffDate } from "@/domains/rentec-financial-history-import/rentecFinancialHistoryImportPreview";
 import { fetchAllRentecFinancialHistoryTransactions } from "@/domains/rentec-financial-history-import/fetchAllRentecFinancialHistoryTransactions";
 import { isCommissionsCategory, isZeroOrNegativeAmount } from "@/domains/rentec-financial-history-import/rentecFinancialHistoryImportBatchPlan";
 import { fetchAllOwnerFinancialEvents } from "@/domains/rentec-financial-history-import/fetchAllOwnerFinancialEvents";
@@ -36,6 +36,14 @@ export async function POST(request) {
     const requestedSourceRecordIds = Array.isArray(body?.sourceRecordIds)
       ? [...new Set(body.sourceRecordIds.filter((id) => typeof id === "string" && id.trim() !== ""))]
       : [];
+    // Optional delta-import cutoff (YYYY-MM-DD). An invalid explicit cutoff is refused 400
+    // before anything else happens.
+    const requestedCutoff = body?.cutoffDate;
+    if (requestedCutoff !== undefined && requestedCutoff !== null && String(requestedCutoff).trim() !== "") {
+      try { parseCutoffDate(requestedCutoff); } catch (error) {
+        return NextResponse.json({ error: error.message }, { status: 400 });
+      }
+    }
     if (requestedSourceRecordIds.length === 0) {
       return NextResponse.json({ error: "At least one approved sourceRecordId is required." }, { status: 400 });
     }
@@ -51,10 +59,19 @@ export async function POST(request) {
 
     const existingFinancialEvents = await fetchAllOwnerFinancialEvents(database, ownerId);
 
+    // Same cutoff resolution as the preview route: explicit wins, otherwise the newest
+    // stored Rentec event_date. Fail closed with no prior history and no explicit cutoff —
+    // approving without a cutoff would be a silent full-history import.
+    const cutoffDate = resolveImportCutoffDate({ cutoffDate: requestedCutoff, existingFinancialEvents });
+    if (!cutoffDate) {
+      return NextResponse.json({ error: "No prior Rentec import found for this owner — pass an explicit cutoffDate (YYYY-MM-DD) to approve a full-history import." }, { status: 400 });
+    }
+
     const freshPreview = buildRentecFinancialHistoryImportPreview({
       rentecTransactions,
       existingFinancialEvents,
       propertyLabelById,
+      cutoffDate,
     });
     const freshBySourceRecordId = new Map(freshPreview.items.map((item) => [item.sourceRecordId, item]));
 
@@ -62,12 +79,28 @@ export async function POST(request) {
     const approvedRows = [];
     for (const sourceRecordId of requestedSourceRecordIds) {
       const fresh = freshBySourceRecordId.get(sourceRecordId);
-      if (!fresh || fresh.classification !== "safeMissing") {
+      if (!fresh) {
         rejected.push({
           sourceRecordId,
-          reason: fresh
-            ? `This row is now classified as "${fresh.classification}", not safe to import automatically. Re-preview before approving.`
-            : "This row is no longer present in a fresh Rentec fetch. Re-preview before approving.",
+          reason: "This row is no longer present in a fresh Rentec fetch. Re-preview before approving.",
+        });
+        continue;
+      }
+      // Defense in depth, enforced here and not just in the classifier: the classifier
+      // already excludes pre-cutoff rows from safeMissing, so this can only trigger on a
+      // hand-constructed or stale request — but a date cutoff must never be bypassable by
+      // naming a row directly. The fresh-recompute + RPC idempotency stays as the backstop.
+      if (String(fresh.transactionDate || "").slice(0, 10) <= cutoffDate) {
+        rejected.push({
+          sourceRecordId,
+          reason: `This row is dated ${fresh.transactionDate}, on or before the import cutoff ${cutoffDate}. It is already covered by a prior import.`,
+        });
+        continue;
+      }
+      if (fresh.classification !== "safeMissing") {
+        rejected.push({
+          sourceRecordId,
+          reason: `This row is now classified as "${fresh.classification}", not safe to import automatically. Re-preview before approving.`,
         });
         continue;
       }
@@ -97,7 +130,7 @@ export async function POST(request) {
 
     if (approvedRows.length === 0) {
       return NextResponse.json({
-        success: true, importBatchId, requestedCount: requestedSourceRecordIds.length,
+        success: true, importBatchId, cutoffDate, requestedCount: requestedSourceRecordIds.length,
         insertedCount: 0, skippedCount: 0, rejected,
         incomeCents: 0, expenseCents: 0,
       });
@@ -118,7 +151,7 @@ export async function POST(request) {
     }
 
     return NextResponse.json({
-      success: true, importBatchId,
+      success: true, importBatchId, cutoffDate,
       requestedCount: requestedSourceRecordIds.length,
       insertedCount, skippedCount, rejected,
       // Dollar totals of the rows actually sent to the RPC (== actually inserted, in the normal
