@@ -1180,6 +1180,11 @@ describe("RentecFinancialHistoryImportPanel exhaustive partial-failure accountin
     // and reports the other 1000 as already represented. The panel must not
     // credit the skipped row as session-inserted AND represented, and must not
     // report 1001 imported when only 1000 were inserted this session.
+    // FR5 correction: the skipped row is a per-attempt skip, not a unique
+    // represented row — it is shown as a skip attempt in the footnote, never
+    // summed into the unique "already represented" headline (see the FR5
+    // verdict: repeated overlapping completed receipts cannot support exact
+    // unique attribution from the per-attempt skippedCount).
     const partialFailure = partialFailureBody({
       insertedCount: 999, skippedCount: 1,
       completedSourceRecordIds: THOUSAND_IDS,
@@ -1213,10 +1218,12 @@ describe("RentecFinancialHistoryImportPanel exhaustive partial-failure accountin
     expect(mounted.container.textContent).not.toContain("Done —");
     await approveCurrentYear(mounted.container, "2026");
     // 999 inserted in the first attempt + 1 inserted in the retry = 1000
-    // imported this session; the 1 skipped row is already represented, not a
-    // second import of the same financial row.
+    // imported this session; the 1 skipped row is a per-attempt skip (shown
+    // separately in the footnote), not a unique represented row on top of the
+    // 1000 completed IDs — the completed set already accounts for it.
     expect(mounted.container.textContent).toContain("Done — 1000 imported");
-    expect(mounted.container.textContent).toContain("1 already represented");
+    expect(mounted.container.textContent).toContain("1 row skipped as already present");
+    expect(mounted.container.textContent).not.toContain("already represented");
     expect(mounted.container.textContent).not.toContain("1000 already represented");
     expect(mounted.container.textContent).not.toContain("1001 imported");
   });
@@ -1255,8 +1262,12 @@ describe("RentecFinancialHistoryImportPanel exhaustive partial-failure accountin
     await flush();
     await clickButtonAndFlush(findButtonByText(mounted.container, "Run preview"));
     await approveCurrentYear(mounted.container, "2019");
+    // The first attempt inserted 1 and skipped 1 as already present; the skip
+    // is a per-attempt count shown separately (FR5), not a unique represented
+    // row — the completed set already accounts for both rows.
     expect(mounted.container.textContent).toContain("Done — 1 imported");
-    expect(mounted.container.textContent).toContain("1 already represented");
+    expect(mounted.container.textContent).toContain("1 row skipped as already present");
+    expect(mounted.container.textContent).not.toContain("already represented");
     await clickButtonAndFlush(findButtonByText(mounted.container, "Run fresh preview"));
     expect(previewCalls).toBe(2);
     await approveCurrentYear(mounted.container, "2019");
@@ -1264,7 +1275,8 @@ describe("RentecFinancialHistoryImportPanel exhaustive partial-failure accountin
     // this session's completed set — they add no represented count on top of the
     // skipped row already counted from the first attempt.
     expect(mounted.container.textContent).toContain("Done — 1 imported");
-    expect(mounted.container.textContent).toContain("1 already represented");
+    expect(mounted.container.textContent).toContain("1 row skipped as already present");
+    expect(mounted.container.textContent).not.toContain("already represented");
     expect(mounted.container.textContent).not.toContain("2 already represented");
   });
 
@@ -1621,6 +1633,349 @@ describe("RentecFinancialHistoryImportPanel exhaustive partial-failure accountin
     await approveCurrentYear(mounted.container, "2026");
     expect(mounted.container.textContent).toContain("Previously imported 1000");
     expect(mounted.container.textContent).toContain("2 rows from an interrupted attempt have an unknown outcome");
+    expect(mounted.container.textContent).not.toContain("Done —");
+  });
+
+  it("FR5 P1: 1000 complete + 1 unknown, lost retry response, fresh preview all represented — exact partition, no false Done", async () => {
+    // The verdict's repro, end to end: chunk 1 commits 1000 rows, the last row
+    // stays unknown, and the retry of the same batch loses its HTTP response.
+    // Only the 1 previously unresolved row may become uncertain — the 1000
+    // known-completed rows must stay completed. A fresh preview that then
+    // classifies all 1001 as alreadyRepresented may credit exactly the 1
+    // uncertain row as represented, never the 1000 completed ones.
+    const partialFailure = partialFailureBody({
+      insertedCount: 1000, skippedCount: 0,
+      completedSourceRecordIds: THOUSAND_IDS,
+      unknownSourceRecordIds: [REMAINING_ID],
+      chunkReceipts: [{ chunkIndex: 0, rowCount: 1000, insertedCount: 1000, skippedCount: 0 }],
+    });
+    const allRepresentedPreview = previewBody({
+      eligibleByYear: [],
+      items: [...THOUSAND_IDS, REMAINING_ID].map((sourceRecordId) => ({ sourceRecordId, classification: "alreadyRepresented" })),
+    });
+    let previewCalls = 0;
+    let approveCalls = 0;
+    const fetchMock = vi.fn((url) => {
+      const href = String(url);
+      if (href.includes("rentec-financial-history-import-preview")) {
+        previewCalls += 1;
+        return Promise.resolve({ ok: true, json: async () => (previewCalls === 1 ? thousandBatchPreview() : allRepresentedPreview) });
+      }
+      if (href.includes("rentec-financial-history-import-approve")) {
+        approveCalls += 1;
+        if (approveCalls === 1) return Promise.resolve({ ok: false, status: 500, json: async () => partialFailure });
+        // The retry's response is lost (fetch rejects) — the write outcome of
+        // the retried batch is unknown to the panel.
+        return Promise.reject(new Error("Failed to fetch"));
+      }
+      throw new Error(`Unexpected fetch: ${href}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    mounted = mountPanel(<RentecFinancialHistoryImportPanel />);
+    await flush();
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Run preview"));
+    await approveCurrentYear(mounted.container, "2026");
+    expect(mounted.container.textContent).toContain("Previously imported 1000");
+    expect(mounted.container.textContent).toContain("1 row from an interrupted attempt has an unknown outcome");
+    await approveCurrentYear(mounted.container, "2026");
+    // The lost retry must not drag the 1000 known-completed rows back into
+    // uncertainty: exactly 1 row is unknown, never 1001.
+    expect(mounted.container.textContent).toContain("Previously imported 1000");
+    expect(mounted.container.textContent).toContain("1 row from an interrupted attempt has an unknown outcome");
+    expect(mounted.container.textContent).not.toContain("1001 rows");
+    expect(mounted.container.textContent).not.toContain("Done —");
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Run fresh preview"));
+    expect(previewCalls).toBe(2);
+    // The fresh preview classifies all 1001 as alreadyRepresented, but only the
+    // 1 row that was uncertain may move to represented — the 1000 completed
+    // rows are already counted as imported. 1000 + 1 = 1001 rows, exactly.
+    expect(mounted.container.textContent).toContain("Done — 1000 imported");
+    expect(mounted.container.textContent).toContain("1 already represented");
+    expect(mounted.container.textContent).not.toContain("1001 already represented");
+    expect(mounted.container.textContent).not.toContain("1000 already represented");
+    expect(mounted.container.textContent).not.toContain("unknown outcome");
+  });
+
+  it("FR5 P1: same start, last row still eligible after a lost retry — no false Done and no double-counted represented rows", async () => {
+    // Alternate ending of the verdict's repro: the last row did NOT land, so
+    // the fresh preview still lists it as eligible. The 1000 completed rows
+    // must not be credited as represented a second time, and the year must not
+    // read Done while the last row is still pending.
+    const partialFailure = partialFailureBody({
+      insertedCount: 1000, skippedCount: 0,
+      completedSourceRecordIds: THOUSAND_IDS,
+      unknownSourceRecordIds: [REMAINING_ID],
+      chunkReceipts: [{ chunkIndex: 0, rowCount: 1000, insertedCount: 1000, skippedCount: 0 }],
+    });
+    const lastStillEligiblePreview = previewBody({
+      eligibleByYear: [{ year: "2026", count: 1, incomeCents: 100000, expenseCents: 0, otherCents: 0, sourceRecordIds: [REMAINING_ID] }],
+      items: [
+        ...THOUSAND_IDS.map((sourceRecordId) => ({ sourceRecordId, classification: "alreadyRepresented" })),
+        { sourceRecordId: REMAINING_ID, classification: "safeMissing" },
+      ],
+    });
+    const finalSuccess = approveSuccessBody({
+      insertedCount: 1, completedSourceRecordIds: [REMAINING_ID],
+      chunkReceipts: [{ chunkIndex: 0, rowCount: 1, insertedCount: 1, skippedCount: 0 }],
+    });
+    let previewCalls = 0;
+    let approveCalls = 0;
+    const fetchMock = vi.fn((url) => {
+      const href = String(url);
+      if (href.includes("rentec-financial-history-import-preview")) {
+        previewCalls += 1;
+        return Promise.resolve({ ok: true, json: async () => (previewCalls === 1 ? thousandBatchPreview() : lastStillEligiblePreview) });
+      }
+      if (href.includes("rentec-financial-history-import-approve")) {
+        approveCalls += 1;
+        if (approveCalls === 1) return Promise.resolve({ ok: false, status: 500, json: async () => partialFailure });
+        if (approveCalls === 2) return Promise.reject(new Error("Failed to fetch"));
+        return Promise.resolve({ ok: true, json: async () => finalSuccess });
+      }
+      throw new Error(`Unexpected fetch: ${href}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    mounted = mountPanel(<RentecFinancialHistoryImportPanel />);
+    await flush();
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Run preview"));
+    await approveCurrentYear(mounted.container, "2026");
+    await approveCurrentYear(mounted.container, "2026");
+    expect(mounted.container.textContent).toContain("1 row from an interrupted attempt has an unknown outcome");
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Run fresh preview"));
+    expect(previewCalls).toBe(2);
+    // The last row cleared uncertainty as known-not-imported (it is eligible in
+    // the new batch); the 1000 completed rows were never uncertain, so the
+    // preview's alreadyRepresented classifications must not credit them again.
+    expect(mounted.container.textContent).not.toContain("unknown outcome");
+    expect(mounted.container.textContent).not.toContain("1000 already represented");
+    expect(mounted.container.textContent).not.toContain("Done —");
+    expect(mounted.container.textContent).toContain("Previously imported 1000");
+    expect(findButtonByText(mounted.container, "Approve 2026").disabled).toBe(false);
+    await approveCurrentYear(mounted.container, "2026");
+    expect(mounted.container.textContent).toContain("Done — 1001 imported");
+    expect(mounted.container.textContent).not.toContain("already represented");
+    expect(mounted.container.textContent).not.toContain("unknown outcome");
+  });
+
+  it("FR5 P1: overlapping RPC skip receipts do not add to the unique represented headline", async () => {
+    // Two attempts that each skip the same row as already present: the
+    // per-attempt skippedCount sums to 3, but there are only 2 rows in the
+    // world — summing attempts into the unique represented headline would
+    // report 3 represented rows for a 2-row batch. Skip attempts are shown
+    // separately instead.
+    const firstSuccess = approveSuccessBody({
+      insertedCount: 1, skippedCount: 1,
+      completedSourceRecordIds: ["1:none", "2:none"],
+      chunkReceipts: [{ chunkIndex: 0, rowCount: 2, insertedCount: 1, skippedCount: 1 }],
+    });
+    const retrySuccess = approveSuccessBody({
+      insertedCount: 0, skippedCount: 2,
+      completedSourceRecordIds: ["1:none", "2:none"],
+      chunkReceipts: [{ chunkIndex: 0, rowCount: 2, insertedCount: 0, skippedCount: 2 }],
+    });
+    let previewCalls = 0;
+    let approveCalls = 0;
+    const fetchMock = vi.fn((url) => {
+      const href = String(url);
+      if (href.includes("rentec-financial-history-import-preview")) {
+        previewCalls += 1;
+        return Promise.resolve({ ok: true, json: async () => previewBody({ eligibleByYear: [{ year: "2019", count: 2, incomeCents: 200000, expenseCents: 0, otherCents: 0, sourceRecordIds: ["1:none", "2:none"] }] }) });
+      }
+      if (href.includes("rentec-financial-history-import-approve")) {
+        approveCalls += 1;
+        return Promise.resolve({ ok: true, json: async () => (approveCalls === 1 ? firstSuccess : retrySuccess) });
+      }
+      throw new Error(`Unexpected fetch: ${href}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    mounted = mountPanel(<RentecFinancialHistoryImportPanel />);
+    await flush();
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Run preview"));
+    await approveCurrentYear(mounted.container, "2019");
+    expect(mounted.container.textContent).toContain("Done — 1 imported");
+    expect(mounted.container.textContent).toContain("1 row skipped as already present");
+    expect(mounted.container.textContent).not.toContain("already represented");
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Run fresh preview"));
+    expect(previewCalls).toBe(2);
+    await approveCurrentYear(mounted.container, "2019");
+    // 1 confirmed insert + 3 skip attempts across the two calls — never "3
+    // already represented" for a 2-row batch.
+    expect(mounted.container.textContent).toContain("Done — 1 imported");
+    expect(mounted.container.textContent).toContain("3 rows skipped as already present");
+    expect(mounted.container.textContent).not.toContain("already represented");
+    expect(mounted.container.textContent).not.toContain("3 already represented");
+  });
+
+  it("FR5 P1: a represented row that later completes leaves the represented list", async () => {
+    // The represented ID union must subtract newly completed IDs: a row the
+    // first attempt reported as alreadyRepresented, then a later attempt
+    // actually inserts, is imported — not imported AND represented.
+    const firstSuccess = approveSuccessBody({
+      insertedCount: 0, skippedCount: 0,
+      rejected: [{ sourceRecordId: R1_ID, outcome: "alreadyRepresented", reason: "Already recorded." }],
+      completedSourceRecordIds: [],
+      chunkReceipts: [],
+    });
+    const secondSuccess = approveSuccessBody({
+      insertedCount: 1, skippedCount: 0,
+      completedSourceRecordIds: [R1_ID],
+      chunkReceipts: [{ chunkIndex: 0, rowCount: 1, insertedCount: 1, skippedCount: 0 }],
+    });
+    let previewCalls = 0;
+    let approveCalls = 0;
+    const fetchMock = vi.fn((url) => {
+      const href = String(url);
+      if (href.includes("rentec-financial-history-import-preview")) {
+        previewCalls += 1;
+        return Promise.resolve({ ok: true, json: async () => previewBody({ eligibleByYear: [{ year: "2019", count: 1, incomeCents: 100000, expenseCents: 0, otherCents: 0, sourceRecordIds: [R1_ID] }] }) });
+      }
+      if (href.includes("rentec-financial-history-import-approve")) {
+        approveCalls += 1;
+        return Promise.resolve({ ok: true, json: async () => (approveCalls === 1 ? firstSuccess : secondSuccess) });
+      }
+      throw new Error(`Unexpected fetch: ${href}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    mounted = mountPanel(<RentecFinancialHistoryImportPanel />);
+    await flush();
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Run preview"));
+    await approveCurrentYear(mounted.container, "2019");
+    expect(mounted.container.textContent).toContain("Done — 0 imported");
+    expect(mounted.container.textContent).toContain("1 already represented");
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Run fresh preview"));
+    expect(previewCalls).toBe(2);
+    await approveCurrentYear(mounted.container, "2019");
+    expect(mounted.container.textContent).toContain("Done — 1 imported");
+    expect(mounted.container.textContent).not.toContain("already represented");
+  });
+
+  it("FR5: a prior rejected row retried in an unknown chunk moves to uncertain explicitly instead of vanishing", async () => {
+    // The verdict's defensive condition on recordPartialFailure: a previously
+    // rejected row retried in a chunk that never ran drops from the rejected
+    // list — acceptable only as an explicit transition to uncertain. Here the
+    // partial response carries no row IDs at all (unknownCount only), so the
+    // transition must come from the panel's own bookkeeping, not the receipt.
+    const firstSuccess = approveSuccessBody({
+      insertedCount: 1, skippedCount: 0,
+      rejected: [{ sourceRecordId: B_ID, outcome: "rejected", reason: "Conflicts with a recorded row." }],
+      completedSourceRecordIds: [R1_ID],
+      chunkReceipts: [{ chunkIndex: 0, rowCount: 1, insertedCount: 1, skippedCount: 0 }],
+    });
+    const retryPartialFailure = partialFailureBody({
+      insertedCount: 0, skippedCount: 0,
+      completedSourceRecordIds: [],
+      unknownSourceRecordIds: [],
+      unknownCount: 1,
+      chunkReceipts: [],
+    });
+    const reconcilingPreview = previewBody({
+      eligibleByYear: [],
+      items: [{ sourceRecordId: B_ID, classification: "alreadyRepresented" }],
+    });
+    let previewCalls = 0;
+    let approveCalls = 0;
+    const fetchMock = vi.fn((url) => {
+      const href = String(url);
+      if (href.includes("rentec-financial-history-import-preview")) {
+        previewCalls += 1;
+        if (previewCalls === 1) return Promise.resolve({ ok: true, json: async () => previewBody({ eligibleByYear: [{ year: "2019", count: 2, incomeCents: 200000, expenseCents: 0, otherCents: 0, sourceRecordIds: [R1_ID, B_ID] }] }) });
+        if (previewCalls === 2) return Promise.resolve({ ok: true, json: async () => previewBody({ eligibleByYear: [{ year: "2019", count: 1, incomeCents: 100000, expenseCents: 0, otherCents: 0, sourceRecordIds: [B_ID] }] }) });
+        return Promise.resolve({ ok: true, json: async () => reconcilingPreview });
+      }
+      if (href.includes("rentec-financial-history-import-approve")) {
+        approveCalls += 1;
+        if (approveCalls === 1) return Promise.resolve({ ok: true, json: async () => firstSuccess });
+        return Promise.resolve({ ok: false, status: 500, json: async () => retryPartialFailure });
+      }
+      throw new Error(`Unexpected fetch: ${href}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    mounted = mountPanel(<RentecFinancialHistoryImportPanel />);
+    await flush();
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Run preview"));
+    await approveCurrentYear(mounted.container, "2019");
+    expect(mounted.container.textContent).toContain("Imported 1 — 1 not imported");
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Run fresh preview"));
+    expect(previewCalls).toBe(2);
+    await approveCurrentYear(mounted.container, "2019");
+    // The conflict row left the rejected list when its retry chunk never ran —
+    // it is uncertain now (the receipt named no IDs), not silently resolved.
+    expect(mounted.container.textContent).toContain("1 row from an interrupted attempt has an unknown outcome");
+    expect(mounted.container.textContent).not.toContain("Conflicts with a recorded row.");
+    expect(mounted.container.textContent).not.toContain("Done —");
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Run fresh preview"));
+    expect(previewCalls).toBe(3);
+    // A fresh preview that calls the row alreadyRepresented can only reconcile
+    // it if the panel kept it uncertain — it must surface as represented now.
+    expect(mounted.container.textContent).toContain("1 already represented");
+    expect(mounted.container.textContent).not.toContain("unknown outcome");
+  });
+
+  it("FR5: a cutoff-excluded row in an approval response stays uncertain, never not-imported", async () => {
+    // The route's new structured outcome "excludedByCutoff": the row was
+    // excluded by the selected cutoff, which is a filter — not evidence it was
+    // never imported. An uncertain row that comes back excluded stays
+    // uncertain on the approval path, exactly as the preview path already
+    // keeps skippedByCutoff rows uncertain.
+    const cutoffExcludedSuccess = approveSuccessBody({
+      insertedCount: 0, skippedCount: 0,
+      rejected: [{ sourceRecordId: R1_ID, outcome: "excludedByCutoff", reason: "Transaction date 2026-08-20 is on or before the selected import cutoff 2026-08-23; excluded by the selected cutoff." }],
+      completedSourceRecordIds: [],
+      chunkReceipts: [],
+    });
+    const fetchMock = vi.fn((url) => {
+      const href = String(url);
+      if (href.includes("rentec-financial-history-import-preview")) return Promise.resolve({ ok: true, json: async () => previewBody({ eligibleByYear: [{ year: "2019", count: 1, incomeCents: 100000, expenseCents: 0, otherCents: 0, sourceRecordIds: [R1_ID] }] }) });
+      if (href.includes("rentec-financial-history-import-approve")) return Promise.resolve({ ok: true, json: async () => cutoffExcludedSuccess });
+      throw new Error(`Unexpected fetch: ${href}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    mounted = mountPanel(<RentecFinancialHistoryImportPanel />);
+    await flush();
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Run preview"));
+    await approveCurrentYear(mounted.container, "2019");
+    expect(mounted.container.textContent).toContain("1 row from an interrupted attempt has an unknown outcome");
+    expect(mounted.container.textContent).not.toContain("1 not imported");
+    expect(mounted.container.textContent).not.toContain("Done —");
+  });
+
+  it("FR5 P1.2c follow-up: a row that flips to cutoff-excluded between a partial failure and a fresh preview stays uncertain", async () => {
+    // The dedicated cutoff-change regression FR4 left untested: the operator
+    // moves the cutoff later after a partial failure, so the fresh preview
+    // classifies the uncertain row as skippedByCutoff. Exclusion by the
+    // cutoff is not evidence of non-import — the row stays uncertain, the
+    // year never reads Done, and it is never labelled not-imported.
+    const partialFailure = partialFailureBody({
+      insertedCount: 0, skippedCount: 0,
+      completedSourceRecordIds: [],
+      unknownSourceRecordIds: [R1_ID],
+      chunkReceipts: [],
+    });
+    const cutoffMovedPreview = previewBody({
+      eligibleByYear: [],
+      items: [{ sourceRecordId: R1_ID, classification: "skippedByCutoff" }],
+    });
+    let previewCalls = 0;
+    const fetchMock = vi.fn((url) => {
+      const href = String(url);
+      if (href.includes("rentec-financial-history-import-preview")) {
+        previewCalls += 1;
+        if (previewCalls === 1) return Promise.resolve({ ok: true, json: async () => previewBody({ eligibleByYear: [{ year: "2019", count: 1, incomeCents: 100000, expenseCents: 0, otherCents: 0, sourceRecordIds: [R1_ID] }] }) });
+        return Promise.resolve({ ok: true, json: async () => cutoffMovedPreview });
+      }
+      if (href.includes("rentec-financial-history-import-approve")) return Promise.resolve({ ok: false, status: 500, json: async () => partialFailure });
+      throw new Error(`Unexpected fetch: ${href}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    mounted = mountPanel(<RentecFinancialHistoryImportPanel />);
+    await flush();
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Run preview"));
+    await approveCurrentYear(mounted.container, "2019");
+    expect(mounted.container.textContent).toContain("1 row from an interrupted attempt has an unknown outcome");
+    await clickButtonAndFlush(findButtonByText(mounted.container, "Run fresh preview"));
+    expect(previewCalls).toBe(2);
+    expect(mounted.container.textContent).toContain("1 row from an interrupted attempt has an unknown outcome");
+    expect(mounted.container.textContent).not.toContain("1 not imported");
     expect(mounted.container.textContent).not.toContain("Done —");
   });
 });

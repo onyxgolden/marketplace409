@@ -115,6 +115,10 @@ export async function POST(request) {
       // must never be bypassable by naming a row directly, and a row with no real calendar
       // date must never reach the RPC (which requires event_date). Both use the same
       // canonical calendar parser as the classifier, never a slice-and-compare.
+      // A cutoff-excluded row carries the structured outcome "excludedByCutoff",
+      // NOT "rejected": exclusion by the cutoff is a filter, not evidence the row
+      // was never imported — a row left uncertain by an earlier partial failure
+      // must stay uncertain, never be labelled "not imported" (fix round 5, P1).
       const rowDate = parseCalendarDate(fresh.transactionDate);
       if (!rowDate) {
         rejected.push({
@@ -127,7 +131,7 @@ export async function POST(request) {
       if (rowDate <= cutoffDate) {
         rejected.push({
           sourceRecordId,
-          outcome: "rejected",
+          outcome: "excludedByCutoff",
           reason: `This row is dated ${fresh.transactionDate}, on or before the selected import cutoff ${cutoffDate}; excluded by the selected cutoff.`,
         });
         continue;
@@ -233,6 +237,18 @@ export async function POST(request) {
         // reported truthfully instead of silently dropping the chunk
         // (fix round 4, P1.2e).
         rpcError = error || new Error("The import RPC returned no result.");
+        break;
+      }
+      // Validate the receipt shape before claiming any row resolved: the RPC
+      // returns integer counts that must sum to the chunk length (migration
+      // 20260823000000: skipped = requested - inserted, both non-negative).
+      // A malformed non-null result (strings, negatives, NaN, a wrong sum) is
+      // a chunk failure, not a success — otherwise NaN or partial counts would
+      // falsely claim rows resolved (fix round 5, P1).
+      const receiptInserted = data.insertedCount;
+      const receiptSkipped = data.skippedCount;
+      if (!Number.isInteger(receiptInserted) || !Number.isInteger(receiptSkipped) || receiptInserted < 0 || receiptSkipped < 0 || receiptInserted + receiptSkipped !== chunk.length) {
+        rpcError = new Error("The import RPC returned malformed counts for a completed chunk.");
         break;
       }
       insertedCount += data.insertedCount;

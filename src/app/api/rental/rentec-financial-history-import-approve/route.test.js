@@ -261,7 +261,12 @@ describe("rentec financial history import approve route", () => {
 
   describe("income/expense totals in the response", () => {
     it("reports the income and expense dollar totals of the rows sent to the RPC", async () => {
-      createAuthenticatedForgeApplication.mockResolvedValueOnce({ ...authenticated, supabaseClient: mockDatabase() });
+      // The RPC receipt must account for the whole 2-row chunk (inserted +
+      // skipped == chunk length — the RPC's own contract, enforced by the
+      // route since fix round 5): a 1-row receipt for a 2-row chunk is
+      // malformed and fails the chunk, so the mock returns both rows inserted.
+      const rpc = vi.fn(async () => ({ data: { status: "applied", insertedCount: 2, skippedCount: 0 }, error: null }));
+      createAuthenticatedForgeApplication.mockResolvedValueOnce({ ...authenticated, supabaseClient: mockDatabase({ rpcImpl: rpc }) });
       inventory.mockResolvedValueOnce(oneProperty);
       financialHistoryTransactions.mockResolvedValueOnce({
         page: 1, moreRecords: false,
@@ -340,7 +345,7 @@ describe("rentec financial history import approve route", () => {
       expect(response.status).toBe(200);
       expect(body.insertedCount).toBe(0);
       expect(rpc).not.toHaveBeenCalled();
-      expect(body.rejected).toEqual([{ sourceRecordId: "500:none", outcome: "rejected", reason: expect.stringContaining("cutoff") }]);
+      expect(body.rejected).toEqual([{ sourceRecordId: "500:none", outcome: "excludedByCutoff", reason: expect.stringContaining("cutoff") }]);
     });
 
     it("an explicit cutoff earlier than the row's date lets the row through", async () => {
@@ -996,6 +1001,40 @@ describe("rentec financial history import approve route", () => {
       expect(body.unknownCount).toBe(1);
       expect(body.unknownSourceRecordIds).toEqual(["1500:none"]);
       expect(body.chunkReceipts).toEqual([{ chunkIndex: 0, rowCount: 1000, insertedCount: 1000, skippedCount: 0 }]);
+    });
+  });
+  describe("partition correction (fix round 5, residual P1)", () => {
+    // The RPC's own arithmetic guarantees inserted + skipped == requested
+    // (migration 20260823000000: skipped = requested - inserted, both counts
+    // non-negative integers) — so a receipt that violates that shape is a
+    // malformed response, and the chunk's rows are unknown, never resolved.
+    const malformedReceipts = [
+      ["string counts", { insertedCount: "1", skippedCount: 0 }],
+      ["counts summing short of the chunk", { insertedCount: 1, skippedCount: 0 }],
+      ["a negative count", { insertedCount: -1, skippedCount: 2 }],
+      ["counts summing over the chunk", { insertedCount: 2, skippedCount: 1 }],
+    ];
+    it.each(malformedReceipts)("a malformed RPC receipt (%s) is a chunk failure, not a success", async (_label, counts) => {
+      const ids = ["500:none", "501:none"];
+      const rpc = vi.fn(async () => ({ data: { status: "applied", ...counts }, error: null }));
+      createAuthenticatedForgeApplication.mockResolvedValueOnce({ ...authenticated, supabaseClient: mockDatabase({ rpcImpl: rpc }) });
+      inventory.mockResolvedValueOnce(oneProperty);
+      financialHistoryTransactions.mockResolvedValueOnce({
+        page: 1, moreRecords: false,
+        transactions: [rentecRow({ transactionId: "500", transactionDate: "2026-08-24" }), rentecRow({ transactionId: "501", transactionDate: "2026-08-24" })],
+      });
+      const response = await POST(request({ sourceRecordIds: ids, cutoffDate: "2026-08-23" }));
+      const body = await response.json();
+      expect(response.status).toBe(500);
+      expect(body.partialFailure).toBe(true);
+      // Nothing from the malformed receipt is credited: no inserts claimed, no
+      // chunk receipt kept, every requested row unknown for the retry.
+      expect(body.insertedCount).toBe(0);
+      expect(body.skippedCount).toBe(0);
+      expect(body.unknownCount).toBe(2);
+      expect(body.unknownSourceRecordIds).toEqual(ids);
+      expect(body.completedSourceRecordIds).toEqual([]);
+      expect(body.chunkReceipts).toEqual([]);
     });
   });
 });
