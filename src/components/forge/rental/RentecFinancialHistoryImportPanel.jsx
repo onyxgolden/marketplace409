@@ -1,6 +1,7 @@
 "use client";
 import { useRef, useState } from "react";
 import { goldControlClassName } from "@/components/forge/forgeMetallicTheme";
+import { isCommissionsCategory, isZeroOrNegativeAmount } from "@/domains/rentec-financial-history-import/rentecFinancialHistoryImportBatchPlan";
 
 // no-blank-screens verdict: N/A — no mount-time fetch. Previews and approvals
 // are deliberately user-gated behind explicit buttons (the approval endpoint
@@ -76,14 +77,20 @@ export default function RentecFinancialHistoryImportPanel() {
   // own record of what it approved, ACCUMULATED across attempts. One row, one bucket:
   // - insertedCount: rows this session's RPC calls confirmed inserted. The RPC counts only
   //   newly inserted rows per call, so summing insertedCount never double-counts INSERTS.
-  // - skippedCount: rows the RPC skipped as already present (a concurrent import).
+  // - skippedCount: rows the RPC skipped as already present (a concurrent import). An
+  //   ATTEMPT count, not a unique-row count — a row retried between attempts can repeat
+  //   in it, and the UI labels it that way.
   // - alreadyRepresentedSourceRecordIds: rows a response reported as alreadyRepresented
   //   that this session did NOT already count as inserted — resolved with no write
   //   needed. Stored as IDs (not just a count) so a later attempt can't count the same
   //   row twice.
-  // - committedSourceRecordIds: rows in completed chunks of a partial failure — this
-  //   session DID insert them. A later retry reports them as alreadyRepresented, and
-  //   this set keeps them from being double-counted into the represented bucket.
+  // - completedSourceRecordIds: rows the completed chunks of an approval were asked to
+  //   write — inserted AND RPC-skipped together. The RPC's aggregate counts cannot say
+  //   WHICH row it inserted vs skipped, so this set is the session's RESOLVED set, not
+  //   a per-ID inserted claim: a later retry reports these rows as alreadyRepresented,
+  //   and this set keeps them from being double-counted into the represented bucket.
+  //   (Fix round 4, P1.1: the route returns this set on success too, so the set stays
+  //   complete across attempts.)
   // - uncertainSourceRecordIds + uncertainCount: rows whose outcome is unknown after a
   //   partial RPC failure. uncertainCount is authoritative (it can exceed the ID list
   //   only if a server ever omits the IDs — defensive); the IDs are what a fresh
@@ -96,7 +103,7 @@ export default function RentecFinancialHistoryImportPanel() {
   // Kept displayed with its result even after a fresh preview no longer lists that year (because it
   // now has nothing left eligible). Completed approvals are facts, not preview state, and stay
   // through invalidations.
-  const [approvedYearResults, setApprovedYearResults] = useState({}); // { [year]: { insertedCount, skippedCount, alreadyRepresentedSourceRecordIds, committedSourceRecordIds, uncertainSourceRecordIds, uncertainCount, rejectedCount, rejected: [{ sourceRecordId, reason }], incomeCents, expenseCents } }
+  const [approvedYearResults, setApprovedYearResults] = useState({}); // { [year]: { insertedCount, skippedCount, alreadyRepresentedSourceRecordIds, completedSourceRecordIds, uncertainSourceRecordIds, uncertainCount, rejectedCount, rejected: [{ sourceRecordId, reason }], incomeCents, expenseCents } }
   // The cutoff the operator typed ("" = use the session cutoff, or the server-suggested default
   // when no session cutoff exists yet) and the effective cutoff the last successful preview
   // resolved and pinned. Approvals send the pinned value.
@@ -164,19 +171,41 @@ export default function RentecFinancialHistoryImportPanel() {
     invalidatePreview();
   }
 
+  // Why a row is held back from the batch plan even though the preview classifies it
+  // safeMissing — the same two holdbacks the batch-plan builder enforces (Commissions
+  // rows and $0/negative rows). A held-back row is unresolved, not eligible: it must
+  // never clear uncertainty by itself.
+  function heldBackReason(item) {
+    if (isCommissionsCategory(item.categoryName)) {
+      return "This row is held back from automatic import (Commissions category — it may already be recorded as a real-estate purchase under a different category) and is not in the current batch plan — requires manual review.";
+    }
+    if (isZeroOrNegativeAmount(item.financialEventRow?.amount)) {
+      return "This row is held back from automatic import ($0 or negative amount — no financial impact to record) and is not in the current batch plan — requires manual review.";
+    }
+    return "This row is not in the current batch plan — requires manual review.";
+  }
+
   // Reconciles rows a partial failure left uncertain against a fresh preview's per-row
   // classifications: an uncertain row the preview now calls alreadyRepresented is
-  // represented (no write needed); one it calls safeMissing is still eligible in the new
-  // batch, so its outcome is known-not-imported; any other classification moves it to the
-  // unresolved list with the preview's reason. Rows the preview doesn't mention stay
-  // uncertain — never assume them resolved.
-  function reconcileUncertainWithPreviewItems(items) {
+  // represented (no write needed); one it calls safeMissing AND the batch plan actually
+  // lists as eligible is still eligible in the new batch, so its outcome is
+  // known-not-imported; a safeMissing row the batch plan does NOT list is held back
+  // (Commissions or $0) and moves to the unresolved list instead of clearing. A
+  // skippedByCutoff or invalidDate row stays uncertain — the cutoff check runs BEFORE
+  // the own-id check, so exclusion by the cutoff is NOT evidence the row was never
+  // imported (and an invalid date proves nothing about import either). Any other
+  // classification moves the row to the unresolved list with the preview's reason.
+  // Rows the preview doesn't mention stay uncertain — never assume them resolved.
+  // The changed flag is per year (fix round 4, nonblocking a): a reconciliation in one
+  // year must not rewrite every other year's result object.
+  function reconcileUncertainWithPreviewItems(items, eligibleSourceRecordIds) {
     if (!Array.isArray(items) || items.length === 0) return;
+    const byId = new Map(items.map((item) => [item.sourceRecordId, item]));
+    const eligibleIds = eligibleSourceRecordIds instanceof Set ? eligibleSourceRecordIds : new Set();
     setApprovedYearResults((current) => {
       const hasUncertain = Object.values(current).some((result) => (result.uncertainSourceRecordIds || []).length > 0);
       if (!hasUncertain) return current;
-      const byId = new Map(items.map((item) => [item.sourceRecordId, item]));
-      let changed = false;
+      let anyChanged = false;
       const next = { ...current };
       for (const [year, result] of Object.entries(current)) {
         const uncertainIds = result.uncertainSourceRecordIds || [];
@@ -185,20 +214,38 @@ export default function RentecFinancialHistoryImportPanel() {
         const rejected = [...(result.rejected || [])];
         const stillUncertain = [];
         let uncertainCount = result.uncertainCount || 0;
+        let yearChanged = false;
         for (const id of uncertainIds) {
           const item = byId.get(id);
           if (!item) { stillUncertain.push(id); continue; }
-          changed = true;
-          uncertainCount = Math.max(0, uncertainCount - 1);
           if (item.classification === "alreadyRepresented") {
+            yearChanged = true;
+            uncertainCount = Math.max(0, uncertainCount - 1);
             if (!represented.includes(id)) represented.push(id);
           } else if (item.classification === "safeMissing") {
-            // Still eligible in the new batch — outcome known (not imported), no longer uncertain.
+            // Eligible means the row is actually in the new batch plan — a
+            // safeMissing row held back from the plan is unresolved, not eligible.
+            if (eligibleIds.has(id)) {
+              yearChanged = true;
+              uncertainCount = Math.max(0, uncertainCount - 1);
+            } else {
+              yearChanged = true;
+              uncertainCount = Math.max(0, uncertainCount - 1);
+              rejected.push({ sourceRecordId: id, reason: heldBackReason(item) });
+            }
+          } else if (item.classification === "skippedByCutoff" || item.classification === "invalidDate") {
+            // Exclusion by the cutoff (or an invalid date) is not evidence of
+            // non-import — keep the uncertainty until a retry or a later preview
+            // classifies the row authoritatively.
+            stillUncertain.push(id);
           } else {
+            yearChanged = true;
+            uncertainCount = Math.max(0, uncertainCount - 1);
             rejected.push({ sourceRecordId: id, reason: typeof item.reason === "string" && item.reason ? item.reason : "This row cannot be imported automatically. Re-preview before approving." });
           }
         }
-        if (changed) {
+        if (yearChanged) {
+          anyChanged = true;
           const bySourceRecordId = new Map();
           for (const entry of rejected) bySourceRecordId.set(entry.sourceRecordId, entry);
           next[year] = {
@@ -211,7 +258,7 @@ export default function RentecFinancialHistoryImportPanel() {
           };
         }
       }
-      return changed ? next : current;
+      return anyChanged ? next : current;
     });
   }
 
@@ -255,8 +302,11 @@ export default function RentecFinancialHistoryImportPanel() {
       else setSessionCutoffDate((current) => current ?? resolvedCutoff);
       // A fresh preview can resolve uncertainty a partial failure left behind — see
       // reconcileUncertainWithPreviewItems. Its per-row classifications are the
-      // reconciliation evidence; a row it doesn't mention stays uncertain.
-      reconcileUncertainWithPreviewItems(body.preview?.items);
+      // reconciliation evidence; a row it doesn't mention stays uncertain. The
+      // eligible IDs come from the batch plan itself: a safeMissing row the plan
+      // does not list is held back, not eligible (fix round 4, P1.2c).
+      const eligibleSourceRecordIds = new Set((body.batchPlan?.eligibleByYear || []).flatMap((batch) => batch.sourceRecordIds || []));
+      reconcileUncertainWithPreviewItems(body.preview?.items, eligibleSourceRecordIds);
       setConfirmingYear(null);
       if (!importBatchId) setImportBatchId(`rentec_financial_history_ui_${crypto.randomUUID()}`);
     } catch (caught) {
@@ -293,33 +343,105 @@ export default function RentecFinancialHistoryImportPanel() {
   function startConfirm(year) { setConfirmingYear(year); setError(""); }
   function cancelConfirm() { setConfirmingYear(null); }
 
-  // Records a partial RPC failure truthfully: rows in completed chunks ARE imported (the
-  // route confirmed them), rows in chunks that never ran are UNCERTAIN — their outcome is
-  // unknown, never "not imported". The batch stays in the local plan (the error path never
+  // Records a partial RPC failure truthfully: rows in completed chunks ARE resolved
+  // (the route confirmed them — inserted or already present, per its aggregate
+  // counts), rows in chunks that never ran are UNCERTAIN — their outcome is unknown,
+  // never "not imported". The batch stays in the local plan (the error path never
   // removes it), so the same batch can be retried or reconciled by a fresh preview.
+  //
+  // Exhaustive accounting (fix round 4, P1.2): the partial response carries the same
+  // structured classification outcomes as a success — already-represented rows enter
+  // the represented bucket (unless this session already resolved them), genuinely
+  // unsafe rows enter the unresolved list — so no known outcome is lost with the
+  // unknown rows. And the union is disjoint: newly completed IDs leave uncertainty
+  // (a second partial failure where a formerly unknown row commits must not leave it
+  // both completed and uncertain), and known rejections are applied to the uncertain
+  // list too. The unknown count is authoritative and preserved even when the receipt
+  // carries no row IDs — a count with no IDs can never be reconciled away, only
+  // carried, and the year never reads Done from it.
   function recordPartialFailure(batch, body) {
-    const committedIds = Array.isArray(body.committedSourceRecordIds) ? body.committedSourceRecordIds : [];
+    const completedIds = Array.isArray(body.completedSourceRecordIds) ? body.completedSourceRecordIds : [];
     const unknownIds = Array.isArray(body.unknownSourceRecordIds) ? body.unknownSourceRecordIds : [];
     const unknownCount = typeof body.unknownCount === "number" ? body.unknownCount : unknownIds.length;
+    const rejectedEntries = Array.isArray(body.rejected) ? body.rejected : [];
     setApprovedYearResults((current) => {
       const prior = current[batch.year];
       const priorUncertainIds = prior?.uncertainSourceRecordIds || [];
-      const newUncertainIds = unknownIds.filter((id) => !priorUncertainIds.includes(id));
-      const uncertainIds = [...priorUncertainIds, ...newUncertainIds];
+      // Newly completed IDs leave uncertainty; known rejections do too (they are
+      // resolved as unimportable, not unknown); rows the response neither completes
+      // nor rejects stay uncertain.
+      const completedSet = new Set(completedIds);
+      const rejectedIds = new Set(rejectedEntries.map((entry) => entry.sourceRecordId));
+      const keptUncertainIds = priorUncertainIds.filter((id) => !completedSet.has(id) && !rejectedIds.has(id));
+      const newUncertainIds = unknownIds.filter((id) => !keptUncertainIds.includes(id) && !completedSet.has(id) && !rejectedIds.has(id));
+      const uncertainIds = [...keptUncertainIds, ...newUncertainIds];
+      // The count can exceed the ID list (a receipt with no IDs) — preserve the
+      // larger of the two, and never let a later failure shrink a count it cannot
+      // account for: the count only falls when identified rows leave uncertainty.
+      const resolvedUncertainCount = priorUncertainIds.length - keptUncertainIds.length;
+      const uncertainCount = Math.max(uncertainIds.length, (prior?.uncertainCount || 0) - resolvedUncertainCount, unknownCount);
+      // Represented rows the response reports, minus rows this session already
+      // resolved (the completed set) — one row, one bucket.
+      const priorCompletedIds = new Set(prior?.completedSourceRecordIds || []);
+      const newlyRepresentedIds = rejectedEntries
+        .filter((entry) => entry.outcome === "alreadyRepresented")
+        .map((entry) => entry.sourceRecordId)
+        .filter((id) => !priorCompletedIds.has(id) && !completedSet.has(id));
+      const alreadyRepresentedSourceRecordIds = [...new Set([...(prior?.alreadyRepresentedSourceRecordIds || []), ...newlyRepresentedIds])];
+      // Genuinely unsafe rows accumulate by sourceRecordId; a row this attempt
+      // resolved (requested and not rejected) drops out of the rejected list.
+      const unresolvedEntries = rejectedEntries.filter((entry) => entry.outcome !== "alreadyRepresented");
+      const unresolvedIds = new Set(unresolvedEntries.map((entry) => entry.sourceRecordId));
+      const stillRejected = (prior?.rejected || []).filter((entry) => !batch.sourceRecordIds.includes(entry.sourceRecordId) || unresolvedIds.has(entry.sourceRecordId));
+      const bySourceRecordId = new Map();
+      for (const entry of [...stillRejected, ...unresolvedEntries]) bySourceRecordId.set(entry.sourceRecordId, entry);
+      const rejected = [...bySourceRecordId.values()];
       return {
         ...current,
         [batch.year]: {
           ...prior,
           insertedCount: (prior?.insertedCount || 0) + (body.insertedCount || 0),
           skippedCount: (prior?.skippedCount || 0) + (body.skippedCount || 0),
+          alreadyRepresentedSourceRecordIds,
+          completedSourceRecordIds: [...new Set([...(prior?.completedSourceRecordIds || []), ...completedIds])],
+          uncertainSourceRecordIds: uncertainIds,
+          uncertainCount,
+          rejected,
+          rejectedCount: rejected.length,
+          incomeCents: (prior?.incomeCents || 0) + (body.incomeCents || 0),
+          expenseCents: (prior?.expenseCents || 0) + (body.expenseCents || 0),
+        },
+      };
+    });
+  }
+
+  // Records an ambiguous approval failure: the request never reached the server (a
+  // rejected fetch), the response was lost, or the server answered with a bare 500
+  // carrying no partial outcome. Nothing is known about the requested rows — they may
+  // or may not have been written — so every requested row becomes uncertain until a
+  // fresh preview reconciles it. Never infer a write, and never call the rows
+  // "not imported". A 4xx validation failure is NOT ambiguous (the server refused the
+  // request outright), so it never reaches this function (fix round 4, P1.2e).
+  function recordAmbiguousFailure(batch) {
+    setApprovedYearResults((current) => {
+      const prior = current[batch.year];
+      const priorUncertainIds = prior?.uncertainSourceRecordIds || [];
+      const newUncertainIds = batch.sourceRecordIds.filter((id) => !priorUncertainIds.includes(id));
+      const uncertainIds = [...priorUncertainIds, ...newUncertainIds];
+      return {
+        ...current,
+        [batch.year]: {
+          ...prior,
+          insertedCount: prior?.insertedCount || 0,
+          skippedCount: prior?.skippedCount || 0,
           alreadyRepresentedSourceRecordIds: prior?.alreadyRepresentedSourceRecordIds || [],
-          committedSourceRecordIds: [...new Set([...(prior?.committedSourceRecordIds || []), ...committedIds])],
+          completedSourceRecordIds: prior?.completedSourceRecordIds || [],
           uncertainSourceRecordIds: uncertainIds,
           uncertainCount: Math.max(uncertainIds.length, (prior?.uncertainCount || 0) + newUncertainIds.length),
           rejected: prior?.rejected || [],
           rejectedCount: prior?.rejectedCount || 0,
-          incomeCents: (prior?.incomeCents || 0) + (body.incomeCents || 0),
-          expenseCents: (prior?.expenseCents || 0) + (body.expenseCents || 0),
+          incomeCents: prior?.incomeCents || 0,
+          expenseCents: prior?.expenseCents || 0,
         },
       };
     });
@@ -332,21 +454,40 @@ export default function RentecFinancialHistoryImportPanel() {
     if (!tryBeginOperation(generation)) return;
     generationRef.current = generation;
     setApprovingYear(batch.year); setConfirmingYear(null); setError("");
+    // True once the server's response body was read: only then is the outcome
+    // known (or known-refused). A failure before this point — the fetch itself
+    // rejected, or the body could not be read — leaves the write outcome
+    // unknown, and the catch below marks the requested rows uncertain
+    // (fix round 4, P1.2e).
+    let sawResponse = false;
     try {
       const response = await fetch("/api/rental/rentec-financial-history-import-approve", {
         method: "POST", headers: { "content-type": "application/json" },
         body: JSON.stringify({ importBatchId, sourceRecordIds: batch.sourceRecordIds, cutoffDate: pinnedCutoffDate }),
       });
       const body = await response.json();
+      sawResponse = true;
       if (!response.ok) {
         // A partial RPC failure is not a bare error: the response carries the truthful
-        // partial outcome (committed chunk receipts + unknown rows). Record it and
+        // partial outcome (completed chunk receipts + unknown rows). Record it and
         // surface the uncertainty — the year is never marked done on a partial failure,
         // and the unknown rows are never called "not imported".
         if (body?.partialFailure) {
           if (generationRef.current === generation) {
             recordPartialFailure(batch, body);
             setError(`The import stopped partway — ${body.insertedCount || 0} rows were committed before it failed, and ${body.unknownCount || 0} rows have an unknown outcome. Run a fresh preview to reconcile; the year is not marked done until every row is confirmed.`);
+          }
+          return;
+        }
+        // A bare 500 with no partial outcome is ambiguous — the server may have
+        // committed chunks before failing, and this response says nothing about
+        // them. Mark the requested rows uncertain (never infer a write). A 4xx is
+        // different: the server refused the request outright, so nothing may have
+        // been written and there is no unknown outcome to reconcile.
+        if (response.status >= 500) {
+          if (generationRef.current === generation) {
+            recordAmbiguousFailure(batch);
+            setError(`${body.error || "The import failed."} The outcome of the requested rows is unknown — run a fresh preview to reconcile; the year is not marked done until every row is confirmed.`);
           }
           return;
         }
@@ -359,24 +500,27 @@ export default function RentecFinancialHistoryImportPanel() {
       // Session aggregate, not the latest attempt. Split the response by the route's
       // STRUCTURED outcome (never a reason-string parse): alreadyRepresented rows are
       // resolved with no write needed; only outcome "rejected" rows are genuinely
-      // unresolved. One row, one bucket: a row this session already counted as inserted
-      // (it was in a completed chunk of an earlier partial failure) must NOT also be
-      // counted as already represented when the retry reports it — the committed set is
-      // the session-inserted set for exactly this partition. Uncertainty this attempt
-      // resolves (a requested row is inserted, represented, or unresolved — never still
-      // unknown) drops out of the uncertain list; rows this attempt did not request stay
-      // uncertain. Dollar totals are cumulative amounts requested across attempts, not
-      // unique financial amounts — the UI labels them that way below.
+      // unresolved. One row, one bucket: a row this session already resolved (it was
+      // in the completed set of an earlier attempt) must NOT also be counted as
+      // already represented when the retry reports it — the completed set is the
+      // session's resolved set for exactly this partition. The completed set grows
+      // with every response (the route returns it on success too), so a later retry
+      // can never re-credit rows an earlier call resolved (fix round 4, P1.1).
+      // Uncertainty this attempt resolves (a requested row is inserted, represented,
+      // or unresolved — never still unknown) drops out of the uncertain list; rows
+      // this attempt did not request stay uncertain. Dollar totals are cumulative
+      // amounts requested across attempts, not unique financial amounts — the UI
+      // labels them that way below.
       setApprovedYearResults((current) => {
         const prior = current[batch.year];
         const rejectedEntries = body.rejected || [];
         const representedEntries = rejectedEntries.filter((entry) => entry.outcome === "alreadyRepresented");
         const unresolvedEntries = rejectedEntries.filter((entry) => entry.outcome !== "alreadyRepresented");
         const unresolvedIds = new Set(unresolvedEntries.map((entry) => entry.sourceRecordId));
-        const committedIds = new Set(prior?.committedSourceRecordIds || []);
+        const completedIds = new Set([...(prior?.completedSourceRecordIds || []), ...((body.completedSourceRecordIds || []))]);
         const newlyRepresentedIds = representedEntries
           .map((entry) => entry.sourceRecordId)
-          .filter((id) => !committedIds.has(id));
+          .filter((id) => !completedIds.has(id));
         const alreadyRepresentedSourceRecordIds = [...new Set([...(prior?.alreadyRepresentedSourceRecordIds || []), ...newlyRepresentedIds])];
         const priorUncertainIds = prior?.uncertainSourceRecordIds || [];
         const stillUncertainIds = priorUncertainIds.filter((id) => !batch.sourceRecordIds.includes(id));
@@ -396,7 +540,7 @@ export default function RentecFinancialHistoryImportPanel() {
             insertedCount: (prior?.insertedCount || 0) + body.insertedCount,
             skippedCount: (prior?.skippedCount || 0) + body.skippedCount,
             alreadyRepresentedSourceRecordIds,
-            committedSourceRecordIds: prior?.committedSourceRecordIds || [],
+            completedSourceRecordIds: [...completedIds],
             uncertainSourceRecordIds: stillUncertainIds,
             uncertainCount,
             rejected,
@@ -414,8 +558,14 @@ export default function RentecFinancialHistoryImportPanel() {
       setBatchPlan((current) => current ? { ...current, eligibleByYear: current.eligibleByYear.filter((candidate) => candidate.year !== batch.year) } : current);
     } catch (caught) {
       // A stale failure must not overwrite the newer operation's error state (or clear a
-      // newer plan's error); only the current generation reports its own failure.
-      if (generationRef.current === generation) setError(caught.message);
+      // newer plan's error); only the current generation reports its own failure. A
+      // failure before the response was read (fetch rejected, body unreadable) is
+      // ambiguous — the write outcome is unknown, so the requested rows become
+      // uncertain until a fresh preview reconciles them (fix round 4, P1.2e).
+      if (generationRef.current === generation) {
+        setError(caught.message);
+        if (!sawResponse) recordAmbiguousFailure(batch);
+      }
     }
     finally {
       // Only the owning operation releases the slot and clears the approving flag: a
@@ -516,7 +666,13 @@ export default function RentecFinancialHistoryImportPanel() {
               // again. A year with rejections, with unknown rows, or with newly eligible
               // rows after a fresh preview, is never Done.
               const uncertainCount = result?.uncertainCount || 0;
-              const representedCount = result?.alreadyRepresentedSourceRecordIds?.length || 0;
+              // Represented = rows reported alreadyRepresented and not already
+              // resolved this session (the ID list) PLUS rows the RPC skipped as
+              // already present (the aggregate — the RPC cannot say which row it
+              // skipped, so the count is the aggregate, never a per-ID claim).
+              // The two parts are disjoint by construction: a row in the
+              // completed set never enters the ID list (fix round 4, P1.1).
+              const representedCount = (result?.alreadyRepresentedSourceRecordIds?.length || 0) + (result?.skippedCount || 0);
               const isDone = Boolean(result) && result.rejectedCount === 0 && uncertainCount === 0 && !batch;
               const isNext = year === nextYear;
               const isConfirming = confirmingYear === year;
@@ -544,7 +700,7 @@ export default function RentecFinancialHistoryImportPanel() {
                     {uncertainCount} row{uncertainCount === 1 ? "" : "s"} from an interrupted attempt {uncertainCount === 1 ? "has" : "have"} an unknown outcome — run a fresh preview to reconcile.
                   </span> : null}
                   {result ? <span className="mt-1 block text-xs font-bold text-slate-500 dark:text-slate-400">
-                    Dollar totals are cumulative amounts requested across attempts, not unique financial amounts — a row retried between attempts can repeat.{result.skippedCount > 0 ? ` ${result.skippedCount} row${result.skippedCount === 1 ? "" : "s"} ${result.skippedCount === 1 ? "was" : "were"} already inserted by another import.` : ""}
+                    Dollar totals are cumulative amounts requested across attempts, not unique financial amounts — a row retried between attempts can repeat.{result.skippedCount > 0 ? ` ${result.skippedCount} row${result.skippedCount === 1 ? "" : "s"} skipped as already present — counted per attempt, so a row retried between attempts can repeat.` : ""}
                   </span> : null}
                 </td>
                 <td className="p-2">
@@ -569,6 +725,10 @@ export default function RentecFinancialHistoryImportPanel() {
           </tbody>
         </table>
       </div> : null}
+
+      {batchPlan ? <p className="mt-3 text-xs text-slate-500 dark:text-slate-400">
+        Amounts in a pending row are the amounts in that batch (requested, not yet imported); amounts in a completed year are cumulative amounts requested across attempts, not unique financial amounts.
+      </p> : null}
     </div>
   </section>;
 }

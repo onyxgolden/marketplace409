@@ -179,36 +179,67 @@ export async function POST(request) {
       return NextResponse.json({
         success: true, importBatchId, cutoffDate, requestedCount: requestedSourceRecordIds.length,
         insertedCount: 0, skippedCount: 0, alreadyRepresentedCount, rejected,
+        // No rows were sent to the RPC — the completed set and the chunk
+        // receipts are empty, so a caller can union them without special-casing
+        // this early return (fix round 4, P1.1).
+        completedSourceRecordIds: [], chunkReceipts: [],
         incomeCents: 0, expenseCents: 0,
       });
     }
 
     // Chunked RPC writes. A chunk that fails AFTER earlier chunks committed must not
     // come back as a bare 500 that loses the committed counts: the caller needs the
-    // truthful partial outcome — what committed, what is still unknown — to report the
+    // truthful partial outcome — what completed, what is still unknown — to report the
     // recovery path honestly and to retry the same batch without mislabeling the
-    // committed rows as not imported. The failed chunk's own rows are unknown (the RPC
+    // completed rows as not imported. The failed chunk's own rows are unknown (the RPC
     // may have partially committed before failing), never assumed imported or missing.
+    //
+    // The RPC returns only aggregate counts (insertedCount / skippedCount) — it does
+    // NOT return which row it inserted vs skipped, and no migration expands it. So
+    // the route must NOT claim per-ID attribution it cannot back:
+    // completedSourceRecordIds is the set of rows the completed chunks were asked to
+    // write (inserted + skipped together), and the inserted/represented split is an
+    // aggregate count, never a per-ID claim. A caller that treats every completed ID
+    // as session-inserted would suppress the represented bucket for a concurrently
+    // inserted row and double-count it (fix round 4, P1.1).
     let insertedCount = 0;
     let skippedCount = 0;
-    let committedIncomeCents = 0;
-    let committedExpenseCents = 0;
+    let completedIncomeCents = 0;
+    let completedExpenseCents = 0;
     const chunkReceipts = [];
-    let committedRowCount = 0;
+    let completedRowCount = 0;
     let rpcError = null;
     for (let start = 0; start < approvedRows.length; start += MAX_ROWS_PER_RPC_CALL) {
       const chunk = approvedRows.slice(start, start + MAX_ROWS_PER_RPC_CALL);
-      const { data, error } = await database.rpc("approve_rentec_financial_history_import", {
-        p_owner_id: ownerId,
-        p_import_batch_id: importBatchId,
-        p_rows: chunk,
-      });
-      if (error) { rpcError = error; break; }
+      let result;
+      try {
+        // A transport failure (a rejected RPC promise) must not lose the receipts
+        // of the chunks that already committed — catch it here, inside the chunk
+        // loop, and report the truthful partial outcome below instead of a bare
+        // 500 (fix round 4, P1.2e).
+        result = await database.rpc("approve_rentec_financial_history_import", {
+          p_owner_id: ownerId,
+          p_import_batch_id: importBatchId,
+          p_rows: chunk,
+        });
+      } catch (thrown) {
+        rpcError = thrown instanceof Error ? thrown : new Error("The import RPC call failed.");
+        break;
+      }
+      const { data, error } = result || {};
+      if (error || !data) {
+        // A null/empty RPC result is a failure of this chunk, not a success with
+        // zero counts — treat it like an RPC error so the partial outcome is
+        // reported truthfully instead of silently dropping the chunk
+        // (fix round 4, P1.2e).
+        rpcError = error || new Error("The import RPC returned no result.");
+        break;
+      }
       insertedCount += data.insertedCount;
       skippedCount += data.skippedCount;
-      committedRowCount += chunk.length;
-      committedIncomeCents += chunk.filter((row) => row.transaction_kind === "income").reduce((sum, row) => sum + Math.round(row.amount * 100), 0);
-      committedExpenseCents += chunk.filter((row) => row.transaction_kind === "expense").reduce((sum, row) => sum + Math.round(row.amount * 100), 0);
+      completedRowCount += chunk.length;
+      completedIncomeCents += chunk.filter((row) => row.transaction_kind === "income").reduce((sum, row) => sum + Math.round(row.amount * 100), 0);
+      completedExpenseCents += chunk.filter((row) => row.transaction_kind === "expense").reduce((sum, row) => sum + Math.round(row.amount * 100), 0);
       chunkReceipts.push({ chunkIndex: chunkReceipts.length, rowCount: chunk.length, insertedCount: data.insertedCount, skippedCount: data.skippedCount });
     }
     if (rpcError) {
@@ -220,14 +251,22 @@ export async function POST(request) {
         success: false, importBatchId, cutoffDate,
         requestedCount: requestedSourceRecordIds.length,
         insertedCount, skippedCount,
-        unknownCount: approvedRows.length - committedRowCount,
-        unknownSourceRecordIds: approvedIds.slice(committedRowCount),
-        committedSourceRecordIds: approvedIds.slice(0, committedRowCount),
+        // The pre-RPC classification outcomes are known even though the RPC
+        // failed partway: rows already represented need no write, and rows
+        // genuinely unsafe were never sent. A response covering only the
+        // completed/unknown split would lose them, and a retry of only the
+        // unknown rows could then show Done while a conflict row is never
+        // resolved (fix round 4, P1.2a).
+        rejected,
+        alreadyRepresentedCount,
+        unknownCount: approvedRows.length - completedRowCount,
+        unknownSourceRecordIds: approvedIds.slice(completedRowCount),
+        completedSourceRecordIds: approvedIds.slice(0, completedRowCount),
         chunkReceipts,
         // Dollar totals of the rows in the COMPLETED chunks only (amounts requested in
         // those chunks, not verified inserted amounts) — the failed/unknown rows'
         // dollars are not in here.
-        incomeCents: committedIncomeCents, expenseCents: committedExpenseCents,
+        incomeCents: completedIncomeCents, expenseCents: completedExpenseCents,
       }, { status: 500 });
     }
 
@@ -235,6 +274,13 @@ export async function POST(request) {
       success: true, importBatchId, cutoffDate,
       requestedCount: requestedSourceRecordIds.length,
       insertedCount, skippedCount, alreadyRepresentedCount, rejected,
+      // Every row this call sent to the RPC, in chunk order — a successful call
+      // returns its completed set too, so the caller can keep the session's
+      // resolved-ID set complete across attempts and a later retry that reports
+      // these rows as alreadyRepresented cannot double-count them into the
+      // represented bucket (fix round 4, P1.1).
+      completedSourceRecordIds: approvedIds,
+      chunkReceipts,
       // Dollar totals of the rows actually sent to the RPC (== actually inserted, in the normal
       // sequential-approval flow; a nonzero skippedCount means a small part of this reflects rows a
       // concurrent request already inserted, not this call).
