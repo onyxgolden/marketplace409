@@ -311,9 +311,12 @@ partial acceptance is never visible. FR5 narrows that restore: an
 audit-append failure NEVER rolls back — the error is not proof the
 event is absent (an append can write the complete event and then fail
 the flush/sync/readback), so the store re-reads the strict audit log
-under the lock and reconciles: exact event present → the acceptance
-committed, verify the committed receipt/manifest (healing from the
-intent) and return them; log clean and event absent → the append never
+under the lock and reconciles: exact event present AND its durability
+proven (log file sync + audit-directory and registry-root syncs, see
+FR6 below) → the acceptance committed, verify the committed
+receipt/manifest (healing from the intent) and return them; a matching
+readable event whose durability cannot be proven → HOLD (Unknown),
+never certified; log clean and event absent → the append never
 landed, preserve the intent and the partial state for the retry; log
 unreadable or history ambiguous → HOLD with no rollback. An unreadable
 audit log also never supersedes an existing intent: when an intent
@@ -384,9 +387,36 @@ pre-play authorization, so the `play` handler pauses synchronously,
 then gates, and resumes only on a one-shot authorization bound to the
 exact path the preview was issued for — a changed path denies, and
 nothing plays while authorization is pending. While the video plays, a
-bounded recheck (PLAY_RECHECK_MS, 10 s, on `timeupdate`) re-gates; a
+bounded recheck (PLAY_RECHECK_MS, 10 s) re-gates; a
 denial clears the source (`removeAttribute("src")` + `load()`) and
-removes the video. FR5 closes the two holes the FR4 gate left.
+removes the video. FR6 closes the two holes the FR5 lease left.
+(1) ACTIVE LEASE: the FR5 lease covered the pending gate only
+and read the wall clock, so active expiry depended entirely on
+`timeupdate` and `Date.now` — a suppressed timeupdate or a
+backward clock adjustment extended authorization indefinitely,
+and a delayed lease timer could still admit a late answer. Now
+the lease runs on a monotonic clock (`performance.now`; the wall
+clock is never read for a lease decision), with explicit absolute
+pending and active deadlines: an independent active-expiry timer
+pauses and re-gates at the active deadline even when no
+`timeupdate` ever arrives, and the deadline is checked at the IPC
+response and again at the resume, so a late answer is discarded
+even when the timer itself fired late. A backgrounded page
+pauses, and returning to view with an expired lease re-gates.
+(2) DURABLE AUDIT: a matching readable audit event is not a
+commitment — a write whose sync failed is still readable from the
+page cache but may vanish on power loss. Before any caller
+certifies an event (exact retry, resume, fresh acceptance,
+`accepted_decision`, or failed-append reconcile), the store
+reopens the exact log under the registry lock and proves the full
+event AND a successful file sync AND the audit-directory and
+registry-root syncs; a persistent failure HOLDs, preserving
+intent and artifacts. The strict reader also requires complete
+framing (a final line with no terminating newline is torn, never
+an event), the writer repairs a missing newline under the lock,
+and a job event matches only when its manifest hash is present
+and equal (pptx carries none, so the both-present rule stays
+there). FR5 closes the two holes the FR4 gate left.
 (1) REENTRY: every unauthorized play pauses synchronously FIRST,
 including reentrant presses while a gate is already pending — the
 old handler returned before pausing while `revalidating` was set,

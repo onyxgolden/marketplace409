@@ -1387,6 +1387,342 @@ describe("FR5 play authorization lease and reentry (P1.1)", () => {
   });
 });
 
+// --- FR6: P1.1 active lease enforcement and visibility ------------
+// --- handling --------------------------------------------------------
+
+// A controllable document for visibilitychange: the active-lease
+// expiry must be enforced when the page is backgrounded and when
+// it returns to view, without relying on timeupdate events.
+function makeFakeDocument() {
+  const doc = {
+    hidden: false,
+    _handlers: {},
+    addEventListener(type, fn) {
+      (this._handlers[type] ??= []).push(fn);
+    },
+    dispatch(type) {
+      for (const fn of this._handlers[type] || []) fn();
+    },
+  };
+  return doc;
+}
+
+describe("FR6 active lease enforcement and visibility (P1.1)", () => {
+  const OUT = "/abs/narration/jobs/narr-0123456789abcdef/output.mp4";
+  const createElement = (tag) => makeFakeEl(tag);
+  const previewSrcForPath = (p) => `asset://${p}`;
+
+  it("active playback expires without any timeupdate (independent timer)", async () => {
+    const jobResultEl = makeFakeEl();
+    let fakeMono = 1_000_000;
+    const timers = makeManualTimers();
+    let gate = null;
+    let gateCalls = 0;
+    const invoke = async () => {
+      gateCalls += 1;
+      return gate ? gate.promise : OUT;
+    };
+    await renderNarrationPreview(jobResultEl, doneResult(), {
+      invoke,
+      createElement,
+      previewSrcForPath,
+      isCurrent: () => true,
+      monotonicNow: () => fakeMono,
+      setTimeout: timers.setTimeout,
+      clearTimeout: timers.clearTimeout,
+    });
+    const [video] = findVideos(jobResultEl);
+    // Authorize the first play: the active lease is now armed on
+    // its own timer, independent of timeupdate.
+    gate = deferred();
+    video.dispatch("play");
+    await gate.resolve(OUT);
+    await flush();
+    await flush();
+    expect(video._playCalls).toBe(1);
+    expect(video._paused).toBe(false);
+    expect(timers.pendingCount()).toBe(1);
+    // No timeupdate is ever dispatched: the active timer alone
+    // must expire the lease, pause, and start a recheck gate.
+    fakeMono += 60_000;
+    gate = deferred();
+    timers.fireAll();
+    expect(video._paused).toBe(true);
+    expect(gateCalls).toBe(3);
+    expect(timers.pendingCount()).toBe(1); // the pending recheck lease
+    await gate.resolve(OUT);
+    await flush();
+    await flush();
+    expect(video._playCalls).toBe(2);
+    expect(video._paused).toBe(false);
+    expect(findVideos(jobResultEl)).toHaveLength(1);
+  });
+
+  it("late IPC answer after the pending deadline is discarded even when the timer is delayed", async () => {
+    const jobResultEl = makeFakeEl();
+    let fakeMono = 1_000_000;
+    const timers = makeManualTimers();
+    let gate = null;
+    const invoke = async () => (gate ? gate.promise : OUT);
+    await renderNarrationPreview(jobResultEl, doneResult(), {
+      invoke,
+      createElement,
+      previewSrcForPath,
+      isCurrent: () => true,
+      monotonicNow: () => fakeMono,
+      setTimeout: timers.setTimeout,
+      clearTimeout: timers.clearTimeout,
+    });
+    const [video] = findVideos(jobResultEl);
+    gate = deferred();
+    video.dispatch("play");
+    expect(video._paused).toBe(true);
+    // The monotonic clock runs past the pending deadline while the
+    // lease timer itself has NOT fired (a delayed timer callback):
+    // the answer that arrives now is late and must never resume.
+    fakeMono += 60_000;
+    await gate.resolve(OUT);
+    await flush();
+    await flush();
+    expect(video._playCalls || 0).toBe(0);
+    expect(findVideos(jobResultEl)).toHaveLength(0);
+    expect(video.src).toBe("");
+  });
+
+  it("backward wall-clock jump does not extend the active lease", async () => {
+    const jobResultEl = makeFakeEl();
+    let fakeWall = 1_000_000;
+    let fakeMono = 1_000_000;
+    let allow = true;
+    let gateCalls = 0;
+    await renderNarrationPreview(jobResultEl, doneResult(), {
+      invoke: async () => {
+        gateCalls += 1;
+        if (!allow) throw new Error("denied");
+        return OUT;
+      },
+      createElement,
+      previewSrcForPath,
+      isCurrent: () => true,
+      now: () => fakeWall,
+      monotonicNow: () => fakeMono,
+    });
+    const [video] = findVideos(jobResultEl);
+    video.dispatch("play");
+    await flush();
+    await flush();
+    expect(video._playCalls).toBe(1);
+    // The wall clock jumps BACKWARD while the monotonic clock runs
+    // past the active deadline: authorization must still expire —
+    // a wall-clock difference must never extend it.
+    fakeWall = 500_000;
+    fakeMono += 60_000;
+    allow = false;
+    video.dispatch("timeupdate");
+    await flush();
+    await flush();
+    expect(gateCalls).toBe(3);
+    expect(findVideos(jobResultEl)).toHaveLength(0);
+  });
+
+  it("hiding the page pauses playback", async () => {
+    const jobResultEl = makeFakeEl();
+    const doc = makeFakeDocument();
+    let gate = null;
+    const invoke = async () => (gate ? gate.promise : OUT);
+    await renderNarrationPreview(jobResultEl, doneResult(), {
+      invoke,
+      createElement,
+      previewSrcForPath,
+      isCurrent: () => true,
+      document: doc,
+    });
+    const [video] = findVideos(jobResultEl);
+    gate = deferred();
+    video.dispatch("play");
+    await gate.resolve(OUT);
+    await flush();
+    await flush();
+    expect(video._playCalls).toBe(1);
+    expect(video._paused).toBe(false);
+    // Backgrounded: a possibly-revoked file must not keep playing
+    // unseen — the video pauses; the next play re-gates.
+    doc.hidden = true;
+    doc.dispatch("visibilitychange");
+    expect(video._paused).toBe(true);
+  });
+
+  it("returning to a visible page with an expired lease re-gates", async () => {
+    const jobResultEl = makeFakeEl();
+    let fakeMono = 1_000_000;
+    const doc = makeFakeDocument();
+    let gate = null;
+    let gateCalls = 0;
+    const invoke = async () => {
+      gateCalls += 1;
+      return gate ? gate.promise : OUT;
+    };
+    await renderNarrationPreview(jobResultEl, doneResult(), {
+      invoke,
+      createElement,
+      previewSrcForPath,
+      isCurrent: () => true,
+      monotonicNow: () => fakeMono,
+      document: doc,
+    });
+    const [video] = findVideos(jobResultEl);
+    gate = deferred();
+    video.dispatch("play");
+    await gate.resolve(OUT);
+    await flush();
+    await flush();
+    expect(video._playCalls).toBe(1);
+    expect(video._paused).toBe(false);
+    // The lease expires while the video is playing; a
+    // visibilitychange on return must re-gate immediately rather
+    // than waiting for the next timeupdate.
+    fakeMono += 60_000;
+    gate = deferred();
+    doc.hidden = false;
+    doc.dispatch("visibilitychange");
+    expect(video._paused).toBe(true);
+    expect(gateCalls).toBe(3);
+    await gate.resolve(OUT);
+    await flush();
+    await flush();
+    expect(video._playCalls).toBe(2);
+    expect(findVideos(jobResultEl)).toHaveLength(1);
+  });
+
+  it("resume after backgrounding past the window re-gates; a denial never resumes", async () => {
+    const jobResultEl = makeFakeEl();
+    let fakeMono = 1_000_000;
+    const doc = makeFakeDocument();
+    let gate = null;
+    let gateCalls = 0;
+    const invoke = async () => {
+      gateCalls += 1;
+      return gate ? gate.promise : OUT;
+    };
+    await renderNarrationPreview(jobResultEl, doneResult(), {
+      invoke,
+      createElement,
+      previewSrcForPath,
+      isCurrent: () => true,
+      monotonicNow: () => fakeMono,
+      document: doc,
+    });
+    const [video] = findVideos(jobResultEl);
+    gate = deferred();
+    video.dispatch("play");
+    await gate.resolve(OUT);
+    await flush();
+    await flush();
+    expect(video._playCalls).toBe(1);
+    expect(video._paused).toBe(false);
+    // Backgrounded: paused. Well past the window, the user returns
+    // and resumes: the stale lease must not authorize playback.
+    doc.hidden = true;
+    doc.dispatch("visibilitychange");
+    expect(video._paused).toBe(true);
+    fakeMono += 60_000;
+    doc.hidden = false;
+    doc.dispatch("visibilitychange");
+    gate = deferred();
+    video.play();
+    expect(video._paused).toBe(true);
+    const callsAfterResume = video._playCalls;
+    await gate.reject(new Error("denied"));
+    await flush();
+    await flush();
+    expect(video._playCalls).toBe(callsAfterResume);
+    expect(findVideos(jobResultEl)).toHaveLength(0);
+  });
+
+  it("stale one-shot resume after the active deadline never plays", async () => {
+    const jobResultEl = makeFakeEl();
+    let fakeMono = 1_000_000;
+    let gate = null;
+    const invoke = async () => (gate ? gate.promise : OUT);
+    await renderNarrationPreview(jobResultEl, doneResult(), {
+      invoke,
+      createElement,
+      previewSrcForPath,
+      isCurrent: () => true,
+      monotonicNow: () => fakeMono,
+    });
+    const [video] = findVideos(jobResultEl);
+    // The authorized resume is issued, but the play event has not
+    // fired yet: stub play() so it records the call without
+    // dispatching.
+    video.play = function () {
+      this._playCalls = (this._playCalls || 0) + 1;
+    };
+    gate = deferred();
+    video._paused = false;
+    video.dispatch("play");
+    expect(video._paused).toBe(true);
+    await gate.resolve(OUT);
+    await flush();
+    await flush();
+    expect(video._playCalls).toBe(1);
+    // The active lease expires before the play event fires: the
+    // token is stale and must clear the video instead of playing.
+    fakeMono += 60_000;
+    video.dispatch("play");
+    expect(video._playCalls).toBe(1);
+    expect(findVideos(jobResultEl)).toHaveLength(0);
+    expect(video.src).toBe("");
+  });
+
+  it("play during an active-expiry recheck stays paused and starts only one gate", async () => {
+    const jobResultEl = makeFakeEl();
+    let fakeMono = 1_000_000;
+    const timers = makeManualTimers();
+    let gate = null;
+    let gateCalls = 0;
+    const invoke = async () => {
+      gateCalls += 1;
+      return gate ? gate.promise : OUT;
+    };
+    await renderNarrationPreview(jobResultEl, doneResult(), {
+      invoke,
+      createElement,
+      previewSrcForPath,
+      isCurrent: () => true,
+      monotonicNow: () => fakeMono,
+      setTimeout: timers.setTimeout,
+      clearTimeout: timers.clearTimeout,
+    });
+    const [video] = findVideos(jobResultEl);
+    gate = deferred();
+    video.dispatch("play");
+    await gate.resolve(OUT);
+    await flush();
+    await flush();
+    expect(video._playCalls).toBe(1);
+    // The active timer expires the lease and starts the recheck.
+    fakeMono += 60_000;
+    gate = deferred();
+    timers.fireAll();
+    expect(video._paused).toBe(true);
+    expect(gateCalls).toBe(3);
+    // A press while the recheck is pending must pause (stay
+    // paused) and must NOT start a second gate — but once the
+    // recheck allows, playback resumes.
+    video._paused = false; // simulate the media starting again
+    video.dispatch("play");
+    expect(video._paused).toBe(true);
+    expect(gateCalls).toBe(3);
+    await gate.resolve(OUT);
+    await flush();
+    await flush();
+    expect(video._playCalls).toBe(2);
+    expect(video._paused).toBe(false);
+    expect(findVideos(jobResultEl)).toHaveLength(1);
+  });
+});
+
 describe("FR5 controls integration (P1.1)", () => {
   let savedDocument;
   let savedWindow;

@@ -139,10 +139,13 @@ function pauseVideo(video) {
  * play); a revocation in another process is observed at the next
  * recheck, and files already exported outside managed storage
  * cannot be recalled. `deps` is { invoke, createElement,
- * previewSrcForPath, isCurrent, now, setTimeout, clearTimeout } for
- * tests; production defaults are the Tauri invoke,
- * document.createElement, the module's previewSrcForPath,
- * always-current, Date.now, and the global timers.
+ * previewSrcForPath, isCurrent, monotonicNow, now, setTimeout,
+ * clearTimeout, document } for tests; production defaults are the
+ * Tauri invoke, document.createElement, the module's
+ * previewSrcForPath, always-current, performance.now (monotonic),
+ * and the global timers and document. `now` (Date.now) is kept
+ * only as a fallback clock for tests that inject it; the lease
+ * never reads the wall clock (see FR6 below).
  *
  * FR4/P1.2 — play authorization happens BEFORE playback, not after:
  * the `play` handler pauses synchronously, then gates, and resumes
@@ -169,6 +172,25 @@ function pauseVideo(video) {
  * notification alone cannot guarantee zero initial frames; the
  * source is assigned only after the render-time gate succeeds,
  * and it is cleared on every denial, expiry, and invalidation.
+ *
+ * FR6/P1.1 — the FR5 lease was a pending-gate lease only, and it
+ * read the wall clock. Two holes, both closed here. (1) ACTIVE
+ * LEASE: on a successful gate the timer was cleared, so active
+ * playback expiry depended entirely on timeupdate events and
+ * Date.now — a suppressed/delayed timeupdate or a backward clock
+ * adjustment extended authorization indefinitely. Now the lease
+ * is enforced on a MONOTONIC clock (performance.now in
+ * production; `deps.monotonicNow` in tests, falling back to the
+ * injected `deps.now` fake), with explicit absolute pending and
+ * active deadlines: an independent active-expiry timer pauses and
+ * re-gates at the active deadline even when no timeupdate ever
+ * arrives, and the deadline is checked at the IPC response and
+ * again at the resume, so a late answer is discarded even when
+ * the lease timer itself fired late. (2) VISIBILITY: a
+ * backgrounded page pauses (never play unseen), and returning to
+ * view with an expired lease re-gates immediately. A stale
+ * one-shot resume past the active deadline clears the video
+ * instead of playing. Every staleness path fails closed.
  */
 export async function renderNarrationPreview(jobResultEl, result, deps = {}) {
   const invoke = deps.invoke || defaultInvoke;
@@ -275,7 +297,20 @@ export async function renderNarrationPreview(jobResultEl, result, deps = {}) {
   // recheck (on render, on play, and while playing); a revocation
   // in another process is observed at the next recheck, and files
   // already exported outside managed storage cannot be recalled.
-  const now = deps.now || (() => Date.now());
+  // FR6/P1.1 — the lease clock is MONOTONIC: performance.now in
+  // production (immune to wall-clock adjustment), `deps.monotonicNow`
+  // in tests, falling back to the injected `deps.now` fake (the
+  // pre-FR6 tests inject their fake clock as `now`). The wall
+  // clock is never read for a lease decision: a backward jump
+  // must not extend authorization.
+  const monoNow =
+    deps.monotonicNow ||
+    deps.now ||
+    (() =>
+      typeof performance !== "undefined" &&
+      typeof performance.now === "function"
+        ? performance.now()
+        : Date.now());
   const setTimeoutFn = deps.setTimeout || setTimeout;
   const clearTimeoutFn = deps.clearTimeout || clearTimeout;
   // FR5/P1.1 — gate sequence: every gate start bumps `gateSeq`, so
@@ -288,6 +323,13 @@ export async function renderNarrationPreview(jobResultEl, result, deps = {}) {
   let authorizedResumeGeneration = -1;
   let lastAuthorizedAt = 0;
   let leaseTimer = null;
+  // FR6/P1.1 — absolute deadlines on the monotonic clock (ms):
+  // `pendingDeadline` bounds the gate now in flight;
+  // `activeDeadline` bounds the playback the last successful gate
+  // authorized. 0 means "no deadline armed" and reads as expired.
+  let pendingDeadline = 0;
+  let activeDeadline = 0;
+  let activeTimer = null;
 
   function clearLease() {
     if (leaseTimer !== null) {
@@ -300,10 +342,44 @@ export async function renderNarrationPreview(jobResultEl, result, deps = {}) {
     }
   }
 
+  // FR6/P1.1 — disarm the independent active-expiry timer.
+  function clearActiveTimer() {
+    if (activeTimer !== null) {
+      try {
+        clearTimeoutFn(activeTimer);
+      } catch {
+        /* timer already gone */
+      }
+      activeTimer = null;
+    }
+  }
+
+  // FR6/P1.1 — arm the independent active-expiry timer: it fires
+  // at the active deadline even when no timeupdate arrives
+  // (suppressed or throttled media events must not extend
+  // authorization). On fire it pauses and re-gates; a pending
+  // gate or a paused video needs nothing from it.
+  function armActiveTimer() {
+    clearActiveTimer();
+    const delay = Math.max(0, activeDeadline - monoNow());
+    activeTimer = setTimeoutFn(() => {
+      activeTimer = null;
+      if (revalidating) return; // the pending gate's lease governs
+      if (video.paused) return; // nothing playing to expire
+      if (!isCurrent()) return; // a newer render owns the video now
+      if (monoNow() < activeDeadline) return; // not expired yet
+      startRecheckGate();
+    }, delay);
+  }
+
   // Deny the current preview: clear the video and, when this
   // request is still current, show a note. A late denial never
   // clears a newer render's video.
   function denyCurrent(text) {
+    clearLease();
+    clearActiveTimer();
+    activeDeadline = 0;
+    pendingDeadline = 0;
     clearVideo(video);
     if (isCurrent()) {
       const note = createEl("p");
@@ -319,6 +395,7 @@ export async function renderNarrationPreview(jobResultEl, result, deps = {}) {
   // never resume it.
   function armLease(seq) {
     clearLease();
+    pendingDeadline = monoNow() + PLAY_AUTH_LEASE_MS;
     leaseTimer = setTimeoutFn(() => {
       leaseTimer = null;
       if (seq !== gateSeq || !revalidating) return;
@@ -334,11 +411,22 @@ export async function renderNarrationPreview(jobResultEl, result, deps = {}) {
   // Resume playback through the one-shot authorization issued by
   // the gate with sequence `seq`: the play event the resume itself
   // causes consumes the token. The lease is stamped only here, on
-  // a successful gate — never before the gate answers.
+  // a successful gate — never before the gate answers. The active
+  // deadline is checked again here, at the resume itself: a token
+  // whose deadline passed between the response and the play must
+  // never play.
   function resumeAuthorized(seq) {
+    if (monoNow() >= pendingDeadline) {
+      // The gate answered after its deadline (the lease timer
+      // itself may be delayed): the authorization is stale.
+      denyCurrent("In-app preview is no longer available for this output.");
+      return;
+    }
     authorizedResume = true;
     authorizedResumeGeneration = seq;
-    lastAuthorizedAt = now();
+    lastAuthorizedAt = monoNow();
+    activeDeadline = lastAuthorizedAt + PLAY_RECHECK_MS;
+    armActiveTimer();
     try {
       const playPromise = video.play();
       if (playPromise && typeof playPromise.catch === "function") {
@@ -362,6 +450,12 @@ export async function renderNarrationPreview(jobResultEl, result, deps = {}) {
         jobId: result.job_id,
       });
       if (seq !== gateSeq) return; // a newer gate owns the answer
+      if (monoNow() >= pendingDeadline) {
+        // The answer arrived after its deadline (the lease timer
+        // itself may have fired late): it is stale, never applied.
+        denyCurrent("In-app preview is no longer available for this output.");
+        return;
+      }
       if (!fresh || typeof fresh !== "string") {
         throw new Error("preview denied");
       }
@@ -373,6 +467,7 @@ export async function renderNarrationPreview(jobResultEl, result, deps = {}) {
         throw new Error("preview path changed");
       }
       if (!isCurrent()) {
+        clearActiveTimer();
         clearVideo(video);
         return;
       }
@@ -388,14 +483,33 @@ export async function renderNarrationPreview(jobResultEl, result, deps = {}) {
     }
   }
 
+  // Start one recheck gate: pause first (never leave the video
+  // playing while a recheck is pending), disarm the active timer
+  // (the pending gate's lease governs now), and gate. A second
+  // call while a gate is pending is a no-op — one gate at a time.
+  function startRecheckGate() {
+    pauseVideo(video);
+    clearActiveTimer();
+    if (revalidating) return;
+    revalidating = true;
+    const seq = ++gateSeq;
+    armLease(seq);
+    void gateAndResume(seq);
+  }
+
   video.addEventListener("play", () => {
     // A resume this handler itself authorized, for the CURRENT
     // generation: let it through once. A stale token (a newer gate
-    // started, or a revocation landed) clears the video instead —
-    // never play on it.
+    // started, a revocation landed, or the active deadline
+    // passed) clears the video instead — never play on it.
     if (authorizedResume) {
-      if (authorizedResumeGeneration !== gateSeq || !isCurrent()) {
+      if (
+        authorizedResumeGeneration !== gateSeq ||
+        !isCurrent() ||
+        monoNow() >= activeDeadline
+      ) {
         authorizedResume = false;
+        clearActiveTimer();
         clearVideo(video);
         return;
       }
@@ -408,27 +522,37 @@ export async function renderNarrationPreview(jobResultEl, result, deps = {}) {
     // is the only thing standing between a revoked file and the
     // speakers.
     pauseVideo(video);
-    if (revalidating) return; // already gating; stay paused until it resolves or the lease expires
-    revalidating = true;
-    const seq = ++gateSeq;
-    armLease(seq);
-    void gateAndResume(seq);
+    startRecheckGate();
   });
   video.addEventListener("timeupdate", () => {
     if (revalidating) return;
     if (video.paused) return;
-    const at = now();
-    if (at - lastAuthorizedAt < PLAY_RECHECK_MS) return;
+    if (monoNow() < activeDeadline) return;
     // Authorization EXPIRED: pause until fresh proof. Never leave
     // the video playing while a recheck is pending, and never stamp
     // the lease before the gate succeeds — a hung gate must not
     // extend its own window.
-    pauseVideo(video);
-    revalidating = true;
-    const seq = ++gateSeq;
-    armLease(seq);
-    void gateAndResume(seq);
+    startRecheckGate();
   });
+  // FR6/P1.1 — visibility/resume handling: a backgrounded page
+  // must not keep playing a possibly-revoked file unseen, and a
+  // return to view with an expired lease must re-prove before any
+  // more playback. The active timer is the primary enforcement;
+  // this is the backstop for throttled timers.
+  const doc =
+    deps.document || (typeof document !== "undefined" ? document : null);
+  if (doc && typeof doc.addEventListener === "function") {
+    doc.addEventListener("visibilitychange", () => {
+      if (!isCurrent()) return;
+      if (doc.hidden) {
+        pauseVideo(video);
+        return;
+      }
+      if (!video.paused && monoNow() >= activeDeadline) {
+        startRecheckGate();
+      }
+    });
+  }
   jobResultEl.appendChild(video);
 }
 

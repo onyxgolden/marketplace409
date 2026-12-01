@@ -1116,6 +1116,112 @@ pub fn verify_authorization(
 
 // --- audit (coordinated writer) ----------------------------------------------
 
+// --- FR6/P1.2 test seam: audit-filesystem failure injection --------
+// Production code always performs the real operation. Under
+// `cfg(test)` a per-root injected failure count makes the next N
+// audit write/sync operations fail with a synthetic error instead,
+// so the complete-write-then-sync-failure path is exercisable
+// without chmod/chattr (unusable in this VM: root defeats chmod,
+// overlayfs rejects chattr +i). Keyed by root so parallel tests —
+// each in its own temp dir — cannot consume each other's
+// injections. A counter is consumed by the next audit operation
+// of that kind, whatever it is.
+#[cfg(test)]
+#[derive(Default)]
+struct AuditFsFailures {
+    sync: usize,
+    dir_sync: usize,
+    write: usize,
+}
+
+#[cfg(test)]
+static INJECTED_AUDIT_FS_FAILURES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, AuditFsFailures>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+#[cfg(test)]
+pub(crate) fn inject_audit_sync_failures(root: &Path, n: usize) {
+    let mut m = INJECTED_AUDIT_FS_FAILURES.lock().unwrap();
+    m.entry(root.to_path_buf()).or_default().sync += n;
+}
+
+#[cfg(test)]
+pub(crate) fn inject_audit_dir_sync_failures(root: &Path, n: usize) {
+    let mut m = INJECTED_AUDIT_FS_FAILURES.lock().unwrap();
+    m.entry(root.to_path_buf()).or_default().dir_sync += n;
+}
+
+#[cfg(test)]
+pub(crate) fn inject_audit_write_failures(root: &Path, n: usize) {
+    let mut m = INJECTED_AUDIT_FS_FAILURES.lock().unwrap();
+    m.entry(root.to_path_buf()).or_default().write += n;
+}
+
+#[cfg(test)]
+pub(crate) fn clear_injected_audit_fs_failures(root: &Path) {
+    let mut m = INJECTED_AUDIT_FS_FAILURES.lock().unwrap();
+    m.remove(root);
+}
+
+#[cfg(test)]
+fn take_audit_fs_failure(root: &Path, kind: &str) -> bool {
+    let mut m = INJECTED_AUDIT_FS_FAILURES.lock().unwrap();
+    let Some(f) = m.get_mut(root) else {
+        return false;
+    };
+    let slot = match kind {
+        "sync" => &mut f.sync,
+        "dir_sync" => &mut f.dir_sync,
+        "write" => &mut f.write,
+        _ => return false,
+    };
+    if *slot > 0 {
+        *slot -= 1;
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(not(test))]
+fn take_audit_fs_failure(_root: &Path, _kind: &str) -> bool {
+    false
+}
+
+/// Audit file sync through the test seam: the real `sync_all`
+/// unless an injected failure is pending for this root.
+fn audit_sync_file(root: &Path, f: &std::fs::File) -> std::io::Result<()> {
+    if take_audit_fs_failure(root, "sync") {
+        return Err(std::io::Error::other(
+            "injected audit sync failure (test seam)",
+        ));
+    }
+    f.sync_all()
+}
+
+/// Audit directory sync through the test seam: the real open +
+/// `sync_all` unless an injected directory-sync failure is
+/// pending for this root.
+fn audit_sync_dir(root: &Path, dir: &Path) -> std::io::Result<()> {
+    if take_audit_fs_failure(root, "dir_sync") {
+        return Err(std::io::Error::other(
+            "injected audit directory sync failure (test seam)",
+        ));
+    }
+    std::fs::File::open(dir)?.sync_all()
+}
+
+/// Audit file write through the test seam: the real `write_all`
+/// unless an injected write failure is pending for this root.
+fn audit_write(root: &Path, f: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<()> {
+    if take_audit_fs_failure(root, "write") {
+        return Err(std::io::Error::other(
+            "injected audit write failure (test seam)",
+        ));
+    }
+    f.write_all(bytes)
+}
+
 /// Append one JSON line to audit/audit-log.jsonl. The caller MUST hold
 /// the registry lock. Single write of line + newline, then sync, so
 /// concurrent writers cannot interleave bytes. Format unchanged.
@@ -1132,14 +1238,42 @@ pub fn append_audit_locked(root: &Path, event: &serde_json::Value) -> Result<(),
     let text = serde_json::to_string(&serde_json::Value::Object(line))
         .map_err(|e| format!("cannot encode audit event: {e}"))?;
     let path = audit_dir.join(AUDIT_FILENAME);
+    // FR6/P1.2 — framing repair under the lock: a previous append
+    // may have written the event bytes but failed before the
+    // newline, leaving an unterminated record the strict reader
+    // will not certify; the next append would concatenate onto
+    // it. If the log exists, is non-empty, and does not end with a
+    // newline, terminate the pending line first. A partial line
+    // stays torn (counted, never an event); a complete line
+    // becomes a framed record.
+    let needs_framing_repair = {
+        use std::io::Seek;
+        match fs::File::open(&path) {
+            Ok(mut probe) => match probe.seek(std::io::SeekFrom::End(0)) {
+                Ok(0) => false,
+                Ok(_) => {
+                    let mut last = [0u8; 1];
+                    probe.seek(std::io::SeekFrom::End(-1)).is_ok()
+                        && probe.read_exact(&mut last).is_ok()
+                        && last[0] != b'\n'
+                }
+                Err(_) => false,
+            },
+            Err(_) => false,
+        }
+    };
     let mut f = fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&path)
         .map_err(|e| format!("cannot open audit log: {e}"))?;
-    f.write_all(text.as_bytes())
-        .and_then(|_| f.write_all(b"\n"))
-        .and_then(|_| f.sync_all())
+    if needs_framing_repair {
+        audit_write(root, &mut f, b"\n")
+            .map_err(|e| format!("cannot append to audit log: {e}"))?;
+    }
+    audit_write(root, &mut f, text.as_bytes())
+        .and_then(|_| audit_write(root, &mut f, b"\n"))
+        .and_then(|_| audit_sync_file(root, &f))
         .map_err(|e| format!("cannot append to audit log: {e}"))?;
     Ok(())
 }
@@ -2827,8 +2961,22 @@ fn read_audit_events_strict(root: &Path) -> Result<(Vec<serde_json::Value>, usiz
     };
     let mut events = Vec::new();
     let mut torn = 0;
-    for line in raw.split(|b| *b == b'\n') {
+    // FR6/P1.2 — complete framing is required: a final line with
+    // no terminating newline is an unterminated record, never an
+    // event, even when its bytes parse as complete JSON (a newline
+    // write that never landed). It counts torn, so every strict
+    // consumer HOLDs on it instead of certifying it — and the next
+    // append repairs the framing under the lock (see
+    // `append_audit_locked`) instead of concatenating onto it.
+    let framed = raw.is_empty() || raw[raw.len() - 1] == b'\n';
+    let segments: Vec<&[u8]> = raw.split(|b| *b == b'\n').collect();
+    let last = segments.len().saturating_sub(1);
+    for (idx, line) in segments.iter().enumerate() {
         if line.iter().all(|b| b.is_ascii_whitespace()) {
+            continue;
+        }
+        if idx == last && !framed {
+            torn += 1;
             continue;
         }
         match serde_json::from_slice::<serde_json::Value>(line) {
@@ -3225,6 +3373,40 @@ pub fn accepted_decision(root: &Path, kind: &str, row_id: &str) -> Option<serde_
     accepted_decision_locked(root, kind, row_id)
 }
 
+/// FR6/P1.2 — durability proof for one audit event. A visible
+/// event is not a durable commitment: a write whose sync failed
+/// is still readable from the page cache but may vanish on power
+/// loss. Before any caller may certify an event as Committed, it
+/// must prove, under the registry lock (so no writer can be
+/// mid-append while the proof runs): the exact event is present
+/// in the strict-read history, its log file syncs successfully,
+/// and the audit directory AND the registry root sync
+/// successfully (directory durability — the file entry itself
+/// must be committed, not just its bytes). A persistent failure
+/// of any leg returns the error; the caller then HOLDs (Unknown),
+/// preserving intent and artifacts, never certifying the visible
+/// event. The syncs run through the audit seam, so injected
+/// failures exercise the real call sites.
+fn verify_audit_event_durable(
+    root: &Path,
+    event: &serde_json::Value,
+) -> Result<(), String> {
+    let (events, torn) = read_audit_events_strict(root)?;
+    if torn > 0 {
+        return Err(format!("audit log has {torn} torn record(s)"));
+    }
+    if !events.iter().any(|e| e == event) {
+        return Err("audit event not present in the log".to_string());
+    }
+    let audit_dir = root.join("audit");
+    let path = audit_dir.join(AUDIT_FILENAME);
+    let f = fs::File::open(&path).map_err(|e| format!("cannot reopen audit log: {e}"))?;
+    audit_sync_file(root, &f).map_err(|e| e.to_string())?;
+    audit_sync_dir(root, &audit_dir).map_err(|e| e.to_string())?;
+    audit_sync_dir(root, root).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// The locked core of [`accepted_decision`]: the caller MUST hold
 /// the registry lock. The consumer query verifies the COMMITTED
 /// artifacts, not just the digest: the audit history must be
@@ -3238,6 +3420,11 @@ pub fn accepted_decision(root: &Path, kind: &str, row_id: &str) -> Option<serde_
 /// audit, audit without verified artifacts, a tampered receipt or
 /// manifest — is NOT an acceptance: partial acceptance is denied,
 /// never inferred.
+/// FR6/P1.2 — the audit leg of this proof is durability, not just
+/// visibility: the event must be present in the strict history
+/// AND its log file and directories must sync successfully (see
+/// `verify_audit_event_durable`). An event whose write succeeded
+/// but whose sync failed is not certified.
 fn accepted_decision_locked(root: &Path, kind: &str, row_id: &str) -> Option<serde_json::Value> {
     let doc = read_registry(root).ok()?;
     let row = find_row(&doc, kind, row_id)?;
@@ -3258,6 +3445,12 @@ fn accepted_decision_locked(root: &Path, kind: &str, row_id: &str) -> Option<ser
     };
     let (events, torn) = read_audit_events_strict(root).ok()?;
     let event = strict_accepted_history(&events, torn, &identity).ok()??;
+    // FR6/P1.2 — durability, not just visibility: the event must
+    // be present in the strict history AND its log file and
+    // directories must sync successfully before it is certified.
+    // An event whose write succeeded but whose sync failed is
+    // not an acceptance.
+    verify_audit_event_durable(root, &event).ok()?;
     let recorded_digest = event.get("receipt_digest").and_then(|v| v.as_str())?;
     let recorded_receipt_sha = event.get("receipt_sha256").and_then(|v| v.as_str())?;
     if kind == "pptx" {
@@ -3337,6 +3530,16 @@ fn verify_and_return_committed(
     identity: &AcceptanceIdentity,
     event: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
+    // FR6/P1.2 — durability before certification: a visible event
+    // whose sync failed is not a commitment. The proof must hold
+    // before ANY branch returns success (exact retry, resume,
+    // fresh) — a power loss after a failed sync can lose the
+    // audit even though the page-cache read succeeds.
+    verify_audit_event_durable(root, event).map_err(|why| {
+        format!(
+            "cannot certify the committed acceptance for ({kind}, {row_id}): the audit event is not durable ({why}) — HOLD"
+        )
+    })?;
     let recorded_digest = event
         .get("receipt_digest")
         .and_then(|v| v.as_str())
@@ -3543,10 +3746,19 @@ enum AuditAppendReconcile {
 
 /// Two audit events are the same acceptance when they bind the same
 /// decision bytes: same decision digest, same receipt-bytes hash,
-/// same manifest-bytes hash (when the manifest hash is present on
-/// either side — the pptx kind carries none, so a missing hash on
-/// either side is not a mismatch).
-fn audit_event_matches(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+/// and the same manifest-bytes hash. For the job kind the manifest
+/// hash is REQUIRED — a job event without one (or with a different
+/// one) is not a match: a job acceptance always records its
+/// manifest hash, so a missing hash means the event is not this
+/// acceptance. For the pptx kind there is no manifest (the pptx
+/// acceptance carries none), so a missing hash on either side is
+/// not a mismatch there. `manifest_required` is true for jobs,
+/// false for pptx.
+fn audit_event_matches(
+    a: &serde_json::Value,
+    b: &serde_json::Value,
+    manifest_required: bool,
+) -> bool {
     let field = |name: &str| {
         (
             a.get(name).and_then(|v| v.as_str()),
@@ -3562,17 +3774,28 @@ fn audit_event_matches(a: &serde_json::Value, b: &serde_json::Value) -> bool {
         return false;
     }
     let (am, bm) = field("manifest_sha256");
-    if am.is_some() && bm.is_some() && am != bm {
+    if manifest_required {
+        match (am, bm) {
+            (Some(x), Some(y)) => {
+                if x.is_empty() || y.is_empty() || x != y {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    } else if am.is_some() && bm.is_some() && am != bm {
         return false;
     }
     true
 }
 
 /// Reconcile a failed audit append by re-reading the strict audit
-/// log under the lock: if the exact event is present, the
-/// acceptance committed despite the reported failure; if the log
-/// reads cleanly and the event is absent, the append never landed;
-/// otherwise presence is unknown. Never destructive: the caller
+/// log under the lock: if the exact event is present AND its
+/// durability is proven (file sync + directory syncs), the
+/// acceptance committed despite the reported failure; a matching
+/// readable event whose sync cannot be proven HOLDs as Unknown; if
+/// the log reads cleanly and the event is absent, the append never
+/// landed; otherwise presence is unknown. Never destructive: the caller
 /// must not roll back on ANY outcome — a rollback after a possible
 /// commit would leave the committed audit pointing at missing or
 /// old receipt/manifest bytes, and a later exact retry would take
@@ -3594,8 +3817,21 @@ fn reconcile_failed_audit_append(
     }
     match strict_accepted_history(&events, torn, identity) {
         Ok(Some(recorded)) => {
-            if audit_event_matches(&recorded, event) {
-                AuditAppendReconcile::Committed(recorded)
+            if audit_event_matches(&recorded, event, identity.kind == "job") {
+                // FR6/P1.2 — a matching readable event is not yet a
+                // commitment: the write may have completed while
+                // its sync failed, leaving the event visible in
+                // the page cache but losable on power loss. Prove
+                // the file sync and the required directory
+                // durability before certifying; a persistent
+                // failure HOLDs (Unknown), preserving intent and
+                // artifacts, never certifying the visible event.
+                match verify_audit_event_durable(root, &recorded) {
+                    Ok(()) => AuditAppendReconcile::Committed(recorded),
+                    Err(why) => AuditAppendReconcile::Unknown(format!(
+                        "audit event is visible but not durable ({why}) — HOLD: preserve intent and artifacts"
+                    )),
+                }
             } else {
                 AuditAppendReconcile::Unknown(format!(
                     "audit already commits a different decision for ({}, {}) — HOLD: reconcile the audit history before accepting",
@@ -8320,6 +8556,408 @@ mod tests {
             }
             other => panic!("expected Unknown, got {other:?}"),
         }
+    }
+
+    // --- FR6: P1.2 durable audit commitment ------------------------
+    // A readable audit event is not a durable commit: the sync
+    // that makes it survive a power loss can fail after the bytes
+    // are visible in the page cache. The reconcile path and the
+    // exact-retry / consumer-query paths must prove durability
+    // (re-read + file sync + directory sync) before certifying.
+
+    #[test]
+    fn fr6_reconcile_unknown_when_sync_fails_after_complete_write() {
+        // The event IS in the log (complete write landed), but the
+        // sync that would make it durable fails: reconcile must
+        // HOLD (Unknown), never certify a merely visible event.
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let intent = committed_job_as(&root, "job-a", "tyler-welch", &auth);
+        let sha = intent["content_sha256"].as_str().unwrap().to_string();
+        let len = intent["content_bytes"].as_u64().unwrap();
+        write_accept_fixtures(&root, "job-a", "tyler-welch", &sha, len);
+        let _receipt = accept_managed_output(
+            &root,
+            "job",
+            "job-a",
+            "tyler-welch",
+            accept_callback_pure("approved", "approved", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap();
+        let events = accepted_events(&root);
+        assert_eq!(events.len(), 1);
+        let event = events[0].clone();
+        let identity = fr5_identity_for(&intent);
+        inject_audit_sync_failures(&root, 10);
+        match reconcile_failed_audit_append(&root, &identity, &event) {
+            AuditAppendReconcile::Unknown(why) => {
+                assert!(
+                    why.contains("sync") || why.contains("durab"),
+                    "why: {why}"
+                );
+            }
+            other => panic!("expected Unknown (sync failure), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fr6_reconcile_committed_after_retry_sync_succeeds() {
+        // One injected sync failure makes the first reconcile
+        // HOLD; once the failure is gone the same event proves
+        // durable and reconciles Committed.
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let intent = committed_job_as(&root, "job-a", "tyler-welch", &auth);
+        let sha = intent["content_sha256"].as_str().unwrap().to_string();
+        let len = intent["content_bytes"].as_u64().unwrap();
+        write_accept_fixtures(&root, "job-a", "tyler-welch", &sha, len);
+        let _receipt = accept_managed_output(
+            &root,
+            "job",
+            "job-a",
+            "tyler-welch",
+            accept_callback_pure("approved", "approved", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap();
+        let events = accepted_events(&root);
+        let event = events[0].clone();
+        let identity = fr5_identity_for(&intent);
+        inject_audit_sync_failures(&root, 1);
+        match reconcile_failed_audit_append(&root, &identity, &event) {
+            AuditAppendReconcile::Unknown(_) => {}
+            other => panic!("expected Unknown on first reconcile, got {other:?}"),
+        }
+        match reconcile_failed_audit_append(&root, &identity, &event) {
+            AuditAppendReconcile::Committed(_) => {}
+            other => panic!("expected Committed on retry, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fr6_reconcile_unknown_when_dir_sync_fails() {
+        // The file sync succeeds but the directory sync (which
+        // makes the file's own directory entry durable) fails:
+        // still Unknown, never Committed.
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let intent = committed_job_as(&root, "job-a", "tyler-welch", &auth);
+        let sha = intent["content_sha256"].as_str().unwrap().to_string();
+        let len = intent["content_bytes"].as_u64().unwrap();
+        write_accept_fixtures(&root, "job-a", "tyler-welch", &sha, len);
+        let _receipt = accept_managed_output(
+            &root,
+            "job",
+            "job-a",
+            "tyler-welch",
+            accept_callback_pure("approved", "approved", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap();
+        let events = accepted_events(&root);
+        let event = events[0].clone();
+        let identity = fr5_identity_for(&intent);
+        inject_audit_dir_sync_failures(&root, 1);
+        match reconcile_failed_audit_append(&root, &identity, &event) {
+            AuditAppendReconcile::Unknown(why) => {
+                assert!(
+                    why.contains("sync") || why.contains("durab"),
+                    "why: {why}"
+                );
+            }
+            other => panic!("expected Unknown (dir sync failure), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fr6_accept_sync_failure_holds_then_retry_succeeds_without_duplicate() {
+        // Persistent sync failure: the fresh accept HOLDs (the
+        // append wrote the complete event, the durability proof
+        // cannot certify it), the intent survives, and the retry —
+        // once sync works — completes with exactly one audit event.
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let intent = committed_job_as(&root, "job-a", "tyler-welch", &auth);
+        let sha = intent["content_sha256"].as_str().unwrap().to_string();
+        let len = intent["content_bytes"].as_u64().unwrap();
+        write_accept_fixtures(&root, "job-a", "tyler-welch", &sha, len);
+        inject_audit_sync_failures(&root, 10);
+        let err = accept_managed_output(
+            &root,
+            "job",
+            "job-a",
+            "tyler-welch",
+            accept_callback_pure("approved", "approved", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("HOLD") || err.contains("unknown"),
+            "sync failure must HOLD, got {err}"
+        );
+        assert_eq!(
+            accepted_events(&root).len(),
+            1,
+            "the complete write landed once; the HOLD must not duplicate it"
+        );
+        assert!(
+            acceptance_intent_path(&root, "job", "job-a").is_file(),
+            "the intent must survive the HOLD for the retry"
+        );
+        clear_injected_audit_fs_failures(&root);
+        let receipt = accept_managed_output(
+            &root,
+            "job",
+            "job-a",
+            "tyler-welch",
+            accept_callback_pure("approved", "approved", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap();
+        assert_eq!(receipt["verdict"], "PASS");
+        assert_eq!(
+            accepted_events(&root).len(),
+            1,
+            "the retry must certify the one committed event, not append a second"
+        );
+    }
+
+    #[test]
+    fn fr6_accept_write_failure_absent_preserves_intent() {
+        // The append fails at the write itself: the event is
+        // provably absent, the intent and partial state survive,
+        // and the retry completes with exactly one event.
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let intent = committed_job_as(&root, "job-a", "tyler-welch", &auth);
+        let sha = intent["content_sha256"].as_str().unwrap().to_string();
+        let len = intent["content_bytes"].as_u64().unwrap();
+        write_accept_fixtures(&root, "job-a", "tyler-welch", &sha, len);
+        inject_audit_write_failures(&root, 1);
+        let err = accept_managed_output(
+            &root,
+            "job",
+            "job-a",
+            "tyler-welch",
+            accept_callback_pure("approved", "approved", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("absent"),
+            "a failed write must reconcile Absent, got {err}"
+        );
+        assert_eq!(accepted_events(&root).len(), 0);
+        assert!(
+            acceptance_intent_path(&root, "job", "job-a").is_file(),
+            "the intent must survive the failed append for the retry"
+        );
+        clear_injected_audit_fs_failures(&root);
+        let receipt = accept_managed_output(
+            &root,
+            "job",
+            "job-a",
+            "tyler-welch",
+            accept_callback_pure("approved", "approved", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap();
+        assert_eq!(receipt["verdict"], "PASS");
+        assert_eq!(accepted_events(&root).len(), 1);
+    }
+
+    #[test]
+    fn fr6_strict_reader_rejects_unterminated_complete_record() {
+        // A complete JSON record without its terminating newline
+        // is NOT a framed event: the strict reader counts it torn
+        // and reconcile HOLDs, instead of certifying it.
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let intent = committed_job_as(&root, "job-a", "tyler-welch", &auth);
+        let sha = intent["content_sha256"].as_str().unwrap().to_string();
+        let len = intent["content_bytes"].as_u64().unwrap();
+        write_accept_fixtures(&root, "job-a", "tyler-welch", &sha, len);
+        let _receipt = accept_managed_output(
+            &root,
+            "job",
+            "job-a",
+            "tyler-welch",
+            accept_callback_pure("approved", "approved", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap();
+        let events = accepted_events(&root);
+        assert_eq!(events.len(), 1);
+        let event = events[0].clone();
+        let identity = fr5_identity_for(&intent);
+        // The log already holds framed events from the accept
+        // (only one is `output_accepted`); capture the strict
+        // baseline before appending the copy.
+        let (baseline, baseline_torn) = read_audit_events_strict(&root).unwrap();
+        assert_eq!(baseline_torn, 0, "the accept must leave a clean log");
+        // Append a byte-identical copy of the event with NO
+        // trailing newline (a newline write that never landed).
+        let log_path = root.join("audit").join("audit-log.jsonl");
+        {
+            use std::io::Write as _;
+            let mut f = fs::OpenOptions::new().append(true).open(&log_path).unwrap();
+            let text = serde_json::to_string(&event).unwrap();
+            f.write_all(text.as_bytes()).unwrap();
+            f.sync_all().unwrap();
+        }
+        // The LENIENT reader parses an unterminated complete line
+        // as an event — that is why the test reads STRICT: the
+        // certifying path must never see the unterminated copy.
+        let (events, torn) = read_audit_events_strict(&root).unwrap();
+        assert_eq!(
+            events.len(),
+            baseline.len(),
+            "the unterminated copy is not an event"
+        );
+        assert_eq!(torn, 1, "the unterminated copy counts torn, got {events:?}");
+        match reconcile_failed_audit_append(&root, &identity, &event) {
+            AuditAppendReconcile::Unknown(why) => {
+                assert!(why.contains("torn"), "why: {why}");
+            }
+            other => panic!("expected Unknown (torn), got {other:?}"),
+        }
+        assert!(
+            accepted_decision(&root, "job", "job-a").is_none(),
+            "an unterminated record must deny the consumer query too"
+        );
+    }
+
+    #[test]
+    fn fr6_append_repairs_missing_newline() {
+        // A log ending in an unterminated line is repaired by the
+        // next append under the lock: the pending line is
+        // terminated first, so the new event lands as its own
+        // framed record instead of concatenating onto the old one.
+        let root = temp_dir();
+        let _lock = acquire_registry_lock(&root).unwrap();
+        let event_a = serde_json::json!({"event": "test", "n": 1});
+        let event_b = serde_json::json!({"event": "test", "n": 2});
+        append_audit_locked(&root, &event_a).unwrap();
+        let log_path = root.join("audit").join("audit-log.jsonl");
+        let mut raw = fs::read(&log_path).unwrap();
+        assert_eq!(raw.last(), Some(&b'\n'));
+        raw.pop();
+        fs::write(&log_path, &raw).unwrap();
+        append_audit_locked(&root, &event_b).unwrap();
+        let (events, torn) = read_audit_events(&root);
+        assert_eq!(torn, 0, "repair must leave no torn lines");
+        assert_eq!(events.len(), 2, "both events must parse, got {events:?}");
+        assert_eq!(events[0]["n"], 1);
+        assert_eq!(events[1]["n"], 2);
+    }
+
+    #[test]
+    fn fr6_reconcile_no_match_when_job_manifest_hash_missing() {
+        // For a job the manifest hash is REQUIRED, not an
+        // optional both-present comparison: a candidate event
+        // without one never matches the committed decision.
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let intent = committed_job_as(&root, "job-a", "tyler-welch", &auth);
+        let sha = intent["content_sha256"].as_str().unwrap().to_string();
+        let len = intent["content_bytes"].as_u64().unwrap();
+        write_accept_fixtures(&root, "job-a", "tyler-welch", &sha, len);
+        let _receipt = accept_managed_output(
+            &root,
+            "job",
+            "job-a",
+            "tyler-welch",
+            accept_callback_pure("approved", "approved", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap();
+        let events = accepted_events(&root);
+        let event = events[0].clone();
+        let identity = fr5_identity_for(&intent);
+        assert!(
+            event.get("manifest_sha256").and_then(|v| v.as_str()).is_some_and(|h| h.len() == 64),
+            "fixture: the committed job event must carry a manifest hash"
+        );
+        // Candidate without the manifest hash: no match.
+        let mut no_hash = event.clone();
+        if let Some(map) = no_hash.as_object_mut() {
+            map.remove("manifest_sha256");
+        }
+        match reconcile_failed_audit_append(&root, &identity, &no_hash) {
+            AuditAppendReconcile::Unknown(why) => {
+                assert!(why.contains("different decision"), "why: {why}");
+            }
+            other => panic!("expected Unknown (missing manifest hash), got {other:?}"),
+        }
+        // Candidate with a DIFFERENT manifest hash: no match.
+        let mut other_hash = event.clone();
+        other_hash["manifest_sha256"] = serde_json::json!(hex_64('f'));
+        match reconcile_failed_audit_append(&root, &identity, &other_hash) {
+            AuditAppendReconcile::Unknown(why) => {
+                assert!(why.contains("different decision"), "why: {why}");
+            }
+            other => panic!("expected Unknown (different manifest hash), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fr6_reconcile_pptx_event_without_manifest_hash_still_matches() {
+        // Guard: the pptx kind carries no manifest hash, so the
+        // required-hash rule must not apply to it — the exact
+        // pptx event still reconciles Committed.
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let _intent = committed_pptx_as(&root, "take-a", "tyler-welch", &auth);
+        let receipt = accept_managed_output(
+            &root,
+            "pptx",
+            "take-a",
+            "tyler-welch",
+            accept_callback_pptx_pure("approved", "approved", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap();
+        assert_eq!(receipt["verdict"], "PASS");
+        let events = accepted_events(&root);
+        assert_eq!(events.len(), 1);
+        let event = events[0].clone();
+        assert!(
+            event.get("manifest_sha256").is_none(),
+            "fixture: the pptx event must carry no manifest hash"
+        );
+        let identity = AcceptanceIdentity {
+            kind: "pptx".to_string(),
+            row_id: "take-a".to_string(),
+            transaction_id: event["transaction_id"].as_str().unwrap().to_string(),
+            output_sha256: event["output_sha256"].as_str().unwrap().to_string(),
+        };
+        match reconcile_failed_audit_append(&root, &identity, &event) {
+            AuditAppendReconcile::Committed(_) => {}
+            other => panic!("expected Committed for pptx, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fr6_accepted_decision_denies_unsynced_event() {
+        // The consumer query must not certify a merely visible
+        // event either: with audit sync failing it denies, and
+        // once sync works it certifies the same event.
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let intent = committed_job_as(&root, "job-a", "tyler-welch", &auth);
+        let sha = intent["content_sha256"].as_str().unwrap().to_string();
+        let len = intent["content_bytes"].as_u64().unwrap();
+        write_accept_fixtures(&root, "job-a", "tyler-welch", &sha, len);
+        let _receipt = accept_managed_output(
+            &root,
+            "job",
+            "job-a",
+            "tyler-welch",
+            accept_callback_pure("approved", "approved", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap();
+        assert!(accepted_decision(&root, "job", "job-a").is_some());
+        inject_audit_sync_failures(&root, 10);
+        assert!(
+            accepted_decision(&root, "job", "job-a").is_none(),
+            "an unsynced event must not certify"
+        );
+        clear_injected_audit_fs_failures(&root);
+        assert!(
+            accepted_decision(&root, "job", "job-a").is_some(),
+            "the same event certifies once sync works"
+        );
     }
 
     #[test]
