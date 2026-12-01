@@ -322,3 +322,220 @@ fn rust_revocation_consumes_python_published_outputs() {
         .blocked_jobs
         .contains(&"narr-dddddddddddddddd".to_string()));
 }
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(bytes);
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Write the runner-shaped job records for an already-published job:
+/// job.json (presenter binding), a result.json whose render names the
+/// bare output file (the production runner writes "output.mp4", not
+/// the staging path the test publisher records), and a valid
+/// render-manifest.json bound to the live bytes.
+fn write_accept_fixtures(root: &Path, job_id: &str, presenter: &str) {
+    let job_dir = root.join("jobs").join(job_id);
+    let bytes = std::fs::read(job_dir.join("output.mp4")).unwrap();
+    let sha = sha256_hex(&bytes);
+    let len = bytes.len() as u64;
+    write_job_manifest(root, job_id, presenter, "done");
+    // The production runner writes the full NarrationResult shape
+    // (narration_runner.py make_result); the accept gate parses
+    // result.json into that typed struct, so the fixture must carry
+    // every required field.
+    std::fs::write(
+        job_dir.join("result.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "version": 1, "job_id": job_id, "status": "done",
+            "failure_reason": null,
+            "segments": [{"step_id": "step-1", "audio_file": "seg.wav",
+                          "audio_sha256": "e".repeat(64), "duration_sec": 5.0,
+                          "real_time_factor": 1.0}],
+            "render": {"output_file": "output.mp4", "output_sha256": sha,
+                       "output_bytes": len, "ffmpeg_version": "7.0",
+                       "ffmpeg_command": "ffmpeg -i in.wav output.mp4",
+                       "captions_file": "", "render_sec": 1.0},
+            "resources": {"peak_vram_mib": null, "peak_ram_mib": null, "gpu": ""},
+            "outbound_requests": [],
+            "model": {"model_id": "openvoice-v2", "model_version": "v2",
+                      "code_commit": "abc123", "weights_sha256": "d".repeat(64),
+                      "base_tts": "", "base_tts_commit": ""},
+            "consent_receipt_version": 1,
+            "completed_at": "2026-12-01T00:00:00Z",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        job_dir.join("render-manifest.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "version": 1, "job_id": job_id,
+            "input_hashes": {"capture_sha256": "a".repeat(64),
+                             "script_sha256": "b".repeat(64),
+                             "reference_audio_sha256": "c".repeat(64)},
+            "model_hashes": {"model_id": "openvoice-v2",
+                             "code_commit": "abc123",
+                             "weights_sha256": "d".repeat(64)},
+            "ffmpeg_version": "7.0",
+            "ffmpeg_command": "ffmpeg -i in.wav output.mp4",
+            "consent_receipt_version": 1,
+            "output_hash": sha,
+            "caption_path": "",
+            "acceptance_receipt": null,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn rust_recovery_quarantines_python_conflicting_intent() {
+    // FR2/P1.2 cross-language: Python publishes committed job A
+    // (tyler); a second Python process drives a conflicting
+    // unresolved intent B (gabby, same destination, different bytes)
+    // and crashes. Rust recovery must quarantine B WITHOUT deleting
+    // A's committed bytes — the conflict check is shared, not
+    // per-language.
+    let parent = temp_dir("fr2-conflict");
+    let root = parent.join("narration");
+    std::fs::create_dir_all(&root).unwrap();
+    build_fixtures(&root, &["tyler-welch", "gabby-smith"]);
+
+    let out = python_publish(&root, "tyler-welch", "job", "narr-aaaaaaaaaaaaaaaa", "", "");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(store::check_access(&root, "job", "narr-aaaaaaaaaaaaaaaa").0);
+
+    // Conflicting intent B, driven by a real Python subprocess.
+    let driver = parent.join("drive_conflict.py");
+    std::fs::write(
+        &driver,
+        format!(
+            "import sys\nsys.path.insert(0, {:?})\nfrom pathlib import Path\n\
+             import managed_output_store as store\n\
+             from managed_output_test_support import sha256_bytes\n\
+             root = Path({:?})\n\
+             auth = store.capture_authorization(root, 'gabby-smith')\n\
+             data = b'conflicting fake mp4 bytes'\n\
+             render = {{'output_sha256': sha256_bytes(data), 'output_bytes': len(data)}}\n\
+             with store.registry_lock(root):\n\
+             \tintent = store.create_intent(root, kind='job', row_id='narr-aaaaaaaaaaaaaaaa',\n\
+             \t\tpresenter_id='gabby-smith', destination='jobs/narr-aaaaaaaaaaaaaaaa/output.mp4',\n\
+             \t\tcontent_sha256=render['output_sha256'], content_bytes=render['output_bytes'],\n\
+             \t\tauthorization=auth, derivatives=[])\n\
+             \tprint(intent['transaction_id'])\n",
+            sidecar_dir().to_string_lossy(),
+            root.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    let out = Command::new(python3()).arg(&driver).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let tx_b = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    assert!(!tx_b.is_empty());
+
+    let report = store::recover_unresolved_intents(&root).unwrap();
+    assert!(
+        report.uncertain.contains(&tx_b),
+        "conflicting B must quarantine, got {report:?}"
+    );
+    assert!(report.revoked.is_empty() && report.aborted.is_empty());
+    assert!(root
+        .join("jobs")
+        .join("narr-aaaaaaaaaaaaaaaa")
+        .join("output.mp4")
+        .is_file());
+    assert!(store::check_access(&root, "job", "narr-aaaaaaaaaaaaaaaa").0);
+}
+
+#[test]
+fn rust_accept_after_python_publish() {
+    // FR2/P1.3 cross-language: Python publishes committed job A; the
+    // Rust accept path reloads job/result/render-manifest under the
+    // locks, binds the row presenter, writes the receipt + manifest
+    // attachment, and audits output_accepted exactly once — and a
+    // retry audits nothing new.
+    let parent = temp_dir("fr2-accept");
+    let root = parent.join("narration");
+    std::fs::create_dir_all(&root).unwrap();
+    build_fixtures(&root, &["tyler-welch"]);
+
+    let out = python_publish(&root, "tyler-welch", "job", "narr-aaaaaaaaaaaaaaaa", "", "");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    write_accept_fixtures(&root, "narr-aaaaaaaaaaaaaaaa", "tyler-welch");
+
+    let accept_cb = |ctx: &store::AcceptanceContext| -> Result<serde_json::Value, String> {
+        let receipt = serde_json::json!({
+            "version": 1, "job_id": "narr-aaaaaaaaaaaaaaaa",
+            "output_sha256": ctx.output_sha256,
+            "presenter_decision": "approved", "presenter_by": "Tyler Welch",
+            "reviewer_decision": "approved", "reviewer_by": "Muse",
+            "verdict": "PASS",
+            "transaction_id": ctx.row["transaction_id"],
+        });
+        let job_dir = ctx.job_dir.clone();
+        std::fs::write(
+            job_dir.join("acceptance.json"),
+            serde_json::to_string_pretty(&receipt).unwrap(),
+        )
+        .map_err(|e| format!("cannot write acceptance.json: {e}"))?;
+        let mut manifest = ctx.render_manifest.clone();
+        manifest["acceptance_receipt"] = serde_json::Value::String("PASS".to_string());
+        manifest["acceptance_receipt_path"] =
+            serde_json::Value::String("acceptance.json".to_string());
+        std::fs::write(
+            job_dir.join("render-manifest.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .map_err(|e| format!("cannot write render-manifest.json: {e}"))?;
+        Ok(receipt)
+    };
+    let receipt = store::accept_managed_output(
+        &root,
+        "job",
+        "narr-aaaaaaaaaaaaaaaa",
+        "tyler-welch",
+        accept_cb,
+    )
+    .unwrap();
+    assert_eq!(receipt["verdict"], "PASS");
+    let (events, torn) = store::read_audit_events(&root);
+    assert_eq!(torn, 0);
+    let accepted: Vec<&serde_json::Value> = events
+        .iter()
+        .filter(|e| e.get("event").and_then(|v| v.as_str()) == Some("output_accepted"))
+        .collect();
+    assert_eq!(accepted.len(), 1);
+    assert_eq!(accepted[0]["job_id"], "narr-aaaaaaaaaaaaaaaa");
+    // Idempotent retry: no second audit event.
+    let receipt2 = store::accept_managed_output(
+        &root,
+        "job",
+        "narr-aaaaaaaaaaaaaaaa",
+        "tyler-welch",
+        |ctx: &store::AcceptanceContext| -> Result<serde_json::Value, String> {
+            Ok(serde_json::json!({
+                "version": 1, "job_id": "narr-aaaaaaaaaaaaaaaa",
+                "output_sha256": ctx.output_sha256,
+                "presenter_decision": "approved", "presenter_by": "Tyler Welch",
+                "reviewer_decision": "approved", "reviewer_by": "Muse",
+                "verdict": "PASS",
+                "transaction_id": ctx.row["transaction_id"],
+            }))
+        },
+    )
+    .unwrap();
+    assert_eq!(receipt2["verdict"], "PASS");
+    let (events, _) = store::read_audit_events(&root);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.get("event").and_then(|v| v.as_str()) == Some("output_accepted"))
+            .count(),
+        1
+    );
+}

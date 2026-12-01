@@ -860,6 +860,23 @@ pub fn transition_intent(
     intent["state"] = serde_json::Value::String(to_state.to_string());
     let updated_at = utc_now();
     intent["updated_at"] = serde_json::Value::String(updated_at.clone());
+    // FR2 (P1.2): an intent quarantined to UNCERTAIN keeps its durable
+    // last forward state and the quarantine reason ON the record — an
+    // UNCERTAIN intent that originated REGISTERED/AUDITED is not "never
+    // published", and a later recovery (or operator) must be able to
+    // tell where it came from. The fields are cleared when the intent
+    // leaves UNCERTAIN; the history array keeps the full audit trail.
+    if to_state == "UNCERTAIN"
+        && matches!(current.as_str(), "PREPARED" | "FILES_PUBLISHED" | "REGISTERED" | "AUDITED")
+    {
+        intent["last_forward_state"] = serde_json::Value::String(current.clone());
+        intent["quarantine_reason"] = serde_json::Value::String(note.to_string());
+    } else if current == "UNCERTAIN" {
+        if let Some(map) = intent.as_object_mut() {
+            map.remove("last_forward_state");
+            map.remove("quarantine_reason");
+        }
+    }
     if let Some(history) = intent.get_mut("history").and_then(|v| v.as_array_mut()) {
         history.push(serde_json::json!({
             "state": to_state,
@@ -991,38 +1008,108 @@ pub fn capture_authorization(root: &Path, presenter_id: &str) -> Result<serde_js
 /// Re-check the SAME authorization identities captured at dispatch.
 /// Any difference raises an error: the work is invalidated and must
 /// not publish.
+/// The outcome of a typed authorization re-check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthorizationStatus {
+    /// The live identity exists and matches the snapshot.
+    Ok,
+    /// The live identity exists and definitively differs from the
+    /// snapshot (revoked/replaced consent, scope, artifact,
+    /// enrollment, or model identity). The work is invalidated.
+    Mismatch,
+    /// The identity cannot be compared right now — the
+    /// consent/enrollment file is missing, unreadable, or corrupt,
+    /// or the artifact file is unreadable. Uncertainty, not
+    /// invalidation: the caller must quarantine and preserve
+    /// evidence, never delete on it.
+    Unavailable,
+}
+
+/// Capture failures that prove the live identity DEFINITIVELY differs
+/// from the snapshot. Any other capture failure means the identity
+/// cannot be compared right now and is UNAVAILABLE, never a mismatch.
+const DEFINITIVE_AUTHORIZATION_MISMATCH: [&str; 4] = [
+    "consent_revoked",
+    "consent scope",
+    "consent_hash_mismatch",
+    "enrollment not active",
+];
+
+const AUTHORIZATION_KEYS: [&str; 13] = [
+    "consent_receipt_version",
+    "consent_artifact_sha256",
+    "consent_scope",
+    "enrollment_status",
+    "enrollment_consent_receipt_version",
+    "enrollment_consent_artifact_sha256",
+    "model_id",
+    "model_version",
+    "model_code_commit",
+    "weights_sha256",
+    "reference_audio_sha256",
+    "preprocessing_version",
+    "speaker_embedding_sha256",
+];
+
+/// Typed authorization re-check: (status, reason). "Mismatch" means
+/// the live identity exists and definitively differs from the
+/// snapshot; "Unavailable" means the identity cannot be compared
+/// right now (missing/unreadable/corrupt files). A missing consent
+/// file is unavailable (this system never deletes a consent receipt),
+/// never a silent mismatch.
+pub fn check_authorization(
+    root: &Path,
+    presenter_id: &str,
+    snapshot: &serde_json::Value,
+) -> (AuthorizationStatus, String) {
+    if !snapshot.is_object() {
+        return (
+            AuthorizationStatus::Mismatch,
+            "authorization snapshot must be an object".to_string(),
+        );
+    }
+    let current = match capture_authorization(root, presenter_id) {
+        Ok(c) => c,
+        Err(message) => {
+            if DEFINITIVE_AUTHORIZATION_MISMATCH
+                .iter()
+                .any(|prefix| message.starts_with(prefix))
+            {
+                return (AuthorizationStatus::Mismatch, message);
+            }
+            return (AuthorizationStatus::Unavailable, message);
+        }
+    };
+    for key in AUTHORIZATION_KEYS {
+        if snapshot.get(key) != current.get(key) {
+            return (
+                AuthorizationStatus::Mismatch,
+                format!(
+                    "authorization changed during generation for presenter \
+                     {presenter_id:?}: {key} was {:?}, now {:?} — refusing publication",
+                    snapshot.get(key),
+                    current.get(key)
+                ),
+            );
+        }
+    }
+    (AuthorizationStatus::Ok, String::new())
+}
+
+/// Re-check the SAME authorization identities captured at dispatch.
+/// Any difference raises an error: the work is invalidated and must
+/// not publish. An identity that cannot be compared (unreadable or
+/// corrupt files) also raises — callers that must distinguish a
+/// definitive mismatch from an unavailable identity use
+/// check_authorization directly.
 pub fn verify_authorization(
     root: &Path,
     presenter_id: &str,
     snapshot: &serde_json::Value,
 ) -> Result<(), String> {
-    if !snapshot.is_object() {
-        return Err("authorization snapshot must be an object".to_string());
-    }
-    let current = capture_authorization(root, presenter_id)?;
-    for key in [
-        "consent_receipt_version",
-        "consent_artifact_sha256",
-        "consent_scope",
-        "enrollment_status",
-        "enrollment_consent_receipt_version",
-        "enrollment_consent_artifact_sha256",
-        "model_id",
-        "model_version",
-        "model_code_commit",
-        "weights_sha256",
-        "reference_audio_sha256",
-        "preprocessing_version",
-        "speaker_embedding_sha256",
-    ] {
-        if snapshot.get(key) != current.get(key) {
-            return Err(format!(
-                "authorization changed during generation for presenter \
-                 {presenter_id:?}: {key} was {:?}, now {:?} — refusing publication",
-                snapshot.get(key),
-                current.get(key)
-            ));
-        }
+    let (status, reason) = check_authorization(root, presenter_id, snapshot);
+    if status != AuthorizationStatus::Ok {
+        return Err(reason);
     }
     Ok(())
 }
@@ -1278,8 +1365,27 @@ fn fence_state(root: &Path, project_id: Option<&str>) -> (bool, bool, String) {
         return (false, false, String::new());
     }
     let path = fence_path(root, pid);
-    if !path.is_file() {
+    // Fail-closed (FR2/P1.4): ANY filesystem object at the fence path —
+    // a directory, symlink, FIFO, or other non-regular file — is
+    // malformed (HOLD). A non-regular path must never read as "absent"
+    // (a directory at the fence path previously made the project look
+    // unfenced), and a symlink is never followed: a canonical alias
+    // for another project's fence still holds this project. Follows
+    // the existing malformed convention: (false, true, reason) — the
+    // callers treat malformed as a HOLD either way.
+    if std::fs::symlink_metadata(&path).is_err() {
         return (false, false, String::new());
+    }
+    let is_link = path
+        .symlink_metadata()
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+    if is_link || !path.is_file() {
+        return (
+            false,
+            true,
+            format!("fence record for {pid:?} is malformed (not a regular file) (HOLD)"),
+        );
     }
     let Ok(bytes) = fs::read(&path) else {
         return (
@@ -1420,6 +1526,132 @@ fn result_binding_ok(root: &Path, intent: &serde_json::Value) -> bool {
     true
 }
 
+/// Canonical owned paths for one intent's destination + derivatives.
+/// A path that fails validation is skipped: it cannot overlap a
+/// committed row's validated paths, and its own deletion would report
+/// UNCERTAIN downstream anyway.
+fn intent_owned_paths(
+    root: &Path,
+    intent: &serde_json::Value,
+) -> std::collections::HashSet<String> {
+    let mut paths = std::collections::HashSet::new();
+    let kind = intent.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+    let row_id = intent.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    let project_id = intent.get("project_id").and_then(|v| v.as_str());
+    let mut entries: Vec<&str> = Vec::new();
+    if let Some(dest) = intent.get("destination").and_then(|v| v.as_str()) {
+        entries.push(dest);
+    }
+    if let Some(derivs) = intent.get("derivatives").and_then(|v| v.as_array()) {
+        for d in derivs {
+            if let Some(p) = d.get("path").and_then(|v| v.as_str()) {
+                entries.push(p);
+            }
+        }
+    }
+    for rel in entries {
+        if let Ok(path) = validate_owned_destination(root, rel, kind, row_id, project_id) {
+            paths.insert(path.to_string_lossy().into_owned());
+        }
+    }
+    paths
+}
+
+/// An ACTIVE committed row (or a COMMITTED intent behind one) for
+/// ANOTHER transaction whose destination or any derivative path
+/// overlaps this intent's destination or derivatives. Returns the
+/// conflicting {"kind", "id", "transaction_id", "path"} or None. The
+/// caller MUST hold the registry lock.
+///
+/// Ownership of a directory is not ownership of a transaction: a
+/// committed take's bytes are never another intent's to delete, even
+/// when the conflicting intent names the same destination. The
+/// intent's OWN row (same transaction) is not a conflict. A legacy
+/// active row (no transaction) counts as committed output; a row
+/// whose intent is dead (ABORTED/REVOKED) is stale, not live output;
+/// a row whose intent is unreadable fails closed (an overlap is a
+/// conflict).
+fn conflicting_committed_output(
+    root: &Path,
+    intent: &serde_json::Value,
+) -> Option<serde_json::Value> {
+    let tx_id = intent
+        .get("transaction_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let mine = intent_owned_paths(root, intent);
+    if mine.is_empty() {
+        return None;
+    }
+    let doc = read_registry(root).ok()?;
+    let version = doc
+        .get("version")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(REGISTRY_SCHEMA_VERSION);
+    let outputs = doc.get("outputs")?.as_array()?;
+    for row in outputs {
+        if row.get("status").and_then(|v| v.as_str()) != Some("active") {
+            continue;
+        }
+        let row_tx = row.get("transaction_id").and_then(|v| v.as_str());
+        if row_tx == Some(tx_id) {
+            continue;
+        }
+        let (kind, row_id) = row_identity(row, version);
+        let (Some(kind), Some(row_id)) = (kind, row_id) else {
+            continue;
+        };
+        let mut row_paths = std::collections::HashSet::new();
+        let dest = row
+            .get("destination")
+            .or_else(|| row.get("output_file"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if !dest.is_empty() {
+            if let Ok(path) = validate_owned_destination(
+                root,
+                dest,
+                &kind,
+                &row_id,
+                row.get("project_id").and_then(|v| v.as_str()),
+            ) {
+                row_paths.insert(path.to_string_lossy().into_owned());
+            }
+        }
+        if let Some(rtx) = row_tx {
+            match load_intent(root, rtx) {
+                Ok(row_intent) => {
+                    if matches!(
+                        row_intent.get("state").and_then(|v| v.as_str()),
+                        Some("ABORTED") | Some("REVOKED")
+                    ) {
+                        // Stale row for a dead publication: its bytes
+                        // are orphaned, not live output — not a
+                        // conflict.
+                        continue;
+                    }
+                    row_paths.extend(intent_owned_paths(root, &row_intent));
+                }
+                Err(_) => {
+                    // The row's transaction is unreadable: fail closed
+                    // — an overlap with this row is a conflict.
+                }
+            }
+        }
+        // A legacy row (no transaction) is a live take by definition.
+        let mut overlap: Vec<&String> = mine.intersection(&row_paths).collect();
+        if !overlap.is_empty() {
+            overlap.sort();
+            return Some(serde_json::json!({
+                "kind": kind, "id": row_id,
+                "transaction_id": row_tx,
+                "path": overlap[0],
+            }));
+        }
+    }
+    None
+}
+
 fn recover_intent_locked(root: &Path, intent: &serde_json::Value) -> Result<&'static str, String> {
     let tx_id = intent
         .get("transaction_id")
@@ -1456,14 +1688,47 @@ fn recover_intent_locked(root: &Path, intent: &serde_json::Value) -> Result<&'st
             }
             Ok("uncertain")
         };
-    // (1) Authorization first: a revoked/replaced identity invalidates
-    // the work no matter how far publication got. Delete the owned
-    // derivatives and certify REVOKED only when every path is verified
-    // gone; any uncertain path quarantines instead.
-    let auth_ok = intent
-        .get("authorization")
-        .is_some_and(|snap| verify_authorization(root, &presenter_id, snap).is_ok());
-    if !auth_ok {
+    // (0) Conflicting committed output FIRST: no destructive step may
+    // run before ownership is checked.
+    if let Some(conflict) = conflicting_committed_output(root, intent) {
+        return quarantine(
+            root,
+            &tx_id,
+            &state,
+            &format!(
+                "conflicts with committed ({}, {}) transaction {} at {} — HOLD, bytes preserved",
+                conflict.get("kind").and_then(|v| v.as_str()).unwrap_or(""),
+                conflict.get("id").and_then(|v| v.as_str()).unwrap_or(""),
+                conflict
+                    .get("transaction_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(""),
+                conflict.get("path").and_then(|v| v.as_str()).unwrap_or(""),
+            ),
+        );
+    }
+    // (1) Authorization, typed: a DEFINITIVE mismatch (revoked/
+    // replaced identity) invalidates the work no matter how far
+    // publication got — delete the owned derivatives and certify
+    // REVOKED only when every path is verified gone. An UNAVAILABLE
+    // identity (missing/unreadable/corrupt files) quarantines with NO
+    // deletion: uncertainty denies access but never destroys evidence.
+    let (auth_status, auth_reason) = match intent.get("authorization") {
+        Some(snap) => check_authorization(root, &presenter_id, snap),
+        None => (
+            AuthorizationStatus::Mismatch,
+            "intent has no authorization snapshot".to_string(),
+        ),
+    };
+    if auth_status == AuthorizationStatus::Unavailable {
+        return quarantine(
+            root,
+            &tx_id,
+            &state,
+            &format!("authorization unavailable — HOLD: {auth_reason}"),
+        );
+    }
+    if auth_status == AuthorizationStatus::Mismatch {
         let outcome = delete_owned_derivatives(root, intent);
         if outcome.uncertain.is_empty() {
             transition_intent(
@@ -1490,7 +1755,10 @@ fn recover_intent_locked(root: &Path, intent: &serde_json::Value) -> Result<&'st
         }
     }
     // (3) Job terminally failed (failed marker + non-done result) ->
-    // delete + ABORTED when verified, else UNCERTAIN.
+    // delete + ABORTED when verified, else UNCERTAIN. From PREPARED,
+    // or from UNCERTAIN whose durable last forward state is PREPARED
+    // (it provably never got past PREPARED). Any other UNCERTAIN
+    // intent stays UNCERTAIN — no auto-abort on uncertainty.
     if kind == "job" {
         let job_dir = root.join("jobs").join(&row_id);
         let failed = job_dir.join(".failed").is_file();
@@ -1501,6 +1769,11 @@ fn recover_intent_locked(root: &Path, intent: &serde_json::Value) -> Result<&'st
             }
         }
         if failed && !result_done {
+            if state == "UNCERTAIN"
+                && intent.get("last_forward_state").and_then(|v| v.as_str()) != Some("PREPARED")
+            {
+                return Ok("uncertain");
+            }
             let outcome = delete_owned_derivatives(root, intent);
             if outcome.uncertain.is_empty() {
                 transition_intent(
@@ -1664,8 +1937,21 @@ fn recover_intent_locked(root: &Path, intent: &serde_json::Value) -> Result<&'st
         )?;
         return Ok("committed");
     }
-    // (5) Provably never completed: PREPARED/UNCERTAIN with incomplete
-    // evidence -> delete + ABORTED when verified, else UNCERTAIN.
+    // (5) Provably never completed: PREPARED with incomplete evidence,
+    // or UNCERTAIN whose durable last_forward_state is PREPARED (it
+    // provably never got past PREPARED — a retry after an obstruction
+    // clears may abort) -> delete + ABORTED when verified, else
+    // UNCERTAIN. Any other UNCERTAIN intent NEVER auto-aborts on
+    // incomplete evidence: it may originate REGISTERED/AUDITED, and
+    // its last forward state is preserved durably for a later
+    // recovery or operator. An UNCERTAIN intent with NO recorded
+    // last forward state (quarantined before FR2) also stays: its
+    // origin is unproven.
+    if state == "UNCERTAIN"
+        && intent.get("last_forward_state").and_then(|v| v.as_str()) != Some("PREPARED")
+    {
+        return Ok("uncertain");
+    }
     if state == "PREPARED" || state == "UNCERTAIN" {
         let outcome = delete_owned_derivatives(root, intent);
         if outcome.uncertain.is_empty() {
@@ -1700,35 +1986,122 @@ pub struct RecoveryReport {
     pub uncertain: Vec<String>,
 }
 
+/// The identity fields a later reload must match exactly for a
+/// recovery to act on an enumerated intent: kind/id/presenter/
+/// project/step/destination/hash/bytes/authorization. Any change
+/// means a cooperating writer moved the intent meanwhile — the
+/// recovery must not act on the stale snapshot.
+fn intent_identity_snapshot(intent: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!([
+        intent.get("kind"),
+        intent.get("id"),
+        intent.get("presenter_id"),
+        intent.get("project_id"),
+        intent.get("step_id"),
+        intent.get("destination"),
+        intent.get("content_sha256"),
+        intent.get("content_bytes"),
+        intent.get("authorization"),
+    ])
+}
+
 /// Enumerate all unresolved intents under the registry lock and
 /// resolve each idempotently. Run on restart, before revocation
 /// inventory, and before acceptance access.
+///
+/// Per-identity ordered locking (FR2/P1.1): the enumeration snapshot
+/// is taken under the registry lock, the lock is RELEASED, and each
+/// intent is then recovered under THAT intent's presenter lock
+/// followed by the registry lock (declared order: presenter ->
+/// registry — a presenter lock is NEVER acquired while the registry
+/// lock is held). The intent is reloaded and its identity
+/// revalidated under the locks before any effect; a changed, vanished,
+/// or already-terminal intent is reported uncertain (or skipped) and
+/// left for a later run. A presenter lock that cannot be acquired
+/// reports that identity uncertain WITHOUT blocking the others. No
+/// all-presenter recovery ever runs under one presenter's lock.
 pub fn recover_unresolved_intents(root: &Path) -> Result<RecoveryReport, String> {
-    let _lock = acquire_registry_lock(root)?;
-    recover_unresolved_intents_locked(root)
+    recover_unresolved_intents_with_timeout(root, REGISTRY_LOCK_TIMEOUT)
 }
 
-/// The locked core of recover_unresolved_intents: the caller MUST
-/// hold the registry lock.
-pub fn recover_unresolved_intents_locked(root: &Path) -> Result<RecoveryReport, String> {
+pub fn recover_unresolved_intents_with_timeout(
+    root: &Path,
+    presenter_lock_timeout: Duration,
+) -> Result<RecoveryReport, String> {
     let mut report = RecoveryReport::default();
-    let (intents, malformed) = list_intents(root);
-    for name in malformed {
-        report
-            .uncertain
-            .push(name.trim_end_matches(".json").to_string());
-    }
-    for intent in intents {
-        let state = intent.get("state").and_then(|v| v.as_str()).unwrap_or("");
-        if TERMINAL_STATES.contains(&state) {
-            continue;
+    let snapshot: Vec<(String, serde_json::Value)>;
+    {
+        let _lock = acquire_registry_lock(root)?;
+        let (intents, malformed) = list_intents(root);
+        for name in malformed {
+            report
+                .uncertain
+                .push(name.trim_end_matches(".json").to_string());
         }
-        let tx = intent
-            .get("transaction_id")
+        snapshot = intents
+            .iter()
+            .filter(|intent| {
+                !intent
+                    .get("state")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| TERMINAL_STATES.contains(&s))
+            })
+            .map(|intent| {
+                (
+                    intent
+                        .get("transaction_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    intent_identity_snapshot(intent),
+                )
+            })
+            .collect();
+    }
+    for (tx, identity) in snapshot {
+        let presenter_id = identity
+            .get(2)
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        match recover_intent_locked(root, &intent)? {
+        // Presenter-lock failure is per-identity (timeout or invalid
+        // id): report uncertain and keep recovering the others. The
+        // registry lock and the recovery itself are SYSTEMIC: an error
+        // there (a corrupt registry, a failed write) propagates and
+        // fails the whole recovery — the runner exits 2 instead of
+        // reporting the identity uncertain and processing jobs
+        // against a broken inventory.
+        let _plock = match crate::narration::acquire_presenter_lock_with_timeout(
+            root,
+            &presenter_id,
+            presenter_lock_timeout,
+        ) {
+            Ok(l) => l,
+            Err(_) => {
+                report.uncertain.push(tx);
+                continue;
+            }
+        };
+        let _rlock = acquire_registry_lock(root)?;
+        let current = match load_intent(root, &tx) {
+            Ok(c) => c,
+            Err(_) => {
+                report.uncertain.push(tx);
+                continue;
+            }
+        };
+        if current
+            .get("state")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| TERMINAL_STATES.contains(&s))
+        {
+            continue;
+        }
+        if intent_identity_snapshot(&current) != identity {
+            report.uncertain.push(tx);
+            continue;
+        }
+        match recover_intent_locked(root, &current)? {
             "committed" => report.committed.push(tx),
             "aborted" => report.aborted.push(tx),
             "revoked" => report.revoked.push(tx),
@@ -1738,7 +2111,96 @@ pub fn recover_unresolved_intents_locked(root: &Path) -> Result<RecoveryReport, 
     Ok(report)
 }
 
+/// Recover the unresolved intent for ONE identity (kind, row_id)
+/// under the caller's locks (presenter lock for presenter_id, then
+/// registry lock). Returns the outcome ("committed" / "aborted" /
+/// "revoked" / "uncertain", or "none" when no unresolved intent
+/// exists for the identity). An unresolved intent for the same
+/// identity naming ANOTHER presenter is a conflicting unresolved
+/// ownership: Err (HOLD) — never recover another presenter's intent
+/// under the wrong lock. A malformed intent file cannot be
+/// attributed to any identity, so its presence also HOLDS.
+pub fn recover_unresolved_for_identity_locked(
+    root: &Path,
+    kind: &str,
+    row_id: &str,
+    presenter_id: &str,
+) -> Result<&'static str, String> {
+    let (intents, malformed) = list_intents(root);
+    if !malformed.is_empty() {
+        return Err(format!(
+            "malformed intent files present {malformed:?} — HOLD: \
+             unattributable corruption must be resolved before any new \
+             publication"
+        ));
+    }
+    for intent in intents {
+        if intent.get("kind").and_then(|v| v.as_str()) != Some(kind)
+            || intent.get("id").and_then(|v| v.as_str()) != Some(row_id)
+        {
+            continue;
+        }
+        if intent
+            .get("state")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| TERMINAL_STATES.contains(&s))
+        {
+            continue;
+        }
+        if intent.get("presenter_id").and_then(|v| v.as_str()) != Some(presenter_id) {
+            return Err(format!(
+                "unresolved intent {} for ({kind}, {row_id}) belongs to presenter {:?}, not {presenter_id:?} — conflicting unresolved ownership (HOLD), refusing publication",
+                intent.get("transaction_id").and_then(|v| v.as_str()).unwrap_or(""),
+                intent.get("presenter_id").and_then(|v| v.as_str()).unwrap_or(""),
+            ));
+        }
+        return recover_intent_locked(root, &intent);
+    }
+    Ok("none")
+}
+
 // --- access check (the committed-proof consumer) -----------------------------
+
+/// The canonical absolute path of a committed output, for the local
+/// preview gate: allowed ONLY when the access check passes, resolved
+/// from the verified row under the same registry lock. The UI must
+/// never construct a preview path from a result record — it asks
+/// here. Returns Err on any denial, or when the destination file is
+/// not live (the row claims bytes that are not on disk).
+pub fn preview_output_path(root: &Path, kind: &str, row_id: &str) -> Result<PathBuf, String> {
+    if kind != "job" && kind != "pptx" {
+        return Err(format!("unknown kind {kind:?}"));
+    }
+    let _lock = acquire_registry_lock(root)?;
+    let (allowed, reason) = check_access_locked(root, kind, row_id);
+    if !allowed {
+        return Err(format!(
+            "managed-output access denied for ({kind}, {row_id}): {reason}"
+        ));
+    }
+    let doc = read_registry(root)?;
+    let row = find_row(&doc, kind, row_id)
+        .ok_or_else(|| format!("no registry row for ({kind}, {row_id})"))?;
+    let destination = row
+        .get("destination")
+        .or_else(|| row.get("output_file"))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| format!("registry row for ({kind}, {row_id}) has no destination"))?;
+    let path = validate_owned_destination(
+        root,
+        destination,
+        kind,
+        row_id,
+        row.get("project_id").and_then(|v| v.as_str()),
+    )?;
+    if !path.is_file() {
+        return Err(format!(
+            "managed output for ({kind}, {row_id}) is not a live file: {}",
+            path.display()
+        ));
+    }
+    Ok(path)
+}
 
 /// Whether a registered output may be accessed. Allowed ONLY when the
 /// registry row is active; the row's transaction names a COMMITTED
@@ -1945,16 +2407,41 @@ pub fn verify_managed_access(root: &Path, kind: &str, row_id: &str) -> Result<()
 /// content hash under the lock — so the receipt binds the exact row
 /// (transaction_id, output hash, authorization snapshot).
 /// Returns the callback's receipt value.
+/// The verified acceptance context handed to the callback: the
+/// registry row and the exact job/result/render-manifest records,
+/// all reloaded under the held presenter + registry locks, plus the
+/// live output hash computed under those locks. The callback MUST
+/// build the receipt from THIS context — never from records read
+/// outside the locks — and write the receipt + manifest attachment
+/// from these verified values. A stale manifest or row cannot reach
+/// the callback: the gate reloads and revalidates them first.
+#[derive(Debug, Clone)]
+pub struct AcceptanceContext {
+    /// The verified registry row (cloned under the locks).
+    pub row: serde_json::Value,
+    /// Parsed job.json, reloaded under the locks (kind "job" only;
+    /// Null for other kinds).
+    pub job_manifest: serde_json::Value,
+    /// Parsed result.json, reloaded under the locks (kind "job" only).
+    pub result: serde_json::Value,
+    /// Parsed render-manifest.json, reloaded under the locks (kind
+    /// "job" only).
+    pub render_manifest: serde_json::Value,
+    /// The live output hash, computed under the locks.
+    pub output_sha256: String,
+    /// The job directory (kind "job" only; empty otherwise).
+    pub job_dir: PathBuf,
+}
+
 pub fn accept_managed_output<F>(
     root: &Path,
     kind: &str,
     row_id: &str,
     presenter_id: &str,
-    output_sha256: &str,
     accept: F,
 ) -> Result<serde_json::Value, String>
 where
-    F: FnOnce(&serde_json::Value) -> Result<serde_json::Value, String>,
+    F: FnOnce(&AcceptanceContext) -> Result<serde_json::Value, String>,
 {
     if kind != "job" && kind != "pptx" {
         return Err(format!("unknown kind {kind:?}"));
@@ -1964,11 +2451,24 @@ where
     // instead of interleaving between the gate and the receipt.
     let _plock = crate::narration::acquire_presenter_lock(root, presenter_id)?;
     let _rlock = acquire_registry_lock(root)?;
-    recover_unresolved_intents_locked(root)?;
-    // The gate, run under the held locks: full access check (row-intent
-    // binding + live exact authorization + live bytes) plus the
-    // reviewed output hash matching the row.
-    let gate = |root: &Path| -> Result<serde_json::Value, String> {
+    // Per-identity recovery only: a foreign presenter's unresolved
+    // intent HOLDS (never recover another presenter under this
+    // lock); an uncertain outcome refuses acceptance.
+    match recover_unresolved_for_identity_locked(root, kind, row_id, presenter_id)? {
+        "uncertain" => {
+            return Err(format!(
+                "unresolved intent for ({kind}, {row_id}) is UNCERTAIN — refusing acceptance"
+            ));
+        }
+        _ => {}
+    }
+    // The gate, run under the held locks: full access check
+    // (row-intent binding + live exact authorization + live bytes),
+    // the row's presenter bound to the LOCKED presenter (the caller
+    // supplies the id, but only the row binds it), and — for jobs —
+    // the exact job/result/render-manifest records reloaded under the
+    // locks with digest + identity validated against the live bytes.
+    let gate = |root: &Path| -> Result<AcceptanceContext, String> {
         let (allowed, reason) = check_access_locked(root, kind, row_id);
         if !allowed {
             return Err(format!(
@@ -1982,20 +2482,170 @@ where
             .unwrap_or(REGISTRY_SCHEMA_VERSION);
         let row = find_row(&doc, kind, row_id)
             .ok_or_else(|| format!("no registry row for ({kind}, {row_id})"))?;
-        let hash = row_content_hash(row, version);
-        if hash.as_deref() != Some(output_sha256) {
+        if row.get("presenter_id").and_then(|v| v.as_str()) != Some(presenter_id) {
             return Err(format!(
-                "reviewed output hash {output_sha256} does not match the registry row {hash:?} for ({kind}, {row_id})"
+                "registry row for ({kind}, {row_id}) belongs to presenter {:?}, not {presenter_id:?} — refusing acceptance",
+                row.get("presenter_id").and_then(|v| v.as_str()).unwrap_or("")
             ));
         }
-        Ok(row.clone())
+        let mut job_manifest = serde_json::Value::Null;
+        let mut result = serde_json::Value::Null;
+        let mut render_manifest = serde_json::Value::Null;
+        let mut output_sha256 = String::new();
+        let mut job_dir = PathBuf::new();
+        if kind == "job" {
+            job_dir = root.join("jobs").join(row_id);
+            // job.json: canonical identity + presenter binding, read
+            // under the locks (never the caller's copy).
+            let job_bytes = fs::read(job_dir.join("job.json")).map_err(|e| {
+                format!("job {row_id} has no job.json: {e}")
+            })?;
+            job_manifest = serde_json::from_slice(&job_bytes)
+                .map_err(|e| format!("job {row_id} job.json is corrupt: {e}"))?;
+            if job_manifest.get("job_id").and_then(|v| v.as_str()) != Some(row_id) {
+                return Err(format!(
+                    "job.json job_id {:?} != {row_id:?} — stale manifest, refusing acceptance",
+                    job_manifest.get("job_id").and_then(|v| v.as_str()).unwrap_or("")
+                ));
+            }
+            if job_manifest.get("presenter_id").and_then(|v| v.as_str()) != Some(presenter_id) {
+                return Err(format!(
+                    "job.json presenter {:?} != {presenter_id:?} — stale manifest, refusing acceptance",
+                    job_manifest.get("presenter_id").and_then(|v| v.as_str()).unwrap_or("")
+                ));
+            }
+            // result.json + render manifest + live hash, all under
+            // the locks. The manifest's identity is its job_id +
+            // output_hash (job_id is unique per job; the presenter
+            // is bound through job.json + the row).
+            let result_bytes = fs::read(job_dir.join("result.json")).map_err(|e| {
+                format!("job {row_id} has no result.json: {e}")
+            })?;
+            let parsed_result: crate::narration::NarrationResult =
+                serde_json::from_slice(&result_bytes)
+                    .map_err(|e| format!("job {row_id} result.json is corrupt: {e}"))?;
+            let (live, manifest) =
+                crate::narration::verify_acceptance_output(&job_dir, &parsed_result)?;
+            if manifest.job_id != row_id {
+                return Err(format!(
+                    "render manifest job_id {:?} != {row_id:?} — stale manifest, refusing acceptance",
+                    manifest.job_id
+                ));
+            }
+            let hash = row_content_hash(&row, version);
+            if hash.as_deref() != Some(live.as_str()) {
+                return Err(format!(
+                    "live output hash {live} does not match the registry row {hash:?} for ({kind}, {row_id})"
+                ));
+            }
+            result = serde_json::to_value(&parsed_result)
+                .map_err(|e| format!("cannot encode result.json: {e}"))?;
+            render_manifest = serde_json::to_value(&manifest)
+                .map_err(|e| format!("cannot encode render manifest: {e}"))?;
+            output_sha256 = live;
+        } else {
+            // PPTX has no job records: the row hash is the binding
+            // (check_access already verified the live bytes).
+            output_sha256 = row_content_hash(&row, version).ok_or_else(|| {
+                format!("registry row for ({kind}, {row_id}) has no content hash")
+            })?;
+        }
+        Ok(AcceptanceContext {
+            row: row.clone(),
+            job_manifest,
+            result,
+            render_manifest,
+            output_sha256,
+            job_dir,
+        })
     };
-    let row = gate(root)?;
-    let receipt = accept(&row)?;
-    // Re-verify the gate after the callback: a revocation that landed
-    // during the receipt write is caught before anything is returned.
-    let _row_after = gate(root)?;
+    let ctx = gate(root)?;
+    let receipt = accept(&ctx)?;
+    // Re-verify the gate after the callback BEFORE auditing: a
+    // revocation that landed during the writes, or a manifest
+    // replaced by a concurrent writer, is caught before anything is
+    // recorded as accepted — an audit event must never claim an
+    // acceptance the command then fails.
+    let _ctx_after = gate(root)?;
+    // The audit is part of the acceptance transaction: appended
+    // under the same locks, deduped on (event, job_id,
+    // transaction_id), and a failed append fails the command — no
+    // success on partial. The receipt + manifest attachment the
+    // callback wrote are never read as an acceptance signal on their
+    // own (no reader treats acceptance.json as acceptance), so a
+    // retry after a partial failure is idempotent: the callback
+    // re-runs with identical content and the audit dedups.
+    let tx_id = ctx
+        .row
+        .get("transaction_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let (events, _) = read_audit_events(root);
+    let already = events.iter().any(|e| {
+        e.get("event").and_then(|v| v.as_str()) == Some("output_accepted")
+            && e.get("job_id").and_then(|v| v.as_str()) == Some(row_id)
+            && e.get("transaction_id").and_then(|v| v.as_str()) == Some(tx_id)
+    });
+    if !already {
+        let event = serde_json::json!({
+            "event": "output_accepted",
+            "job_id": row_id,
+            "transaction_id": tx_id,
+            "verdict": receipt.get("verdict").and_then(|v| v.as_str()).unwrap_or(""),
+            "presenter_by": receipt.get("presenter_by").and_then(|v| v.as_str()).unwrap_or(""),
+            "reviewer_by": receipt.get("reviewer_by").and_then(|v| v.as_str()).unwrap_or(""),
+        });
+        append_audit_locked(root, &event)?;
+    }
     Ok(receipt)
+}
+
+/// The typed durable-intent state for one identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DurableIntentState {
+    /// A non-terminal intent exists for the identity.
+    Present,
+    /// No intent exists for the identity, or only terminal
+    /// (ABORTED/REVOKED) ones — AND the intent list read cleanly.
+    Absent,
+    /// The registry lock could not be acquired, or a malformed intent
+    /// file exists (an unattributable record may belong to this
+    /// identity). Unknown must never authorize ordinary cleanup: the
+    /// caller preserves state on unknown.
+    Unknown,
+}
+
+/// 'Present' | 'Absent' | 'Unknown' for (kind, row_id). See
+/// [`DurableIntentState`].
+pub fn durable_intent_state(root: &Path, kind: &str, row_id: &str) -> DurableIntentState {
+    durable_intent_state_with_timeout(root, kind, row_id, REGISTRY_LOCK_TIMEOUT)
+}
+
+pub fn durable_intent_state_with_timeout(
+    root: &Path,
+    kind: &str,
+    row_id: &str,
+    timeout: Duration,
+) -> DurableIntentState {
+    let Ok(_lock) = acquire_registry_lock_with_timeout(root, timeout) else {
+        return DurableIntentState::Unknown;
+    };
+    let (intents, malformed) = list_intents(root);
+    if !malformed.is_empty() {
+        return DurableIntentState::Unknown;
+    }
+    if intents.iter().any(|intent| {
+        intent.get("kind").and_then(|v| v.as_str()) == Some(kind)
+            && intent.get("id").and_then(|v| v.as_str()) == Some(row_id)
+            && intent
+                .get("state")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s != "ABORTED" && s != "REVOKED")
+    }) {
+        DurableIntentState::Present
+    } else {
+        DurableIntentState::Absent
+    }
 }
 
 /// True when an intent exists for (kind, row_id) in any state other
@@ -2003,20 +2653,23 @@ where
 /// state (PREPARED, FILES_PUBLISHED, REGISTERED, AUDITED, UNCERTAIN,
 /// or COMMITTED) that only recovery may resolve. A caller that hits
 /// an error after publication must preserve the state and return
-/// without ordinary failure cleanup when this is True.
+/// without ordinary failure cleanup when this is True. Fail-closed:
+/// an UNKNOWN state (registry lock unavailable, or a malformed
+/// intent file that may belong to this identity) also returns True —
+/// an unproven absence never authorizes cleanup. Only a proven
+/// 'Absent' returns False.
 pub fn has_durable_intent(root: &Path, kind: &str, row_id: &str) -> bool {
-    let Ok(_lock) = acquire_registry_lock(root) else {
-        return false;
-    };
-    let (intents, _) = list_intents(root);
-    intents.iter().any(|intent| {
-        intent.get("kind").and_then(|v| v.as_str()) == Some(kind)
-            && intent.get("id").and_then(|v| v.as_str()) == Some(row_id)
-            && intent
-                .get("state")
-                .and_then(|v| v.as_str())
-                .is_some_and(|s| s != "ABORTED" && s != "REVOKED")
-    })
+    durable_intent_state(root, kind, row_id) != DurableIntentState::Absent
+}
+
+pub fn has_durable_intent_with_timeout(
+    root: &Path,
+    kind: &str,
+    row_id: &str,
+    timeout: Duration,
+) -> bool {
+    durable_intent_state_with_timeout(root, kind, row_id, timeout)
+        != DurableIntentState::Absent
 }
 
 // --- revocation support ------------------------------------------------------
@@ -2054,17 +2707,43 @@ pub fn revoke_presenter_intents(
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
+        // Ownership FIRST (FR2/P1.2): a conflicting committed take's
+        // bytes are never this revocation's to delete. Quarantine
+        // the intent and leave the bytes alone.
+        if let Some(conflict) = conflicting_committed_output(root, &intent) {
+            let state = intent.get("state").and_then(|v| v.as_str()).unwrap_or("");
+            if state != "UNCERTAIN" {
+                transition_intent(
+                    root,
+                    &tx,
+                    "UNCERTAIN",
+                    &format!(
+                        "conflicts with committed ({}, {}) transaction {} at {} — HOLD, bytes preserved",
+                        conflict.get("kind").and_then(|v| v.as_str()).unwrap_or(""),
+                        conflict.get("id").and_then(|v| v.as_str()).unwrap_or(""),
+                        conflict.get("transaction_id").and_then(|v| v.as_str()).unwrap_or(""),
+                        conflict.get("path").and_then(|v| v.as_str()).unwrap_or(""),
+                    ),
+                )?;
+            }
+            uncertain.push(tx);
+            continue;
+        }
         // Certify the revocation ONLY when every owned path is
         // verified gone; any uncertain path quarantines the intent
         // instead of recording a REVOKED that leaves files behind.
         let outcome = delete_owned_derivatives(root, &intent);
         if !outcome.uncertain.is_empty() {
-            transition_intent(
-                root,
-                &tx,
-                "UNCERTAIN",
-                "revocation cleanup uncertain — HOLD",
-            )?;
+            // Already UNCERTAIN stays UNCERTAIN (UNCERTAIN -> UNCERTAIN
+            // is not a transition); only move it when it is not.
+            if intent.get("state").and_then(|v| v.as_str()) != Some("UNCERTAIN") {
+                transition_intent(
+                    root,
+                    &tx,
+                    "UNCERTAIN",
+                    "revocation cleanup uncertain — HOLD",
+                )?;
+            }
             uncertain.push(tx);
             continue;
         }
@@ -2187,6 +2866,15 @@ fn fence_project_locked(
     let fence_dir = root.join(FENCES_DIRNAME);
     fs::create_dir_all(&fence_dir).map_err(|e| format!("cannot create fences dir: {e}"))?;
     let path = fence_path(root, project_id);
+    // Fail-closed (FR2/P1.4): a non-regular object at the fence path
+    // (directory, symlink, FIFO) is a HOLD, never a bare I/O error
+    // and never silently overwritten.
+    if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink() || !m.is_file())
+    {
+        return Err(format!(
+            "fence record for {project_id:?} is malformed (not a regular file) (HOLD)"
+        ));
+    }
     if path.is_file() {
         let bytes = fs::read(&path).map_err(|e| format!("cannot read fence record: {e}"))?;
         let doc: serde_json::Value = serde_json::from_slice(&bytes)
@@ -2222,7 +2910,9 @@ pub fn is_project_fenced(root: &Path, project_id: &str) -> bool {
     if !project_id_valid(project_id) {
         return false;
     }
-    fence_path(root, project_id).is_file()
+    // Fail-closed: ANY filesystem object at the fence path (regular
+    // file, symlink, directory) counts as fenced.
+    std::fs::symlink_metadata(fence_path(root, project_id)).is_ok()
 }
 
 /// Reconcile one project's managed outputs: enumerate its registry
@@ -3445,5 +4135,864 @@ mod tests {
         assert!(!job_dir.join("output.mp4").exists());
         // The directory-as-file was never touched.
         assert!(job_dir.join("captions.vtt").is_dir());
+    }
+
+    // --- FR2: P1.1 recovery lock order ---------------------------------------
+
+    /// Parameterized drive_job_to_state: same manual walk, but the
+    /// presenter is a parameter so two-presenter barriers can be built.
+    fn drive_job_to_state_as(
+        root: &Path,
+        job_id: &str,
+        presenter: &str,
+        auth: &serde_json::Value,
+        target: &str,
+    ) -> serde_json::Value {
+        let data = b"fake mp4 bytes";
+        let (sha, len) = (sha256_hex(data), data.len() as u64);
+        let job_dir = root.join("jobs").join(job_id);
+        fs::create_dir_all(&job_dir).unwrap();
+        fs::write(job_dir.join(".processing"), b"").unwrap();
+        let _lock = acquire_registry_lock(root).unwrap();
+        let intent = create_intent(
+            root,
+            "job",
+            job_id,
+            presenter,
+            None,
+            None,
+            &format!("jobs/{job_id}/output.mp4"),
+            &sha,
+            len,
+            auth,
+            &[],
+        )
+        .unwrap();
+        let tx = intent["transaction_id"].as_str().unwrap().to_string();
+        if target == "PREPARED" {
+            return intent;
+        }
+        fake_final(root, job_id, data);
+        write_json(
+            &job_dir.join("result.json"),
+            &serde_json::json!({"status": "done", "job_id": job_id,
+                                "render": {"output_sha256": sha,
+                                           "output_bytes": len}}),
+        );
+        transition_intent(root, &tx, "FILES_PUBLISHED", "").unwrap();
+        if target == "FILES_PUBLISHED" {
+            return load_intent(root, &tx).unwrap();
+        }
+        let mut doc = read_registry(root).unwrap();
+        let row = serde_json::json!({
+            "kind": "job", "id": job_id, "presenter_id": presenter,
+            "destination": format!("jobs/{job_id}/output.mp4"),
+            "content_sha256": sha, "content_bytes": len,
+            "status": "active", "transaction_id": tx,
+            "publication_state": "committed", "authorization": auth,
+            "job_id": job_id, "output_file": format!("jobs/{job_id}/output.mp4"),
+            "output_sha256": sha,
+        });
+        doc["outputs"].as_array_mut().unwrap().push(row);
+        write_registry(root, &doc).unwrap();
+        transition_intent(root, &tx, "REGISTERED", "").unwrap();
+        if target == "REGISTERED" {
+            return load_intent(root, &tx).unwrap();
+        }
+        append_audit_locked(
+            root,
+            &serde_json::json!({
+                "event": "job_completed", "job_id": job_id,
+                "presenter_id": presenter, "output_sha256": sha,
+                "transaction_id": tx,
+                "destination": format!("jobs/{job_id}/output.mp4"),
+                "content_sha256": sha,
+            }),
+        )
+        .unwrap();
+        transition_intent(root, &tx, "AUDITED", "").unwrap();
+        load_intent(root, &tx).unwrap()
+    }
+
+    /// A fully committed job via the public API + recovery. Returns the
+    /// reloaded COMMITTED intent.
+    fn committed_job_as(
+        root: &Path,
+        job_id: &str,
+        presenter: &str,
+        auth: &serde_json::Value,
+    ) -> serde_json::Value {
+        let intent = drive_job_to_state_as(root, job_id, presenter, auth, "AUDITED");
+        let tx = intent["transaction_id"].as_str().unwrap().to_string();
+        let report = recover_unresolved_intents(root).unwrap();
+        assert!(
+            report.committed.contains(&tx),
+            "job {job_id} must commit on recovery, got {report:?}"
+        );
+        load_intent(root, &tx).unwrap()
+    }
+
+    #[test]
+    fn fr2_global_recovery_uses_each_presenters_own_lock() {
+        // A committed job (tyler) + an unresolved PREPARED job (gabby).
+        // Global recovery resolves gabby's intent and leaves tyler's
+        // committed take — bytes, row, and intent — untouched.
+        let root = temp_dir();
+        let auth_a = make_presenter(&root, "tyler-welch");
+        let auth_b = make_presenter(&root, "gabby-smith");
+        let intent_a = committed_job_as(&root, "job-a", "tyler-welch", &auth_a);
+        let intent_b = drive_job_to_state_as(&root, "job-b", "gabby-smith", &auth_b, "PREPARED");
+        let tx_b = intent_b["transaction_id"].as_str().unwrap().to_string();
+        let report = recover_unresolved_intents(&root).unwrap();
+        assert!(report.aborted.contains(&tx_b), "gabby's PREPARED intent must abort, got {report:?}");
+        assert!(report.committed.is_empty(), "nothing else may commit, got {report:?}");
+        assert!(report.uncertain.is_empty(), "nothing may quarantine, got {report:?}");
+        assert!(root.join("jobs").join("job-a").join("output.mp4").is_file());
+        let doc = read_registry(&root).unwrap();
+        let row = find_row(&doc, "job", "job-a").unwrap();
+        assert_eq!(row["status"], "active");
+        assert_eq!(row["transaction_id"], intent_a["transaction_id"]);
+        assert!(check_access(&root, "job", "job-a").0);
+    }
+
+    #[test]
+    fn fr2_recovery_presenter_lock_timeout_reports_that_identity_uncertain() {
+        // Hold tyler's presenter lock for the whole recovery; a short
+        // presenter timeout must report tyler's identity uncertain
+        // WITHOUT blocking gabby's recovery.
+        let root = temp_dir();
+        let auth_a = make_presenter(&root, "tyler-welch");
+        let auth_b = make_presenter(&root, "gabby-smith");
+        let intent_a = drive_job_to_state_as(&root, "job-a", "tyler-welch", &auth_a, "PREPARED");
+        let intent_b = drive_job_to_state_as(&root, "job-b", "gabby-smith", &auth_b, "PREPARED");
+        let tx_a = intent_a["transaction_id"].as_str().unwrap().to_string();
+        let tx_b = intent_b["transaction_id"].as_str().unwrap().to_string();
+        let root2 = root.clone();
+        let handle = std::thread::spawn(move || {
+            let _plock =
+                crate::narration::acquire_presenter_lock(&root2, "tyler-welch").unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let report = recover_unresolved_intents_with_timeout(
+            &root,
+            std::time::Duration::from_millis(200),
+        )
+        .unwrap();
+        handle.join().unwrap();
+        assert!(report.uncertain.contains(&tx_a), "tyler's intent must be uncertain on lock timeout, got {report:?}");
+        assert!(report.aborted.contains(&tx_b), "gabby's intent must still abort, got {report:?}");
+        // Tyler's intent is untouched: still PREPARED, still recoverable.
+        let reloaded = load_intent(&root, &tx_a).unwrap();
+        assert_eq!(reloaded["state"], "PREPARED");
+    }
+
+    #[test]
+    fn fr2_recovery_does_not_deadlock_against_concurrent_publication() {
+        // The inversion shape: a publisher holds tyler's presenter
+        // lock and then wants the registry lock, while recovery wants
+        // the presenter lock. Recovery must NEVER hold the registry
+        // lock while waiting for a presenter lock, so both complete.
+        let root = temp_dir();
+        let auth_a = make_presenter(&root, "tyler-welch");
+        let auth_b = make_presenter(&root, "gabby-smith");
+        let intent_a = drive_job_to_state_as(&root, "job-a", "tyler-welch", &auth_a, "PREPARED");
+        let intent_b = drive_job_to_state_as(&root, "job-b", "gabby-smith", &auth_b, "PREPARED");
+        let tx_a = intent_a["transaction_id"].as_str().unwrap().to_string();
+        let tx_b = intent_b["transaction_id"].as_str().unwrap().to_string();
+        let root_p = root.clone();
+        let handle = std::thread::spawn(move || {
+            let _plock =
+                crate::narration::acquire_presenter_lock(&root_p, "tyler-welch").unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let _rlock = acquire_registry_lock(&root_p).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        });
+        let report = recover_unresolved_intents_with_timeout(
+            &root,
+            std::time::Duration::from_secs(10),
+        )
+        .unwrap();
+        handle.join().unwrap();
+        assert!(report.aborted.contains(&tx_a), "tyler's intent must abort, got {report:?}");
+        assert!(report.aborted.contains(&tx_b), "gabby's intent must abort, got {report:?}");
+        assert!(report.uncertain.is_empty(), "nothing may quarantine, got {report:?}");
+    }
+
+    #[test]
+    fn fr2_resolve_for_identity_holds_on_foreign_presenter() {
+        // Same identity, another presenter's unresolved intent: the
+        // per-identity resolver must HOLD, never recover gabby's
+        // intent under tyler's lock — and must recover it under
+        // gabby's own lock.
+        let root = temp_dir();
+        let auth_a = make_presenter(&root, "tyler-welch");
+        let auth_b = make_presenter(&root, "gabby-smith");
+        let intent_b = drive_job_to_state_as(&root, "job-x", "gabby-smith", &auth_b, "PREPARED");
+        let tx_b = intent_b["transaction_id"].as_str().unwrap().to_string();
+        {
+            let _plock =
+                crate::narration::acquire_presenter_lock(&root, "tyler-welch").unwrap();
+            let _rlock = acquire_registry_lock(&root).unwrap();
+            let err = recover_unresolved_for_identity_locked(
+                &root, "job", "job-x", "tyler-welch",
+            )
+            .unwrap_err();
+            assert!(err.contains("HOLD"), "wrong-lock recovery must HOLD, got {err}");
+        }
+        // The intent is untouched by the refused attempt.
+        assert_eq!(load_intent(&root, &tx_b).unwrap()["state"], "PREPARED");
+        {
+            let _plock =
+                crate::narration::acquire_presenter_lock(&root, "gabby-smith").unwrap();
+            let _rlock = acquire_registry_lock(&root).unwrap();
+            let outcome = recover_unresolved_for_identity_locked(
+                &root, "job", "job-x", "gabby-smith",
+            )
+            .unwrap();
+            assert_eq!(outcome, "aborted");
+        }
+        assert_eq!(load_intent(&root, &tx_b).unwrap()["state"], "ABORTED");
+        let _ = auth_a;
+    }
+
+    // --- FR2: P1.2 destructive recovery before conflict check -------------
+
+    #[test]
+    fn fr2_check_authorization_distinguishes_mismatch_from_unavailable() {
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let (status, _) = check_authorization(&root, "tyler-welch", &auth);
+        assert_eq!(status, AuthorizationStatus::Ok);
+        // Revoked consent: a definitive mismatch.
+        let consent_path = root.join("presenters").join("tyler-welch").join("consent.json");
+        let mut consent: serde_json::Value =
+            serde_json::from_slice(&fs::read(&consent_path).unwrap()).unwrap();
+        consent["status"] = serde_json::Value::String("revoked".to_string());
+        fs::write(&consent_path, serde_json::to_string_pretty(&consent).unwrap()).unwrap();
+        let (status, reason) = check_authorization(&root, "tyler-welch", &auth);
+        assert_eq!(status, AuthorizationStatus::Mismatch, "{reason}");
+        // Corrupt consent file: unavailable, never a mismatch.
+        fs::write(&consent_path, b"{not json").unwrap();
+        let (status, reason) = check_authorization(&root, "tyler-welch", &auth);
+        assert_eq!(status, AuthorizationStatus::Unavailable, "{reason}");
+        // Missing consent file: unavailable, never a mismatch.
+        fs::remove_file(&consent_path).unwrap();
+        let (status, reason) = check_authorization(&root, "tyler-welch", &auth);
+        assert_eq!(status, AuthorizationStatus::Unavailable, "{reason}");
+    }
+
+    /// A conflicting unresolved intent for the same job id, owned by
+    /// another presenter. Built with the public create_intent API.
+    fn conflicting_intent(
+        root: &Path,
+        job_id: &str,
+        presenter: &str,
+        auth: &serde_json::Value,
+    ) -> serde_json::Value {
+        // Deliberately DIFFERENT bytes from A's take: B claims the
+        // same destination for different content, so the old recovery
+        // cannot "complete" B on A's evidence — it must hit the
+        // conflict check (new) or the destructive rules (old).
+        let data = b"conflicting fake mp4 bytes";
+        let (sha, len) = (sha256_hex(data), data.len() as u64);
+        let _lock = acquire_registry_lock(root).unwrap();
+        create_intent(
+            root,
+            "job",
+            job_id,
+            presenter,
+            None,
+            None,
+            &format!("jobs/{job_id}/output.mp4"),
+            &sha,
+            len,
+            auth,
+            &[],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn fr2_recovery_quarantines_conflicting_revoked_intent() {
+        // Committed job A (tyler). Conflicting unresolved intent B
+        // (gabby, same destination) whose authorization is revoked:
+        // recovery must quarantine B WITHOUT touching A's bytes.
+        let root = temp_dir();
+        let auth_a = make_presenter(&root, "tyler-welch");
+        let auth_b = make_presenter(&root, "gabby-smith");
+        let intent_a = committed_job_as(&root, "job-a", "tyler-welch", &auth_a);
+        let intent_b = conflicting_intent(&root, "job-a", "gabby-smith", &auth_b);
+        let tx_b = intent_b["transaction_id"].as_str().unwrap().to_string();
+        // Revoke gabby's consent after B was created.
+        let consent_path = root.join("presenters").join("gabby-smith").join("consent.json");
+        let mut consent: serde_json::Value =
+            serde_json::from_slice(&fs::read(&consent_path).unwrap()).unwrap();
+        consent["status"] = serde_json::Value::String("revoked".to_string());
+        fs::write(&consent_path, serde_json::to_string_pretty(&consent).unwrap()).unwrap();
+        let report = recover_unresolved_intents(&root).unwrap();
+        assert!(report.uncertain.contains(&tx_b), "conflicting revoked B must quarantine, got {report:?}");
+        assert!(report.revoked.is_empty(), "nothing may revoke over a conflict, got {report:?}");
+        assert_eq!(load_intent(&root, &tx_b).unwrap()["state"], "UNCERTAIN");
+        // A's committed bytes, row, and access survive untouched.
+        assert!(root.join("jobs").join("job-a").join("output.mp4").is_file());
+        assert!(check_access(&root, "job", "job-a").0);
+        let doc = read_registry(&root).unwrap();
+        assert_eq!(find_row(&doc, "job", "job-a").unwrap()["transaction_id"], intent_a["transaction_id"]);
+    }
+
+    #[test]
+    fn fr2_recovery_quarantines_conflicting_failed_intent() {
+        // Same shape, B terminally failed (.failed + non-done result):
+        // the failed-job rule must not run before the conflict check.
+        let root = temp_dir();
+        let auth_a = make_presenter(&root, "tyler-welch");
+        let auth_b = make_presenter(&root, "gabby-smith");
+        let _intent_a = committed_job_as(&root, "job-a", "tyler-welch", &auth_a);
+        let intent_b = conflicting_intent(&root, "job-a", "gabby-smith", &auth_b);
+        let tx_b = intent_b["transaction_id"].as_str().unwrap().to_string();
+        let job_dir = root.join("jobs").join("job-a");
+        fs::write(job_dir.join(".failed"), b"").unwrap();
+        write_json(
+            &job_dir.join("result.json"),
+            &serde_json::json!({"status": "failed", "job_id": "job-a",
+                                "failure_reason": "crashed"}),
+        );
+        let report = recover_unresolved_intents(&root).unwrap();
+        assert!(report.uncertain.contains(&tx_b), "conflicting failed B must quarantine, got {report:?}");
+        assert!(report.aborted.is_empty(), "nothing may abort over a conflict, got {report:?}");
+        assert_eq!(load_intent(&root, &tx_b).unwrap()["state"], "UNCERTAIN");
+        assert!(job_dir.join("output.mp4").is_file());
+        assert!(check_access(&root, "job", "job-a").0);
+    }
+
+    #[test]
+    fn fr2_recovery_quarantines_conflicting_incomplete_intent() {
+        // B PREPARED with no finals of its own: the "never completed"
+        // rule must not delete A's bytes through B's shared destination.
+        let root = temp_dir();
+        let auth_a = make_presenter(&root, "tyler-welch");
+        let auth_b = make_presenter(&root, "gabby-smith");
+        let _intent_a = committed_job_as(&root, "job-a", "tyler-welch", &auth_a);
+        let intent_b = conflicting_intent(&root, "job-a", "gabby-smith", &auth_b);
+        let tx_b = intent_b["transaction_id"].as_str().unwrap().to_string();
+        let report = recover_unresolved_intents(&root).unwrap();
+        assert!(report.uncertain.contains(&tx_b), "conflicting incomplete B must quarantine, got {report:?}");
+        assert!(report.aborted.is_empty(), "nothing may abort over a conflict, got {report:?}");
+        assert_eq!(load_intent(&root, &tx_b).unwrap()["state"], "UNCERTAIN");
+        assert!(root.join("jobs").join("job-a").join("output.mp4").is_file());
+        assert!(check_access(&root, "job", "job-a").0);
+    }
+
+    #[test]
+    fn fr2_uncertain_preserves_last_forward_state() {
+        // A REGISTERED job whose destination vanished: recovery
+        // quarantines (not aborts) and records where it came from.
+        // Restoring the bytes lets a later recovery finish it, and
+        // leaving UNCERTAIN clears the provenance fields.
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let intent = drive_job_to_state_as(&root, "job-a", "tyler-welch", &auth, "REGISTERED");
+        let tx = intent["transaction_id"].as_str().unwrap().to_string();
+        fs::remove_file(root.join("jobs").join("job-a").join("output.mp4")).unwrap();
+        let report = recover_unresolved_intents(&root).unwrap();
+        assert!(report.uncertain.contains(&tx), "must quarantine, got {report:?}");
+        let reloaded = load_intent(&root, &tx).unwrap();
+        assert_eq!(reloaded["state"], "UNCERTAIN");
+        assert_eq!(reloaded["last_forward_state"], "REGISTERED");
+        assert!(!reloaded["quarantine_reason"].as_str().unwrap_or("").is_empty());
+        // Restore the exact bytes: the next recovery commits, and the
+        // provenance fields are cleared on leaving UNCERTAIN.
+        fake_final(&root, "job-a", b"fake mp4 bytes");
+        let report = recover_unresolved_intents(&root).unwrap();
+        assert!(report.committed.contains(&tx), "must commit after restore, got {report:?}");
+        let reloaded = load_intent(&root, &tx).unwrap();
+        assert_eq!(reloaded["state"], "COMMITTED");
+        assert!(reloaded.get("last_forward_state").is_none());
+        assert!(reloaded.get("quarantine_reason").is_none());
+    }
+
+    #[test]
+    fn fr2_uncertain_after_audited_is_not_aborted_on_restart() {
+        // An AUDITED job whose destination vanished is uncertain, not
+        // "never published": recovery must never auto-abort it.
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let intent = drive_job_to_state_as(&root, "job-a", "tyler-welch", &auth, "AUDITED");
+        let tx = intent["transaction_id"].as_str().unwrap().to_string();
+        fs::remove_file(root.join("jobs").join("job-a").join("output.mp4")).unwrap();
+        let report = recover_unresolved_intents(&root).unwrap();
+        assert!(report.uncertain.contains(&tx), "must quarantine, got {report:?}");
+        assert!(report.aborted.is_empty(), "must never auto-abort, got {report:?}");
+        let reloaded = load_intent(&root, &tx).unwrap();
+        assert_eq!(reloaded["state"], "UNCERTAIN");
+        assert_eq!(reloaded["last_forward_state"], "AUDITED");
+    }
+
+    #[test]
+    fn fr2_unreadable_authorization_quarantines_without_deleting() {
+        // PREPARED job with finals present, consent file corrupt:
+        // the identity is UNAVAILABLE — quarantine, keep the bytes.
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let intent = drive_job_to_state_as(&root, "job-a", "tyler-welch", &auth, "PREPARED");
+        let tx = intent["transaction_id"].as_str().unwrap().to_string();
+        fake_final(&root, "job-a", b"fake mp4 bytes");
+        fs::write(
+            root.join("presenters").join("tyler-welch").join("consent.json"),
+            b"{not json",
+        )
+        .unwrap();
+        let report = recover_unresolved_intents(&root).unwrap();
+        assert!(report.uncertain.contains(&tx), "must quarantine, got {report:?}");
+        assert!(report.revoked.is_empty(), "must not revoke on unreadable auth, got {report:?}");
+        assert_eq!(load_intent(&root, &tx).unwrap()["state"], "UNCERTAIN");
+        assert!(root.join("jobs").join("job-a").join("output.mp4").is_file());
+    }
+
+    #[test]
+    fn fr2_revoke_presenter_intents_preserves_conflicting_committed_output() {
+        // Revoking gabby must not delete tyler's committed bytes when
+        // gabby's unresolved intent names the same destination.
+        let root = temp_dir();
+        let auth_a = make_presenter(&root, "tyler-welch");
+        let auth_b = make_presenter(&root, "gabby-smith");
+        let _intent_a = committed_job_as(&root, "job-a", "tyler-welch", &auth_a);
+        let intent_b = conflicting_intent(&root, "job-a", "gabby-smith", &auth_b);
+        let tx_b = intent_b["transaction_id"].as_str().unwrap().to_string();
+        let (revoked, uncertain) =
+            revoke_presenter_intents(&root, "gabby-smith", "2026-12-01T00:00:00Z", "test").unwrap();
+        assert!(uncertain.contains(&tx_b), "conflicting B must be uncertain, got revoked={revoked:?} uncertain={uncertain:?}");
+        assert!(revoked.is_empty());
+        assert_eq!(load_intent(&root, &tx_b).unwrap()["state"], "UNCERTAIN");
+        assert!(root.join("jobs").join("job-a").join("output.mp4").is_file());
+        assert!(check_access(&root, "job", "job-a").0);
+    }
+
+    // --- FR2: P1.2 durable intent state --------------------------------------
+
+    #[test]
+    fn fr2_durable_intent_state_present_absent_unknown() {
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        assert_eq!(durable_intent_state(&root, "job", "job-a"), DurableIntentState::Absent);
+        assert!(!has_durable_intent(&root, "job", "job-a"));
+        let intent = drive_job_to_state_as(&root, "job-a", "tyler-welch", &auth, "PREPARED");
+        assert_eq!(durable_intent_state(&root, "job", "job-a"), DurableIntentState::Present);
+        assert!(has_durable_intent(&root, "job", "job-a"));
+        // A malformed intent file may belong to any identity: unknown,
+        // and has_durable_intent fails closed (true) even for an
+        // identity with no intent at all.
+        let intents_dir = root.join("publication-intents");
+        fs::write(intents_dir.join("deadbeef.json"), b"{not json").unwrap();
+        assert_eq!(durable_intent_state(&root, "job", "job-a"), DurableIntentState::Unknown);
+        assert!(has_durable_intent(&root, "job", "job-a"));
+        assert!(has_durable_intent(&root, "job", "no-such-job"));
+        // A terminal intent is absent once the corruption is gone.
+        fs::remove_file(intents_dir.join("deadbeef.json")).unwrap();
+        transition_intent(&root, intent["transaction_id"].as_str().unwrap(), "ABORTED", "").unwrap();
+        assert_eq!(durable_intent_state(&root, "job", "job-a"), DurableIntentState::Absent);
+        assert!(!has_durable_intent(&root, "job", "job-a"));
+    }
+
+    #[test]
+    fn fr2_durable_intent_state_unknown_when_lock_unavailable() {
+        let root = temp_dir();
+        let root2 = root.clone();
+        let handle = std::thread::spawn(move || {
+            let _lock = acquire_registry_lock(&root2).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(600));
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(
+            durable_intent_state_with_timeout(
+                &root, "job", "job-a", std::time::Duration::from_millis(100)
+            ),
+            DurableIntentState::Unknown
+        );
+        assert!(has_durable_intent_with_timeout(
+            &root, "job", "job-a", std::time::Duration::from_millis(100)
+        ));
+        handle.join().unwrap();
+    }
+
+    // --- FR2: P1.3 acceptance --------------------------------------------------
+
+    /// job.json + result.json + render-manifest.json for an accept test:
+    /// all three reloadable under the locks, bound to the same hash.
+    fn write_accept_fixtures(
+        root: &Path,
+        job_id: &str,
+        presenter: &str,
+        sha: &str,
+        len: u64,
+    ) {
+        let job_dir = root.join("jobs").join(job_id);
+        fs::create_dir_all(&job_dir).unwrap();
+        write_json(
+            &job_dir.join("job.json"),
+            &serde_json::json!({
+                "version": 1, "job_id": job_id, "job_type": "narrate",
+                "presenter_id": presenter, "consent_receipt_version": 1,
+                "capture_file": "capture.mp4", "capture_path": "library/capture.mp4",
+                "capture_sha256": hex_64('a'),
+                "model_id": "openvoice-v2", "model_version": "v2",
+                "script_sha256": hex_64('b'),
+                "created_at": "2026-12-01T00:00:00Z", "status": "done",
+            }),
+        );
+        // The production runner writes the full NarrationResult shape
+        // (narration_runner.py make_result); the accept gate parses
+        // result.json into that typed struct, so the fixture must
+        // carry every required field.
+        write_json(
+            &job_dir.join("result.json"),
+            &serde_json::json!({
+                "version": 1, "job_id": job_id, "status": "done",
+                "failure_reason": null,
+                "segments": [{"step_id": "step-1", "audio_file": "seg.wav",
+                              "audio_sha256": hex_64('e'), "duration_sec": 5.0,
+                              "real_time_factor": 1.0}],
+                "render": {"output_file": "output.mp4", "output_sha256": sha,
+                           "output_bytes": len, "ffmpeg_version": "7.0",
+                           "ffmpeg_command": "ffmpeg -i in.wav output.mp4",
+                           "captions_file": "", "render_sec": 1.0},
+                "resources": {"peak_vram_mib": null, "peak_ram_mib": null, "gpu": ""},
+                "outbound_requests": [],
+                "model": {"model_id": "openvoice-v2", "model_version": "v2",
+                          "code_commit": "abc123", "weights_sha256": hex_64('d'),
+                          "base_tts": "", "base_tts_commit": ""},
+                "consent_receipt_version": 1,
+                "completed_at": "2026-12-01T00:00:00Z",
+            }),
+        );
+        write_json(
+            &job_dir.join("render-manifest.json"),
+            &serde_json::json!({
+                "version": 1, "job_id": job_id,
+                "input_hashes": {"capture_sha256": hex_64('a'),
+                                 "script_sha256": hex_64('b'),
+                                 "reference_audio_sha256": hex_64('c')},
+                "model_hashes": {"model_id": "openvoice-v2",
+                                 "code_commit": "abc123",
+                                 "weights_sha256": hex_64('d')},
+                "ffmpeg_version": "7.0",
+                "ffmpeg_command": "ffmpeg -i in.wav output.mp4",
+                "consent_receipt_version": 1,
+                "output_hash": sha,
+                "caption_path": "",
+                "acceptance_receipt": null,
+            }),
+        );
+    }
+
+    /// The production callback shape, reduced: build a receipt from
+    /// the verified context, write acceptance.json + attach the
+    /// verdict to the verified render manifest, return the receipt.
+    fn accept_callback_ok(ctx: &AcceptanceContext) -> Result<serde_json::Value, String> {
+        let job_id = ctx.row["id"].as_str().unwrap_or("").to_string();
+        let receipt = serde_json::json!({
+            "version": 1, "job_id": job_id,
+            "output_sha256": ctx.output_sha256,
+            "presenter_decision": "approved", "presenter_by": "Tyler Welch",
+            "reviewer_decision": "approved", "reviewer_by": "Muse",
+            "verdict": "PASS",
+            "transaction_id": ctx.row["transaction_id"],
+        });
+        let job_dir = ctx.job_dir.clone();
+        fs::write(
+            job_dir.join("acceptance.json"),
+            serde_json::to_string_pretty(&receipt).unwrap(),
+        )
+        .map_err(|e| format!("cannot write acceptance.json: {e}"))?;
+        let mut manifest = ctx.render_manifest.clone();
+        manifest["acceptance_receipt"] = serde_json::Value::String("PASS".to_string());
+        manifest["acceptance_receipt_path"] =
+            serde_json::Value::String("acceptance.json".to_string());
+        fs::write(
+            job_dir.join("render-manifest.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .map_err(|e| format!("cannot write render-manifest.json: {e}"))?;
+        Ok(receipt)
+    }
+
+    fn count_output_accepted_events(root: &Path) -> usize {
+        let (events, _) = read_audit_events(root);
+        events
+            .iter()
+            .filter(|e| {
+                e.get("event").and_then(|v| v.as_str()) == Some("output_accepted")
+            })
+            .count()
+    }
+
+    #[test]
+    fn fr2_accept_rejects_mismatched_presenter_with_same_hash() {
+        // Same output hash, wrong presenter: the row's presenter must
+        // equal the locked presenter — the hash alone never binds.
+        let root = temp_dir();
+        let auth_a = make_presenter(&root, "tyler-welch");
+        let _auth_b = make_presenter(&root, "gabby-smith");
+        let intent = committed_job_as(&root, "job-a", "tyler-welch", &auth_a);
+        let sha = intent["content_sha256"].as_str().unwrap().to_string();
+        let len = intent["content_bytes"].as_u64().unwrap();
+        write_accept_fixtures(&root, "job-a", "tyler-welch", &sha, len);
+        let err = accept_managed_output(&root, "job", "job-a", "gabby-smith", accept_callback_ok)
+            .unwrap_err();
+        assert!(err.contains("presenter"), "mismatched presenter must be refused, got {err}");
+        assert_eq!(count_output_accepted_events(&root), 0);
+        assert!(!root.join("jobs").join("job-a").join("acceptance.json").exists());
+    }
+
+    #[test]
+    fn fr2_accept_rejects_stale_manifest() {
+        // A result.json / render-manifest.json swapped for different
+        // bytes must fail the locked gate, even with a live row.
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let intent = committed_job_as(&root, "job-a", "tyler-welch", &auth);
+        let sha = intent["content_sha256"].as_str().unwrap().to_string();
+        let len = intent["content_bytes"].as_u64().unwrap();
+        write_accept_fixtures(&root, "job-a", "tyler-welch", &sha, len);
+        // Swap the manifest for one naming different bytes.
+        let job_dir = root.join("jobs").join("job-a");
+        let mut manifest: serde_json::Value = serde_json::from_slice(
+            &fs::read(job_dir.join("render-manifest.json")).unwrap(),
+        )
+        .unwrap();
+        manifest["output_hash"] = serde_json::Value::String(hex_64('f'));
+        fs::write(
+            job_dir.join("render-manifest.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        let err = accept_managed_output(&root, "job", "job-a", "tyler-welch", accept_callback_ok)
+            .unwrap_err();
+        assert!(err.contains("hash") || err.contains("manifest"), "stale manifest must be refused, got {err}");
+        assert_eq!(count_output_accepted_events(&root), 0);
+    }
+
+    #[test]
+    fn fr2_accept_fails_when_receipt_write_fails() {
+        // The callback fails: no success, no audit event, no visible
+        // acceptance — and a retry afterwards still succeeds.
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let intent = committed_job_as(&root, "job-a", "tyler-welch", &auth);
+        let sha = intent["content_sha256"].as_str().unwrap().to_string();
+        let len = intent["content_bytes"].as_u64().unwrap();
+        write_accept_fixtures(&root, "job-a", "tyler-welch", &sha, len);
+        let err = accept_managed_output(&root, "job", "job-a", "tyler-welch", |_ctx| {
+            Err("simulated receipt write failure".to_string())
+        })
+        .unwrap_err();
+        assert!(err.contains("simulated receipt write failure"), "{err}");
+        assert_eq!(count_output_accepted_events(&root), 0);
+        assert!(!root.join("jobs").join("job-a").join("acceptance.json").exists());
+        // Retry succeeds and audits exactly once.
+        let receipt = accept_managed_output(&root, "job", "job-a", "tyler-welch", accept_callback_ok).unwrap();
+        assert_eq!(receipt["verdict"], "PASS");
+        assert_eq!(count_output_accepted_events(&root), 1);
+    }
+
+    #[test]
+    fn fr2_accept_rejects_manifest_replaced_during_callback() {
+        // A concurrent writer swaps the manifest inside the callback:
+        // the post-gate re-verification must catch it before success.
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let intent = committed_job_as(&root, "job-a", "tyler-welch", &auth);
+        let sha = intent["content_sha256"].as_str().unwrap().to_string();
+        let len = intent["content_bytes"].as_u64().unwrap();
+        write_accept_fixtures(&root, "job-a", "tyler-welch", &sha, len);
+        let err = accept_managed_output(&root, "job", "job-a", "tyler-welch", |ctx| {
+            // Write the receipt, then a foreign manifest replaces the
+            // verified one (simulated concurrent writer).
+            let receipt = serde_json::json!({
+                "version": 1, "job_id": "job-a",
+                "output_sha256": ctx.output_sha256,
+                "presenter_decision": "approved", "presenter_by": "Tyler Welch",
+                "reviewer_decision": "approved", "reviewer_by": "Muse",
+                "verdict": "PASS",
+                "transaction_id": ctx.row["transaction_id"],
+            });
+            let job_dir = ctx.job_dir.clone();
+            fs::write(
+                job_dir.join("acceptance.json"),
+                serde_json::to_string_pretty(&receipt).unwrap(),
+            )
+            .unwrap();
+            let mut foreign = ctx.render_manifest.clone();
+            foreign["output_hash"] = serde_json::Value::String(hex_64('e'));
+            fs::write(
+                job_dir.join("render-manifest.json"),
+                serde_json::to_string_pretty(&foreign).unwrap(),
+            )
+            .unwrap();
+            Ok(receipt)
+        })
+        .unwrap_err();
+        assert!(err.contains("hash") || err.contains("manifest"), "replaced manifest must be caught, got {err}");
+        assert_eq!(count_output_accepted_events(&root), 0);
+    }
+
+    #[test]
+    fn fr2_accept_appends_audit_and_dedups_on_retry() {
+        // Success audits output_accepted (job + transaction + verdict
+        // + both names) inside the transaction; a retry audits nothing
+        // new — the event is deduped on (event, job_id, transaction_id).
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let intent = committed_job_as(&root, "job-a", "tyler-welch", &auth);
+        let sha = intent["content_sha256"].as_str().unwrap().to_string();
+        let len = intent["content_bytes"].as_u64().unwrap();
+        let tx = intent["transaction_id"].as_str().unwrap().to_string();
+        write_accept_fixtures(&root, "job-a", "tyler-welch", &sha, len);
+        let receipt = accept_managed_output(&root, "job", "job-a", "tyler-welch", accept_callback_ok).unwrap();
+        assert_eq!(receipt["verdict"], "PASS");
+        let (events, torn) = read_audit_events(&root);
+        assert_eq!(torn, 0);
+        let accepted: Vec<&serde_json::Value> = events
+            .iter()
+            .filter(|e| e.get("event").and_then(|v| v.as_str()) == Some("output_accepted"))
+            .collect();
+        assert_eq!(accepted.len(), 1);
+        assert_eq!(accepted[0]["job_id"], "job-a");
+        assert_eq!(accepted[0]["transaction_id"], tx);
+        assert_eq!(accepted[0]["verdict"], "PASS");
+        assert_eq!(accepted[0]["presenter_by"], "Tyler Welch");
+        assert_eq!(accepted[0]["reviewer_by"], "Muse");
+        // Idempotent retry: same receipt, no second audit event.
+        let receipt2 = accept_managed_output(&root, "job", "job-a", "tyler-welch", accept_callback_ok).unwrap();
+        assert_eq!(receipt2["verdict"], "PASS");
+        assert_eq!(count_output_accepted_events(&root), 1);
+    }
+
+    #[test]
+    fn fr2_accept_holds_presenter_lock_through_callback() {
+        // The revoke barrier is at the actual callback: while it runs,
+        // neither the presenter lock nor the registry lock can be
+        // taken by another thread.
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let intent = committed_job_as(&root, "job-a", "tyler-welch", &auth);
+        let sha = intent["content_sha256"].as_str().unwrap().to_string();
+        let len = intent["content_bytes"].as_u64().unwrap();
+        write_accept_fixtures(&root, "job-a", "tyler-welch", &sha, len);
+        let root2 = root.clone();
+        let root3 = root.clone();
+        let receipt = accept_managed_output(&root, "job", "job-a", "tyler-welch", |ctx| {
+            let presenter_blocked = std::thread::scope(|s| {
+                s.spawn(|| {
+                    crate::narration::acquire_presenter_lock_with_timeout(
+                        &root2,
+                        "tyler-welch",
+                        std::time::Duration::from_millis(200),
+                    )
+                    .is_err()
+                })
+                .join()
+                .unwrap()
+            });
+            let registry_blocked = std::thread::scope(|s| {
+                s.spawn(|| {
+                    acquire_registry_lock_with_timeout(
+                        &root3,
+                        std::time::Duration::from_millis(200),
+                    )
+                    .is_err()
+                })
+                .join()
+                .unwrap()
+            });
+            assert!(presenter_blocked, "presenter lock must be held through the callback");
+            assert!(registry_blocked, "registry lock must be held through the callback");
+            Ok(serde_json::json!({"version": 1, "job_id": "job-a",
+                                   "output_sha256": ctx.output_sha256,
+                                   "verdict": "PASS",
+                                   "presenter_by": "Tyler Welch",
+                                   "reviewer_by": "Muse",
+                                   "transaction_id": ctx.row["transaction_id"]}))
+        })
+        .unwrap();
+        assert_eq!(receipt["verdict"], "PASS");
+    }
+
+    // --- FR2: P1.4 fence fail-closed ------------------------------------------
+
+    #[test]
+    fn fr2_fence_state_directory_is_malformed_hold() {
+        let root = temp_dir();
+        let path = root.join("project-fences").join("proj-a.json");
+        fs::create_dir_all(&path).unwrap();
+        let (fenced, malformed, _) = fence_state(&root, Some("proj-a"));
+        assert!(malformed, "a directory at the fence path is malformed");
+        assert!(fenced || malformed, "a directory at the fence path must HOLD");
+        assert!(is_project_fenced(&root, "proj-a"));
+    }
+
+    #[test]
+    fn fr2_fence_state_symlink_is_malformed_hold() {
+        // A symlink at the fence path — even one pointing at another
+        // project's valid fence — is malformed and holds this project.
+        let root = temp_dir();
+        // A valid fence record for proj-a, but stored OUTSIDE the
+        // fences dir: the fence path is a symlink to it. The old code
+        // follows the link and reads a valid fence; the new code
+        // treats any symlink at the fence path as malformed.
+        let foreign = root.join("foreign-fence.json");
+        write_json(
+            &foreign,
+            &serde_json::json!({"version": 1, "project_id": "proj-a",
+                                "fenced_at": "2026-12-01T00:00:00Z",
+                                "reason": "foreign"}),
+        );
+        let link = root.join("project-fences").join("proj-a.json");
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&foreign, &link).unwrap();
+        let (fenced, malformed, _) = fence_state(&root, Some("proj-a"));
+        assert!(malformed, "a symlink at the fence path is malformed");
+        assert!(fenced || malformed, "a symlink at the fence path must HOLD");
+        assert!(is_project_fenced(&root, "proj-a"));
+    }
+
+    #[test]
+    fn fr2_fence_project_refuses_nonregular_existing_path() {
+        let root = temp_dir();
+        let path = root.join("project-fences").join("proj-a.json");
+        fs::create_dir_all(&path).unwrap();
+        let err = fence_project(&root, "proj-a", "test").unwrap_err();
+        assert!(err.contains("malformed"), "non-regular fence path must HOLD, got {err}");
+    }
+
+    // --- FR2: P1.3 preview gate ----------------------------------------------
+
+    #[test]
+    fn fr2_preview_output_path_gates_on_access() {
+        // A committed job's preview path is the canonical owned file;
+        // an unknown job, or a job whose row is unpublished, is
+        // denied — the UI can never learn a path for output it may
+        // not show.
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let _intent = committed_job_as(&root, "job-a", "tyler-welch", &auth);
+        let path = preview_output_path(&root, "job", "job-a").unwrap();
+        assert_eq!(path, root.join("jobs").join("job-a").join("output.mp4"));
+        assert!(path.is_file());
+        assert!(preview_output_path(&root, "job", "no-such-job").is_err());
+        // Unpublish the row: the gate closes even though the bytes
+        // are still on disk.
+        let mut doc = read_registry(&root).unwrap();
+        if let Some(outputs) = doc.get_mut("outputs").and_then(|v| v.as_array_mut()) {
+            for r in outputs.iter_mut() {
+                if r.get("id").and_then(|v| v.as_str()) == Some("job-a") {
+                    r["status"] = serde_json::Value::String("consent_revoked".to_string());
+                }
+            }
+        }
+        write_registry(&root, &doc).unwrap();
+        let err = preview_output_path(&root, "job", "job-a").unwrap_err();
+        assert!(err.contains("denied"), "unpublished row must deny, got {err}");
     }
 }

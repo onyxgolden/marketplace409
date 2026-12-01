@@ -1563,11 +1563,16 @@ def process_job(root: Path, job_dir: Path, checkpoints_dir: Path,
                 # row with a failed job. When a durable intent exists,
                 # preserve everything and return 2 — startup recovery
                 # reconciles the intent. Only when no durable intent
-                # exists is ordinary failure cleanup safe.
-                if store.has_durable_intent(root, kind="job", row_id=job_id):
-                    log(f"job {job_id} publication failed after a durable "
-                        f"intent exists ({exc}) — preserving state for "
-                        "recovery")
+                # exists is ordinary failure cleanup safe. The state is
+                # typed: "present" OR "unknown" (lock unavailable or a
+                # malformed intent file) both preserve — an unproven
+                # absence never authorizes cleanup.
+                intent_state = store.durable_intent_state(
+                    root, kind="job", row_id=job_id)
+                if intent_state != "absent":
+                    log(f"job {job_id} publication failed with durable "
+                        f"intent state {intent_state} ({exc}) — preserving "
+                        "state for recovery")
                     return 2
                 shutil.rmtree(staging_dir, ignore_errors=True)
                 return _fail(root, job_dir, job_id,

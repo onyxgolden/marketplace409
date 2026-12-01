@@ -35,7 +35,20 @@ inside `<root>` (§5).
   `project lifecycle fence (when required) → presenter lock → registry lock`.
   A presenter/project lock is NEVER acquired while the registry lock is held.
   Recovery enumerates intents under the registry lock, releases it, then
-  acquires ordered locks and revalidates before applying any effect.
+  acquires ordered locks and revalidates before applying any effect — one
+  identity at a time: the snapshot lists `(transaction_id, kind, id,
+  presenter_id)`; for each identity the recovery takes THAT presenter's
+  lock, then the registry lock, reloads the intent and revalidates its
+  identity (kind/id/presenter/destination/hash) before recovering only
+  that identity. A presenter-lock failure is per-identity (that identity
+  is reported uncertain, the others still recover); a registry-lock or
+  recovery error is SYSTEMIC — it propagates and fails the whole
+  recovery (the runner exits 2) instead of letting jobs be processed
+  against a broken inventory. There is NO all-presenter recovery while
+  holding one presenter lock: acceptance and publication recover only
+  the locked identity, and a foreign presenter's unresolved intent for
+  the same identity is a conflicting unresolved ownership (HOLD), never
+  recovered under the wrong lock.
 - **Revocation**: closes consent under the presenter lock BEFORE taking the
   inventory, then takes the registry lock. No model work and no long waits
   while the registry lock is held.
@@ -120,9 +133,18 @@ may also end in `ABORTED` (failed publication, owned finals deleted),
 `REVOKED` (authorization revoked/replaced while unresolved, owned finals
 deleted/unpublished), or `UNCERTAIN` (ambiguity/read/permission error:
 quarantined logically — access denied, evidence retained, explicit HOLD;
-never pretended success). `UNCERTAIN` resolves only to `ABORTED` or
-`REVOKED` with a recorded reason; re-publication always uses a NEW
-transaction id — an old intent is never resurrected.
+never pretended success). A transition INTO `UNCERTAIN` records durable
+provenance on the intent — `last_forward_state` (the furthest forward
+state reached: PREPARED / FILES_PUBLISHED / REGISTERED / AUDITED) and
+`quarantine_reason` — cleared when the intent leaves UNCERTAIN. UNCERTAIN
+is never treated as "never published" on incomplete evidence: an intent
+that reached REGISTERED or AUDITED may hold published bytes, so an
+UNCERTAIN intent may auto-abort ONLY when its `last_forward_state` is
+`PREPARED` (provably never got past PREPARED); UNCERTAIN from
+FILES_PUBLISHED / REGISTERED / AUDITED, or with no recorded last forward
+state (pre-FR2 quarantine), stays UNCERTAIN. `UNCERTAIN` resolves only to
+`ABORTED` or `REVOKED` with a recorded reason; re-publication always uses
+a NEW transaction id — an old intent is never resurrected.
 
 Crash guarantees (documented, not overstated): each intent transition is a
 single atomic file replace on the local filesystem; the registry write and
@@ -133,24 +155,50 @@ and finishes or aborts idempotently.
 
 ## 5. Recovery (on restart, before affected access)
 
-`recover_unresolved_intents` runs under the registry lock at runner startup,
-before revocation inventory, and before acceptance access. For each
+`recover_unresolved_intents` runs at runner startup, before revocation
+inventory, and before acceptance access. It enumerates the unresolved
+intents under the registry lock, releases it, then recovers each identity
+under that identity's presenter lock + the registry lock (see §2). For each
 non-terminal intent, in order:
 
+0. **Conflict first.** Before ANY destructive branch (including the
+   authorization-failure, failed-job, and incomplete branches, and
+   including revocation cleanup): check all overlapping
+   destinations/derivatives and row/intent ownership. A committed row or a
+   COMMITTED intent for another transaction overlapping the destination or
+   any derivative is a conflicting prior publication — quarantine this
+   intent (UNCERTAIN) without touching the prior bytes. The intent's own
+   transaction is excluded; a legacy active row counts as a conflict; a
+   dead-intent row is stale, not a conflict; an unreadable intent list
+   fails closed (unknown, not "no conflict").
 1. Validate the intent record and the destination path/ownership/hash.
    Malformed intent → leave the file, report UNCERTAIN, deny access.
-2. If the authorization is revoked/replaced (consent revoked, enrollment
-   replaced, receipt changed) → delete/unpublish ONLY the proven owned
-   derivatives, record the aborted/revoked result, transition to `REVOKED`.
+2. Authorization is checked TYPED (`ok` / `mismatch` / `unavailable`):
+   a **mismatch** (consent revoked, consent scope, consent hash mismatch,
+   enrollment not active) is a durable authorization failure — the
+   intent's owned derivatives are deleted and it transitions to `REVOKED`.
+   An **unavailable** authorization (unreadable / corrupt / transient —
+   the consent artifact cannot be read, or the authorization snapshot
+   cannot be verified) is uncertainty, not failure: the intent is
+   quarantined (UNCERTAIN), access is denied, and NO evidence is
+   destroyed. Uncertainty denies access but must not destroy evidence.
 3. Else if the live bytes, registry row, markers and authorization all agree
    the publication actually completed (e.g. crash after COMMITTED marker but
    before the intent transition) → finish idempotently, transition to
    `COMMITTED`. Exact logical output/audit exactly once.
 4. Else if the job is terminally failed (`.failed` + failed `result.json`) or
    the publication can be proven not to have completed → delete owned finals,
-   transition to `ABORTED`.
+   transition to `ABORTED`. The failed-job and incomplete branches apply
+   only from PREPARED, or from UNCERTAIN whose `last_forward_state` is
+   `PREPARED` (see §4) — never on incomplete evidence from a later state.
 5. Else (ambiguity, read/permission error) → `UNCERTAIN`, deny access,
    retain evidence, explicit HOLD.
+
+Durable intent presence is TYPED (`present` / `absent` / `unknown`):
+a lock failure or a malformed intent file is `unknown`, and `unknown`
+never authorizes ordinary cleanup — the caller preserves the state for
+recovery. `has_durable_intent` fails closed (true on `present` OR
+`unknown`). A malformed intent list is `unknown`, not an empty list.
 
 A registry entry alone — especially a stale active entry — never proves a
 successful publication: access requires the committed intent + live bytes +
@@ -179,6 +227,13 @@ tested here, not just documented:
 - Reopen/delete isolation is verified by tests (fence → publish refused;
   in-flight intent listed by reconcile; unfence → publish allowed;
   other-project rows untouched).
+- **Fail closed.** An existing fence path that is not a regular file
+  (directory, symlink, or otherwise non-regular) or that cannot be read
+  is NOT treated as "no fence": `_fence_state` reports it as present +
+  locked with a malformed HOLD, `fence_project` refuses to overwrite it,
+  and `is_project_fenced` treats any existing path (lexists) as fenced.
+  Canonical aliases are rejected the same way (see §8: no alias /
+  reparse / junction escape).
 
 ## 7. Consent and revocation
 
@@ -225,10 +280,42 @@ Allowed only when ALL hold:
    unpublished by revocation, and this is the second line of defence).
 
 Wrong digest / presenter / model / attempt, a duplicate active row, or a
-stale revoked entry all deny. The acceptance command calls this before
-recording any verdict; a denied check fails the command, never the output.
-The previous take is preserved: a new attempt uses a new identity, so the
-old committed row is untouched until the new publication commits.
+stale revoked entry all deny. The previous take is preserved: a new attempt
+uses a new identity, so the old committed row is untouched until the new
+publication commits.
+
+**Acceptance (the real boundary).** `accept_managed_output` takes the
+presenter id only as the LOCK HINT (which presenter lock to take). Under
+the held presenter lock + registry lock it: (a) recovers only the locked
+identity (a foreign presenter's unresolved intent is HOLD, never recovered
+under the wrong lock); (b) runs the access check; (c) requires
+`row.presenter_id` to equal the locked presenter; (d) reloads job.json
+(job_id + presenter_id binding), result.json, and render-manifest.json
+under the locks and validates the digest and identity through
+`verify_acceptance_output` (manifest job_id must equal the row id; the
+live hash must equal the row hash) — nothing is read outside the locks,
+so a stale manifest or row can never reach the receipt. The callback
+receives an `AcceptanceContext` (verified row, job manifest, typed result,
+verified render manifest, output hash, job dir) and writes the receipt +
+render-manifest attachment; the gate is re-verified after the callback,
+and the `output_accepted` audit is appended inside the SAME locks,
+deduped on (event, job_id, transaction_id). Durable partial failure is
+specified: no success on partial — a failed callback, a failed
+post-gate re-verification, or a failed audit fails the command and no
+`output_accepted` event is written; a retry is idempotent. The receipt +
+manifest attachment alone are never read as acceptance.
+
+**Preview gate.** The in-app preview is a managed-output consumer, not
+exempt: the UI never feeds a result record's path to `convertFileSrc`
+(the record's `output_file` is a bare file name). It calls
+`narration_preview_output`, which resolves the destination from the
+verified row under the registry lock and returns the absolute path only
+when access is allowed (active row, COMMITTED intent, live authorization,
+live bytes). A denial, an error, or a non-string return shows a note and
+the path as text, with no `<video>`. On a successful revocation the UI
+clears the rendered preview and disables acceptance — a re-poll
+re-validates through the gate. No claim is made to revoke external copies
+or arbitrary OS access.
 
 ## 9. What this PR does NOT do
 
@@ -282,7 +369,13 @@ old committed row is untouched until the new publication commits.
 - R08 normal result, nonzero exit, timeout/cancel after publish and poll
   error consume the same committed proof (`check_access`); wrong
   digest/presenter/model/attempt, duplicate active row, stale revoked entry
-  deny; previous take preserved.
+  deny; previous take preserved. FR2 acceptance proofs: a mismatched
+  presenter with the same hash is refused; a concurrent manifest
+  replacement is caught by the under-lock reload; a receipt/attachment
+  failure writes no audit and returns no success; a revocation between
+  gate and callback is caught by the post-gate re-verification; the
+  preview gate returns a path only for committed authorized output and
+  the UI clears it on revocation (see §8).
 - R09 existing job-render completion, result/manifest/acceptance/markers,
   legacy registry read, revoked output handling, no lazy enrollment; full
   regression Rust core/app, Python and Capture JS. Clean-base Python

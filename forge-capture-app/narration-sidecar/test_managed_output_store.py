@@ -26,7 +26,7 @@ from managed_output_test_support import (
     PRESENTER, PRESENTER2, _drive_to_state, fake_final, make_presenter,
     publish_job, sha256_bytes, write_json,
 )
-from narration_lib import sha256_file
+from narration_lib import presenter_lock, sha256_file
 
 
 @pytest.fixture
@@ -1195,6 +1195,492 @@ class TestFR1FenceRecovery:
         with pytest.raises(store.RegistryError, match="problem"):
             store.unfence_project(root, "proj-a")
         assert store.is_project_fenced(root, "proj-a")
+
+
+# --- FR2 helpers ---------------------------------------------------------------
+
+def _drive_job_for(root, job_id, auth, presenter, target_state):
+    """Like _drive_to_state but for an explicit presenter (FR2 two-
+    presenter tests). Drives a job publication manually to a persisted
+    state, then 'crashes'. Returns (intent, render)."""
+    data = b"fake mp4 bytes"
+    render = {"output_sha256": sha256_bytes(data), "output_bytes": len(data)}
+    job_dir = root / "jobs" / job_id
+    job_dir.mkdir(parents=True, exist_ok=True)
+    (job_dir / ".processing").touch(exist_ok=True)
+    with store.registry_lock(root):
+        intent = store.create_intent(
+            root, kind="job", row_id=job_id, presenter_id=presenter,
+            destination=f"jobs/{job_id}/output.mp4",
+            content_sha256=render["output_sha256"],
+            content_bytes=render["output_bytes"], authorization=auth,
+            derivatives=[{"path": f"jobs/{job_id}/output.mp4", "kind": "file"}])
+        tx = intent["transaction_id"]
+        if target_state == "PREPARED":
+            return intent, render
+        fake_final(root, job_id, data)
+        store._atomic_write_json(
+            job_dir / "result.json",
+            {"status": "done", "job_id": job_id, "render": render})
+        store.transition_intent(root, tx, "FILES_PUBLISHED")
+        if target_state == "FILES_PUBLISHED":
+            return store.load_intent(root, tx), render
+        doc = store.read_registry(root)
+        row = {"kind": "job", "id": job_id, "presenter_id": presenter,
+               "destination": f"jobs/{job_id}/output.mp4",
+               "content_sha256": render["output_sha256"],
+               "content_bytes": render["output_bytes"],
+               "status": "active", "transaction_id": tx,
+               "publication_state": "committed", "authorization": auth,
+               "job_id": job_id, "output_file": f"jobs/{job_id}/output.mp4",
+               "output_sha256": render["output_sha256"]}
+        doc["outputs"].append(row)
+        store.write_registry(root, doc)
+        store.transition_intent(root, tx, "REGISTERED")
+        if target_state == "REGISTERED":
+            return store.load_intent(root, tx), render
+        store._append_audit_locked(root, {
+            "event": "job_completed", "job_id": job_id,
+            "presenter_id": presenter,
+            "output_sha256": render["output_sha256"],
+            "transaction_id": tx,
+            "destination": f"jobs/{job_id}/output.mp4",
+            "content_sha256": render["output_sha256"]})
+        store.transition_intent(root, tx, "AUDITED")
+        return store.load_intent(root, tx), render
+
+
+def _publish_job_for(root, job_id, auth, presenter):
+    """Publish one committed job for an explicit presenter (FR2)."""
+    render = fake_final(root, job_id)
+    job_dir = root / "jobs" / job_id
+    job_dir.mkdir(parents=True, exist_ok=True)
+    (job_dir / ".processing").touch(exist_ok=True)
+    staging = job_dir / ".staging"
+    staging.mkdir(parents=True, exist_ok=True)
+    import shutil
+    shutil.copy2(job_dir / "output.mp4", staging / "output.mp4")
+    result = {"status": "done", "job_id": job_id,
+              "segments": [], "render": render}
+    return store.publish_job_output(
+        root, job_dir=job_dir, job_id=job_id, presenter_id=presenter,
+        result=result, render=render, authorization=auth,
+        staged_dir=staging)
+
+
+def _conflicting_intent_for_committed_job(root, job_id, auth, presenter,
+                                         target_state="FILES_PUBLISHED"):
+    """A second, unresolved intent for an ALREADY COMMITTED job: same
+    identity, same destination and bytes, a different transaction.
+    Returns (intent, render)."""
+    return _drive_job_for(root, job_id, auth, presenter, target_state)
+
+
+class TestFR2RecoveryLockOrder:
+    """P1.1 — recovery honors the declared lock order (presenter, then
+    registry), one identity at a time, under that identity's own
+    presenter lock."""
+
+    def test_global_recovery_uses_each_presenters_own_lock(self, root, auth):
+        # A: revoked authorization -> REVOKED with its bytes deleted.
+        # B: complete finals -> COMMITTED with its bytes intact.
+        # Recovery of A must not touch B (no unrelated recovery).
+        auth2 = make_presenter(root, PRESENTER2)
+        intent_a, _ = _drive_job_for(root, "job-a", auth, PRESENTER,
+                                     "FILES_PUBLISHED")
+        intent_b, _ = _drive_job_for(root, "job-b", auth2, PRESENTER2,
+                                     "FILES_PUBLISHED")
+        tx_a, tx_b = (intent_a["transaction_id"],
+                      intent_b["transaction_id"])
+        # Revoke A's authorization only (re-grant with new weights).
+        make_presenter(root, PRESENTER, weights="f" * 64)
+        bytes_b_before = (root / "jobs" / "job-b" / "output.mp4").read_bytes()
+        report = store.recover_unresolved_intents(root)
+        assert tx_a in report["revoked"]
+        assert tx_b in report["committed"]
+        assert store.load_intent(root, tx_a)["state"] == "REVOKED"
+        assert store.load_intent(root, tx_b)["state"] == "COMMITTED"
+        assert not (root / "jobs" / "job-a" / "output.mp4").exists()
+        assert (root / "jobs" / "job-b" / "output.mp4").read_bytes() == \
+            bytes_b_before
+
+    def test_publish_under_wrong_presenter_lock_holds(self, root, auth):
+        # An unresolved intent for (job, job-a) belongs to PRESENTER.
+        # A new publication for the same identity from PRESENTER2 must
+        # HOLD — never recover another presenter's intent under the
+        # wrong lock.
+        intent_a, render_a = _drive_job_for(
+            root, "job-a", auth, PRESENTER, "FILES_PUBLISHED")
+        tx_a = intent_a["transaction_id"]
+        auth2 = make_presenter(root, PRESENTER2)
+        job_dir = root / "jobs" / "job-a"
+        with presenter_lock(root, PRESENTER2):
+            with pytest.raises(store.RegistryError, match="conflicting"):
+                store.publish_output(
+                    root, kind="job", row_id="job-a", presenter_id=PRESENTER2,
+                    destination="jobs/job-a/output.mp4",
+                    content_sha256=render_a["output_sha256"],
+                    content_bytes=render_a["output_bytes"],
+                    authorization=auth2, write_finals=lambda: None,
+                    mark_committed=lambda: None,
+                    audit_event={"event": "job_completed"})
+        # A's intent is still unresolved, its files untouched.
+        assert store.load_intent(root, tx_a)["state"] == "FILES_PUBLISHED"
+        assert (job_dir / "output.mp4").is_file()
+
+    def test_recovery_holds_presenter_lock_through_deletion(
+            self, root, auth, monkeypatch):
+        # Barrier: while recovery is deleting an intent's derivatives
+        # it must hold that presenter's lock, so a cooperating consent
+        # writer cannot change authorization mid-deletion.
+        intent, _ = _drive_job_for(root, "job-a", auth, PRESENTER,
+                                   "FILES_PUBLISHED")
+        tx = intent["transaction_id"]
+        make_presenter(root, PRESENTER, weights="f" * 64)
+        real_delete = store._delete_owned_derivatives
+        entered = threading.Event()
+
+        def slow_delete(root_arg, intent_arg):
+            entered.set()
+            time.sleep(0.6)
+            return real_delete(root_arg, intent_arg)
+
+        monkeypatch.setattr(store, "_delete_owned_derivatives", slow_delete)
+        report = {}
+        t = threading.Thread(
+            target=lambda: report.update(
+                store.recover_unresolved_intents(root)))
+        t.start()
+        assert entered.wait(timeout=10), \
+            "recovery never entered deletion"
+        # The presenter lock is held THROUGH the deletion: a second
+        # acquire must time out, not slip in between check and delete.
+        with pytest.raises(TimeoutError):
+            with presenter_lock(root, PRESENTER, timeout=0.2):
+                pass
+        t.join(timeout=35)
+        assert not t.is_alive()
+        assert tx in report["revoked"]
+        # The lock is free again once recovery finishes.
+        with presenter_lock(root, PRESENTER, timeout=1):
+            pass
+
+    def test_recovery_does_not_deadlock_against_concurrent_publication(
+            self, root, auth):
+        # No lock inversion: a publication-shaped thread (presenter
+        # lock, then registry lock) and recovery (registry enumerate,
+        # release, presenter, registry) must both complete. With the
+        # inverted order they would deadlock holding one lock each.
+        intent, _ = _drive_job_for(root, "job-a", auth, PRESENTER,
+                                   "PREPARED")
+        tx = intent["transaction_id"]
+        done = {}
+
+        def publisher():
+            with presenter_lock(root, PRESENTER):
+                time.sleep(0.3)
+                with store.registry_lock(root):
+                    pass
+            done["publisher"] = True
+
+        def recoverer():
+            done["report"] = store.recover_unresolved_intents(root)
+
+        pub = threading.Thread(target=publisher)
+        rec = threading.Thread(target=recoverer)
+        pub.start()
+        time.sleep(0.05)
+        rec.start()
+        pub.join(timeout=15)
+        rec.join(timeout=15)
+        assert not pub.is_alive(), "publication thread deadlocked"
+        assert not rec.is_alive(), "recovery thread deadlocked"
+        assert done.get("publisher") is True
+        assert tx in done["report"]["aborted"]
+
+    def test_recovery_presenter_lock_timeout_reports_uncertain_and_continues(
+            self, root, auth):
+        # A's presenter lock is held by a live writer: recovery of A
+        # reports uncertain without blocking B's recovery.
+        auth2 = make_presenter(root, PRESENTER2)
+        intent_a, _ = _drive_job_for(root, "job-a", auth, PRESENTER,
+                                     "FILES_PUBLISHED")
+        intent_b, _ = _drive_job_for(root, "job-b", auth2, PRESENTER2,
+                                     "FILES_PUBLISHED")
+        tx_a, tx_b = (intent_a["transaction_id"],
+                      intent_b["transaction_id"])
+        with presenter_lock(root, PRESENTER):
+            report = store.recover_unresolved_intents(
+                root, presenter_lock_timeout=0.3)
+        assert tx_a in report["uncertain"]
+        assert store.load_intent(root, tx_a)["state"] == "FILES_PUBLISHED"
+        assert tx_b in report["committed"]
+        assert store.load_intent(root, tx_b)["state"] == "COMMITTED"
+
+
+class TestFR2DestructiveRecoveryOwnership:
+    """P1.2 — no destructive recovery step runs before the ownership /
+    conflict check, and UNCERTAIN never auto-aborts."""
+
+    def test_revoked_conflicting_intent_does_not_delete_committed_bytes(
+            self, root, auth):
+        # Committed job A; conflicting unresolved intent B names the
+        # same destination. B's authorization is revoked: recovery
+        # must quarantine B WITHOUT deleting A's committed bytes.
+        row_a = _publish_job_for(root, "job-a", auth, PRESENTER)
+        tx_a = row_a["transaction_id"]
+        intent_b, _ = _conflicting_intent_for_committed_job(
+            root, "job-a", auth, PRESENTER)
+        tx_b = intent_b["transaction_id"]
+        assert tx_b != tx_a
+        make_presenter(root, PRESENTER, weights="f" * 64)
+        dest = root / "jobs" / "job-a" / "output.mp4"
+        assert dest.is_file()
+        report = store.recover_unresolved_intents(root)
+        assert tx_b in report["uncertain"]
+        assert store.load_intent(root, tx_b)["state"] == "UNCERTAIN"
+        assert dest.is_file()
+        assert sha256_file(dest) == row_a["content_sha256"]
+        doc = store.read_registry(root)
+        assert store.find_row(doc, "job", "job-a")["transaction_id"] == tx_a
+
+    def test_failed_conflicting_intent_does_not_delete_committed_bytes(
+            self, root, auth):
+        row_a = _publish_job_for(root, "job-a", auth, PRESENTER)
+        tx_a = row_a["transaction_id"]
+        intent_b, _ = _conflicting_intent_for_committed_job(
+            root, "job-a", auth, PRESENTER)
+        tx_b = intent_b["transaction_id"]
+        job_dir = root / "jobs" / "job-a"
+        (job_dir / ".failed").touch(exist_ok=True)
+        (job_dir / ".done").unlink(missing_ok=True)
+        store._atomic_write_json(
+            job_dir / "result.json",
+            {"status": "failed", "job_id": "job-a", "render": {}})
+        report = store.recover_unresolved_intents(root)
+        assert tx_b in report["uncertain"]
+        assert store.load_intent(root, tx_b)["state"] == "UNCERTAIN"
+        dest = job_dir / "output.mp4"
+        assert dest.is_file()
+        assert sha256_file(dest) == row_a["content_sha256"]
+        doc = store.read_registry(root)
+        assert store.find_row(doc, "job", "job-a")["transaction_id"] == tx_a
+
+    def test_incomplete_conflicting_intent_after_quarantine_does_not_delete(
+            self, root, auth):
+        # B quarantined for the row conflict; its evidence then becomes
+        # incomplete (result.json gone). A later recovery must still
+        # not delete A's bytes — quarantine, not abort.
+        row_a = _publish_job_for(root, "job-a", auth, PRESENTER)
+        intent_b, _ = _conflicting_intent_for_committed_job(
+            root, "job-a", auth, PRESENTER)
+        tx_b = intent_b["transaction_id"]
+        report = store.recover_unresolved_intents(root)
+        assert tx_b in report["uncertain"]
+        job_dir = root / "jobs" / "job-a"
+        (job_dir / "result.json").unlink()
+        report2 = store.recover_unresolved_intents(root)
+        assert tx_b in report2["uncertain"]
+        assert store.load_intent(root, tx_b)["state"] == "UNCERTAIN"
+        dest = job_dir / "output.mp4"
+        assert dest.is_file()
+        assert sha256_file(dest) == row_a["content_sha256"]
+
+    def test_uncertain_registered_intent_with_incomplete_evidence_stays_uncertain(
+            self, root, auth):
+        # UNCERTAIN that originated REGISTERED must not be treated as
+        # "never published" when its evidence goes missing: no
+        # deletion, no auto-abort, forward state preserved durably.
+        intent, _ = _drive_to_state(root, "job-a", auth, "REGISTERED")
+        tx = intent["transaction_id"]
+        store.transition_intent(root, tx, "UNCERTAIN",
+                                note="test quarantine")
+        (root / "jobs" / "job-a" / "output.mp4").unlink()
+        report = store.recover_unresolved_intents(root)
+        assert tx in report["uncertain"]
+        after = store.load_intent(root, tx)
+        assert after["state"] == "UNCERTAIN"
+        assert after.get("last_forward_state") == "REGISTERED"
+        assert after.get("quarantine_reason") == "test quarantine"
+
+    def test_uncertain_audited_intent_preserves_forward_state(
+            self, root, auth):
+        intent, _ = _drive_to_state(root, "job-a", auth, "AUDITED")
+        tx = intent["transaction_id"]
+        store.transition_intent(root, tx, "UNCERTAIN",
+                                note="test quarantine")
+        (root / "jobs" / "job-a" / "output.mp4").unlink()
+        report = store.recover_unresolved_intents(root)
+        assert tx in report["uncertain"]
+        after = store.load_intent(root, tx)
+        assert after["state"] == "UNCERTAIN"
+        assert after.get("last_forward_state") == "AUDITED"
+
+    def test_uncertain_prepared_intent_aborts_after_obstruction_clears(
+            self, root, auth):
+        # Mirror of the Rust FR1 retry test: a PREPARED intent
+        # quarantined by an uncertain cleanup (a directory declared
+        # as a file derivative) retries to ABORTED once the
+        # obstruction clears — its durable last forward state proves
+        # it never got past PREPARED. An UNCERTAIN intent with no
+        # such proof must stay uncertain (see the two tests above).
+        intent, _ = _drive_to_state(root, "job-a", auth, "PREPARED")
+        tx = intent["transaction_id"]
+        job_dir = root / "jobs" / "job-a"
+        (job_dir / "captions.vtt").mkdir(exist_ok=True)
+        with store.registry_lock(root):
+            store._atomic_write_json(
+                store._intent_path(root, tx),
+                {**store.load_intent(root, tx),
+                 "derivatives": [
+                     {"path": "jobs/job-a/output.mp4", "kind": "file"},
+                     {"path": "jobs/job-a/captions.vtt", "kind": "file"},
+                 ]})
+        report = store.recover_unresolved_intents(root)
+        assert tx in report["uncertain"], report
+        reloaded = store.load_intent(root, tx)
+        assert reloaded["state"] == "UNCERTAIN"
+        assert reloaded.get("last_forward_state") == "PREPARED"
+        (job_dir / "captions.vtt").rmdir()
+        report = store.recover_unresolved_intents(root)
+        assert tx in report["aborted"], report
+        assert store.load_intent(root, tx)["state"] == "ABORTED"
+
+    def test_check_authorization_distinguishes_mismatch_from_unavailable(
+            self, root, auth):
+        status, _why = store.check_authorization(root, PRESENTER, auth)
+        assert status == "ok"
+        # Regrant with new weights: the live identity definitively
+        # differs -> mismatch.
+        make_presenter(root, PRESENTER, weights="f" * 64)
+        status, why = store.check_authorization(root, PRESENTER, auth)
+        assert status == "mismatch"
+        assert "weights_sha256" in why
+        # Corrupt consent file: the identity cannot be compared at
+        # all -> unavailable (quarantine, never delete).
+        (root / "presenters" / PRESENTER / "consent.json").write_bytes(
+            b"{not json")
+        status, _why = store.check_authorization(root, PRESENTER, auth)
+        assert status == "unavailable"
+        # Missing consent file is unavailable, not a mismatch.
+        (root / "presenters" / PRESENTER / "consent.json").unlink()
+        status, _why = store.check_authorization(root, PRESENTER, auth)
+        assert status == "unavailable"
+
+    def test_unreadable_authorization_quarantines_without_deleting(
+            self, root, auth):
+        intent, _ = _drive_job_for(root, "job-a", auth, PRESENTER,
+                                   "FILES_PUBLISHED")
+        tx = intent["transaction_id"]
+        (root / "presenters" / PRESENTER / "consent.json").write_bytes(
+            b"{not json")
+        report = store.recover_unresolved_intents(root)
+        assert tx in report["uncertain"]
+        assert store.load_intent(root, tx)["state"] == "UNCERTAIN"
+        assert (root / "jobs" / "job-a" / "output.mp4").is_file()
+        # Restoring the identity lets the later recovery finish it.
+        make_presenter(root, PRESENTER)
+        report2 = store.recover_unresolved_intents(root)
+        assert tx in report2["committed"]
+
+    def test_durable_intent_state_unknown_on_lock_failure_and_malformed(
+            self, root, auth):
+        # No intent at all -> absent.
+        assert store.durable_intent_state(
+            root, kind="job", row_id="job-a") == "absent"
+        assert store.has_durable_intent(
+            root, kind="job", row_id="job-a") is False
+        # Lock unavailable -> unknown, and has_durable_intent fails
+        # closed (True) instead of authorizing cleanup.
+        with store.registry_lock(root):
+            assert store.durable_intent_state(
+                root, kind="job", row_id="job-a", timeout=0.3) == "unknown"
+            assert store.has_durable_intent(
+                root, kind="job", row_id="job-a", timeout=0.3) is True
+        # A malformed intent file is unattributable: it may belong to
+        # this identity, so the state is unknown, never absent.
+        bad = root / "publication-intents" / "deadbeef.json"
+        bad.parent.mkdir(parents=True, exist_ok=True)
+        bad.write_bytes(b"{not json")
+        assert store.durable_intent_state(
+            root, kind="job", row_id="job-a") == "unknown"
+        assert store.has_durable_intent(
+            root, kind="job", row_id="job-a") is True
+        # A live intent is present; a dead one alone is absent.
+        bad.unlink()
+        intent, _ = _drive_to_state(root, "job-a", auth, "PREPARED")
+        tx = intent["transaction_id"]
+        assert store.durable_intent_state(
+            root, kind="job", row_id="job-a") == "present"
+        store.transition_intent(root, tx, "ABORTED")
+        assert store.durable_intent_state(
+            root, kind="job", row_id="job-a") == "absent"
+
+    def test_revoke_does_not_delete_conflicting_committed_bytes(
+            self, root, auth):
+        # Revocation of presenter B must not delete presenter A's
+        # committed bytes when B's unresolved intent conflicts with
+        # A's row for the same identity.
+        row_a = _publish_job_for(root, "job-a", auth, PRESENTER)
+        tx_a = row_a["transaction_id"]
+        auth2 = make_presenter(root, PRESENTER2)
+        intent_b, _ = _drive_job_for(root, "job-a", auth2, PRESENTER2,
+                                     "FILES_PUBLISHED")
+        tx_b = intent_b["transaction_id"]
+        report = store.revoke_presenter_intents(
+            root, PRESENTER2, "2026-12-01T00:00:00Z", "withdrew")
+        assert tx_b in report["uncertain"]
+        assert store.load_intent(root, tx_b)["state"] == "UNCERTAIN"
+        dest = root / "jobs" / "job-a" / "output.mp4"
+        assert dest.is_file()
+        assert sha256_file(dest) == row_a["content_sha256"]
+        doc = store.read_registry(root)
+        assert store.find_row(doc, "job", "job-a")["transaction_id"] == tx_a
+
+
+class TestFR2FenceFailClosed:
+    """P1.4 — a fence path that exists but is not a regular file is a
+    malformed fence (HOLD), never 'not fenced'."""
+
+    def test_directory_at_fence_path_holds(self, root, auth):
+        fence_dir = root / "project-fences"
+        fence_dir.mkdir(parents=True, exist_ok=True)
+        (fence_dir / "proj-a.json").mkdir()
+        fenced, malformed, _reason = store._fence_state(root, "proj-a")
+        assert fenced is True
+        assert malformed is True
+        intent = _drive_pptx_to_state(
+            root, "proj-a", "take-1", "step-1", auth, "FILES_PUBLISHED")
+        report = store.recover_unresolved_intents(root)
+        assert intent["transaction_id"] in report["uncertain"]
+        assert store.load_intent(
+            root, intent["transaction_id"])["state"] == "UNCERTAIN"
+
+    def test_symlink_fence_alias_holds(self, root, auth):
+        fence_dir = root / "project-fences"
+        fence_dir.mkdir(parents=True, exist_ok=True)
+        other = root / "other.json"
+        write_json(other, {"version": 1, "project_id": "proj-a",
+                           "fenced_at": "2026-12-01T00:00:00Z",
+                           "reason": "aliased"})
+        os.symlink(other, fence_dir / "proj-a.json")
+        fenced, malformed, _reason = store._fence_state(root, "proj-a")
+        assert fenced is True
+        assert malformed is True
+
+    def test_fence_project_refuses_nonregular_existing_path(self, root, auth):
+        fence_dir = root / "project-fences"
+        fence_dir.mkdir(parents=True, exist_ok=True)
+        (fence_dir / "proj-a.json").mkdir()
+        with pytest.raises(store.RegistryError, match="malformed"):
+            store.fence_project(root, "proj-a", "deletion")
+
+    def test_is_project_fenced_true_for_nonregular_path(self, root, auth):
+        fence_dir = root / "project-fences"
+        fence_dir.mkdir(parents=True, exist_ok=True)
+        (fence_dir / "proj-a.json").mkdir()
+        assert store.is_project_fenced(root, "proj-a") is True
+        assert store.is_project_fenced(root, "proj-nope") is False
 
 # in managed_output_test_support.py (stdlib only) so the Rust
 # cross-language tests can drive them with a plain python3.

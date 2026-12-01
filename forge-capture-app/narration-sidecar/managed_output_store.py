@@ -45,7 +45,7 @@ import time
 import uuid
 from pathlib import Path
 
-from narration_lib import presenter_id_valid, sha256_file
+from narration_lib import presenter_id_valid, presenter_lock, sha256_file
 
 REGISTRY_FILENAME = "managed-outputs.json"
 REGISTRY_LOCK_FILENAME = ".managed-outputs-lock"
@@ -695,6 +695,19 @@ def transition_intent(root, transaction_id: str, to_state: str,
             f"intent {transaction_id} cannot move {current} -> {to_state}")
     intent["state"] = to_state
     intent["updated_at"] = _utc_now()
+    # FR2 (P1.2): an intent quarantined to UNCERTAIN keeps its durable
+    # last forward state and the quarantine reason ON the record — an
+    # UNCERTAIN intent that originated REGISTERED/AUDITED is not "never
+    # published", and a later recovery (or operator) must be able to
+    # tell where it came from. The fields are cleared when the intent
+    # leaves UNCERTAIN; the history array keeps the full audit trail.
+    if to_state == "UNCERTAIN" and current in (
+            "PREPARED", "FILES_PUBLISHED", "REGISTERED", "AUDITED"):
+        intent["last_forward_state"] = current
+        intent["quarantine_reason"] = note or ""
+    elif current == "UNCERTAIN":
+        intent.pop("last_forward_state", None)
+        intent.pop("quarantine_reason", None)
     intent["history"].append(
         {"state": to_state, "at": intent["updated_at"], "note": note or ""})
     _atomic_write_json(_intent_path(root, transaction_id), intent)
@@ -786,36 +799,82 @@ def capture_authorization(root, presenter_id: str) -> dict:
     }
 
 
+# Capture failures that prove the live identity DEFINITIVELY differs
+# from the snapshot (a revoked/replaced consent, enrollment, artifact,
+# or model identity). Any other capture failure means the identity
+# cannot be compared right now — missing, unreadable, or corrupt
+# identity files — and is UNAVAILABLE, never a mismatch.
+_DEFINITIVE_AUTHORIZATION_MISMATCH = (
+    "consent_revoked",
+    "consent scope",
+    "consent_hash_mismatch",
+    "enrollment not active",
+)
+
+_AUTHORIZATION_KEYS = (
+    "consent_receipt_version",
+    "consent_artifact_sha256",
+    "consent_scope",
+    "enrollment_status",
+    "enrollment_consent_receipt_version",
+    "enrollment_consent_artifact_sha256",
+    "model_id",
+    "model_version",
+    "model_code_commit",
+    "weights_sha256",
+    "reference_audio_sha256",
+    "preprocessing_version",
+    "speaker_embedding_sha256",
+)
+
+
+def check_authorization(root, presenter_id: str, snapshot: dict):
+    """Typed authorization re-check: ("ok", "") | ("mismatch", reason)
+    | ("unavailable", reason).
+
+    "mismatch" means the live identity exists and definitively differs
+    from the snapshot — consent revoked/replaced, scope changed,
+    artifact replaced, enrollment/model identity changed. The work is
+    invalidated and may be revoked.
+
+    "unavailable" means the identity cannot be compared right now —
+    the consent/enrollment file is missing, unreadable, or corrupt,
+    or the artifact file is unreadable. That is uncertainty, not
+    invalidation: the caller must quarantine and preserve evidence,
+    never delete on it. A missing consent file is unavailable (this
+    system never deletes a consent receipt), never a silent mismatch.
+    """
+    if not isinstance(snapshot, dict):
+        return "mismatch", "authorization snapshot must be an object"
+    try:
+        current = capture_authorization(root, presenter_id)
+    except RegistryError as exc:
+        message = str(exc)
+        if message.startswith(_DEFINITIVE_AUTHORIZATION_MISMATCH):
+            return "mismatch", message
+        return "unavailable", message
+    for key in _AUTHORIZATION_KEYS:
+        if snapshot.get(key) != current.get(key):
+            return "mismatch", (
+                f"authorization changed during generation for presenter "
+                f"{presenter_id!r}: {key} was {snapshot.get(key)!r}, "
+                f"now {current.get(key)!r} — refusing publication")
+    return "ok", ""
+
+
 def verify_authorization(root, presenter_id: str, snapshot: dict) -> None:
     """Re-check the SAME authorization identities captured at dispatch,
     under the presenter's lock at publication — not merely active status.
     Any difference (revoke/regrant, enrollment replacement, embedding or
     receipt change) raises RegistryError: the work is invalidated and
     must not publish. A missing snapshot field is a failure, never a
-    silent pass."""
-    if not isinstance(snapshot, dict):
-        raise RegistryError("authorization snapshot must be an object")
-    current = capture_authorization(root, presenter_id)
-    for key in (
-        "consent_receipt_version",
-        "consent_artifact_sha256",
-        "consent_scope",
-        "enrollment_status",
-        "enrollment_consent_receipt_version",
-        "enrollment_consent_artifact_sha256",
-        "model_id",
-        "model_version",
-        "model_code_commit",
-        "weights_sha256",
-        "reference_audio_sha256",
-        "preprocessing_version",
-        "speaker_embedding_sha256",
-    ):
-        if snapshot.get(key) != current.get(key):
-            raise RegistryError(
-                f"authorization changed during generation for presenter "
-                f"{presenter_id!r}: {key} was {snapshot.get(key)!r}, "
-                f"now {current.get(key)!r} — refusing publication")
+    silent pass. An identity that cannot be compared (unreadable or
+    corrupt files) also raises — callers that must distinguish a
+    definitive mismatch from an unavailable identity use
+    check_authorization directly."""
+    status, reason = check_authorization(root, presenter_id, snapshot)
+    if status != "ok":
+        raise RegistryError(reason)
 
 
 # --- audit (coordinated writer) ----------------------------------------------
@@ -944,13 +1003,20 @@ def _delete_owned_derivatives(root, intent: dict) -> dict:
     return {"deleted": deleted, "absent": absent, "uncertain": uncertain}
 
 
-def _resolve_unresolved_for_identity(root, kind: str, row_id: str) -> None:
+def _resolve_unresolved_for_identity(root, kind: str, row_id: str,
+                                     presenter_id: str) -> None:
     """Before a new publication for an identity, resolve any unresolved
     intent for the same identity. An intent that recovery leaves
     UNCERTAIN raises RegistryError — never publish over it. A malformed
     intent file cannot be attributed to any identity, so its presence
     HOLDS every new publication until the corruption is resolved: no
-    mutation may proceed while an unattributable intent exists."""
+    mutation may proceed while an unattributable intent exists.
+
+    The caller MUST hold the presenter lock for presenter_id AND the
+    registry lock (publish_output's order). An unresolved intent for
+    the same identity naming ANOTHER presenter is a conflicting
+    unresolved ownership: it raises RegistryError (HOLD) — never
+    recover another presenter's intent under the wrong lock."""
     intents, malformed = list_intents(root)
     if malformed:
         raise RegistryError(
@@ -960,6 +1026,13 @@ def _resolve_unresolved_for_identity(root, kind: str, row_id: str) -> None:
     for intent in intents:
         if intent["kind"] == kind and intent["id"] == row_id \
                 and intent["state"] not in TERMINAL_STATES:
+            if intent["presenter_id"] != presenter_id:
+                raise RegistryError(
+                    f"unresolved intent {intent['transaction_id']} for "
+                    f"({kind}, {row_id}) belongs to presenter "
+                    f"{intent['presenter_id']!r}, not {presenter_id!r} "
+                    "— conflicting unresolved ownership, refusing "
+                    "publication")
             outcome = _recover_intent_locked(root, intent)
             if outcome == "uncertain":
                 raise RegistryError(
@@ -1007,8 +1080,18 @@ def _fence_state(root, project_id):
     if not project_id:
         return False, False, ""
     path = _fence_path(root, project_id)
-    if not path.is_file():
+    # Fail-closed (FR2/P1.4): ANY filesystem object at the fence path —
+    # a directory, symlink, FIFO, or other non-regular file — is
+    # (True, True): the project is fenced AND the fence is malformed.
+    # A non-regular path must never read as "absent" (a directory at
+    # the fence path previously made the project look unfenced), and
+    # a symlink is never followed: a canonical alias for another
+    # project's fence still holds this project.
+    if not os.path.lexists(path):
         return False, False, ""
+    if path.is_symlink() or not path.is_file():
+        return True, True, (f"fence record for {project_id!r} is malformed "
+                            "(not a regular file) (HOLD)")
     try:
         doc = _load_json_strict(path)
     except RegistryError as exc:
@@ -1218,7 +1301,7 @@ def publish_output(root, *, kind: str, row_id: str, presenter_id: str,
                 raise RegistryError(
                     f"project {project_id!r} is fenced — refusing "
                     f"publication ({fence_reason})")
-        _resolve_unresolved_for_identity(root, kind, row_id)
+        _resolve_unresolved_for_identity(root, kind, row_id, presenter_id)
         # Conflict / exact-replay check BEFORE any final is written or
         # any intent created (the authoritative check, under the lock).
         replay_row = _conflict_or_replay(
@@ -1490,6 +1573,92 @@ def publish_job_output(root, *, job_dir, job_id: str, presenter_id: str,
 
 # --- recovery ----------------------------------------------------------------
 
+def _intent_owned_paths(root, intent: dict) -> set:
+    """Canonical owned paths for one intent's destination + derivatives.
+    A path that fails validation is skipped: it cannot overlap a
+    committed row's validated paths, and its own deletion would report
+    UNCERTAIN downstream anyway."""
+    paths = set()
+    entries = [{"path": intent.get("destination"), "kind": "file"}]
+    entries.extend(intent.get("derivatives") or [])
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        rel = entry.get("path")
+        if not rel:
+            continue
+        try:
+            paths.add(str(validate_owned_destination(
+                root, rel, kind=intent["kind"], row_id=intent["id"],
+                project_id=intent.get("project_id"))))
+        except RegistryError:
+            continue
+    return paths
+
+
+def _conflicting_committed_output(root, intent: dict):
+    """An ACTIVE committed row (or a COMMITTED intent behind one) for
+    ANOTHER transaction whose destination or any derivative path
+    overlaps this intent's destination or derivatives. Returns
+    {"kind", "id", "transaction_id", "path"} or None. The caller MUST
+    hold the registry lock.
+
+    Ownership of a directory is not ownership of a transaction: a
+    committed take's bytes are never another intent's to delete, even
+    when the conflicting intent names the same destination. The
+    intent's OWN row (same transaction) is not a conflict. A legacy
+    active row (no transaction) counts as committed output."""
+    tx_id = intent["transaction_id"]
+    mine = _intent_owned_paths(root, intent)
+    if not mine:
+        return None
+    try:
+        doc = read_registry(root)
+    except RegistryError:
+        # The registry is unreadable: no provable conflict. The caller
+        # fails closed on the registry read elsewhere; do not invent
+        # one here.
+        return None
+    for row in doc.get("outputs", []):
+        if not isinstance(row, dict) or row.get("status") != "active":
+            continue
+        row_tx = row.get("transaction_id")
+        if row_tx == tx_id:
+            continue
+        kind, row_id = _row_identity(row)
+        row_paths = set()
+        dest = row.get("destination") or row.get("output_file")
+        if dest and kind and row_id:
+            try:
+                row_paths.add(str(validate_owned_destination(
+                    root, dest, kind=kind, row_id=row_id,
+                    project_id=row.get("project_id"))))
+            except RegistryError:
+                pass
+        if row_tx:
+            try:
+                row_intent = load_intent(root, row_tx)
+            except RegistryError:
+                row_intent = None
+            if row_intent is None:
+                # The row's transaction is unreadable: fail closed —
+                # an overlap with this row is a conflict.
+                pass
+            elif row_intent.get("state") in ("ABORTED", "REVOKED"):
+                # Stale row for a dead publication: its bytes are
+                # orphaned, not live output — not a conflict.
+                continue
+            else:
+                row_paths |= _intent_owned_paths(root, row_intent)
+        # A legacy row (no transaction) is a live take by definition.
+        overlap = mine & row_paths
+        if overlap:
+            return {"kind": kind, "id": row_id,
+                    "transaction_id": row_tx,
+                    "path": sorted(overlap)[0]}
+    return None
+
+
 def _recover_intent_locked(root, intent: dict) -> str:
     """Resolve one unresolved intent. The caller MUST hold the registry
     lock. Returns 'committed' | 'aborted' | 'revoked' | 'uncertain'.
@@ -1498,21 +1667,36 @@ def _recover_intent_locked(root, intent: dict) -> str:
     intent is NOT sticky — a later recovery retries it (its recorded
     state is a hint, not a verdict). Rules in order:
 
-    (1) Revoked/replaced authorization -> delete owned derivatives;
-        REVOKED only when every path is verified gone, else UNCERTAIN.
+    (0) Conflicting committed output FIRST: another transaction's
+        active committed row overlapping this intent's destination or
+        derivatives quarantines (UNCERTAIN) with NO deletion — a
+        committed take's bytes are never another intent's to delete.
+    (1) Authorization, typed: a DEFINITIVE mismatch (revoked/replaced
+        identity) -> delete owned derivatives; REVOKED only when every
+        path is verified gone, else UNCERTAIN. An UNAVAILABLE identity
+        (missing/unreadable/corrupt files) -> UNCERTAIN with NO
+        deletion: uncertainty denies access but never destroys
+        evidence.
     (2) PPTX project fenced (or fence malformed) -> UNCERTAIN (HOLD):
         recovery never commits a fenced project.
     (3) Job terminally failed (failed marker + non-done result) ->
-        delete + ABORTED when verified, else UNCERTAIN.
+        delete + ABORTED when verified, else UNCERTAIN — from
+        PREPARED, or from UNCERTAIN whose last_forward_state is
+        PREPARED; any other UNCERTAIN intent stays UNCERTAIN.
     (4) Publication provably complete (live bytes + result binding +
         derivatives + row agreement) -> finish idempotently +
         COMMITTED. A row naming another transaction, or a
         same-transaction row that fails the full field binding, or a
         non-active row, quarantines (UNCERTAIN) — recovery never
         overwrites a conflicting row or a prior immutable take.
-    (5) Publication provably never completed (state PREPARED or
-        UNCERTAIN, incomplete evidence) -> delete owned derivatives;
-        ABORTED only when every path is verified gone, else UNCERTAIN.
+    (5) Publication provably never completed (state PREPARED, or
+        UNCERTAIN whose durable last_forward_state is PREPARED —
+        it provably never got past PREPARED) -> delete owned
+        derivatives; ABORTED only when every path is verified gone,
+        else UNCERTAIN. Any other UNCERTAIN intent NEVER auto-aborts
+        on incomplete evidence: it may originate
+        REGISTERED/AUDITED, and its last forward state is preserved
+        durably for a later recovery or operator.
     (6) Anything else -> UNCERTAIN (quarantine, deny access, retain
         evidence). Never pretend success, never delete what is not
         proven.
@@ -1520,15 +1704,30 @@ def _recover_intent_locked(root, intent: dict) -> str:
     tx_id = intent["transaction_id"]
     kind, row_id = intent["kind"], intent["id"]
     state = intent["state"]
-    # (1) Authorization first: a revoked/replaced identity invalidates
-    # the work no matter how far publication got.
-    try:
-        verify_authorization(root, intent["presenter_id"],
-                             intent["authorization"])
-        auth_ok = True
-    except RegistryError:
-        auth_ok = False
-    if not auth_ok:
+    # (0) Conflicting committed output FIRST: no destructive step may
+    # run before ownership is checked.
+    conflict = _conflicting_committed_output(root, intent)
+    if conflict is not None:
+        if state != "UNCERTAIN":
+            transition_intent(
+                root, tx_id, "UNCERTAIN",
+                note=f"conflicts with committed ({conflict['kind']}, "
+                f"{conflict['id']}) transaction "
+                f"{conflict['transaction_id']} at "
+                f"{conflict['path']} — HOLD, bytes preserved")
+        return "uncertain"
+    # (1) Authorization, typed: a revoked/replaced identity
+    # invalidates the work no matter how far publication got; an
+    # identity that cannot be compared quarantines without deleting.
+    auth_status, auth_reason = check_authorization(
+        root, intent["presenter_id"], intent["authorization"])
+    if auth_status == "unavailable":
+        if state != "UNCERTAIN":
+            transition_intent(
+                root, tx_id, "UNCERTAIN",
+                note=f"authorization unavailable — HOLD: {auth_reason}")
+        return "uncertain"
+    if auth_status == "mismatch":
         outcome = _delete_owned_derivatives(root, intent)
         if outcome["uncertain"]:
             if state != "UNCERTAIN":
@@ -1587,7 +1786,14 @@ def _recover_intent_locked(root, intent: dict) -> str:
         }
         event_name = "pptx_output_published"
     # (3) Terminally failed job: the publication did not complete.
+    # From PREPARED, or from UNCERTAIN whose durable last forward
+    # state is PREPARED (it provably never got past PREPARED). Any
+    # other UNCERTAIN intent stays UNCERTAIN — no auto-abort on
+    # uncertainty.
     if kind == "job" and failed and not result_ok:
+        if state == "UNCERTAIN" \
+                and intent.get("last_forward_state") != "PREPARED":
+            return "uncertain"
         outcome = _delete_owned_derivatives(root, intent)
         if outcome["uncertain"]:
             if state != "UNCERTAIN":
@@ -1694,8 +1900,18 @@ def _recover_intent_locked(root, intent: dict) -> str:
     # (5) Provably never completed: the publication never reached
     # FILES_PUBLISHED, so no row/marker/audit can exist for it. Delete
     # the owned derivatives and certify the abort ONLY when every path
-    # is verified gone; any uncertain path quarantines instead.
-    if state in ("PREPARED", "UNCERTAIN"):
+    # is verified gone; any uncertain path quarantines instead. From
+    # PREPARED, or from UNCERTAIN whose durable last forward state
+    # is PREPARED (it provably never got past PREPARED — a retry
+    # after an obstruction clears may abort). Any other UNCERTAIN
+    # intent may originate REGISTERED/AUDITED — treating it as "never
+    # published" on incomplete evidence is false, so it stays
+    # UNCERTAIN with its last forward state preserved; no automatic
+    # abort. An UNCERTAIN intent with NO recorded last forward state
+    # (quarantined before FR2) also stays: its origin is unproven.
+    if state == "PREPARED" or (
+            state == "UNCERTAIN"
+            and intent.get("last_forward_state") == "PREPARED"):
         outcome = _delete_owned_derivatives(root, intent)
         if outcome["uncertain"]:
             if state != "UNCERTAIN":
@@ -1707,6 +1923,8 @@ def _recover_intent_locked(root, intent: dict) -> str:
             root, tx_id, "ABORTED",
             note="publication never completed — finals removed")
         return "aborted"
+    if state == "UNCERTAIN":
+        return "uncertain"
     # (6) Anything else is ambiguous: quarantine, deny access, retain
     # evidence. Never pretend success, never delete what is not proven.
     if state != "UNCERTAIN":
@@ -1715,24 +1933,62 @@ def _recover_intent_locked(root, intent: dict) -> str:
             note="recovery cannot prove the publication state — HOLD")
     return "uncertain"
 
-def has_durable_intent(root, *, kind: str, row_id: str) -> bool:
+def durable_intent_state(root, *, kind: str, row_id: str,
+                         timeout=REGISTRY_LOCK_TIMEOUT_SECONDS) -> str:
+    """'present' | 'absent' | 'unknown' for (kind, row_id).
+
+    present: a non-terminal intent exists for the identity.
+    absent: no intent exists for the identity, or only terminal
+        (ABORTED/REVOKED) ones — AND the intent list read cleanly.
+    unknown: the registry lock could not be acquired, or any malformed
+        intent file exists (an unattributable record may belong to
+        this identity). Unknown must never authorize ordinary cleanup:
+        the caller preserves state on unknown."""
+    try:
+        with registry_lock(root, timeout=timeout):
+            intents, malformed = list_intents(root)
+    except RegistryError:
+        return "unknown"
+    if malformed:
+        return "unknown"
+    for intent in intents:
+        if intent.get("kind") == kind and intent.get("id") == row_id \
+                and intent["state"] not in ("ABORTED", "REVOKED"):
+            return "present"
+    return "absent"
+
+
+def has_durable_intent(root, *, kind: str, row_id: str,
+                       timeout=REGISTRY_LOCK_TIMEOUT_SECONDS) -> bool:
     """True when an intent exists for (kind, row_id) in any state other
     than ABORTED/REVOKED — i.e. the publication reached a durable
     state (PREPARED, FILES_PUBLISHED, REGISTERED, AUDITED, UNCERTAIN,
     or COMMITTED) that only recovery may resolve. A caller that hits a
     RegistryError after publication must preserve the state and return
     without ordinary failure cleanup when this is True; only when it
-    is False (no intent, or a dead one) is failure cleanup safe."""
-    with registry_lock(root):
-        intents, _ = list_intents(root)
-        for intent in intents:
-            if intent.get("kind") == kind and intent.get("id") == row_id \
-                    and intent["state"] not in ("ABORTED", "REVOKED"):
-                return True
-        return False
+    is False (no intent, or a dead one) is failure cleanup safe.
+    Fail-closed: an UNKNOWN state (registry lock unavailable, or a
+    malformed intent file that may belong to this identity) also
+    returns True — an unproven absence never authorizes cleanup."""
+    return durable_intent_state(
+        root, kind=kind, row_id=row_id, timeout=timeout) != "absent"
 
 
-def recover_unresolved_intents(root) -> dict:
+def _intent_identity_snapshot(intent: dict):
+    """The identity fields a later reload must match exactly for a
+    recovery to act on an enumerated intent: kind/id/presenter/
+    project/step/destination/hash/bytes/authorization. Any change
+    means a cooperating writer moved the intent meanwhile — the
+    recovery must not act on the stale snapshot."""
+    return (intent.get("kind"), intent.get("id"),
+            intent.get("presenter_id"), intent.get("project_id"),
+            intent.get("step_id"), intent.get("destination"),
+            intent.get("content_sha256"), intent.get("content_bytes"),
+            intent.get("authorization"))
+
+
+def recover_unresolved_intents(root,
+                               presenter_lock_timeout=REGISTRY_LOCK_TIMEOUT_SECONDS) -> dict:
     """Enumerate all unresolved intents under the registry lock and
     resolve each idempotently (finish, abort, revoke, or quarantine).
     Malformed intent files are reported as uncertain by name and left
@@ -1740,17 +1996,60 @@ def recover_unresolved_intents(root) -> dict:
     {"committed": [...], "aborted": [...], "revoked": [...],
      "uncertain": [...]} with transaction ids (malformed files named
     under "uncertain" with their file stem). Run on restart, before
-    revocation inventory, and before acceptance access."""
+    revocation inventory, and before acceptance access.
+
+    Per-identity ordered locking (FR2/P1.1): the enumeration snapshot
+    is taken under the registry lock, the lock is RELEASED, and each
+    intent is then recovered under THAT intent's presenter lock
+    followed by the registry lock (declared order: presenter ->
+    registry — a presenter lock is NEVER acquired while the registry
+    lock is held). The intent is reloaded and its identity
+    revalidated under the locks before any effect; a changed, vanished,
+    or already-terminal intent is reported uncertain (or skipped) and
+    left for a later run. A presenter lock that cannot be acquired
+    reports that identity uncertain WITHOUT blocking the others. No
+    all-presenter recovery ever runs under one presenter's lock."""
     report = {"committed": [], "aborted": [], "revoked": [], "uncertain": []}
     with registry_lock(root):
         intents, malformed = list_intents(root)
         for name in malformed:
             report["uncertain"].append(name[:-5])  # strip ".json"
-        for intent in intents:
-            if intent["state"] in TERMINAL_STATES:
-                continue
-            outcome = _recover_intent_locked(root, intent)
-            report[outcome].append(intent["transaction_id"])
+        snapshot = [(intent["transaction_id"],
+                     _intent_identity_snapshot(intent))
+                    for intent in intents
+                    if intent["state"] not in TERMINAL_STATES]
+    for tx_id, identity in snapshot:
+        presenter_id = identity[2]
+        # Presenter-lock failure is per-identity (timeout or invalid
+        # id): report uncertain and keep recovering the others. The
+        # registry lock and the recovery itself are SYSTEMIC: an error
+        # there (a corrupt registry, a failed write) propagates and
+        # fails the whole recovery — the runner exits 2 instead of
+        # reporting the identity uncertain and processing jobs
+        # against a broken inventory.
+        try:
+            plock_ctx = presenter_lock(
+                root, presenter_id, timeout=presenter_lock_timeout)
+            plock_ctx.__enter__()
+        except (TimeoutError, ValueError, RegistryError):
+            report["uncertain"].append(tx_id)
+            continue
+        try:
+            with registry_lock(root):
+                try:
+                    current = load_intent(root, tx_id)
+                except RegistryError:
+                    report["uncertain"].append(tx_id)
+                    continue
+                if current["state"] in TERMINAL_STATES:
+                    continue
+                if _intent_identity_snapshot(current) != identity:
+                    report["uncertain"].append(tx_id)
+                    continue
+                outcome = _recover_intent_locked(root, current)
+                report[outcome].append(tx_id)
+        finally:
+            plock_ctx.__exit__(None, None, None)
     return report
 
 
@@ -1919,6 +2218,20 @@ def revoke_presenter_intents(root, presenter_id: str, revoked_at: str,
                 continue
             if intent["state"] in TERMINAL_STATES:
                 continue
+            # Ownership FIRST (FR2/P1.2): a conflicting committed
+            # take's bytes are never this revocation's to delete.
+            # Quarantine the intent and leave the bytes alone.
+            conflict = _conflicting_committed_output(root, intent)
+            if conflict is not None:
+                if intent["state"] != "UNCERTAIN":
+                    transition_intent(
+                        root, intent["transaction_id"], "UNCERTAIN",
+                        note=f"conflicts with committed "
+                        f"({conflict['kind']}, {conflict['id']}) "
+                        f"transaction {conflict['transaction_id']} at "
+                        f"{conflict['path']} — HOLD, bytes preserved")
+                report["uncertain"].append(intent["transaction_id"])
+                continue
             # Certify the revocation ONLY when every owned path is
             # verified gone; any uncertain path quarantines the intent
             # instead of recording a REVOKED that leaves files behind.
@@ -1964,6 +2277,13 @@ def _fence_project_locked(root, project_id: str, reason: str) -> dict:
     fence_dir = Path(root) / FENCES_DIRNAME
     fence_dir.mkdir(parents=True, exist_ok=True)
     path = _fence_path(root, project_id)
+    # Fail-closed (FR2/P1.4): a non-regular object at the fence path
+    # (directory, symlink, FIFO) is a HOLD, never a bare OSError and
+    # never silently overwritten.
+    if os.path.lexists(path) and (path.is_symlink() or not path.is_file()):
+        raise RegistryError(
+            f"fence record for {project_id!r} is malformed (not a regular "
+            "file) (HOLD)")
     if path.is_file():
         doc = _load_json_strict(path)
         if isinstance(doc, dict) and doc.get("project_id") == project_id:
@@ -1991,10 +2311,12 @@ def _fence_project_locked(root, project_id: str, reason: str) -> dict:
 
 def is_project_fenced(root, project_id: str) -> bool:
     """True when a fence record exists for the project. An invalid
-    project id is never fenced (it cannot be published either)."""
+    project id is never fenced (it cannot be published either).
+    Fail-closed: ANY filesystem object at the fence path (regular
+    file, symlink, directory) counts as fenced."""
     if not _project_id_valid(project_id):
         return False
-    return _fence_path(root, project_id).is_file()
+    return os.path.lexists(_fence_path(root, project_id))
 
 
 def reconcile_project(root, project_id: str) -> dict:

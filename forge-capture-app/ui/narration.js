@@ -75,6 +75,74 @@ function previewSrcForPath(path) {
   return null;
 }
 
+/**
+ * Render one job's preview, gated on the managed-output store.
+ *
+ * The local convertFileSrc preview is a managed-output consumer, not
+ * exempt (FR2/P1.3): the path comes from the backend gate
+ * (`narration_preview_output`), which returns the absolute path only
+ * when the row is active, the intent COMMITTED, the authorization
+ * live, and the bytes live — resolved under the registry lock. The
+ * result record's `output_file` is a bare file name and is NEVER
+ * fed to convertFileSrc: it is shown as text only. A denial, an
+ * error, or a non-string gate return shows a note and no <video>.
+ * `deps` is { invoke, createElement, previewSrcForPath } for tests;
+ * production defaults are the Tauri invoke, document.createElement,
+ * and the module's previewSrcForPath.
+ */
+export async function renderNarrationPreview(jobResultEl, result, deps = {}) {
+  const invoke = deps.invoke || defaultInvoke;
+  const createEl = deps.createElement || ((tag) => document.createElement(tag));
+  const toSrc = deps.previewSrcForPath || previewSrcForPath;
+  const render = (result && result.render) || {};
+  if (!render.output_file) return;
+
+  const outLabel = createEl("p");
+  outLabel.textContent = `Narrated output: ${render.output_file}`;
+  jobResultEl.appendChild(outLabel);
+
+  // Preview mirrors record.js: a <video> element fed from the local
+  // file. No blob exists here (the render lives on disk), so the path
+  // goes through Tauri's file-URL conversion — but only for the path
+  // the backend gate just returned for THIS job; when the gate denies
+  // or the bridge cannot do that, the path above is the honest
+  // fallback.
+  let gatedPath = null;
+  try {
+    gatedPath = await invoke("narration_preview_output", { jobId: result.job_id });
+  } catch (err) {
+    const note = createEl("p");
+    note.className = "hint";
+    note.textContent =
+      `In-app preview is unavailable: ${errText(err)} — open the file above in your video player.`;
+    jobResultEl.appendChild(note);
+    return;
+  }
+  if (!gatedPath || typeof gatedPath !== "string") {
+    const note = createEl("p");
+    note.className = "hint";
+    note.textContent =
+      "In-app preview is unavailable for this output — open the file above in your video player.";
+    jobResultEl.appendChild(note);
+    return;
+  }
+  const src = toSrc(gatedPath);
+  if (src) {
+    const video = createEl("video");
+    video.controls = true;
+    video.preload = "metadata";
+    video.style.maxWidth = "100%";
+    video.src = src;
+    jobResultEl.appendChild(video);
+  } else {
+    const note = createEl("p");
+    note.className = "hint";
+    note.textContent =
+      "In-app preview is unavailable for this file path in this build — open the file above in your video player.";
+    jobResultEl.appendChild(note);
+  }
+}
+
 export function renderNarrationControls(container, deps = {}) {
   const invoke = deps.invoke || defaultInvoke;
 
@@ -382,6 +450,13 @@ export function renderNarrationControls(container, deps = {}) {
           `Note: files already exported outside managed storage cannot be recalled.`,
         "ok",
       );
+      // FR2/P1.3: revocation unpublishes this presenter's outputs, so
+      // a preview rendered from the old result would be a stale path
+      // bypass — clear it (and the acceptance button) now; the job
+      // re-validates through the preview gate on the next poll.
+      currentResult = null;
+      jobResultEl.innerHTML = "";
+      acceptanceBtn.disabled = true;
       await loadPresenterDetail();
     } catch (err) {
       setStatus(revokeStatusEl, `Could not revoke consent: ${errText(err)}`, "error");
@@ -499,7 +574,7 @@ export function renderNarrationControls(container, deps = {}) {
 
   // --- job --------------------------------------------------------------------
 
-  function renderJobResult(result) {
+  async function renderJobResult(result) {
     jobResultEl.innerHTML = "";
     if (!result) return;
 
@@ -539,29 +614,10 @@ export function renderNarrationControls(container, deps = {}) {
     }
 
     if (render.output_file) {
-      const outLabel = document.createElement("p");
-      outLabel.textContent = `Narrated output: ${render.output_file}`;
-      jobResultEl.appendChild(outLabel);
-
-      // Preview mirrors record.js: a <video> element fed from the local
-      // file. No blob exists here (the render lives on disk), so the path
-      // goes through Tauri's file-URL conversion; when the bridge cannot
-      // do that, the path above is the honest fallback.
-      const src = previewSrcForPath(render.output_file);
-      if (src) {
-        const video = document.createElement("video");
-        video.controls = true;
-        video.preload = "metadata";
-        video.style.maxWidth = "100%";
-        video.src = src;
-        jobResultEl.appendChild(video);
-      } else {
-        const note = document.createElement("p");
-        note.className = "hint";
-        note.textContent =
-          "In-app preview is unavailable for this file path in this build — open the file above in your video player.";
-        jobResultEl.appendChild(note);
-      }
+      // Gated preview: the backend returns the absolute path only
+      // for committed authorized output (see renderNarrationPreview);
+      // the result's bare file name is never fed to convertFileSrc.
+      await renderNarrationPreview(jobResultEl, result, { invoke });
 
       // Save to FORGE does not fit the finished render: the existing
       // opt-in upload takes in-memory PNG/JPEG/WebM bytes (<=25 MB) and
@@ -601,7 +657,7 @@ export function renderNarrationControls(container, deps = {}) {
       stopPolling();
       currentResult = res.result || null;
       setStatus(jobStatusEl, `Job ${jobId} done.`, "ok");
-      renderJobResult(currentResult);
+      await renderJobResult(currentResult);
       acceptanceBtn.disabled = false;
       void refreshJobs();
     } else if (status === "failed") {
@@ -732,7 +788,7 @@ export function renderNarrationControls(container, deps = {}) {
             state.textContent = `${job.presenterId} · ${res.status}`;
             if (res.status === "done" && job.jobId === currentJobId) {
               currentResult = res.result || null;
-              renderJobResult(currentResult);
+              await renderJobResult(currentResult);
               acceptanceBtn.disabled = false;
             }
             if (res.status === "done" || res.status === "failed") {
