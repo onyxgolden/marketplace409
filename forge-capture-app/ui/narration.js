@@ -38,6 +38,12 @@ import {
  */
 export const PLAY_RECHECK_MS = 10_000;
 
+// FR5/P1.1 — bounded authorization lease: a play authorization
+// must be proven within one recheck window. A gate that has not
+// answered by the deadline is treated as a denial (the video is
+// cleared); a late answer is discarded, never applied.
+export const PLAY_AUTH_LEASE_MS = 10_000;
+
 function defaultInvoke(cmd, args) {
   return window.__TAURI_INTERNALS__.invoke(cmd, args);
 }
@@ -133,9 +139,10 @@ function pauseVideo(video) {
  * play); a revocation in another process is observed at the next
  * recheck, and files already exported outside managed storage
  * cannot be recalled. `deps` is { invoke, createElement,
- * previewSrcForPath, isCurrent, now } for tests; production defaults
- * are the Tauri invoke, document.createElement, the module's
- * previewSrcForPath, always-current, and Date.now.
+ * previewSrcForPath, isCurrent, now, setTimeout, clearTimeout } for
+ * tests; production defaults are the Tauri invoke,
+ * document.createElement, the module's previewSrcForPath,
+ * always-current, Date.now, and the global timers.
  *
  * FR4/P1.2 — play authorization happens BEFORE playback, not after:
  * the `play` handler pauses synchronously, then gates, and resumes
@@ -143,6 +150,25 @@ function pauseVideo(video) {
  * preview was issued for (a changed path denies). While the video
  * plays, a bounded recheck (PLAY_RECHECK_MS, on `timeupdate`)
  * re-gates; a denial clears the source and removes the video.
+ *
+ * FR5/P1.1 — the FR4 gate had two holes, both closed here. (1)
+ * REENTRY: the handler returned before pausing while a gate was
+ * already pending, so a second press played unauthorized — now
+ * EVERY unauthorized play pauses synchronously FIRST, including
+ * reentrant presses, before any early return. (2) UNBOUNDED
+ * PENDING AUTHORIZATION: a hung gate left the video paused forever
+ * with no deadline, and the recheck stamped the lease before the
+ * gate succeeded — now every gate runs under a bounded lease
+ * (PLAY_AUTH_LEASE_MS, on `deps.setTimeout`, injectable for
+ * tests): on expiry the video is cleared and the gate's sequence
+ * is invalidated, so a late answer is discarded; the lease is
+ * stamped only on a successful gate; the one-shot resume is bound
+ * to the gate sequence that issued it and to a still-current
+ * preview, so a stale resume (newer gate started, or revoked)
+ * clears the video instead of playing it. The native `play`
+ * notification alone cannot guarantee zero initial frames; the
+ * source is assigned only after the render-time gate succeeds,
+ * and it is cleared on every denial, expiry, and invalidation.
  */
 export async function renderNarrationPreview(jobResultEl, result, deps = {}) {
   const invoke = deps.invoke || defaultInvoke;
@@ -250,97 +276,158 @@ export async function renderNarrationPreview(jobResultEl, result, deps = {}) {
   // in another process is observed at the next recheck, and files
   // already exported outside managed storage cannot be recalled.
   const now = deps.now || (() => Date.now());
+  const setTimeoutFn = deps.setTimeout || setTimeout;
+  const clearTimeoutFn = deps.clearTimeout || clearTimeout;
+  // FR5/P1.1 — gate sequence: every gate start bumps `gateSeq`, so
+  // a late answer (superseded by a newer gate, or by a lease
+  // expiry) is discarded, never applied. The one-shot resume is
+  // bound to the sequence that issued it.
+  let gateSeq = 0;
   let revalidating = false;
   let authorizedResume = false;
+  let authorizedResumeGeneration = -1;
   let lastAuthorizedAt = 0;
-  video.addEventListener("play", () => {
-    // A resume this handler itself authorized: let it through once.
-    if (authorizedResume) {
+  let leaseTimer = null;
+
+  function clearLease() {
+    if (leaseTimer !== null) {
+      try {
+        clearTimeoutFn(leaseTimer);
+      } catch {
+        /* timer already gone */
+      }
+      leaseTimer = null;
+    }
+  }
+
+  // Deny the current preview: clear the video and, when this
+  // request is still current, show a note. A late denial never
+  // clears a newer render's video.
+  function denyCurrent(text) {
+    clearVideo(video);
+    if (isCurrent()) {
+      const note = createEl("p");
+      note.className = "hint";
+      note.textContent = text;
+      jobResultEl.appendChild(note);
+    }
+  }
+
+  // Arm the bounded lease for the gate with sequence `seq`: if the
+  // gate has not answered by the deadline, the video is cleared
+  // and the gate's sequence is invalidated, so a late answer can
+  // never resume it.
+  function armLease(seq) {
+    clearLease();
+    leaseTimer = setTimeoutFn(() => {
+      leaseTimer = null;
+      if (seq !== gateSeq || !revalidating) return;
+      // Invalidate the pending gate FIRST: its late answer must be
+      // discarded, never applied.
+      gateSeq += 1;
+      revalidating = false;
       authorizedResume = false;
-      lastAuthorizedAt = now();
+      denyCurrent("In-app preview is no longer available for this output.");
+    }, PLAY_AUTH_LEASE_MS);
+  }
+
+  // Resume playback through the one-shot authorization issued by
+  // the gate with sequence `seq`: the play event the resume itself
+  // causes consumes the token. The lease is stamped only here, on
+  // a successful gate — never before the gate answers.
+  function resumeAuthorized(seq) {
+    authorizedResume = true;
+    authorizedResumeGeneration = seq;
+    lastAuthorizedAt = now();
+    try {
+      const playPromise = video.play();
+      if (playPromise && typeof playPromise.catch === "function") {
+        playPromise.catch(() => {
+          authorizedResume = false;
+        });
+      }
+    } catch {
+      authorizedResume = false;
+    }
+  }
+
+  // One gate round: ask the backend whether this preview is still
+  // authorized, and resume only on an exact-path allow for the
+  // current generation. Returns nothing; the outcome is applied
+  // inside. `seq` is the gate's sequence; a stale (superseded or
+  // lease-expired) round applies nothing.
+  async function gateAndResume(seq) {
+    try {
+      const fresh = await invoke("narration_preview_output", {
+        jobId: result.job_id,
+      });
+      if (seq !== gateSeq) return; // a newer gate owns the answer
+      if (!fresh || typeof fresh !== "string") {
+        throw new Error("preview denied");
+      }
+      // One-shot authorization, bound to the exact path this
+      // preview was issued for: a gate that returns a different
+      // path (another job's output, a re-published file) is a
+      // denial, never a resume.
+      if (fresh !== gatedPath) {
+        throw new Error("preview path changed");
+      }
+      if (!isCurrent()) {
+        clearVideo(video);
+        return;
+      }
+      resumeAuthorized(seq);
+    } catch (err) {
+      if (seq !== gateSeq) return; // superseded; the newer gate owns the outcome
+      denyCurrent("In-app preview is no longer available for this output.");
+    } finally {
+      if (seq === gateSeq) {
+        revalidating = false;
+        clearLease();
+      }
+    }
+  }
+
+  video.addEventListener("play", () => {
+    // A resume this handler itself authorized, for the CURRENT
+    // generation: let it through once. A stale token (a newer gate
+    // started, or a revocation landed) clears the video instead —
+    // never play on it.
+    if (authorizedResume) {
+      if (authorizedResumeGeneration !== gateSeq || !isCurrent()) {
+        authorizedResume = false;
+        clearVideo(video);
+        return;
+      }
+      authorizedResume = false;
       return;
     }
-    if (revalidating) return;
-    // Pause SYNCHRONOUSLY, before the async gate: the native play
-    // event cannot cancel playback, so the pause is the only thing
-    // standing between a revoked file and the speakers.
+    // EVERY unauthorized play pauses synchronously FIRST —
+    // including reentrant presses while a gate is already pending.
+    // The native play event cannot cancel playback, so the pause
+    // is the only thing standing between a revoked file and the
+    // speakers.
     pauseVideo(video);
+    if (revalidating) return; // already gating; stay paused until it resolves or the lease expires
     revalidating = true;
-    void (async () => {
-      try {
-        const fresh = await invoke("narration_preview_output", {
-          jobId: result.job_id,
-        });
-        if (!fresh || typeof fresh !== "string") {
-          throw new Error("preview denied");
-        }
-        // One-shot authorization, bound to the exact path this
-        // preview was issued for: a gate that returns a different
-        // path (another job's output, a re-published file) is a
-        // denial, never a resume.
-        if (fresh !== gatedPath) {
-          throw new Error("preview path changed");
-        }
-        if (!isCurrent()) {
-          clearVideo(video);
-          return;
-        }
-        authorizedResume = true;
-        try {
-          const playPromise = video.play();
-          if (playPromise && typeof playPromise.catch === "function") {
-            playPromise.catch(() => {
-              authorizedResume = false;
-            });
-          }
-        } catch {
-          authorizedResume = false;
-        }
-      } catch (err) {
-        clearVideo(video);
-        if (isCurrent()) {
-          const note = createEl("p");
-          note.className = "hint";
-          note.textContent =
-            "In-app preview is no longer available for this output.";
-          jobResultEl.appendChild(note);
-        }
-      } finally {
-        revalidating = false;
-      }
-    })();
+    const seq = ++gateSeq;
+    armLease(seq);
+    void gateAndResume(seq);
   });
   video.addEventListener("timeupdate", () => {
     if (revalidating) return;
     if (video.paused) return;
     const at = now();
     if (at - lastAuthorizedAt < PLAY_RECHECK_MS) return;
-    lastAuthorizedAt = at;
+    // Authorization EXPIRED: pause until fresh proof. Never leave
+    // the video playing while a recheck is pending, and never stamp
+    // the lease before the gate succeeds — a hung gate must not
+    // extend its own window.
+    pauseVideo(video);
     revalidating = true;
-    void (async () => {
-      try {
-        const fresh = await invoke("narration_preview_output", {
-          jobId: result.job_id,
-        });
-        if (!fresh || typeof fresh !== "string" || fresh !== gatedPath) {
-          throw new Error("preview denied");
-        }
-        if (!isCurrent()) {
-          clearVideo(video);
-        }
-      } catch (err) {
-        clearVideo(video);
-        if (isCurrent()) {
-          const note = createEl("p");
-          note.className = "hint";
-          note.textContent =
-            "In-app preview is no longer available for this output.";
-          jobResultEl.appendChild(note);
-        }
-      } finally {
-        revalidating = false;
-      }
-    })();
+    const seq = ++gateSeq;
+    armLease(seq);
+    void gateAndResume(seq);
   });
   jobResultEl.appendChild(video);
 }
@@ -540,7 +627,23 @@ export function renderNarrationControls(container, deps = {}) {
   // change, and on disposal. Never restores a preview.
   function invalidatePreview() {
     previewEpoch++;
-    for (const video of videosIn(jobResultEl)) pauseVideo(video);
+    for (const video of videosIn(jobResultEl)) {
+      // Clear the source as well as pausing: a revoked file must
+      // have no playable source left behind (FR5/P1.1). A paused
+      // video with its src intact can be resumed by any later
+      // play event; an empty src cannot play anything.
+      pauseVideo(video);
+      try {
+        video.removeAttribute("src");
+      } catch {
+        /* no src to drop */
+      }
+      try {
+        if (typeof video.load === "function") video.load();
+      } catch {
+        /* already detached */
+      }
+    }
     jobResultEl.innerHTML = "";
     currentResult = null;
     acceptanceBtn.disabled = true;

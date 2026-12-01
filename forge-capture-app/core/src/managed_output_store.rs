@@ -3522,6 +3522,92 @@ fn verify_and_return_committed(
     Ok(receipt)
 }
 
+/// Outcome of reconciling a failed audit append, decided by
+/// re-reading the strict audit log under the lock. The append
+/// error itself proves nothing about what reached the file: an
+/// append can write the complete event and then fail the flush /
+/// sync / readback, so the error must never be read as "the event
+/// is absent".
+#[derive(Debug)]
+enum AuditAppendReconcile {
+    /// The exact event is in the log: the acceptance IS committed.
+    /// The recorded event is carried for verification.
+    Committed(serde_json::Value),
+    /// The log reads cleanly and the exact event is absent: the
+    /// append never landed. Intent + partial state survive.
+    Absent,
+    /// The log cannot be read strictly, or the history is
+    /// ambiguous: presence is unknown. HOLD, no rollback.
+    Unknown(String),
+}
+
+/// Two audit events are the same acceptance when they bind the same
+/// decision bytes: same decision digest, same receipt-bytes hash,
+/// same manifest-bytes hash (when the manifest hash is present on
+/// either side — the pptx kind carries none, so a missing hash on
+/// either side is not a mismatch).
+fn audit_event_matches(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    let field = |name: &str| {
+        (
+            a.get(name).and_then(|v| v.as_str()),
+            b.get(name).and_then(|v| v.as_str()),
+        )
+    };
+    let (ad, bd) = field("receipt_digest");
+    if ad != bd {
+        return false;
+    }
+    let (ar, br) = field("receipt_sha256");
+    if ar != br {
+        return false;
+    }
+    let (am, bm) = field("manifest_sha256");
+    if am.is_some() && bm.is_some() && am != bm {
+        return false;
+    }
+    true
+}
+
+/// Reconcile a failed audit append by re-reading the strict audit
+/// log under the lock: if the exact event is present, the
+/// acceptance committed despite the reported failure; if the log
+/// reads cleanly and the event is absent, the append never landed;
+/// otherwise presence is unknown. Never destructive: the caller
+/// must not roll back on ANY outcome — a rollback after a possible
+/// commit would leave the committed audit pointing at missing or
+/// old receipt/manifest bytes, and a later exact retry would take
+/// the committed branch and fail to verify, with the intent
+/// already gone.
+fn reconcile_failed_audit_append(
+    root: &Path,
+    identity: &AcceptanceIdentity,
+    event: &serde_json::Value,
+) -> AuditAppendReconcile {
+    let (events, torn) = match read_audit_events_strict(root) {
+        Ok(v) => v,
+        Err(why) => return AuditAppendReconcile::Unknown(why),
+    };
+    if torn > 0 {
+        return AuditAppendReconcile::Unknown(format!(
+            "audit log has {torn} torn/malformed line(s) — cannot prove the event absent"
+        ));
+    }
+    match strict_accepted_history(&events, torn, identity) {
+        Ok(Some(recorded)) => {
+            if audit_event_matches(&recorded, event) {
+                AuditAppendReconcile::Committed(recorded)
+            } else {
+                AuditAppendReconcile::Unknown(format!(
+                    "audit already commits a different decision for ({}, {}) — HOLD: reconcile the audit history before accepting",
+                    identity.kind, identity.row_id
+                ))
+            }
+        }
+        Ok(None) => AuditAppendReconcile::Absent,
+        Err(why) => AuditAppendReconcile::Unknown(why),
+    }
+}
+
 pub fn accept_managed_output<F>(
     root: &Path,
     kind: &str,
@@ -3658,10 +3744,12 @@ where
     // itself may be unreadable (a directory at the path, an I/O
     // error): the history is then unknown, and the append below
     // would fail on the same file. The command is doomed — but the
-    // intent is still written first (below), so the retry can
-    // complete instead of starting over. Remember the failure and
-    // HOLD after the intent is durable, before any receipt or
-    // manifest write.
+    // intent is still written first (below) when none exists yet,
+    // so the retry can complete instead of starting over; an
+    // EXISTING intent is never superseded while the history is
+    // unknown. Remember the failure and HOLD before any
+    // receipt/manifest write (fresh branch) or before restoring any
+    // bytes (resume branch).
     let (committed, audit_unreadable) = match read_audit_events_strict(root) {
         Ok((events, torn)) => (
             strict_accepted_history(&events, torn, &identity)?,
@@ -3829,14 +3917,40 @@ where
                 &prior.manifest_sha256,
             );
             if let Err(e) = append_audit_locked(root, &event) {
-                // Uncommitted: clean up the files just restored,
-                // keep the intent for the next retry.
-                if let Err(cleanup) = snapshot.restore_checked(&ctx.job_dir) {
-                    return Err(format!(
-                        "acceptance audit append failed: {e} (and the cleanup failed: {cleanup})"
-                    ));
+                // FR5/P1.2 — the error is NOT proof of absence: the
+                // append may have written the complete event and
+                // then failed the flush/sync/readback. Reconcile
+                // against the log before touching anything; never
+                // roll back after a possible commit.
+                match reconcile_failed_audit_append(root, &identity, &event) {
+                    AuditAppendReconcile::Committed(recorded) => {
+                        // The event IS in the log: the acceptance
+                        // committed despite the reported failure.
+                        // Verify the committed receipt/manifest
+                        // (healing from the intent when the files
+                        // are missing) and return them.
+                        return verify_and_return_committed(
+                            root, kind, row_id, &identity, &recorded,
+                        );
+                    }
+                    AuditAppendReconcile::Absent => {
+                        // Proven absent: the append never landed.
+                        // Preserve the intent and the restored
+                        // partial state — the next retry resumes
+                        // from the intent. No rollback.
+                        return Err(format!(
+                            "acceptance audit append failed: {e} (audit log re-read: the event is absent — intent and partial state preserved for retry)"
+                        ));
+                    }
+                    AuditAppendReconcile::Unknown(why) => {
+                        // Presence unknown: HOLD without any
+                        // destructive rollback. The retry
+                        // reconciles once the log reads.
+                        return Err(format!(
+                            "acceptance audit append failed: {e} — audit state unknown after append ({why}); no rollback performed — HOLD"
+                        ));
+                    }
                 }
-                return Err(format!("acceptance audit append failed: {e}"));
             }
             return Ok(prior.receipt.clone());
         }
@@ -3846,6 +3960,21 @@ where
     // Fresh commit (or superseding an uncommitted intent): persist
     // the intent FIRST, then the receipt/manifest, then the audit.
     // A crash after any step is recoverable from the intent.
+    // FR5/P1.2 — an unreadable audit log HOLDs before SUPERSEDING
+    // an existing intent: the history is unknown, so a committed
+    // event for a different decision may already exist, and
+    // replacing the intent would destroy the recovery record for
+    // it. When no intent exists yet, the fresh intent IS written
+    // first (it is the recovery record; nothing is replaced), and
+    // the command HOLDs before any receipt/manifest write — the
+    // retry completes from the intent once the log is reconciled.
+    if let Some(why) = &audit_unreadable {
+        if intent.is_some() {
+            return Err(format!(
+                "{why} — audit history unknown: refusing to supersede the existing intent"
+            ));
+        }
+    }
     let intent_value = build_acceptance_intent(
         kind,
         row_id,
@@ -3878,14 +4007,30 @@ where
         &manifest_sha,
     );
     if let Err(e) = append_audit_locked(root, &event) {
-        // Uncommitted: clean up the files just written, keep the
-        // intent for the next retry.
-        if let Err(cleanup) = snapshot.restore_checked(&ctx.job_dir) {
-            return Err(format!(
-                "acceptance audit append failed: {e} (and the cleanup failed: {cleanup})"
-            ));
+        // FR5/P1.2 — the error is NOT proof of absence: the append
+        // may have written the complete event and then failed the
+        // flush/sync/readback. Reconcile against the log before
+        // touching anything; never roll back after a possible
+        // commit. (An append that provably never landed leaves the
+        // intent and the written files in place for the retry.)
+        match reconcile_failed_audit_append(root, &identity, &event) {
+            AuditAppendReconcile::Committed(recorded) => {
+                // The event IS in the log: the acceptance committed
+                // despite the reported failure. Verify the committed
+                // receipt/manifest and return them.
+                return verify_and_return_committed(root, kind, row_id, &identity, &recorded);
+            }
+            AuditAppendReconcile::Absent => {
+                return Err(format!(
+                    "acceptance audit append failed: {e} (audit log re-read: the event is absent — intent and partial state preserved for retry)"
+                ));
+            }
+            AuditAppendReconcile::Unknown(why) => {
+                return Err(format!(
+                    "acceptance audit append failed: {e} — audit state unknown after append ({why}); no rollback performed — HOLD"
+                ));
+            }
         }
-        return Err(format!("acceptance audit append failed: {e}"));
     }
     Ok(receipt)
 }
@@ -6716,11 +6861,17 @@ mod tests {
     }
 
     #[test]
-    fn fr3_accept_audit_failure_restores_previous_state() {
-        // The audit append fails (a directory blocks the audit log
-        // file): the command fails AND the receipt + manifest the
-        // callback wrote are restored, so no partial acceptance is
-        // visible. A retry after clearing the block succeeds.
+    fn fr5_accept_audit_failure_preserves_partial_state() {
+        // FR5/P1.2 (supersedes the FR3 restore-on-failure contract):
+        // the audit append fails (a directory blocks the audit log
+        // file) and the log is unreadable, so the event's presence
+        // is UNKNOWN — the command fails and HOLDs WITHOUT rolling
+        // back. No intent exists yet, so the fresh intent IS written
+        // first (it is the recovery record; nothing is replaced) —
+        // and the command HOLDs before any receipt/manifest write,
+        // so no receipt is committed and nothing needs restoring.
+        // The intent survives; a retry after clearing the block
+        // completes from the intent with exactly one event.
         let root = temp_dir();
         let auth = make_presenter(&root, "tyler-welch");
         let intent = committed_job_as(&root, "job-a", "tyler-welch", &auth);
@@ -6745,11 +6896,17 @@ mod tests {
             "audit failure must fail the command, got {err}"
         );
         assert_eq!(accepted_events(&root).len(), 0);
-        assert!(!root
-            .join("jobs")
-            .join("job-a")
-            .join("acceptance.json")
-            .exists());
+        // No rollback, and nothing committed: the intent (the
+        // partial state here) survives, while no receipt or
+        // manifest was written — the HOLD came before them.
+        assert!(
+            acceptance_intent_path(&root, "job", "job-a").is_file(),
+            "the intent must survive an audit failure so the retry can complete"
+        );
+        assert!(
+            read_receipt(&root, "job-a").is_none(),
+            "no receipt may be committed while the audit is unreadable"
+        );
         assert_eq!(manifest_verdict(&root, "job-a"), None);
         assert!(accepted_decision(&root, "job", "job-a").is_none());
         fs::remove_dir_all(root.join("audit").join("audit-log.jsonl")).unwrap();
@@ -7774,11 +7931,18 @@ mod tests {
     }
 
     #[test]
-    fn fr4_accept_audit_failure_keeps_intent_for_retry() {
-        // The audit append fails (a directory blocks the audit log
-        // file): the command fails AND the receipt + manifest are
-        // cleaned up — but the intent REMAINS, so the retry completes
-        // instead of starting over.
+    fn fr5_accept_audit_failure_preserves_partial_state_for_retry() {
+        // FR5/P1.2 (supersedes the FR4 cleanup-on-failure contract):
+        // the audit append fails (a directory blocks the audit log
+        // file) and the log is unreadable, so the event's presence
+        // is UNKNOWN — the command fails and HOLDs WITHOUT rolling
+        // back. No intent exists yet, so the fresh intent IS written
+        // first (the recovery record; nothing is replaced) — and the
+        // command HOLDs before any receipt/manifest write, so the
+        // retry completes from the intent instead of starting over.
+        // (Receipt/manifest preservation applies to the
+        // proven-absent append failure, covered by
+        // fr5_accept_append_failure_absent_preserves_partial_state.)
         let root = temp_dir();
         let auth = make_presenter(&root, "tyler-welch");
         let intent = committed_job_as(&root, "job-a", "tyler-welch", &auth);
@@ -7800,12 +7964,18 @@ mod tests {
             "audit failure must fail the command, got {err}"
         );
         assert_eq!(accepted_events(&root).len(), 0);
-        assert!(!root.join("jobs").join("job-a").join("acceptance.json").exists());
-        assert_eq!(manifest_verdict(&root, "job-a"), None);
+        // No rollback: the intent (the partial state here)
+        // survives, while no receipt or manifest was written —
+        // the HOLD came before them.
         assert!(
             acceptance_intent_path(&root, "job", "job-a").is_file(),
             "the intent must survive an audit failure so the retry can complete"
         );
+        assert!(
+            read_receipt(&root, "job-a").is_none(),
+            "no receipt may be committed while the audit is unreadable"
+        );
+        assert_eq!(manifest_verdict(&root, "job-a"), None);
         fs::remove_dir_all(root.join("audit").join("audit-log.jsonl")).unwrap();
         let receipt = accept_managed_output(
             &root,
@@ -7817,6 +7987,339 @@ mod tests {
         .unwrap();
         assert_eq!(receipt["verdict"], "PASS");
         assert_eq!(accepted_events(&root).len(), 1);
+    }
+
+    #[test]
+    fn fr5_accept_append_failure_absent_preserves_partial_state() {
+        // FR5/P1.2: the audit append fails at open (the log path is
+        // a dangling symlink whose target directory does not exist),
+        // but the log still reads as empty — the event is PROVEN
+        // ABSENT. The command fails, but the intent and the partial
+        // state (receipt + manifest just written) are preserved,
+        // never rolled back; the retry completes from the intent
+        // with exactly one event.
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let intent = committed_job_as(&root, "job-a", "tyler-welch", &auth);
+        let sha = intent["content_sha256"].as_str().unwrap().to_string();
+        let len = intent["content_bytes"].as_u64().unwrap();
+        write_accept_fixtures(&root, "job-a", "tyler-welch", &sha, len);
+        let log_path = root.join("audit").join("audit-log.jsonl");
+        let _ = fs::remove_file(&log_path);
+        std::os::unix::fs::symlink("/nonexistent-dir-fr5/audit-log.jsonl", &log_path).unwrap();
+        let err = accept_managed_output(
+            &root,
+            "job",
+            "job-a",
+            "tyler-welch",
+            accept_callback_pure("approved", "approved", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("audit"),
+            "audit failure must fail the command, got {err}"
+        );
+        assert_eq!(accepted_events(&root).len(), 0);
+        assert_eq!(read_receipt(&root, "job-a").unwrap()["verdict"], "PASS");
+        assert_eq!(manifest_verdict(&root, "job-a").as_deref(), Some("PASS"));
+        assert!(
+            acceptance_intent_path(&root, "job", "job-a").is_file(),
+            "the intent must survive a proven-absent append failure"
+        );
+        let _ = fs::remove_file(&log_path);
+        let receipt = accept_managed_output(
+            &root,
+            "job",
+            "job-a",
+            "tyler-welch",
+            accept_callback_pure("approved", "approved", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap();
+        assert_eq!(receipt["verdict"], "PASS");
+        assert_eq!(accepted_events(&root).len(), 1);
+    }
+
+    #[test]
+    fn fr5_accept_unreadable_audit_with_prior_different_intent_holds() {
+        // FR5/P1.2: decision A is committed (intent + audit +
+        // receipt). The audit log then becomes unreadable (a
+        // directory blocks its path) and a DIFFERENT decision B is
+        // submitted: the history is unknown, so the command must
+        // HOLD WITHOUT superseding the prior intent — the intent is
+        // the recovery record for the committed decision A, and
+        // replacing it would destroy the evidence a reconciliation
+        // needs.
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let intent = committed_job_as(&root, "job-a", "tyler-welch", &auth);
+        let sha = intent["content_sha256"].as_str().unwrap().to_string();
+        let len = intent["content_bytes"].as_u64().unwrap();
+        write_accept_fixtures(&root, "job-a", "tyler-welch", &sha, len);
+        let receipt_a = accept_managed_output(
+            &root,
+            "job",
+            "job-a",
+            "tyler-welch",
+            accept_callback_pure("approved", "approved", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap();
+        assert_eq!(receipt_a["verdict"], "PASS");
+        assert_eq!(accepted_events(&root).len(), 1);
+        let intent_bytes_before =
+            fs::read(acceptance_intent_path(&root, "job", "job-a")).unwrap();
+        let receipt_bytes_before = fs::read(
+            root.join("jobs").join("job-a").join("acceptance.json"),
+        )
+        .unwrap();
+        let log_path = root.join("audit").join("audit-log.jsonl");
+        let _ = fs::remove_file(&log_path);
+        fs::create_dir_all(&log_path).unwrap();
+        let err = accept_managed_output(
+            &root,
+            "job",
+            "job-a",
+            "tyler-welch",
+            accept_callback_pure("approved", "rejected", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("HOLD") || err.contains("unreadable"),
+            "unreadable audit must HOLD, got {err}"
+        );
+        assert_eq!(
+            fs::read(acceptance_intent_path(&root, "job", "job-a")).unwrap(),
+            intent_bytes_before,
+            "the prior intent must not be superseded while the audit history is unknown"
+        );
+        assert_eq!(
+            fs::read(root.join("jobs").join("job-a").join("acceptance.json")).unwrap(),
+            receipt_bytes_before,
+            "the committed receipt must survive an unreadable-audit HOLD"
+        );
+        assert_eq!(manifest_verdict(&root, "job-a").as_deref(), Some("PASS"));
+    }
+
+    #[test]
+    fn fr5_accept_pptx_append_failure_preserves_intent() {
+        // FR5/P1.2 (pptx kind): the pptx kind has no job directory,
+        // so there is no receipt/manifest to preserve — but the
+        // intent must survive an audit failure and the retry must
+        // complete from it with exactly one event.
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let _intent = committed_pptx_as(&root, "take-a", "tyler-welch", &auth);
+        let log_path = root.join("audit").join("audit-log.jsonl");
+        let _ = fs::remove_file(&log_path);
+        fs::create_dir_all(&log_path).unwrap();
+        let err = accept_managed_output(
+            &root,
+            "pptx",
+            "take-a",
+            "tyler-welch",
+            accept_callback_pptx_pure("approved", "approved", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("audit"),
+            "audit failure must fail the command, got {err}"
+        );
+        assert_eq!(accepted_events(&root).len(), 0);
+        assert!(
+            acceptance_intent_path(&root, "pptx", "take-a").is_file(),
+            "the pptx intent must survive an audit failure so the retry can complete"
+        );
+        fs::remove_dir_all(&log_path).unwrap();
+        let receipt = accept_managed_output(
+            &root,
+            "pptx",
+            "take-a",
+            "tyler-welch",
+            accept_callback_pptx_pure("approved", "approved", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap();
+        assert_eq!(receipt["verdict"], "PASS");
+        assert_eq!(accepted_events(&root).len(), 1);
+    }
+
+    // FR5/P1.2 — unit tests for reconcile_failed_audit_append: the
+    // "complete append followed by a reported sync error" case
+    // cannot be injected end-to-end in this VM (the shell runs as
+    // root, so chmod-based permission blocks do not apply, and
+    // chattr +i fails on overlayfs), so it is covered here by
+    // seeding the exact event in the log and calling the helper
+    // directly. The Absent / Unknown paths are covered end-to-end
+    // above (fr5_accept_append_failure_absent_preserves_partial_state,
+    // fr5_accept_unreadable_audit_with_prior_different_intent_holds).
+
+    fn fr5_identity_for(root_intent: &serde_json::Value) -> AcceptanceIdentity {
+        AcceptanceIdentity {
+            kind: "job".to_string(),
+            row_id: "job-a".to_string(),
+            transaction_id: root_intent["transaction_id"].as_str().unwrap().to_string(),
+            output_sha256: root_intent["content_sha256"].as_str().unwrap().to_string(),
+        }
+    }
+
+    // A job row accepted once, then the helper must report the
+    // exact seeded event as Committed (the append-error path this
+    // reconciles is: event written, flush/sync/readback reported
+    // failed).
+    #[test]
+    fn fr5_reconcile_append_committed_when_event_present() {
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let intent = committed_job_as(&root, "job-a", "tyler-welch", &auth);
+        let sha = intent["content_sha256"].as_str().unwrap().to_string();
+        let len = intent["content_bytes"].as_u64().unwrap();
+        write_accept_fixtures(&root, "job-a", "tyler-welch", &sha, len);
+        let _receipt = accept_managed_output(
+            &root,
+            "job",
+            "job-a",
+            "tyler-welch",
+            accept_callback_pure("approved", "approved", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap();
+        let events = accepted_events(&root);
+        assert_eq!(events.len(), 1);
+        let event = events[0].clone();
+        let identity = fr5_identity_for(&intent);
+        match reconcile_failed_audit_append(&root, &identity, &event) {
+            AuditAppendReconcile::Committed(recorded) => {
+                assert_eq!(
+                    recorded.get("receipt_digest").and_then(|v| v.as_str()),
+                    event.get("receipt_digest").and_then(|v| v.as_str())
+                );
+            }
+            other => panic!("expected Committed, got {other:?}"),
+        }
+    }
+
+    // A row that was never accepted: the log reads cleanly and the
+    // exact event is provably absent.
+    #[test]
+    fn fr5_reconcile_append_absent_when_log_clean() {
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let intent = committed_job_as(&root, "job-a", "tyler-welch", &auth);
+        let identity = fr5_identity_for(&intent);
+        let receipt = serde_json::json!({
+            "verdict": "PASS",
+            "presenter_by": "Tyler Welch",
+            "reviewer_by": "Muse",
+        });
+        let event = acceptance_audit_event(
+            "job",
+            "job-a",
+            &identity,
+            &receipt,
+            &hex_64('c'),
+            &hex_64('d'),
+            &hex_64('e'),
+        );
+        match reconcile_failed_audit_append(&root, &identity, &event) {
+            AuditAppendReconcile::Absent => {}
+            other => panic!("expected Absent, got {other:?}"),
+        }
+    }
+
+    // A torn tail in the log: presence cannot be proven either way.
+    #[test]
+    fn fr5_reconcile_append_unknown_when_torn() {
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let intent = committed_job_as(&root, "job-a", "tyler-welch", &auth);
+        let sha = intent["content_sha256"].as_str().unwrap().to_string();
+        let len = intent["content_bytes"].as_u64().unwrap();
+        write_accept_fixtures(&root, "job-a", "tyler-welch", &sha, len);
+        let _receipt = accept_managed_output(
+            &root,
+            "job",
+            "job-a",
+            "tyler-welch",
+            accept_callback_pure("approved", "approved", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap();
+        let events = accepted_events(&root);
+        let event = events[0].clone();
+        let identity = fr5_identity_for(&intent);
+        // Append a torn (partial, no-newline) line to the log.
+        let log_path = root.join("audit").join("audit-log.jsonl");
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log_path)
+            .unwrap();
+        use std::io::Write as _;
+        f.write_all(b"{\"kind\": \"job\", \"row_id\": \"job-a\"")
+            .unwrap();
+        f.sync_all().unwrap();
+        match reconcile_failed_audit_append(&root, &identity, &event) {
+            AuditAppendReconcile::Unknown(why) => {
+                assert!(why.contains("torn"), "why: {why}");
+            }
+            other => panic!("expected Unknown, got {other:?}"),
+        }
+    }
+
+    // An unreadable log (a directory at the path): presence unknown.
+    #[test]
+    fn fr5_reconcile_append_unknown_when_log_unreadable() {
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let intent = committed_job_as(&root, "job-a", "tyler-welch", &auth);
+        let sha = intent["content_sha256"].as_str().unwrap().to_string();
+        let len = intent["content_bytes"].as_u64().unwrap();
+        write_accept_fixtures(&root, "job-a", "tyler-welch", &sha, len);
+        let _receipt = accept_managed_output(
+            &root,
+            "job",
+            "job-a",
+            "tyler-welch",
+            accept_callback_pure("approved", "approved", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap();
+        let events = accepted_events(&root);
+        let event = events[0].clone();
+        let identity = fr5_identity_for(&intent);
+        let log_path = root.join("audit").join("audit-log.jsonl");
+        let _ = fs::remove_file(&log_path);
+        fs::create_dir_all(&log_path).unwrap();
+        match reconcile_failed_audit_append(&root, &identity, &event) {
+            AuditAppendReconcile::Unknown(_) => {}
+            other => panic!("expected Unknown, got {other:?}"),
+        }
+    }
+
+    // The log commits a DIFFERENT decision for the same identity:
+    // the attempted event cannot be the committed one — Unknown,
+    // never Absent (the history must be reconciled by a human).
+    #[test]
+    fn fr5_reconcile_append_unknown_when_different_decision_committed() {
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let intent = committed_job_as(&root, "job-a", "tyler-welch", &auth);
+        let sha = intent["content_sha256"].as_str().unwrap().to_string();
+        let len = intent["content_bytes"].as_u64().unwrap();
+        write_accept_fixtures(&root, "job-a", "tyler-welch", &sha, len);
+        let _receipt = accept_managed_output(
+            &root,
+            "job",
+            "job-a",
+            "tyler-welch",
+            accept_callback_pure("approved", "approved", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap();
+        let events = accepted_events(&root);
+        let event = events[0].clone();
+        let identity = fr5_identity_for(&intent);
+        let mut other_event = event.clone();
+        other_event["receipt_digest"] = serde_json::json!(hex_64('f'));
+        match reconcile_failed_audit_append(&root, &identity, &other_event) {
+            AuditAppendReconcile::Unknown(why) => {
+                assert!(why.contains("different decision"), "why: {why}");
+            }
+            other => panic!("expected Unknown, got {other:?}"),
+        }
     }
 
     #[test]

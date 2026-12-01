@@ -43,7 +43,15 @@ function makeFakeEl(tag = "div") {
       (this._handlers[type] ??= []).push(fn);
     },
     setAttribute() {},
-    removeAttribute() {},
+    removeAttribute(name) {
+      // Faithful DOM behavior: dropping the src actually unloads
+      // the media (a no-op here would let a "cleared" video keep
+      // playing from its old source).
+      if (name === "src") this.src = "";
+    },
+    load() {
+      this._loadCalls = (this._loadCalls || 0) + 1;
+    },
     remove() {
       this._removed = true;
       if (this._parent) {
@@ -1134,6 +1142,369 @@ describe("FR4 controls integration (P1.2)", () => {
     await flush();
     expect(els["narration-job-result"].children.length).toBe(0);
     expect(els["narration-record-acceptance"].disabled).toBe(true);
+    controls.dispose();
+  });
+});
+
+// --- FR5: P1.1 playback reentry bypass and unbounded pending --------
+// --- authorization ----------------------------------------------------
+
+// A controllable timer: the play-authorization lease is driven by
+// deps.setTimeout/clearTimeout so a hung gate can be expired
+// deterministically, without real waits.
+function makeManualTimers() {
+  const pending = new Map();
+  let nextId = 1;
+  return {
+    setTimeout: (fn) => {
+      const id = nextId++;
+      pending.set(id, fn);
+      return id;
+    },
+    clearTimeout: (id) => {
+      pending.delete(id);
+    },
+    fireAll: () => {
+      for (const [id, fn] of [...pending]) {
+        pending.delete(id);
+        fn();
+      }
+    },
+    pendingCount: () => pending.size,
+  };
+}
+
+describe("FR5 play authorization lease and reentry (P1.1)", () => {
+  const OUT = "/abs/narration/jobs/narr-0123456789abcdef/output.mp4";
+  const createElement = (tag) => makeFakeEl(tag);
+  const previewSrcForPath = (p) => `asset://${p}`;
+
+  it("repeated play during a deferred gate stays paused and starts only one gate", async () => {
+    const jobResultEl = makeFakeEl();
+    let gate = null;
+    let gateCalls = 0;
+    const invoke = async () => {
+      gateCalls += 1;
+      return gate ? gate.promise : OUT;
+    };
+    await renderNarrationPreview(jobResultEl, doneResult(), {
+      invoke,
+      createElement,
+      previewSrcForPath,
+      isCurrent: () => true,
+    });
+    const [video] = findVideos(jobResultEl);
+    expect(video).toBeDefined();
+    expect(gateCalls).toBe(1); // render-time gate only
+    gate = deferred();
+    // First press: pause synchronously, gate starts.
+    video._paused = false;
+    video.dispatch("play");
+    expect(video._paused).toBe(true);
+    expect(gateCalls).toBe(2);
+    // Second press while the gate is still pending: it must ALSO
+    // pause (the FR4 defect returned before pausing, so the video
+    // played unauthorized) and must NOT start a second gate.
+    video._paused = false; // simulate the media starting again
+    video.dispatch("play");
+    expect(video._paused).toBe(true);
+    expect(gateCalls).toBe(2);
+    // Denial clears the video; the authorized resume never fires.
+    await gate.reject(new Error("denied"));
+    await flush();
+    await flush();
+    expect(video._playCalls || 0).toBe(0);
+    expect(findVideos(jobResultEl)).toHaveLength(0);
+  });
+
+  it("hung recheck clears the video at the lease deadline; a late allow never resumes", async () => {
+    const jobResultEl = makeFakeEl();
+    let fakeNow = 1_000_000;
+    const timers = makeManualTimers();
+    let gate = null;
+    const invoke = async () => (gate ? gate.promise : OUT);
+    await renderNarrationPreview(jobResultEl, doneResult(), {
+      invoke,
+      createElement,
+      previewSrcForPath,
+      isCurrent: () => true,
+      now: () => fakeNow,
+      setTimeout: timers.setTimeout,
+      clearTimeout: timers.clearTimeout,
+    });
+    const [video] = findVideos(jobResultEl);
+    // Authorize the first play so the video is playing.
+    gate = deferred();
+    video.dispatch("play");
+    await gate.resolve(OUT);
+    await flush();
+    await flush();
+    expect(video._playCalls).toBe(1);
+    expect(video._paused).toBe(false);
+    // Past the recheck window: the next timeupdate must PAUSE at
+    // expiry (never leave the video playing while a recheck is
+    // pending) and start the recheck gate.
+    fakeNow += 60_000;
+    gate = deferred(); // the hung recheck gate: never resolved yet
+    video.dispatch("timeupdate");
+    expect(video._paused).toBe(true);
+    expect(timers.pendingCount()).toBe(1);
+    // The lease expires while the gate is still hung: the video is
+    // cleared (denial), not left paused-but-playable forever.
+    timers.fireAll();
+    await flush();
+    expect(findVideos(jobResultEl)).toHaveLength(0);
+    expect(video.src).toBe("");
+    const playCallsAfterLease = video._playCalls || 0;
+    // The hung gate finally answers "allow" — too late: the
+    // authorization is stale and must never resume the video.
+    await gate.resolve(OUT);
+    await flush();
+    await flush();
+    expect(video._playCalls || 0).toBe(playCallsAfterLease);
+    expect(findVideos(jobResultEl)).toHaveLength(0);
+  });
+
+  it("stale authorized resume after revoke never plays", async () => {
+    const jobResultEl = makeFakeEl();
+    let current = true;
+    let gate = null;
+    const invoke = async () => (gate ? gate.promise : OUT);
+    await renderNarrationPreview(jobResultEl, doneResult(), {
+      invoke,
+      createElement,
+      previewSrcForPath,
+      isCurrent: () => current,
+    });
+    const [video] = findVideos(jobResultEl);
+    // The authorized resume is issued, but the play event has not
+    // fired yet (a real browser fires it asynchronously): stub
+    // play() so it records the call without dispatching.
+    video.play = function () {
+      this._playCalls = (this._playCalls || 0) + 1;
+    };
+    gate = deferred();
+    video._paused = false;
+    video.dispatch("play");
+    expect(video._paused).toBe(true);
+    await gate.resolve(OUT);
+    await flush();
+    await flush();
+    // The gate authorized, but the resume has not been consumed.
+    expect(video._playCalls).toBe(1);
+    // Revocation lands before the play event fires.
+    current = false;
+    video.dispatch("play");
+    // The stale one-shot resume must not play a revoked video: it
+    // is cleared instead.
+    expect(video._playCalls).toBe(1);
+    expect(findVideos(jobResultEl)).toHaveLength(0);
+    expect(video.src).toBe("");
+  });
+
+  it("resume during a pending recheck plays once the recheck allows", async () => {
+    const jobResultEl = makeFakeEl();
+    let fakeNow = 1_000_000;
+    let gate = null;
+    let gateCalls = 0;
+    const invoke = async () => {
+      gateCalls += 1;
+      return gate ? gate.promise : OUT;
+    };
+    await renderNarrationPreview(jobResultEl, doneResult(), {
+      invoke,
+      createElement,
+      previewSrcForPath,
+      isCurrent: () => true,
+      now: () => fakeNow,
+    });
+    const [video] = findVideos(jobResultEl);
+    gate = deferred();
+    video.dispatch("play");
+    await gate.resolve(OUT);
+    await flush();
+    await flush();
+    expect(video._playCalls).toBe(1);
+    expect(video._paused).toBe(false);
+    // Past the window the recheck starts and pauses at expiry.
+    fakeNow += 60_000;
+    gate = deferred();
+    video.dispatch("timeupdate");
+    expect(video._paused).toBe(true);
+    expect(gateCalls).toBe(3);
+    // The user presses play while the recheck is pending: the
+    // press must pause (stay paused) and must NOT start a second
+    // gate — but once the recheck allows, playback resumes.
+    video._paused = false; // simulate the media starting again
+    video.dispatch("play");
+    expect(video._paused).toBe(true);
+    expect(gateCalls).toBe(3);
+    await gate.resolve(OUT);
+    await flush();
+    await flush();
+    expect(video._playCalls).toBe(2);
+    expect(video._paused).toBe(false);
+    expect(findVideos(jobResultEl)).toHaveLength(1);
+  });
+
+  it("background pause then resume re-gates; a denied gate never resumes", async () => {
+    const jobResultEl = makeFakeEl();
+    let fakeNow = 1_000_000;
+    let gate = null;
+    const invoke = async () => (gate ? gate.promise : OUT);
+    await renderNarrationPreview(jobResultEl, doneResult(), {
+      invoke,
+      createElement,
+      previewSrcForPath,
+      isCurrent: () => true,
+      now: () => fakeNow,
+    });
+    const [video] = findVideos(jobResultEl);
+    gate = deferred();
+    video.dispatch("play");
+    await gate.resolve(OUT);
+    await flush();
+    await flush();
+    expect(video._playCalls).toBe(1);
+    expect(video._paused).toBe(false);
+    // Backgrounded: the user (or the browser) pauses the video.
+    video.pause();
+    expect(video._paused).toBe(true);
+    // Well past the authorization window, the user resumes: the
+    // stale lease must not authorize playback — the play re-gates.
+    fakeNow += 60_000;
+    gate = deferred();
+    video.play();
+    expect(video._paused).toBe(true);
+    // The user's own resume press is the second play() call; the
+    // denial must not cause any further playback.
+    const callsAfterResume = video._playCalls;
+    await gate.reject(new Error("denied"));
+    await flush();
+    await flush();
+    expect(video._playCalls).toBe(callsAfterResume);
+    expect(findVideos(jobResultEl)).toHaveLength(0);
+  });
+});
+
+describe("FR5 controls integration (P1.1)", () => {
+  let savedDocument;
+  let savedWindow;
+
+  beforeEach(() => {
+    savedDocument = globalThis.document;
+    savedWindow = globalThis.window;
+    globalThis.document = { createElement: (tag) => makeFakeEl(tag) };
+    globalThis.window = {
+      confirm: () => true,
+      prompt: () => "test reason",
+      __TAURI_INTERNALS__: { convertFileSrc: (p) => `asset://${p}` },
+    };
+  });
+
+  afterEach(() => {
+    if (savedDocument === undefined) delete globalThis.document;
+    else globalThis.document = savedDocument;
+    if (savedWindow === undefined) delete globalThis.window;
+    else globalThis.window = savedWindow;
+  });
+
+  const CONTROL_IDS = [
+    "narration-root", "narration-presenter", "narration-presenter-status",
+    "narration-consent-detail", "narration-revoke", "narration-revoke-status",
+    "narration-consent-status", "narration-capture-path",
+    "narration-capture-duration", "narration-segments-body",
+    "narration-script-status", "narration-create-job", "narration-job-status",
+    "narration-job-result", "narration-record-acceptance",
+    "narration-acceptance-status", "narration-jobs", "narration-jobs-status",
+    "narration-refresh-jobs", "narration-refresh-presenters",
+    "narration-consent-id", "narration-consent-name",
+    "narration-consent-artifact", "narration-consent-recorded-at",
+    "narration-consent-reviewed-by", "narration-register-consent",
+    "narration-add-step", "narration-presenter-decision",
+    "narration-presenter-by", "narration-reviewer-decision",
+    "narration-reviewer-by", "narration-acceptance-notes",
+  ];
+
+  function mountControls(invoke) {
+    const els = {};
+    for (const id of CONTROL_IDS) els[id] = makeFakeEl();
+    els["narration-presenter"].value = "tyler-welch";
+    els["narration-record-acceptance"].disabled = true;
+    const container = {
+      innerHTML: "",
+      dataset: {},
+      querySelector(sel) {
+        return els[sel.slice(1)] || null;
+      },
+    };
+    const controls = renderNarrationControls(container, { invoke });
+    return { els, container, controls };
+  }
+
+  function baseInvoke(overrides = {}) {
+    const invoke = async (cmd, args) => {
+      if (overrides[cmd]) return overrides[cmd](args);
+      switch (cmd) {
+        case "narration_root_path":
+          return "/fake/narration";
+        case "narration_list_presenters":
+          return [{ presenter_id: "tyler-welch", display_name: "Tyler Welch" }];
+        case "narration_get_presenter":
+          return { receipt: { status: "active" }, enrollment: { status: "active" } };
+        case "narration_list_jobs":
+          return [];
+        case "narration_create_job":
+          return { jobId: JOB_ID, status: "created" };
+        case "narration_poll_job":
+          return { status: "done", result: doneResult() };
+        case "narration_preview_output":
+          return "/abs/narration/jobs/narr-0123456789abcdef/output.mp4";
+        case "narration_revoke_consent":
+          return {
+            revoked_at: "2026-12-01T00:00:00Z",
+            deleted_assets: [],
+            blocked_jobs: [],
+            unpublished_outputs: [JOB_ID],
+          };
+        default:
+          throw new Error(`unexpected invoke ${cmd}`);
+      }
+    };
+    return { invoke };
+  }
+
+  function fillScript(els) {
+    const segmentsBody = els["narration-segments-body"];
+    const textInput = segmentsBody.children[0].children[1].children[0];
+    textInput.value = "Open the valve slowly.";
+    for (const fn of textInput._handlers.input || []) fn();
+    els["narration-capture-path"].value = "/fake/capture.mp4";
+    els["narration-capture-duration"].value = "10";
+  }
+
+  it("revocation clears the video source, not just the element", async () => {
+    const { invoke } = baseInvoke();
+    const { els, controls } = mountControls(invoke);
+    await flush();
+    await flush();
+    fillScript(els);
+    await click(els["narration-create-job"]);
+    await flush();
+    await flush();
+    const jobResultEl = els["narration-job-result"];
+    const videos = findVideos(jobResultEl);
+    expect(videos).toHaveLength(1);
+    const [video] = videos;
+    expect(video.src).toContain("output.mp4");
+    await click(els["narration-revoke"]);
+    await flush();
+    // The video is detached AND its source is cleared: a revoked
+    // file must have no playable source left behind (FR4's
+    // invalidatePreview only paused/detached).
+    expect(findVideos(jobResultEl)).toHaveLength(0);
+    expect(video.src).toBe("");
+    expect(video._loadCalls || 0).toBeGreaterThanOrEqual(1);
     controls.dispose();
   });
 });

@@ -305,11 +305,24 @@ immutable `AcceptanceIdentity` (kind, row id, transaction id, output
 hash) plus a SHA-256 `acceptance_decision_digest` over the decision
 fields only (verdict, reviewer, notes — timestamps excluded, so an exact
 retry has the same digest). Before the callback the store snapshots the
-receipt + manifest; on any post-callback failure (receipt binding, gate
-re-verification, audit append) it restores the snapshot, so a partial
-acceptance is never visible. The post-gate re-verification compares the
-post-gate identity to the ORIGINAL identity (job, presenter, manifest
-job_id, output hash) — not merely to "allowed". FR4 splits construction
+receipt + manifest; on a pre-commit refusal (receipt binding, gate
+re-verification, changed decision) it restores the snapshot, so a
+partial acceptance is never visible. FR5 narrows that restore: an
+audit-append failure NEVER rolls back — the error is not proof the
+event is absent (an append can write the complete event and then fail
+the flush/sync/readback), so the store re-reads the strict audit log
+under the lock and reconciles: exact event present → the acceptance
+committed, verify the committed receipt/manifest (healing from the
+intent) and return them; log clean and event absent → the append never
+landed, preserve the intent and the partial state for the retry; log
+unreadable or history ambiguous → HOLD with no rollback. An unreadable
+audit log also never supersedes an existing intent: when an intent
+already exists the command HOLDs before writing anything; when none
+exists the fresh intent is still written first (the recovery record)
+and the command HOLDs before any receipt/manifest write. The post-gate
+re-verification compares the post-gate identity to the ORIGINAL
+identity (job, presenter, manifest job_id, output hash) — not merely
+to "allowed". FR4 splits construction
 from effects completely: the immutable identity + decision digest are
 compared BEFORE any write; an exact retry reads the verified original
 with zero writes; a changed decision (verdict, reviewer, or notes, in
@@ -373,7 +386,23 @@ exact path the preview was issued for — a changed path denies, and
 nothing plays while authorization is pending. While the video plays, a
 bounded recheck (PLAY_RECHECK_MS, 10 s, on `timeupdate`) re-gates; a
 denial clears the source (`removeAttribute("src")` + `load()`) and
-removes the video. Playback revalidates the gate on every play; a
+removes the video. FR5 closes the two holes the FR4 gate left.
+(1) REENTRY: every unauthorized play pauses synchronously FIRST,
+including reentrant presses while a gate is already pending — the
+old handler returned before pausing while `revalidating` was set,
+so a second press played unauthorized. (2) UNBOUNDED PENDING
+AUTHORIZATION: every gate runs under a bounded lease
+(PLAY_AUTH_LEASE_MS, 10 s, on an injectable timer) — on expiry the
+video is cleared and the gate's sequence is invalidated, so a late
+answer is discarded, never applied; the recheck pauses at
+authorization expiry until fresh proof and stamps the lease only
+on a successful gate, never before it answers; the one-shot resume
+is bound to the gate sequence that issued it and to a still-current
+preview, so a stale resume (newer gate started, or revoked) clears
+the video instead of playing it. Revocation clears the source as
+well as pausing: `invalidatePreview` removes `src` (+ `load()`) on
+every video before detaching it, so a revoked file has no playable
+source left behind. Playback revalidates the gate on every play; a
 denial pauses + removes the video. Revocation invalidates BOTH
 generations — the preview AND the polls: pending polls are discarded,
 a poll started during a revoke is blocked, and `pollJobOnce` /
@@ -479,6 +508,24 @@ or arbitrary OS access.
   enables nothing; a job switch during render appends no stale
   metadata; a poll-button refresh pauses old media on re-render and
   is stale after revoke; a new poll during revoke is blocked.
+  FR5 acceptance proofs: a failed audit append with the event proven
+  absent preserves the intent and the written receipt/manifest, and
+  the retry completes with exactly one event; a failed append with an
+  unreadable audit HOLDs without superseding an existing intent or
+  writing a receipt; an unreadable audit with a prior different
+  intent leaves the prior intent and the committed receipt
+  byte-identical; a PPTX append failure keeps the intent and the
+  retry completes with exactly one event; the reconcile helper reports
+  Committed for a seeded exact event, Absent for a clean log, and
+  Unknown for a torn tail, an unreadable log, and a different
+  committed decision. FR5 preview proofs: a repeated play during a
+  deferred gate stays paused and starts only one gate; a hung recheck
+  clears the video at the lease deadline and a late allow never
+  resumes; a stale authorized resume after revoke never plays; a
+  resume during a pending recheck plays once the recheck allows; a
+  background pause then resume re-gates and a denied gate never
+  resumes; a revocation clears the video source, not just the
+  element.
 - R09 existing job-render completion, result/manifest/acceptance/markers,
   legacy registry read, revoked output handling, no lazy enrollment; full
   regression Rust core/app, Python and Capture JS. Clean-base Python
