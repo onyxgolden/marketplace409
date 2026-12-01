@@ -676,6 +676,525 @@ class TestRecoveryRehearsal:
         assert store.check_access(root, kind="job", row_id="job-done")["allowed"]
 
 
-# The subprocess publisher (--publish) and the fixture builders live
+# --- FR1: deletion certification, access binding, fences, recovery ---------
+
+def _drive_pptx_to_state(root, project, take, step, auth, target):
+    """Drive a PPTX publication manually to a persisted state, then
+    'crash'. Mirrors _drive_to_state for the pptx kind."""
+    data = f"fake wav {take}".encode()
+    wav = root.parent / "PptxVideos" / project / "takes" / f"{take}.wav"
+    wav.parent.mkdir(parents=True, exist_ok=True)
+    with store.registry_lock(root):
+        intent = store.create_intent(
+            root, kind="pptx", row_id=take, presenter_id=PRESENTER,
+            project_id=project, step_id=step,
+            destination=f"PptxVideos/{project}/takes/{take}.wav",
+            content_sha256=sha256_bytes(data), content_bytes=len(data),
+            authorization=auth)
+        tx = intent["transaction_id"]
+        if target == "PREPARED":
+            return intent
+        wav.write_bytes(data)
+        store.transition_intent(root, tx, "FILES_PUBLISHED")
+        if target == "FILES_PUBLISHED":
+            return store.load_intent(root, tx)
+        doc = store.read_registry(root)
+        row = {"kind": "pptx", "id": take, "presenter_id": PRESENTER,
+               "project_id": project, "step_id": step,
+               "destination": f"PptxVideos/{project}/takes/{take}.wav",
+               "content_sha256": sha256_bytes(data),
+               "content_bytes": len(data),
+               "status": "active", "transaction_id": tx,
+               "publication_state": "committed", "authorization": auth}
+        doc["outputs"].append(row)
+        store.write_registry(root, doc)
+        store.transition_intent(root, tx, "REGISTERED")
+        if target == "REGISTERED":
+            return store.load_intent(root, tx)
+        store._append_audit_locked(root, {
+            "event": "pptx_output_published", "project_id": project,
+            "step_id": step, "presenter_id": PRESENTER,
+            "transaction_id": tx,
+            "destination": f"PptxVideos/{project}/takes/{take}.wav",
+            "content_sha256": sha256_bytes(data)})
+        store.transition_intent(root, tx, "AUDITED")
+        return store.load_intent(root, tx)
+
+
+def _regrant_consent(root, presenter):
+    """Replace the presenter's consent with a NEW active receipt (new
+    artifact bytes/hash, same scope). The old authorization snapshot
+    must no longer verify."""
+    pdir = root / "presenters" / presenter
+    artifact = pdir / "consent-artifact.txt"
+    artifact.write_bytes(b"re-granted consent statement for " + presenter.encode())
+    ahash = sha256_bytes(artifact.read_bytes())
+    consent = json.loads((pdir / "consent.json").read_text())
+    consent["artifact_sha256"] = ahash
+    consent["granted_at"] = "2026-12-01T11:00:00Z"
+    write_json(pdir / "consent.json", consent)
+    return ahash
+
+
+class TestFR1DeletionCertification:
+    """P1.2 — deletion must be verified per path, never silently certified."""
+
+    def test_invalid_derivative_path_is_uncertain_not_silent(self, root, auth):
+        intent, _ = _drive_to_state(root, "job-a", auth, "PREPARED")
+        # A derivative that fails owned-path validation: the old code
+        # silently skipped it and reported the deletion as complete.
+        intent["derivatives"] = [
+            {"path": "jobs/job-a/output.mp4", "kind": "file"},
+            {"path": "../escape.mp4", "kind": "file"},
+        ]
+        outcome = store._delete_owned_derivatives(root, intent)
+        assert isinstance(outcome, dict)
+        assert len(outcome["uncertain"]) == 1
+        assert outcome["uncertain"][0]["path"] == "../escape.mp4"
+
+    def test_locked_file_quarantines_instead_of_certifying(self, root, auth):
+        # A derivative exists but the destination never matched, so the
+        # publication never completed and recovery must abort — but the
+        # delete is blocked by a locked directory. The abort must NOT
+        # be certified while the file remains; a restart after the
+        # lock clears retries the delete and aborts.
+        if os.geteuid() == 0:
+            pytest.skip("root bypasses file permissions")
+        intent, _ = _drive_to_state(root, "job-a", auth, "PREPARED")
+        tx = intent["transaction_id"]
+        job_dir = root / "jobs" / "job-a"
+        (job_dir / "captions.vtt").write_bytes(b"fake captions")
+        with store.registry_lock(root):
+            store._atomic_write_json(
+                store._intent_path(root, tx),
+                {**store.load_intent(root, tx),
+                 "derivatives": [
+                     {"path": "jobs/job-a/output.mp4", "kind": "file"},
+                     {"path": "jobs/job-a/captions.vtt", "kind": "file"},
+                 ]})
+        os.chmod(job_dir, 0o555)
+        try:
+            report = store.recover_unresolved_intents(root)
+        finally:
+            os.chmod(job_dir, 0o755)
+        assert tx in report["uncertain"]
+        assert store.load_intent(root, tx)["state"] == "UNCERTAIN"
+        # The file is still there: nothing was certified deleted.
+        assert (job_dir / "captions.vtt").exists()
+        # A restart after the lock clears retries and aborts.
+        report2 = store.recover_unresolved_intents(root)
+        assert tx in report2["aborted"]
+        assert not (job_dir / "captions.vtt").exists()
+
+    def test_partial_deletion_quarantines_intent(self, root, auth):
+        # A file derivative that is really a directory cannot be
+        # unlinked as a file: the old code skipped it silently and
+        # marked the intent ABORTED.
+        intent, _ = _drive_to_state(root, "job-a", auth, "PREPARED")
+        tx = intent["transaction_id"]
+        job_dir = root / "jobs" / "job-a"
+        (job_dir / "captions.vtt").mkdir(exist_ok=True)
+        intent["derivatives"] = [
+            {"path": "jobs/job-a/output.mp4", "kind": "file"},
+            {"path": "jobs/job-a/captions.vtt", "kind": "file"},
+        ]
+        with store.registry_lock(root):
+            store._atomic_write_json(
+                store._intent_path(root, tx),
+                {**store.load_intent(root, tx),
+                 "derivatives": intent["derivatives"]})
+        report = store.recover_unresolved_intents(root)
+        assert tx in report["uncertain"]
+        assert store.load_intent(root, tx)["state"] == "UNCERTAIN"
+
+    def test_revoke_with_uncertain_deletion_reports_uncertain(self, root, auth):
+        intent, _ = _drive_to_state(root, "job-a", auth, "REGISTERED")
+        tx = intent["transaction_id"]
+        intent["derivatives"] = [
+            {"path": "jobs/job-a/output.mp4", "kind": "file"},
+            {"path": "../escape.mp4", "kind": "file"},
+        ]
+        with store.registry_lock(root):
+            store._atomic_write_json(
+                store._intent_path(root, tx),
+                {**store.load_intent(root, tx),
+                 "derivatives": intent["derivatives"]})
+        report = store.revoke_presenter_intents(
+            root, PRESENTER, "2026-12-01T10:00:00Z", "test revocation")
+        assert tx in report["uncertain"]
+        assert tx not in report["revoked"]
+        assert store.load_intent(root, tx)["state"] == "UNCERTAIN"
+
+
+class TestFR1AccessBinding:
+    """P1.3 — committed access must bind the exact row, intent and live
+    authorization, not just a hash and an active consent flag."""
+
+    def test_regranted_consent_with_new_artifact_denies(self, root, auth):
+        render = fake_final(root, "job-a")
+        publish_job(root, "job-a", auth, render)
+        assert store.check_access(root, kind="job", row_id="job-a")["allowed"]
+        _regrant_consent(root, PRESENTER)
+        out = store.check_access(root, kind="job", row_id="job-a")
+        assert out["allowed"] is False
+        assert "authorization" in out["reason"]
+
+    def test_regranted_consent_with_new_scope_denies(self, root, auth):
+        render = fake_final(root, "job-a")
+        publish_job(root, "job-a", auth, render)
+        pdir = root / "presenters" / PRESENTER
+        consent = json.loads((pdir / "consent.json").read_text())
+        consent["scope"] = ["voice", "face"]
+        write_json(pdir / "consent.json", consent)
+        out = store.check_access(root, kind="job", row_id="job-a")
+        assert out["allowed"] is False
+        assert "authorization" in out["reason"]
+
+    def test_row_pointing_at_other_intent_with_same_bytes_denies(self, root, auth):
+        data = b"same bytes for both jobs"
+        render_a = fake_final(root, "job-a", data)
+        publish_job(root, "job-a", auth, render_a)
+        render_b = fake_final(root, "job-b", data)
+        publish_job(root, "job-b", auth, render_b)
+        with store.registry_lock(root):
+            doc = store.read_registry(root)
+            row_a = store.find_row(doc, "job", "job-a")
+            row_b = store.find_row(doc, "job", "job-b")
+            assert row_a["content_sha256"] == row_b["content_sha256"]
+            # Point job-a's row at job-b's committed intent.
+            row_a["transaction_id"] = row_b["transaction_id"]
+            store.write_registry(root, doc)
+        out = store.check_access(root, kind="job", row_id="job-a")
+        assert out["allowed"] is False
+        assert "job-b" in out["reason"] or "intent" in out["reason"]
+
+    @pytest.mark.parametrize("field,value", [
+        ("presenter_id", PRESENTER2),
+        ("destination", "jobs/job-a/other.mp4"),
+        ("content_bytes", 999999),
+        ("authorization", {"forged": True}),
+    ])
+    def test_intent_field_mismatch_denies(self, root, auth, field, value):
+        render = fake_final(root, "job-a")
+        publish_job(root, "job-a", auth, render)
+        with store.registry_lock(root):
+            doc = store.read_registry(root)
+            row = store.find_row(doc, "job", "job-a")
+            row[field] = value
+            store.write_registry(root, doc)
+        out = store.check_access(root, kind="job", row_id="job-a")
+        assert out["allowed"] is False, f"row {field} tamper must deny"
+
+
+class TestFR1RealPathCrashes:
+    """P1.1 — crashes at each real publication transition, driven through
+    the actual publish_output (not the synthetic state driver)."""
+
+    def test_crash_during_finals_leaves_prepared_for_abort(self, root, auth):
+        data = b"fake mp4 bytes"
+        render = {"output_sha256": sha256_bytes(data), "output_bytes": len(data)}
+        job_dir = root / "jobs" / "job-a"
+        job_dir.mkdir(parents=True, exist_ok=True)
+        (job_dir / ".processing").touch(exist_ok=True)
+
+        def write_finals():
+            (job_dir / "output.mp4").write_bytes(b"partial junk")
+            raise RuntimeError("simulated crash during finals")
+
+        with pytest.raises(store.RegistryError, match="failed writing finals"):
+            store.publish_output(
+                root, kind="job", row_id="job-a", presenter_id=PRESENTER,
+                destination="jobs/job-a/output.mp4",
+                content_sha256=render["output_sha256"],
+                content_bytes=render["output_bytes"],
+                authorization=auth, write_finals=write_finals,
+                mark_committed=lambda: None,
+                audit_event={"event": "job_completed"})
+        intents, _ = store.list_intents(root)
+        assert len(intents) == 1
+        assert intents[0]["state"] == "PREPARED"
+        report = store.recover_unresolved_intents(root)
+        assert intents[0]["transaction_id"] in report["aborted"]
+        assert not (job_dir / "output.mp4").exists()
+
+    def test_crash_after_registry_write_finishes_via_recovery(self, root, auth, monkeypatch):
+        data = b"fake mp4 bytes"
+        render = {"output_sha256": sha256_bytes(data), "output_bytes": len(data)}
+        job_dir = root / "jobs" / "job-a"
+        job_dir.mkdir(parents=True, exist_ok=True)
+        (job_dir / ".processing").touch(exist_ok=True)
+        real_append = store._append_audit_locked
+        calls = {"n": 0}
+
+        def flaky_append(root_arg, event):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("simulated crash appending the audit event")
+            return real_append(root_arg, event)
+
+        monkeypatch.setattr(store, "_append_audit_locked", flaky_append)
+
+        def write_finals():
+            (job_dir / "output.mp4").write_bytes(data)
+            store._atomic_write_json(
+                job_dir / "result.json",
+                {"status": "done", "job_id": "job-a", "render": render})
+
+        with pytest.raises(RuntimeError, match="simulated crash"):
+            store.publish_output(
+                root, kind="job", row_id="job-a", presenter_id=PRESENTER,
+                destination="jobs/job-a/output.mp4",
+                content_sha256=render["output_sha256"],
+                content_bytes=render["output_bytes"],
+                authorization=auth, write_finals=write_finals,
+                mark_committed=lambda: None,
+                audit_event={"event": "job_completed"})
+        intents, _ = store.list_intents(root)
+        assert intents[0]["state"] == "REGISTERED"
+        report = store.recover_unresolved_intents(root)
+        assert intents[0]["transaction_id"] in report["committed"]
+        assert store.load_intent(root, intents[0]["transaction_id"])["state"] == "COMMITTED"
+        assert (job_dir / ".done").is_file()
+        events, _ = store.read_audit_events(root)
+        assert sum(1 for e in events
+                   if e.get("transaction_id") == intents[0]["transaction_id"]
+                   and e.get("event") == "job_completed") == 1
+
+    def test_crash_after_audit_finishes_via_recovery(self, root, auth, monkeypatch):
+        data = b"fake mp4 bytes"
+        render = {"output_sha256": sha256_bytes(data), "output_bytes": len(data)}
+        job_dir = root / "jobs" / "job-a"
+        job_dir.mkdir(parents=True, exist_ok=True)
+        (job_dir / ".processing").touch(exist_ok=True)
+        orig_touch = Path.touch
+
+        def flaky_touch(self, *args, **kwargs):
+            if self.name == ".done":
+                raise RuntimeError("simulated crash flipping the marker")
+            return orig_touch(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "touch", flaky_touch)
+
+        # FR1: the render is staged before publication; the store moves
+        # it to the visible final path as part of the transaction.
+        staging = job_dir / ".staging"
+        staging.mkdir(parents=True, exist_ok=True)
+        (staging / "output.mp4").write_bytes(data)
+
+        with pytest.raises(RuntimeError, match="simulated crash"):
+            store.publish_job_output(
+                root, job_dir=job_dir, job_id="job-a", presenter_id=PRESENTER,
+                result={"status": "done", "job_id": "job-a", "render": render},
+                render=render, authorization=auth, staged_dir=staging)
+        # The crash injector must stop here: recovery itself flips the
+        # .done marker and must not hit the flaky touch.
+        monkeypatch.undo()
+        intents, _ = store.list_intents(root)
+        assert intents[0]["state"] == "AUDITED"
+        report = store.recover_unresolved_intents(root)
+        assert intents[0]["transaction_id"] in report["committed"]
+        assert (job_dir / ".done").is_file()
+
+    def test_crash_prepared_with_complete_finals_finishes(self, root, auth):
+        # The intent is PREPARED but every final (bytes + done result +
+        # all derivatives) provably matches it: recovery finishes the
+        # publication instead of quarantining a completed render.
+        intent, render = _drive_to_state(root, "job-a", auth, "PREPARED")
+        tx = intent["transaction_id"]
+        job_dir = root / "jobs" / "job-a"
+        (job_dir / "output.mp4").write_bytes(b"fake mp4 bytes")
+        store._atomic_write_json(
+            job_dir / "result.json",
+            {"status": "done", "job_id": "job-a", "render": render})
+        report = store.recover_unresolved_intents(root)
+        assert tx in report["committed"]
+        assert store.load_intent(root, tx)["state"] == "COMMITTED"
+
+
+class TestFR1FenceRecovery:
+    """P1.4 — fences are real shared lifecycle gates, not advisory notes."""
+
+    def test_fence_waits_for_in_flight_publication(self, root, auth):
+        # A publication holds the registry lock through write_finals; a
+        # fence requested mid-publication must wait for the lock, not
+        # land underneath the in-flight commit. The publication runs in
+        # its own thread and signals when it is inside write_finals
+        # (holding the lock); only then is the fence requested.
+        wav = root.parent / "PptxVideos" / "proj-a" / "takes" / "take-1.wav"
+        wav.parent.mkdir(parents=True)
+        wav.write_bytes(b"fake wav")
+        entered = threading.Event()
+        published = {}
+
+        def slow_finals():
+            entered.set()
+            time.sleep(1.0)
+
+        def do_publish():
+            published["row"] = store.publish_output(
+                root, kind="pptx", row_id="take-1", presenter_id=PRESENTER,
+                project_id="proj-a", step_id="step-1",
+                destination="PptxVideos/proj-a/takes/take-1.wav",
+                content_sha256=sha256_bytes(b"fake wav"), content_bytes=8,
+                authorization=auth, write_finals=slow_finals,
+                mark_committed=lambda: None,
+                audit_event={"event": "pptx_output_published"})
+
+        pub_thread = threading.Thread(target=do_publish)
+        pub_thread.start()
+        assert entered.wait(timeout=10), \
+            "publication never entered write_finals"
+        fenced = {}
+
+        def do_fence():
+            fenced["record"] = store.fence_project(root, "proj-a", "deletion")
+
+        fence_thread = threading.Thread(target=do_fence)
+        fence_thread.start()
+        # The fence must still be pending 0.3s into the 1s publication.
+        time.sleep(0.3)
+        assert fence_thread.is_alive(), \
+            "fence must wait for the in-flight publication's lock"
+        pub_thread.join(timeout=35)
+        assert not pub_thread.is_alive()
+        assert published["row"]["status"] == "active"
+        fence_thread.join(timeout=35)
+        assert not fence_thread.is_alive()
+        assert store.is_project_fenced(root, "proj-a")
+        # The next publication for the fenced project is refused.
+        with pytest.raises(store.RegistryError, match="is fenced"):
+            store.publish_output(
+                root, kind="pptx", row_id="take-2", presenter_id=PRESENTER,
+                project_id="proj-a", step_id="step-1",
+                destination="PptxVideos/proj-a/takes/take-2.wav",
+                content_sha256=sha256_bytes(b"fake wav"), content_bytes=8,
+                authorization=auth, write_finals=lambda: None,
+                mark_committed=lambda: None,
+                audit_event={"event": "pptx_output_published"})
+
+    def test_malformed_fence_holds_publication(self, root, auth):
+        fence_dir = root / "project-fences"
+        fence_dir.mkdir(parents=True, exist_ok=True)
+        write_json(fence_dir / "proj-a.json",
+                   {"version": 1, "project_id": "proj-B",
+                    "fenced_at": "2026-12-01T00:00:00Z", "reason": "x"})
+        wav = root.parent / "PptxVideos" / "proj-a" / "takes" / "take-1.wav"
+        wav.parent.mkdir(parents=True)
+        wav.write_bytes(b"fake wav")
+        with pytest.raises(store.RegistryError, match="malformed"):
+            store.publish_output(
+                root, kind="pptx", row_id="take-1", presenter_id=PRESENTER,
+                project_id="proj-a", step_id="step-1",
+                destination="PptxVideos/proj-a/takes/take-1.wav",
+                content_sha256=sha256_bytes(b"fake wav"), content_bytes=8,
+                authorization=auth, write_finals=lambda: None,
+                mark_committed=lambda: None,
+                audit_event={"event": "pptx_output_published"})
+
+    def test_recovery_does_not_commit_fenced_project(self, root, auth):
+        intent = _drive_pptx_to_state(
+            root, "proj-a", "take-1", "step-1", auth, "FILES_PUBLISHED")
+        tx = intent["transaction_id"]
+        store.fence_project(root, "proj-a", "deletion in progress")
+        report = store.recover_unresolved_intents(root)
+        assert tx in report["uncertain"]
+        assert store.load_intent(root, tx)["state"] == "UNCERTAIN"
+        assert store.check_access(root, kind="pptx", row_id="take-1")["allowed"] is False
+
+    def test_recovery_conflicting_row_quarantines(self, root, auth):
+        render = fake_final(root, "job-a")
+        publish_job(root, "job-a", auth, render)
+        with store.registry_lock(root):
+            doc = store.read_registry(root)
+            committed_tx = store.find_row(doc, "job", "job-a")["transaction_id"]
+        # A second, crashed attempt for the same identity.
+        intent2, _ = _drive_to_state(root, "job-a", auth, "FILES_PUBLISHED")
+        tx2 = intent2["transaction_id"]
+        assert tx2 != committed_tx
+        report = store.recover_unresolved_intents(root)
+        assert tx2 in report["uncertain"]
+        assert store.load_intent(root, tx2)["state"] == "UNCERTAIN"
+        # The committed row is untouched: still the first transaction.
+        doc = store.read_registry(root)
+        assert store.find_row(doc, "job", "job-a")["transaction_id"] == committed_tx
+
+    def test_recovery_same_transaction_row_mismatch_quarantines(self, root, auth):
+        intent, _ = _drive_to_state(root, "job-a", auth, "REGISTERED")
+        tx = intent["transaction_id"]
+        with store.registry_lock(root):
+            doc = store.read_registry(root)
+            row = store.find_row(doc, "job", "job-a")
+            row["destination"] = "jobs/job-a/other.mp4"
+            store.write_registry(root, doc)
+        report = store.recover_unresolved_intents(root)
+        assert tx in report["uncertain"]
+        assert store.load_intent(root, tx)["state"] == "UNCERTAIN"
+        # The tampered row was not silently "fixed" by recovery.
+        doc = store.read_registry(root)
+        assert store.find_row(doc, "job", "job-a")["destination"] == \
+            "jobs/job-a/other.mp4"
+
+    def test_exact_retry_replays_without_new_intent(self, root, auth):
+        render = fake_final(root, "job-a")
+        row1 = publish_job(root, "job-a", auth, render)
+        intents_before, _ = store.list_intents(root)
+        assert len(intents_before) == 1
+        row2 = publish_job(root, "job-a", auth, render)
+        assert row2["transaction_id"] == row1["transaction_id"]
+        intents_after, _ = store.list_intents(root)
+        assert len(intents_after) == 1
+        assert store.check_access(root, kind="job", row_id="job-a")["allowed"]
+
+    def test_exact_retry_different_presenter_conflicts(self, root, auth):
+        render = fake_final(root, "job-a")
+        row1 = publish_job(root, "job-a", auth, render)
+        auth2 = make_presenter(root, PRESENTER2)
+        with pytest.raises(store.RegistryError, match="conflict"):
+            store.publish_job_output(
+                root, job_dir=root / "jobs" / "job-a", job_id="job-a",
+                presenter_id=PRESENTER2,
+                result={"status": "done", "job_id": "job-a", "render": render},
+                render=render, authorization=auth2)
+        intents_after, _ = store.list_intents(root)
+        assert len(intents_after) == 1
+        doc = store.read_registry(root)
+        row = store.find_row(doc, "job", "job-a")
+        assert row["transaction_id"] == row1["transaction_id"]
+        assert row["presenter_id"] == PRESENTER
+
+    def test_exact_retry_different_destination_conflicts(self, root, auth):
+        render = fake_final(root, "job-a")
+        row1 = publish_job(root, "job-a", auth, render)
+        with pytest.raises(store.RegistryError, match="conflict"):
+            store.publish_output(
+                root, kind="job", row_id="job-a", presenter_id=PRESENTER,
+                destination="jobs/job-a/output2.mp4",
+                content_sha256=render["output_sha256"],
+                content_bytes=render["output_bytes"],
+                authorization=auth, write_finals=lambda: None,
+                mark_committed=lambda: None,
+                audit_event={"event": "job_completed"})
+        doc = store.read_registry(root)
+        row = store.find_row(doc, "job", "job-a")
+        assert row["transaction_id"] == row1["transaction_id"]
+        assert row["destination"] == "jobs/job-a/output.mp4"
+
+    def test_malformed_intent_blocks_publication(self, root, auth):
+        bad = root / "publication-intents" / "deadbeef.json"
+        bad.parent.mkdir(parents=True, exist_ok=True)
+        bad.write_bytes(b"{not json")
+        render = fake_final(root, "job-a")
+        with pytest.raises(store.RegistryError, match="malformed"):
+            publish_job(root, "job-a", auth, render)
+
+    def test_unfence_refuses_when_problems_exist(self, root, auth):
+        store.fence_project(root, "proj-a", "deletion in progress")
+        bad = root / "publication-intents" / "deadbeef.json"
+        bad.parent.mkdir(parents=True, exist_ok=True)
+        bad.write_bytes(b"{not json")
+        with pytest.raises(store.RegistryError, match="problem"):
+            store.unfence_project(root, "proj-a")
+        assert store.is_project_fenced(root, "proj-a")
+
 # in managed_output_test_support.py (stdlib only) so the Rust
 # cross-language tests can drive them with a plain python3.

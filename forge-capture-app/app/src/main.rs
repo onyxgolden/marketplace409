@@ -6294,38 +6294,71 @@ fn narration_accept_output(
     // attachment below.
     let (output_sha256, mut manifest) =
         narr::verify_acceptance_output(&job_dir, &result)?;
-    // Shared managed-output gate: recover any unresolved publication
-    // intents first, then require a COMMITTED registry entry with
-    // matching live bytes and currently active consent. A revoked
-    // output cannot be accepted, regardless of any stale UI manifest.
-    forge_capture_core::managed_output_store::recover_unresolved_intents(&root)
-        .map_err(|e| format!("managed-output recovery failed: {e}"))?;
-    forge_capture_core::managed_output_store::verify_managed_access(
-        &root, "job", &dto.job_id,
-    )?;
+    // The job's presenter (for the cooperating presenter lock) comes
+    // from the job manifest.
+    let manifest_bytes = std::fs::read(job_dir.join("job.json"))
+        .map_err(|e| format!("job {} has no job.json: {e}", dto.job_id))?;
+    let job_manifest: narr::NarrationJobManifest =
+        serde_json::from_slice(&manifest_bytes)
+            .map_err(|e| format!("job {} job.json is corrupt: {e}", dto.job_id))?;
+    let presenter_id = job_manifest.presenter_id.clone();
     let now = forge_capture_core::timestamp::now_utc_iso8601();
-    let mut receipt = narr::AcceptanceReceipt {
-        version: 1,
-        job_id: dto.job_id.clone(),
-        output_sha256,
-        presenter_decision: dto.presenter_decision.clone(),
-        presenter_by: dto.presenter_by.clone(),
-        presenter_at: now.clone(),
-        reviewer_decision: dto.reviewer_decision.clone(),
-        reviewer_by: dto.reviewer_by.clone(),
-        reviewer_at: now.clone(),
-        notes: dto.notes.clone(),
-        verdict: String::new(),
-    };
-    let verdict = narr::acceptance_verdict(&receipt);
-    receipt.verdict = verdict.to_string();
-    narration_write_json_two_phase(&job_dir.join("acceptance.json"), &receipt)?;
-    // Attach the verdict AND the receipt artifact reference to the
-    // render manifest. This write is checked: a failed manifest update
-    // fails the command rather than silently dropping the linkage.
-    manifest.acceptance_receipt = Some(verdict.to_string());
-    manifest.acceptance_receipt_path = Some("acceptance.json".to_string());
-    narration_write_json_two_phase(&job_dir.join("render-manifest.json"), &manifest)?;
+    // The gate, the receipt write, and the render-manifest attachment
+    // run under ONE held transaction (presenter lock, then registry
+    // lock): a revocation cannot interleave between the gate check and
+    // the receipt, and the gate is re-verified after the writes. The
+    // receipt binds the exact verified row (transaction_id, output
+    // hash, authorization snapshot).
+    let receipt_value =
+        forge_capture_core::managed_output_store::accept_managed_output(
+            &root,
+            "job",
+            &dto.job_id,
+            &presenter_id,
+            &output_sha256,
+            |row| {
+                let mut receipt = narr::AcceptanceReceipt {
+                    version: 1,
+                    job_id: dto.job_id.clone(),
+                    output_sha256: output_sha256.clone(),
+                    presenter_decision: dto.presenter_decision.clone(),
+                    presenter_by: dto.presenter_by.clone(),
+                    presenter_at: now.clone(),
+                    reviewer_decision: dto.reviewer_decision.clone(),
+                    reviewer_by: dto.reviewer_by.clone(),
+                    reviewer_at: now.clone(),
+                    notes: dto.notes.clone(),
+                    verdict: String::new(),
+                    transaction_id: row
+                        .get("transaction_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    authorization: row
+                        .get("authorization")
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null),
+                };
+                let verdict = narr::acceptance_verdict(&receipt);
+                receipt.verdict = verdict.to_string();
+                narration_write_json_two_phase(&job_dir.join("acceptance.json"), &receipt)?;
+                // Attach the verdict AND the receipt artifact reference
+                // to the render manifest. This write is checked: a
+                // failed manifest update fails the command rather than
+                // silently dropping the linkage.
+                manifest.acceptance_receipt = Some(verdict.to_string());
+                manifest.acceptance_receipt_path = Some("acceptance.json".to_string());
+                narration_write_json_two_phase(
+                    &job_dir.join("render-manifest.json"),
+                    &manifest,
+                )?;
+                serde_json::to_value(&receipt)
+                    .map_err(|e| format!("cannot encode acceptance receipt: {e}"))
+            },
+        )?;
+    let receipt: narr::AcceptanceReceipt = serde_json::from_value(receipt_value)
+        .map_err(|e| format!("cannot decode acceptance receipt: {e}"))?;
+    let verdict = receipt.verdict.clone();
     narration_append_audit(
         &root,
         serde_json::json!({

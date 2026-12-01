@@ -1479,17 +1479,26 @@ def process_job(root: Path, job_dir: Path, checkpoints_dir: Path,
                          f"authorization capture failed: {exc}",
                          consent_receipt_version=consent_version, weights=weights)
 
+        # Write-ahead boundary (FR1): every derivative the job
+        # produces is rendered into a PRIVATE staging area
+        # (job_dir/.staging) and the managed-output intent is persisted
+        # BEFORE any final becomes visible at the job's public paths.
+        # A crash after render leaves the staged render as evidence
+        # and no visible final; publication moves the staged files to
+        # their destinations inside the store transaction.
+        staging_dir = job_dir / ".staging"
+        staging_dir.mkdir(parents=True, exist_ok=True)
         with ResourceMonitor() as monitor:
             segment_results, segment_wavs = _generate_segments(
-                root, job_dir, script, presenter_id, checkpoints_dir,
+                root, staging_dir, script, presenter_id, checkpoints_dir,
                 ffprobe_bin, melotts_dir)
-            captions_path = job_dir / "captions.vtt"
+            captions_path = staging_dir / "captions.vtt"
             captions_path.write_text(build_vtt(script["segments"]),
                                      encoding="utf-8")
             render, render_manifest = _render(
-                root, job_dir, manifest, script, capture_path, segment_wavs,
+                root, staging_dir, manifest, script, capture_path, segment_wavs,
                 captions_path, ffmpeg_bin, ffprobe_bin, weights,
-                verified_script_sha256)
+                verified_script_sha256, job_id=job_id)
 
         resources = {"peak_vram_mib": monitor.peak_vram_mib,
                      "peak_ram_mib": monitor.peak_ram_mib,
@@ -1505,10 +1514,10 @@ def process_job(root: Path, job_dir: Path, checkpoints_dir: Path,
         with presenter_lock(root, presenter_id):
             consent_ok, consent_reason, _ = check_consent(root, presenter_id)
             if not consent_ok:
-                for stale in [job_dir / "output.mp4",
-                              job_dir / "captions.vtt"]:
-                    stale.unlink(missing_ok=True)
-                shutil.rmtree(job_dir / "segments", ignore_errors=True)
+                # The render lives only in private staging (never a
+                # visible final); drop the staging area and fail the
+                # job closed. Nothing was published.
+                shutil.rmtree(staging_dir, ignore_errors=True)
                 return _fail(root, job_dir, job_id,
                              f"consent_revoked at completion ({consent_reason})",
                              consent_receipt_version=consent_version, weights=weights)
@@ -1520,10 +1529,7 @@ def process_job(root: Path, job_dir: Path, checkpoints_dir: Path,
                 store.verify_authorization(
                     root, presenter_id, dispatch_authorization)
             except store.RegistryError as exc:
-                for stale in [job_dir / "output.mp4",
-                              job_dir / "captions.vtt"]:
-                    stale.unlink(missing_ok=True)
-                shutil.rmtree(job_dir / "segments", ignore_errors=True)
+                shutil.rmtree(staging_dir, ignore_errors=True)
                 return _fail(root, job_dir, job_id,
                              f"authorization changed during generation: {exc}",
                              consent_receipt_version=consent_version, weights=weights)
@@ -1533,6 +1539,7 @@ def process_job(root: Path, job_dir: Path, checkpoints_dir: Path,
                                  weights=weights)
             errors = validate_result_dict(result)
             if errors:
+                shutil.rmtree(staging_dir, ignore_errors=True)
                 return _fail(root, job_dir, job_id,
                              "result validation failed: " + "; ".join(errors),
                              consent_receipt_version=consent_version, weights=weights)
@@ -1546,12 +1553,23 @@ def process_job(root: Path, job_dir: Path, checkpoints_dir: Path,
                 store.publish_job_output(
                     root, job_dir=job_dir, job_id=job_id,
                     presenter_id=presenter_id, result=result, render=render,
-                    authorization=dispatch_authorization)
+                    authorization=dispatch_authorization,
+                    staged_dir=staging_dir)
             except store.RegistryError as exc:
-                for stale in [job_dir / "output.mp4",
-                              job_dir / "captions.vtt"]:
-                    stale.unlink(missing_ok=True)
-                shutil.rmtree(job_dir / "segments", ignore_errors=True)
+                # The publication may have failed AFTER the intent (or
+                # the row, or the commit) became durable. Destroying
+                # the finals or overwriting the done result then would
+                # destroy recovery's evidence and could leave an active
+                # row with a failed job. When a durable intent exists,
+                # preserve everything and return 2 — startup recovery
+                # reconciles the intent. Only when no durable intent
+                # exists is ordinary failure cleanup safe.
+                if store.has_durable_intent(root, kind="job", row_id=job_id):
+                    log(f"job {job_id} publication failed after a durable "
+                        f"intent exists ({exc}) — preserving state for "
+                        "recovery")
+                    return 2
+                shutil.rmtree(staging_dir, ignore_errors=True)
                 return _fail(root, job_dir, job_id,
                              f"managed-output publication failed: {exc}",
                              consent_receipt_version=consent_version, weights=weights)
@@ -1664,15 +1682,17 @@ def _generate_segments(root, job_dir, script, presenter_id, checkpoints_dir,
 
 def _render(root, job_dir, manifest, script, capture_path, segment_wavs,
             captions_path, ffmpeg_bin, ffprobe_bin, weights,
-            verified_script_sha256):
+            verified_script_sha256, job_id=None):
     """FFmpeg assembly + render manifest. Returns (render dict, manifest dict).
 
     ``verified_script_sha256`` is the recomputed canonical script hash
     that passed ``verify_job_binding`` in ``process_job`` — the render
     manifest records that verified value, never a copy of
-    ``manifest.script_sha256``.
+    ``manifest.script_sha256``. ``job_id`` defaults to
+    ``job_dir.name``; pass it explicitly when the render runs in a
+    staging directory whose name is not the job id.
     """
-    job_id = job_dir.name
+    job_id = job_id or job_dir.name
     output_path = job_dir / "output.mp4"
     capture_has_audio = probe_has_audio_stream(ffprobe_bin, capture_path)
     log(f"capture has audio stream: {capture_has_audio}")
@@ -1805,13 +1825,17 @@ def main(argv=None) -> int:
     # revoke, or quarantine) BEFORE claiming a job. An unresolved
     # intent left UNCERTAIN is reported and does not block the run —
     # the affected identity refuses publication until it is resolved.
+    # A recovery that itself FAILS is fail-closed: the run stops with
+    # exit code 2 before any job is claimed, never processes a job
+    # against a broken inventory.
     try:
         recovery = store.recover_unresolved_intents(root)
         if any(recovery.values()):
             log(f"startup recovery: {recovery}")
     except Exception as exc:
-        log(f"WARNING: startup recovery failed: {exc} "
-            "(continuing; affected identities refuse publication)")
+        log(f"ERROR: startup recovery failed: {exc} "
+            "(refusing to claim jobs against a broken inventory)")
+        return 2
 
     if args.once:
         job_dir = find_queued_job(root)

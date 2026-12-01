@@ -283,6 +283,15 @@ pub struct AcceptanceReceipt {
     pub notes: String,
     /// `"PASS"` or `"FAIL"` (see [`acceptance_verdict`]).
     pub verdict: String,
+    /// The registry transaction this acceptance binds to (the exact
+    /// row the gate verified). `#[serde(default)]` so receipts
+    /// written before this binding still parse.
+    #[serde(default)]
+    pub transaction_id: String,
+    /// The authorization snapshot the gate verified live at
+    /// acceptance. `#[serde(default)]` so older receipts still parse.
+    #[serde(default)]
+    pub authorization: serde_json::Value,
 }
 
 /// The immutable receipt left by a consent revocation transaction.
@@ -1962,6 +1971,8 @@ mod tests {
             reviewer_at: "2026-11-12T09:05:00Z".to_string(),
             notes: "Recognizably me, acceptable for this SOP.".to_string(),
             verdict: "PASS".to_string(),
+            transaction_id: "tx-test".to_string(),
+            authorization: serde_json::json!({}),
         }
     }
 

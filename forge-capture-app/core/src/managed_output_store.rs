@@ -672,6 +672,7 @@ fn allowed_transition(from: &str, to: &str) -> bool {
             | ("AUDITED", "ABORTED")
             | ("AUDITED", "REVOKED")
             | ("AUDITED", "UNCERTAIN")
+            | ("UNCERTAIN", "FILES_PUBLISHED")
             | ("UNCERTAIN", "ABORTED")
             | ("UNCERTAIN", "REVOKED")
     )
@@ -1117,12 +1118,25 @@ fn destination_matches(root: &Path, intent: &serde_json::Value) -> bool {
     }
 }
 
+/// Per-path outcome of deleting an intent's owned derivatives.
+/// `deleted` paths were removed and verified absent; `absent` paths
+/// were already gone; `uncertain` paths (path, reason) could NOT be
+/// verified gone — the caller must quarantine, never certify the
+/// cleanup complete with residuals.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DeletionOutcome {
+    pub deleted: Vec<String>,
+    pub absent: Vec<String>,
+    pub uncertain: Vec<(String, String)>,
+}
+
 /// Delete ONLY the intent's proven owned derivatives (destination +
 /// listed derivatives), each validated against its owner directory
-/// first. Returns the paths actually removed. A path that fails
-/// validation is never touched.
-fn delete_owned_derivatives(root: &Path, intent: &serde_json::Value) -> Vec<String> {
-    let mut removed = Vec::new();
+/// first. A path that fails validation, is the wrong kind (a directory
+/// declared as a file, or vice versa), or cannot be removed is
+/// reported uncertain — never silently skipped.
+pub fn delete_owned_derivatives(root: &Path, intent: &serde_json::Value) -> DeletionOutcome {
+    let mut outcome = DeletionOutcome::default();
     let kind = intent.get("kind").and_then(|v| v.as_str()).unwrap_or("");
     let row_id = intent.get("id").and_then(|v| v.as_str()).unwrap_or("");
     let project_id = intent.get("project_id").and_then(|v| v.as_str());
@@ -1149,22 +1163,261 @@ fn delete_owned_derivatives(root: &Path, intent: &serde_json::Value) -> Vec<Stri
             entries.push((p, k));
         }
     }
+    let mut seen: Vec<(String, String)> = Vec::new();
     for (rel, entry_kind) in entries {
         if rel.is_empty() {
             continue;
         }
-        let Ok(path) = validate_owned_destination(root, &rel, kind, row_id, project_id) else {
+        if seen.contains(&(rel.clone(), entry_kind.clone())) {
             continue;
+        }
+        seen.push((rel.clone(), entry_kind.clone()));
+        let path = match validate_owned_destination(root, &rel, kind, row_id, project_id) {
+            Ok(p) => p,
+            Err(e) => {
+                outcome
+                    .uncertain
+                    .push((rel, format!("not an owned path: {e}")));
+                continue;
+            }
         };
         if entry_kind == "dir" {
-            if path.is_dir() && fs::remove_dir_all(&path).is_ok() {
-                removed.push(rel);
+            if path.is_dir() {
+                match fs::remove_dir_all(&path) {
+                    Ok(()) => outcome.deleted.push(rel),
+                    Err(e) => outcome
+                        .uncertain
+                        .push((rel, format!("could not remove directory: {e}"))),
+                }
+            } else if path.is_file() {
+                outcome.uncertain.push((
+                    rel,
+                    "declared a directory but a file sits at the path".to_string(),
+                ));
+            } else {
+                outcome.absent.push(rel);
             }
-        } else if path.is_file() && fs::remove_file(&path).is_ok() {
-            removed.push(rel);
+        } else if path.is_file() {
+            match fs::remove_file(&path) {
+                Ok(()) => outcome.deleted.push(rel),
+                Err(e) => outcome
+                    .uncertain
+                    .push((rel, format!("could not delete file: {e}"))),
+            }
+        } else if path.is_dir() {
+            outcome.uncertain.push((
+                rel,
+                "declared a file but a directory sits at the path".to_string(),
+            ));
+        } else {
+            outcome.absent.push(rel);
         }
     }
-    removed
+    outcome
+}
+
+/// Full row-intent binding: a registry row names an intent in EVERY
+/// identity field (kind/id/presenter/project/step/destination/hash/
+/// bytes/authorization), not merely by hash. Returns Ok(()) or the
+/// first mismatch, named. A row repointed at another intent with the
+/// same bytes, or a row whose fields were tampered with, fails here.
+fn row_matches_intent(
+    row: &serde_json::Value,
+    intent: &serde_json::Value,
+    version: u64,
+) -> Result<(), String> {
+    let (rk, ri) = row_identity(row, version);
+    let kind = intent.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+    let id = intent.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    if rk.as_deref() != Some(kind) {
+        return Err(format!("row kind {rk:?} != intent kind {kind:?}"));
+    }
+    if ri.as_deref() != Some(id) {
+        return Err(format!("row id {ri:?} != intent id {id:?}"));
+    }
+    for field in ["presenter_id", "project_id", "step_id", "destination"] {
+        let rv = row.get(field).unwrap_or(&serde_json::Value::Null);
+        let iv = intent.get(field).unwrap_or(&serde_json::Value::Null);
+        if rv != iv {
+            return Err(format!("row {field} {rv} != intent {field} {iv}"));
+        }
+    }
+    let rh = row_content_hash(row, version);
+    let ih = intent.get("content_sha256").and_then(|v| v.as_str());
+    if rh.as_deref() != ih {
+        return Err(format!(
+            "row content hash {rh:?} != intent content hash {ih:?}"
+        ));
+    }
+    let rb = row.get("content_bytes").and_then(|v| v.as_u64());
+    let ib = intent.get("content_bytes").and_then(|v| v.as_u64());
+    if rb != ib {
+        return Err(format!(
+            "row content bytes {rb:?} != intent content bytes {ib:?}"
+        ));
+    }
+    let ra = row.get("authorization").unwrap_or(&serde_json::Value::Null);
+    let ia = intent
+        .get("authorization")
+        .unwrap_or(&serde_json::Value::Null);
+    if ra != ia {
+        return Err("row authorization != intent authorization".to_string());
+    }
+    Ok(())
+}
+
+/// A project's fence state: (fenced, malformed, reason). A malformed
+/// fence record is NOT "not fenced" — it HOLDS (fenced=false,
+/// malformed=true), so a publication/recovery can never read a corrupt
+/// fence as permission to proceed.
+fn fence_state(root: &Path, project_id: Option<&str>) -> (bool, bool, String) {
+    let Some(pid) = project_id else {
+        return (false, false, String::new());
+    };
+    if !project_id_valid(pid) {
+        return (false, false, String::new());
+    }
+    let path = fence_path(root, pid);
+    if !path.is_file() {
+        return (false, false, String::new());
+    }
+    let Ok(bytes) = fs::read(&path) else {
+        return (
+            false,
+            true,
+            format!("fence record for {pid:?} is unreadable (HOLD)"),
+        );
+    };
+    let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return (
+            false,
+            true,
+            format!("fence record for {pid:?} is malformed (HOLD)"),
+        );
+    };
+    if doc.get("project_id").and_then(|v| v.as_str()) == Some(pid) {
+        (
+            true,
+            false,
+            doc.get("reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+        )
+    } else {
+        (
+            false,
+            true,
+            format!("fence record for {pid:?} is malformed (HOLD)"),
+        )
+    }
+}
+
+/// Every listed derivative of an intent exists at its owned path (a
+/// directory must be a directory) and matches its recorded hash/size
+/// when recorded. The destination itself is covered by
+/// `destination_matches`; this checks the rest.
+fn derivatives_verified(root: &Path, intent: &serde_json::Value) -> bool {
+    let kind = intent.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+    let row_id = intent.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    let project_id = intent.get("project_id").and_then(|v| v.as_str());
+    let Some(list) = intent.get("derivatives").and_then(|v| v.as_array()) else {
+        return true;
+    };
+    for d in list {
+        let Some(p) = d.get("path").and_then(|v| v.as_str()) else {
+            return false;
+        };
+        if p.is_empty() {
+            return false;
+        }
+        let Ok(path) = validate_owned_destination(root, p, kind, row_id, project_id) else {
+            return false;
+        };
+        let entry_kind = d.get("kind").and_then(|v| v.as_str()).unwrap_or("file");
+        if entry_kind == "dir" {
+            if !path.is_dir() {
+                return false;
+            }
+        } else {
+            if !path.is_file() {
+                return false;
+            }
+            if let Some(h) = d.get("content_sha256").and_then(|v| v.as_str()) {
+                if sha256_file_hex(&path).ok().as_deref() != Some(h) {
+                    return false;
+                }
+            }
+            if let Some(n) = d.get("content_bytes").and_then(|v| v.as_u64()) {
+                if fs::metadata(&path).map(|m| m.len()).unwrap_or(u64::MAX) != n {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// A job's result.json binds the publication: it parses, its status
+/// is done, its job_id matches, its render hash/bytes match the
+/// intent, and every listed segment exists under the job's segments
+/// directory with its recorded hash. PPTX intents have no result
+/// file and bind vacuously (their evidence is the destination +
+/// derivatives). A missing or mismatched result is NOT proof the
+/// publication never completed — it is proof the evidence is
+/// incomplete, so recovery quarantines rather than certifies.
+fn result_binding_ok(root: &Path, intent: &serde_json::Value) -> bool {
+    let kind = intent.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+    if kind != "job" {
+        return true;
+    }
+    let job_id = intent.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    let path = root.join("jobs").join(job_id).join("result.json");
+    let Ok(bytes) = fs::read(&path) else {
+        return false;
+    };
+    let Ok(result) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    if result.get("status").and_then(|v| v.as_str()) != Some("done") {
+        return false;
+    }
+    if result.get("job_id").and_then(|v| v.as_str()) != Some(job_id) {
+        return false;
+    }
+    let Some(render) = result.get("render") else {
+        return false;
+    };
+    if render.get("output_sha256").and_then(|v| v.as_str())
+        != intent.get("content_sha256").and_then(|v| v.as_str())
+    {
+        return false;
+    }
+    if render.get("output_bytes").and_then(|v| v.as_u64())
+        != intent.get("content_bytes").and_then(|v| v.as_u64())
+    {
+        return false;
+    }
+    if let Some(segments) = result.get("segments").and_then(|v| v.as_array()) {
+        for seg in segments {
+            let Some(file) = seg.get("audio_file").and_then(|v| v.as_str()) else {
+                return false;
+            };
+            if !file.starts_with("segments/") {
+                return false;
+            }
+            let seg_path = root.join("jobs").join(job_id).join(file);
+            if !seg_path.is_file() {
+                return false;
+            }
+            if sha256_file_hex(&seg_path).ok().as_deref()
+                != seg.get("audio_sha256").and_then(|v| v.as_str())
+            {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn recover_intent_locked(root: &Path, intent: &serde_json::Value) -> Result<&'static str, String> {
@@ -1188,89 +1441,158 @@ fn recover_intent_locked(root: &Path, intent: &serde_json::Value) -> Result<&'st
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
+    let project_id = intent.get("project_id").and_then(|v| v.as_str());
     let state = intent
         .get("state")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    // Authorization first: a revoked/replaced identity invalidates the
-    // work no matter how far publication got.
+    // Quarantine helper: move to UNCERTAIN (unless already there) and
+    // report "uncertain". Evidence is retained, nothing is certified.
+    let quarantine =
+        |root: &Path, tx: &str, state: &str, note: &str| -> Result<&'static str, String> {
+            if state != "UNCERTAIN" {
+                transition_intent(root, tx, "UNCERTAIN", note)?;
+            }
+            Ok("uncertain")
+        };
+    // (1) Authorization first: a revoked/replaced identity invalidates
+    // the work no matter how far publication got. Delete the owned
+    // derivatives and certify REVOKED only when every path is verified
+    // gone; any uncertain path quarantines instead.
     let auth_ok = intent
         .get("authorization")
         .is_some_and(|snap| verify_authorization(root, &presenter_id, snap).is_ok());
     if !auth_ok {
-        delete_owned_derivatives(root, intent);
-        transition_intent(
-            root,
-            &tx_id,
-            "REVOKED",
-            "authorization revoked or replaced while unresolved",
-        )?;
-        return Ok("revoked");
+        let outcome = delete_owned_derivatives(root, intent);
+        if outcome.uncertain.is_empty() {
+            transition_intent(
+                root,
+                &tx_id,
+                "REVOKED",
+                "authorization revoked or replaced while unresolved",
+            )?;
+            return Ok("revoked");
+        }
+        return quarantine(root, &tx_id, &state, "revocation cleanup uncertain — HOLD");
     }
+    // (2) PPTX project fenced (or fence malformed) -> HOLD: recovery
+    // never commits a fenced project.
+    if kind == "pptx" {
+        let (fenced, malformed, fence_reason) = fence_state(root, project_id);
+        if fenced || malformed {
+            return quarantine(
+                root,
+                &tx_id,
+                &state,
+                &format!("project fenced ({fence_reason}) — HOLD"),
+            );
+        }
+    }
+    // (3) Job terminally failed (failed marker + non-done result) ->
+    // delete + ABORTED when verified, else UNCERTAIN.
     if kind == "job" {
         let job_dir = root.join("jobs").join(&row_id);
-        let done = job_dir.join(".done").is_file();
         let failed = job_dir.join(".failed").is_file();
-        let result_path = job_dir.join("result.json");
         let mut result_done = false;
-        if let Ok(bytes) = fs::read(&result_path) {
+        if let Ok(bytes) = fs::read(job_dir.join("result.json")) {
             if let Ok(result) = serde_json::from_slice::<serde_json::Value>(&bytes) {
                 result_done = result.get("status").and_then(|v| v.as_str()) == Some("done");
             }
         }
-        let bytes_ok = destination_matches(root, intent);
         if failed && !result_done {
-            delete_owned_derivatives(root, intent);
-            transition_intent(
-                root,
-                &tx_id,
-                "ABORTED",
-                "job terminally failed — publication did not complete",
-            )?;
-            return Ok("aborted");
+            let outcome = delete_owned_derivatives(root, intent);
+            if outcome.uncertain.is_empty() {
+                transition_intent(
+                    root,
+                    &tx_id,
+                    "ABORTED",
+                    "job terminally failed — publication did not complete",
+                )?;
+                return Ok("aborted");
+            }
+            return quarantine(root, &tx_id, &state, "failed-job cleanup uncertain — HOLD");
         }
-        if state == "PREPARED" && !bytes_ok {
-            delete_owned_derivatives(root, intent);
-            transition_intent(
-                root,
-                &tx_id,
-                "ABORTED",
-                "no matching finals at PREPARED — publication never started",
-            )?;
-            return Ok("aborted");
-        }
-        if result_done
-            && bytes_ok
-            && (done || ["FILES_PUBLISHED", "REGISTERED", "AUDITED"].contains(&state.as_str()))
-        {
-            let mut doc = read_registry(root)?;
-            let version = doc
-                .get("version")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(REGISTRY_SCHEMA_VERSION);
-            let row_missing_or_other_tx = match find_row(&doc, &kind, &row_id) {
-                None => true,
-                Some(row) => {
-                    row.get("transaction_id").and_then(|v| v.as_str()) != Some(tx_id.as_str())
+    }
+    // (4) Publication provably complete (live bytes + result binding +
+    // derivatives + row agreement) -> finish idempotently + COMMITTED.
+    // A PREPARED intent with complete finals commits (the crash was
+    // after the finals, before the marker); a post-finals state with
+    // incomplete evidence stays UNCERTAIN (corruption, not an
+    // incomplete publication).
+    let complete = destination_matches(root, intent)
+        && derivatives_verified(root, intent)
+        && result_binding_ok(root, intent);
+    if complete {
+        let mut doc = read_registry(root)?;
+        let version = doc
+            .get("version")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(REGISTRY_SCHEMA_VERSION);
+        match find_row(&doc, &kind, &row_id) {
+            Some(row) => {
+                let row_tx = row.get("transaction_id").and_then(|v| v.as_str());
+                if row_tx != Some(tx_id.as_str()) {
+                    // A row naming ANOTHER transaction is a conflict:
+                    // recovery never overwrites it.
+                    return quarantine(
+                        root,
+                        &tx_id,
+                        &state,
+                        "registry row names a different transaction — HOLD",
+                    );
                 }
-            };
-            if row_missing_or_other_tx {
-                let row = serde_json::json!({
-                    "kind": kind, "id": row_id,
-                    "presenter_id": presenter_id,
-                    "project_id": intent.get("project_id"),
-                    "step_id": intent.get("step_id"),
-                    "destination": intent.get("destination"),
-                    "content_sha256": intent.get("content_sha256"),
-                    "content_bytes": intent.get("content_bytes"),
-                    "status": "active", "transaction_id": tx_id,
-                    "publication_state": "committed",
-                    "authorization": intent.get("authorization"),
-                    "job_id": row_id,
-                    "output_file": intent.get("destination"),
-                    "output_sha256": intent.get("content_sha256"),
-                });
+                if let Err(why) = row_matches_intent(row, intent, version) {
+                    return quarantine(
+                        root,
+                        &tx_id,
+                        &state,
+                        &format!("registry row does not match its intent: {why} — HOLD"),
+                    );
+                }
+                if row.get("status").and_then(|v| v.as_str()) != Some("active") {
+                    return quarantine(
+                        root,
+                        &tx_id,
+                        &state,
+                        "registry row is not active — HOLD",
+                    );
+                }
+            }
+            None => {
+                // No row yet: write it from the intent (the
+                // FILES_PUBLISHED recovery path). The row is the
+                // intent's own publication, not a replacement.
+                let row = if kind == "job" {
+                    serde_json::json!({
+                        "kind": kind, "id": row_id,
+                        "presenter_id": presenter_id,
+                        "project_id": intent.get("project_id"),
+                        "step_id": intent.get("step_id"),
+                        "destination": intent.get("destination"),
+                        "content_sha256": intent.get("content_sha256"),
+                        "content_bytes": intent.get("content_bytes"),
+                        "status": "active", "transaction_id": tx_id,
+                        "publication_state": "committed",
+                        "authorization": intent.get("authorization"),
+                        "job_id": row_id,
+                        "output_file": intent.get("destination"),
+                        "output_sha256": intent.get("content_sha256"),
+                    })
+                } else {
+                    serde_json::json!({
+                        "kind": kind, "id": row_id,
+                        "presenter_id": presenter_id,
+                        "project_id": intent.get("project_id"),
+                        "step_id": intent.get("step_id"),
+                        "destination": intent.get("destination"),
+                        "content_sha256": intent.get("content_sha256"),
+                        "content_bytes": intent.get("content_bytes"),
+                        "status": "active", "transaction_id": tx_id,
+                        "publication_state": "committed",
+                        "authorization": intent.get("authorization"),
+                    })
+                };
                 if let Some(outputs) = doc.get_mut("outputs").and_then(|v| v.as_array_mut()) {
                     outputs.retain(|r| {
                         row_identity(r, version) != (Some(kind.clone()), Some(row_id.clone()))
@@ -1280,152 +1602,93 @@ fn recover_intent_locked(root: &Path, intent: &serde_json::Value) -> Result<&'st
                 doc["version"] = serde_json::Value::from(REGISTRY_SCHEMA_VERSION);
                 write_registry(root, &doc)?;
             }
-            let mut cur = state.clone();
-            if cur == "PREPARED" {
-                transition_intent(root, &tx_id, "FILES_PUBLISHED", "recovery: finals verified")?;
-                cur = "FILES_PUBLISHED".to_string();
+        }
+        // Advance through the states. An UNCERTAIN intent may re-enter
+        // at FILES_PUBLISHED when its quarantine cause cleared.
+        let mut cur = state.clone();
+        if cur == "PREPARED" || cur == "UNCERTAIN" {
+            transition_intent(root, &tx_id, "FILES_PUBLISHED", "recovery: finals verified")?;
+            cur = "FILES_PUBLISHED".to_string();
+        }
+        if cur == "FILES_PUBLISHED" {
+            transition_intent(root, &tx_id, "REGISTERED", "recovery: registry row ensured")?;
+            cur = "REGISTERED".to_string();
+        }
+        if cur == "REGISTERED" {
+            let (events, _) = read_audit_events(root);
+            let event_name = if kind == "job" {
+                "job_completed"
+            } else {
+                "pptx_output_published"
+            };
+            if !events.iter().any(|e| {
+                e.get("transaction_id").and_then(|v| v.as_str()) == Some(tx_id.as_str())
+                    && e.get("event").and_then(|v| v.as_str()) == Some(event_name)
+            }) {
+                let event = if kind == "job" {
+                    serde_json::json!({
+                        "event": "job_completed", "job_id": row_id,
+                        "presenter_id": presenter_id,
+                        "output_sha256": intent.get("content_sha256"),
+                        "transaction_id": tx_id,
+                        "destination": intent.get("destination"),
+                        "content_sha256": intent.get("content_sha256"),
+                    })
+                } else {
+                    serde_json::json!({
+                        "event": "pptx_output_published",
+                        "project_id": intent.get("project_id"),
+                        "step_id": intent.get("step_id"),
+                        "presenter_id": presenter_id,
+                        "transaction_id": tx_id,
+                        "destination": intent.get("destination"),
+                        "content_sha256": intent.get("content_sha256"),
+                    })
+                };
+                append_audit_locked(root, &event)?;
             }
-            if cur == "FILES_PUBLISHED" {
-                transition_intent(root, &tx_id, "REGISTERED", "recovery: registry row ensured")?;
-                cur = "REGISTERED".to_string();
-            }
-            if cur == "REGISTERED" {
-                let (events, _) = read_audit_events(root);
-                if !events.iter().any(|e| {
-                    e.get("transaction_id").and_then(|v| v.as_str()) == Some(tx_id.as_str())
-                        && e.get("event").and_then(|v| v.as_str()) == Some("job_completed")
-                }) {
-                    append_audit_locked(
-                        root,
-                        &serde_json::json!({
-                            "event": "job_completed", "job_id": row_id,
-                            "presenter_id": presenter_id,
-                            "output_sha256": intent.get("content_sha256"),
-                            "transaction_id": tx_id,
-                            "destination": intent.get("destination"),
-                            "content_sha256": intent.get("content_sha256"),
-                        }),
-                    )?;
-                }
-                transition_intent(root, &tx_id, "AUDITED", "recovery: audit event ensured")?;
-            }
-            if !done {
+            transition_intent(root, &tx_id, "AUDITED", "recovery: audit event ensured")?;
+        }
+        if kind == "job" {
+            let job_dir = root.join("jobs").join(&row_id);
+            if !job_dir.join(".done").is_file() {
                 let _ = fs::write(job_dir.join(".done"), b"");
                 let _ = fs::remove_file(job_dir.join(".processing"));
             }
-            transition_intent(
-                root,
-                &tx_id,
-                "COMMITTED",
-                "recovery: publication provably complete",
-            )?;
-            return Ok("committed");
         }
-    } else {
-        // pptx: no job markers; the registry row + live bytes decide.
-        let doc = read_registry(root)?;
-        let row = find_row(&doc, &kind, &row_id);
-        let bytes_ok = destination_matches(root, intent);
-        if (state == "REGISTERED" || state == "AUDITED")
-            && row.is_some_and(|r| {
-                r.get("transaction_id").and_then(|v| v.as_str()) == Some(tx_id.as_str())
-            })
-            && bytes_ok
-        {
-            if state == "REGISTERED" {
-                let (events, _) = read_audit_events(root);
-                if !events.iter().any(|e| {
-                    e.get("transaction_id").and_then(|v| v.as_str()) == Some(tx_id.as_str())
-                }) {
-                    append_audit_locked(
-                        root,
-                        &serde_json::json!({
-                            "event": "pptx_output_published",
-                            "project_id": intent.get("project_id"),
-                            "step_id": intent.get("step_id"),
-                            "presenter_id": presenter_id,
-                            "transaction_id": tx_id,
-                            "destination": intent.get("destination"),
-                            "content_sha256": intent.get("content_sha256"),
-                        }),
-                    )?;
-                }
-                transition_intent(root, &tx_id, "AUDITED", "recovery: audit event ensured")?;
-            }
-            transition_intent(
-                root,
-                &tx_id,
-                "COMMITTED",
-                "recovery: publication provably complete",
-            )?;
-            return Ok("committed");
-        }
-        if state == "FILES_PUBLISHED" && bytes_ok {
-            let mut doc = read_registry(root)?;
-            let version = doc
-                .get("version")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(REGISTRY_SCHEMA_VERSION);
-            let row = serde_json::json!({
-                "kind": kind, "id": row_id,
-                "presenter_id": presenter_id,
-                "project_id": intent.get("project_id"),
-                "step_id": intent.get("step_id"),
-                "destination": intent.get("destination"),
-                "content_sha256": intent.get("content_sha256"),
-                "content_bytes": intent.get("content_bytes"),
-                "status": "active", "transaction_id": tx_id,
-                "publication_state": "committed",
-                "authorization": intent.get("authorization"),
-            });
-            if let Some(outputs) = doc.get_mut("outputs").and_then(|v| v.as_array_mut()) {
-                outputs.retain(|r| {
-                    row_identity(r, version) != (Some(kind.clone()), Some(row_id.clone()))
-                });
-                outputs.push(row);
-            }
-            doc["version"] = serde_json::Value::from(REGISTRY_SCHEMA_VERSION);
-            write_registry(root, &doc)?;
-            transition_intent(root, &tx_id, "REGISTERED", "recovery: registry row written")?;
-            append_audit_locked(
-                root,
-                &serde_json::json!({
-                    "event": "pptx_output_published",
-                    "project_id": intent.get("project_id"),
-                    "step_id": intent.get("step_id"),
-                    "presenter_id": presenter_id,
-                    "transaction_id": tx_id,
-                    "destination": intent.get("destination"),
-                    "content_sha256": intent.get("content_sha256"),
-                }),
-            )?;
-            transition_intent(root, &tx_id, "AUDITED", "recovery: audit event appended")?;
-            transition_intent(root, &tx_id, "COMMITTED", "recovery: publication completed")?;
-            return Ok("committed");
-        }
-        if state == "PREPARED" && !bytes_ok {
-            delete_owned_derivatives(root, intent);
+        transition_intent(
+            root,
+            &tx_id,
+            "COMMITTED",
+            "recovery: publication provably complete",
+        )?;
+        return Ok("committed");
+    }
+    // (5) Provably never completed: PREPARED/UNCERTAIN with incomplete
+    // evidence -> delete + ABORTED when verified, else UNCERTAIN.
+    if state == "PREPARED" || state == "UNCERTAIN" {
+        let outcome = delete_owned_derivatives(root, intent);
+        if outcome.uncertain.is_empty() {
             transition_intent(
                 root,
                 &tx_id,
                 "ABORTED",
-                "no matching finals at PREPARED — publication never started",
+                "publication never completed — finals removed",
             )?;
             return Ok("aborted");
         }
+        return quarantine(root, &tx_id, &state, "cleanup uncertain — HOLD");
     }
-    // Anything else is ambiguous: quarantine, deny access, retain
+    // (6) Anything else is ambiguous: quarantine, deny access, retain
     // evidence. Never pretend success, never delete what is not proven.
-    if state != "UNCERTAIN" {
-        transition_intent(
-            root,
-            &tx_id,
-            "UNCERTAIN",
-            "recovery cannot prove the publication state — HOLD",
-        )?;
-    }
-    Ok("uncertain")
+    quarantine(
+        root,
+        &tx_id,
+        &state,
+        "recovery cannot prove the publication state — HOLD",
+    )
 }
+
 
 /// Recovery report: transaction ids per outcome (malformed intent
 /// files are named by file stem under "uncertain").
@@ -1441,8 +1704,14 @@ pub struct RecoveryReport {
 /// resolve each idempotently. Run on restart, before revocation
 /// inventory, and before acceptance access.
 pub fn recover_unresolved_intents(root: &Path) -> Result<RecoveryReport, String> {
-    let mut report = RecoveryReport::default();
     let _lock = acquire_registry_lock(root)?;
+    recover_unresolved_intents_locked(root)
+}
+
+/// The locked core of recover_unresolved_intents: the caller MUST
+/// hold the registry lock.
+pub fn recover_unresolved_intents_locked(root: &Path) -> Result<RecoveryReport, String> {
+    let mut report = RecoveryReport::default();
     let (intents, malformed) = list_intents(root);
     for name in malformed {
         report
@@ -1472,11 +1741,18 @@ pub fn recover_unresolved_intents(root: &Path) -> Result<RecoveryReport, String>
 // --- access check (the committed-proof consumer) -----------------------------
 
 /// Whether a registered output may be accessed. Allowed ONLY when the
-/// registry row is active, the row's transaction names a COMMITTED
-/// intent (legacy v1 rows: live file + matching hash + currently active
-/// consent), the destination is the canonical owned path with a live
-/// hash equal to the row, and the presenter's current consent is
-/// active. Returns (allowed, reason).
+/// registry row is active; the row's transaction names a COMMITTED
+/// intent whose EVERY identity field matches the row (kind/id/
+/// presenter/project/step/destination/hash/bytes/authorization — a
+/// hash-only match is not binding) AND whose authorization still
+/// verifies live against the presenter's current consent/enrollment/
+/// embedding/model identity (a re-granted consent with a new artifact
+/// or scope denies, even with an active status); the destination is
+/// the canonical owned path with a live hash equal to the row. Legacy
+/// v1 rows (no transaction id) are allowed ONLY under the explicit
+/// legacy policy: live file + matching hash + currently active consent
+/// with the 'voice' scope (+ artifact-hash agreement when the row
+/// records one). Ambiguity denies. Returns (allowed, reason).
 pub fn check_access(root: &Path, kind: &str, row_id: &str) -> (bool, String) {
     if kind != "job" && kind != "pptx" {
         return (false, format!("unknown kind {kind:?}"));
@@ -1485,6 +1761,13 @@ pub fn check_access(root: &Path, kind: &str, row_id: &str) -> (bool, String) {
         Ok(l) => l,
         Err(e) => return (false, format!("registry lock unavailable: {e}")),
     };
+    check_access_locked(root, kind, row_id)
+}
+
+/// The locked core of check_access: the caller MUST hold the registry
+/// lock. Same binding rules (full row-intent binding, live exact
+/// authorization, explicit legacy policy).
+fn check_access_locked(root: &Path, kind: &str, row_id: &str) -> (bool, String) {
     let doc = match read_registry(root) {
         Ok(d) => d,
         Err(e) => return (false, format!("registry HOLD: {e}")),
@@ -1512,7 +1795,8 @@ pub fn check_access(root: &Path, kind: &str, row_id: &str) -> (bool, String) {
     if destination.is_empty() {
         return (false, "registry row has no destination".to_string());
     }
-    if let Some(tx_id) = row.get("transaction_id").and_then(|v| v.as_str()) {
+    let tx_id = row.get("transaction_id").and_then(|v| v.as_str());
+    if let Some(tx_id) = tx_id {
         let intent = match load_intent(root, tx_id) {
             Ok(i) => i,
             Err(e) => return (false, format!("intent {tx_id} unreadable: {e}")),
@@ -1526,8 +1810,26 @@ pub fn check_access(root: &Path, kind: &str, row_id: &str) -> (bool, String) {
                 ),
             );
         }
-        if intent.get("content_sha256").and_then(|v| v.as_str()) != content_hash.as_deref() {
-            return (false, "intent hash disagrees with registry row".to_string());
+        // Full row-intent binding, not a hash-only check: a row
+        // repointed at another intent with the same bytes, or a row
+        // whose presenter/destination/authorization was tampered
+        // with, fails here.
+        if let Err(why) = row_matches_intent(row, &intent, version) {
+            return (
+                false,
+                format!("registry row does not match its intent: {why}"),
+            );
+        }
+        // Live exact authorization: the intent's snapshot must still
+        // verify against the presenter's CURRENT identity. A replaced
+        // consent with an active status but a wrong scope or hash
+        // denies here.
+        let presenter_id = row
+            .get("presenter_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if let Err(e) = verify_authorization(root, presenter_id, intent.get("authorization").unwrap_or(&serde_json::Value::Null)) {
+            return (false, format!("authorization no longer valid: {e}"));
         }
     }
     let project_id = row.get("project_id").and_then(|v| v.as_str());
@@ -1549,8 +1851,21 @@ pub fn check_access(root: &Path, kind: &str, row_id: &str) -> (bool, String) {
         }
         Err(e) => return (false, format!("destination unreadable: {e}")),
     }
-    // Second line of defence: the presenter's CURRENT consent must be
-    // active (revocation normally unpublished the row already).
+    if tx_id.is_some() {
+        // The live exact authorization was already verified above
+        // (the intent's snapshot against the presenter's current
+        // identity); the live bytes agree, so access is proven.
+        return (
+            true,
+            "committed + live bytes + authorization verified".to_string(),
+        );
+    }
+    // Explicit legacy policy (v1 rows carry no transaction, so no
+    // publication proof exists): allow ONLY when the live file exists
+    // with a matching hash AND the presenter's CURRENT consent is
+    // active with the 'voice' scope AND the consent artifact hash
+    // matches the row's recorded artifact hash (when the row records
+    // one). Anything else denies.
     let presenter_id = row
         .get("presenter_id")
         .and_then(|v| v.as_str())
@@ -1563,11 +1878,46 @@ pub fn check_access(root: &Path, kind: &str, row_id: &str) -> (bool, String) {
                     "presenter consent is not currently active".to_string(),
                 );
             }
+            let scope = consent
+                .get("scope")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str())
+                        .collect::<Vec<&str>>()
+                })
+                .unwrap_or_default();
+            if !scope.contains(&"voice") {
+                return (
+                    false,
+                    "presenter consent scope lacks 'voice'".to_string(),
+                );
+            }
+            let recorded = row
+                .get("artifact_sha256")
+                .and_then(|v| v.as_str())
+                .or_else(|| {
+                    row.get("authorization")
+                        .and_then(|a| a.get("consent_artifact_sha256"))
+                        .and_then(|v| v.as_str())
+                });
+            if let Some(recorded) = recorded {
+                if consent.get("artifact_sha256").and_then(|v| v.as_str()) != Some(recorded) {
+                    return (
+                        false,
+                        "legacy row artifact hash disagrees with the live consent receipt"
+                            .to_string(),
+                    );
+                }
+            }
         }
         Ok(None) => return (false, "presenter consent is missing".to_string()),
         Err(e) => return (false, format!("consent unreadable: {e}")),
     }
-    (true, "committed + live bytes + consent active".to_string())
+    (
+        true,
+        "legacy row + live bytes + consent active".to_string(),
+    )
 }
 
 /// The access check as a `Result` for command call sites (acceptance):
@@ -1581,6 +1931,92 @@ pub fn verify_managed_access(root: &Path, kind: &str, row_id: &str) -> Result<()
             "managed-output access denied for ({kind}, {row_id}): {reason}"
         ))
     }
+}
+
+/// Accept a managed output under one held transaction: the presenter
+/// lock (which cooperates with revocation and publication — a revoke
+/// cannot interleave) then the registry lock, held through the gate
+/// check AND the acceptance callback. The callback receives the
+/// verified registry row and writes the acceptance receipt +
+/// render-manifest attachment; the gate is re-verified after the
+/// callback returns, so a revocation that landed during the write is
+/// caught before the receipt is returned. The caller passes the
+/// output hash the human reviewed, and it must equal the row's
+/// content hash under the lock — so the receipt binds the exact row
+/// (transaction_id, output hash, authorization snapshot).
+/// Returns the callback's receipt value.
+pub fn accept_managed_output<F>(
+    root: &Path,
+    kind: &str,
+    row_id: &str,
+    presenter_id: &str,
+    output_sha256: &str,
+    accept: F,
+) -> Result<serde_json::Value, String>
+where
+    F: FnOnce(&serde_json::Value) -> Result<serde_json::Value, String>,
+{
+    if kind != "job" && kind != "pptx" {
+        return Err(format!("unknown kind {kind:?}"));
+    }
+    // Presenter lock first (the declared lock order: presenter, then
+    // registry). A revocation holding the presenter lock blocks here
+    // instead of interleaving between the gate and the receipt.
+    let _plock = crate::narration::acquire_presenter_lock(root, presenter_id)?;
+    let _rlock = acquire_registry_lock(root)?;
+    recover_unresolved_intents_locked(root)?;
+    // The gate, run under the held locks: full access check (row-intent
+    // binding + live exact authorization + live bytes) plus the
+    // reviewed output hash matching the row.
+    let gate = |root: &Path| -> Result<serde_json::Value, String> {
+        let (allowed, reason) = check_access_locked(root, kind, row_id);
+        if !allowed {
+            return Err(format!(
+                "managed-output access denied for ({kind}, {row_id}): {reason}"
+            ));
+        }
+        let doc = read_registry(root)?;
+        let version = doc
+            .get("version")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(REGISTRY_SCHEMA_VERSION);
+        let row = find_row(&doc, kind, row_id)
+            .ok_or_else(|| format!("no registry row for ({kind}, {row_id})"))?;
+        let hash = row_content_hash(row, version);
+        if hash.as_deref() != Some(output_sha256) {
+            return Err(format!(
+                "reviewed output hash {output_sha256} does not match the registry row {hash:?} for ({kind}, {row_id})"
+            ));
+        }
+        Ok(row.clone())
+    };
+    let row = gate(root)?;
+    let receipt = accept(&row)?;
+    // Re-verify the gate after the callback: a revocation that landed
+    // during the receipt write is caught before anything is returned.
+    let _row_after = gate(root)?;
+    Ok(receipt)
+}
+
+/// True when an intent exists for (kind, row_id) in any state other
+/// than ABORTED/REVOKED — i.e. the publication reached a durable
+/// state (PREPARED, FILES_PUBLISHED, REGISTERED, AUDITED, UNCERTAIN,
+/// or COMMITTED) that only recovery may resolve. A caller that hits
+/// an error after publication must preserve the state and return
+/// without ordinary failure cleanup when this is True.
+pub fn has_durable_intent(root: &Path, kind: &str, row_id: &str) -> bool {
+    let Ok(_lock) = acquire_registry_lock(root) else {
+        return false;
+    };
+    let (intents, _) = list_intents(root);
+    intents.iter().any(|intent| {
+        intent.get("kind").and_then(|v| v.as_str()) == Some(kind)
+            && intent.get("id").and_then(|v| v.as_str()) == Some(row_id)
+            && intent
+                .get("state")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s != "ABORTED" && s != "REVOKED")
+    })
 }
 
 // --- revocation support ------------------------------------------------------
@@ -1618,7 +2054,20 @@ pub fn revoke_presenter_intents(
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        delete_owned_derivatives(root, &intent);
+        // Certify the revocation ONLY when every owned path is
+        // verified gone; any uncertain path quarantines the intent
+        // instead of recording a REVOKED that leaves files behind.
+        let outcome = delete_owned_derivatives(root, &intent);
+        if !outcome.uncertain.is_empty() {
+            transition_intent(
+                root,
+                &tx,
+                "UNCERTAIN",
+                "revocation cleanup uncertain — HOLD",
+            )?;
+            uncertain.push(tx);
+            continue;
+        }
         transition_intent(
             root,
             &tx,
@@ -1710,7 +2159,12 @@ fn fence_path(root: &Path, project_id: &str) -> PathBuf {
 
 /// Fence a project: no new publication for it may start until
 /// unfenced. Create-exclusive; an existing fence is returned
-/// unchanged (idempotent).
+/// unchanged (idempotent). The fence is written UNDER the registry
+/// lock — the same lock publications hold through intent creation —
+/// so a fence can never land between a publication's fence check and
+/// its intent creation, and a fence request waits for an in-flight
+/// publication instead of slipping underneath it. The caller must
+/// NOT already hold the registry lock.
 pub fn fence_project(
     root: &Path,
     project_id: &str,
@@ -1719,6 +2173,17 @@ pub fn fence_project(
     if !project_id_valid(project_id) {
         return Err(format!("invalid project id: {project_id:?}"));
     }
+    let _lock = acquire_registry_lock(root)?;
+    fence_project_locked(root, project_id, reason)
+}
+
+/// The locked core of fence_project: the caller MUST hold the
+/// registry lock.
+fn fence_project_locked(
+    root: &Path,
+    project_id: &str,
+    reason: &str,
+) -> Result<serde_json::Value, String> {
     let fence_dir = root.join(FENCES_DIRNAME);
     fs::create_dir_all(&fence_dir).map_err(|e| format!("cannot create fences dir: {e}"))?;
     let path = fence_path(root, project_id);
@@ -1775,11 +2240,25 @@ pub fn reconcile_project(
     let mut unresolved = Vec::new();
     let mut problems = Vec::new();
     let _lock = acquire_registry_lock(root)?;
+    reconcile_project_locked(root, project_id, &mut verified, &mut unresolved, &mut problems)?;
+    Ok((verified, unresolved, problems))
+}
+
+/// The locked core of reconcile_project: the caller MUST hold the
+/// registry lock. Fills in `verified`, `unresolved` and `problems`
+/// for the project.
+fn reconcile_project_locked(
+    root: &Path,
+    project_id: &str,
+    verified: &mut Vec<String>,
+    unresolved: &mut Vec<String>,
+    problems: &mut Vec<String>,
+) -> Result<(), String> {
     let doc = match read_registry(root) {
         Ok(d) => d,
         Err(e) => {
             problems.push(format!("registry HOLD: {e}"));
-            return Ok((verified, unresolved, problems));
+            return Ok(());
         }
     };
     let version = doc
@@ -1845,11 +2324,15 @@ pub fn reconcile_project(
             );
         }
     }
-    Ok((verified, unresolved, problems))
+    Ok(())
 }
 
 /// Remove a project's fence. Allowed only after reconciliation shows
-/// no in-flight intent for the project; otherwise HOLD.
+/// no in-flight intent AND no problems for the project; otherwise
+/// HOLD (the fence stays and the caller must resolve the in-flight
+/// work or the problems first). The reconciliation and the fence
+/// removal run under ONE registry lock, so no publication can land
+/// between the check and the removal.
 pub fn unfence_project(root: &Path, project_id: &str) -> Result<(), String> {
     if !project_id_valid(project_id) {
         return Err(format!("invalid project id: {project_id:?}"));
@@ -1858,10 +2341,20 @@ pub fn unfence_project(root: &Path, project_id: &str) -> Result<(), String> {
     if !path.is_file() {
         return Ok(());
     }
-    let (_verified, unresolved, _problems) = reconcile_project(root, project_id)?;
+    let _lock = acquire_registry_lock(root)?;
+    let mut verified = Vec::new();
+    let mut unresolved = Vec::new();
+    let mut problems = Vec::new();
+    reconcile_project_locked(root, project_id, &mut verified, &mut unresolved, &mut problems)?;
+    let _ = verified;
     if !unresolved.is_empty() {
         return Err(format!(
             "project {project_id:?} has in-flight intents {unresolved:?} — resolve them before unfencing"
+        ));
+    }
+    if !problems.is_empty() {
+        return Err(format!(
+            "project {project_id:?} has unresolved problems {problems:?} — resolve them before unfencing"
         ));
     }
     fs::remove_file(&path).map_err(|e| format!("cannot remove fence record: {e}"))?;
@@ -1985,9 +2478,13 @@ mod tests {
             return intent;
         }
         fake_final(root, job_id, data);
+        // The result binds the render (hash + bytes) so recovery can
+        // prove the publication completed from the result alone.
         write_json(
             &job_dir.join("result.json"),
-            &serde_json::json!({"status": "done", "job_id": job_id}),
+            &serde_json::json!({"status": "done", "job_id": job_id,
+                                "render": {"output_sha256": sha,
+                                           "output_bytes": len}}),
         );
         transition_intent(root, &tx, "FILES_PUBLISHED", "").unwrap();
         if target == "FILES_PUBLISHED" {
@@ -2524,5 +3021,429 @@ mod tests {
             }] }),
         );
         assert!(check_access(&root, "job", "job-b").0);
+    }
+
+    // --- FR1: deletion certification, access binding, fences, recovery ---
+
+    /// Drive a PPTX publication manually to a persisted state, then
+    /// "crash". Mirrors drive_job_to_state for the pptx kind.
+    fn drive_pptx_to_state(
+        root: &Path,
+        project: &str,
+        take: &str,
+        step: &str,
+        auth: &serde_json::Value,
+        target: &str,
+    ) -> serde_json::Value {
+        let data = b"fake wav";
+        let (sha, len) = (sha256_hex(data), data.len() as u64);
+        // The Rust store resolves the PPTX tree under the root itself
+        // unless the root is named "narration" (app_data_root): the
+        // wav belongs at <root>/PptxVideos/<project>/takes/<take>.wav.
+        let wav = root
+            .join("PptxVideos")
+            .join(project)
+            .join("takes")
+            .join(format!("{take}.wav"));
+        fs::create_dir_all(wav.parent().unwrap()).unwrap();
+        let _lock = acquire_registry_lock(root).unwrap();
+        let intent = create_intent(
+            root,
+            "pptx",
+            take,
+            "tyler-welch",
+            Some(project),
+            Some(step),
+            &format!("PptxVideos/{project}/takes/{take}.wav"),
+            &sha,
+            len,
+            auth,
+            &[],
+        )
+        .unwrap();
+        let tx = intent["transaction_id"].as_str().unwrap().to_string();
+        if target == "PREPARED" {
+            return intent;
+        }
+        fs::write(&wav, data).unwrap();
+        transition_intent(root, &tx, "FILES_PUBLISHED", "").unwrap();
+        if target == "FILES_PUBLISHED" {
+            return load_intent(root, &tx).unwrap();
+        }
+        let mut doc = read_registry(root).unwrap();
+        let row = serde_json::json!({
+            "kind": "pptx", "id": take, "presenter_id": "tyler-welch",
+            "project_id": project, "step_id": step,
+            "destination": format!("PptxVideos/{project}/takes/{take}.wav"),
+            "content_sha256": sha, "content_bytes": len,
+            "status": "active", "transaction_id": tx,
+            "publication_state": "committed", "authorization": auth,
+        });
+        doc["outputs"].as_array_mut().unwrap().push(row);
+        write_registry(root, &doc).unwrap();
+        transition_intent(root, &tx, "REGISTERED", "").unwrap();
+        if target == "REGISTERED" {
+            return load_intent(root, &tx).unwrap();
+        }
+        append_audit_locked(
+            root,
+            &serde_json::json!({
+                "event": "pptx_output_published", "project_id": project,
+                "step_id": step, "presenter_id": "tyler-welch",
+                "transaction_id": tx,
+                "destination": format!("PptxVideos/{project}/takes/{take}.wav"),
+                "content_sha256": sha,
+            }),
+        )
+        .unwrap();
+        transition_intent(root, &tx, "AUDITED", "").unwrap();
+        load_intent(root, &tx).unwrap()
+    }
+
+    /// Replace a presenter's consent with a NEW active receipt (new
+    /// artifact bytes/hash, same scope). The old authorization snapshot
+    /// must no longer verify.
+    fn regrant_consent(root: &Path, presenter: &str) {
+        let pdir = root.join("presenters").join(presenter);
+        fs::write(
+            pdir.join("consent-artifact.txt"),
+            format!("re-granted consent statement for {presenter}"),
+        )
+        .unwrap();
+        let ahash = sha256_file_hex(&pdir.join("consent-artifact.txt")).unwrap();
+        let consent_path = pdir.join("consent.json");
+        let mut consent: serde_json::Value =
+            serde_json::from_slice(&fs::read(&consent_path).unwrap()).unwrap();
+        consent["artifact_sha256"] = serde_json::Value::String(ahash);
+        consent["granted_at"] = serde_json::Value::String("2026-12-01T11:00:00Z".to_string());
+        write_json(&consent_path, &consent);
+    }
+
+    /// Rewrite an intent record's derivatives list in place (test
+    /// setup for deletion-certification cases).
+    fn set_intent_derivatives(root: &Path, tx: &str, derivatives: serde_json::Value) {
+        let path = intent_path(root, tx);
+        let mut intent: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        intent["derivatives"] = derivatives;
+        write_json(&path, &intent);
+    }
+
+    /// Mutate one registry row in place.
+    fn mutate_row<F: FnOnce(&mut serde_json::Value)>(root: &Path, kind: &str, row_id: &str, f: F) {
+        let _lock = acquire_registry_lock(root).unwrap();
+        let mut doc = read_registry(root).unwrap();
+        let version = doc["version"].as_u64().unwrap_or(REGISTRY_SCHEMA_VERSION);
+        let idx = doc["outputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|r| {
+                let (k, i) = row_identity(r, version);
+                k.as_deref() == Some(kind) && i.as_deref() == Some(row_id)
+            })
+            .expect("row not found");
+        f(&mut doc["outputs"][idx]);
+        write_registry(root, &doc).unwrap();
+    }
+
+    #[test]
+    fn fr1_invalid_derivative_path_is_uncertain_not_silent() {
+        // An invalid owned path must quarantine the intent, not be
+        // silently skipped while recovery certifies the abort.
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let intent = drive_job_to_state(&root, "job-a", &auth, "PREPARED");
+        let tx = intent["transaction_id"].as_str().unwrap().to_string();
+        set_intent_derivatives(
+            &root,
+            &tx,
+            serde_json::json!([
+                {"path": "jobs/job-a/output.mp4", "kind": "file"},
+                {"path": "../escape.mp4", "kind": "file"},
+            ]),
+        );
+        let report = recover_unresolved_intents(&root).unwrap();
+        assert!(report.uncertain.contains(&tx), "{report:?}");
+        assert_eq!(load_intent(&root, &tx).unwrap()["state"], "UNCERTAIN");
+    }
+
+    #[test]
+    fn fr1_partial_deletion_quarantines_and_retries() {
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let intent = drive_job_to_state(&root, "job-a", &auth, "PREPARED");
+        let tx = intent["transaction_id"].as_str().unwrap().to_string();
+        let job_dir = root.join("jobs").join("job-a");
+        fs::create_dir(job_dir.join("captions.vtt")).unwrap();
+        set_intent_derivatives(
+            &root,
+            &tx,
+            serde_json::json!([
+                {"path": "jobs/job-a/output.mp4", "kind": "file"},
+                {"path": "jobs/job-a/captions.vtt", "kind": "file"},
+            ]),
+        );
+        let report = recover_unresolved_intents(&root).unwrap();
+        assert!(report.uncertain.contains(&tx), "{report:?}");
+        assert_eq!(load_intent(&root, &tx).unwrap()["state"], "UNCERTAIN");
+        // A restart after the obstruction clears retries and aborts.
+        fs::remove_dir(job_dir.join("captions.vtt")).unwrap();
+        let report2 = recover_unresolved_intents(&root).unwrap();
+        assert!(report2.aborted.contains(&tx), "{report2:?}");
+        assert_eq!(load_intent(&root, &tx).unwrap()["state"], "ABORTED");
+    }
+
+    #[test]
+    fn fr1_revoke_with_uncertain_deletion_reports_uncertain() {
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let intent = drive_job_to_state(&root, "job-a", &auth, "REGISTERED");
+        let tx = intent["transaction_id"].as_str().unwrap().to_string();
+        set_intent_derivatives(
+            &root,
+            &tx,
+            serde_json::json!([
+                {"path": "jobs/job-a/output.mp4", "kind": "file"},
+                {"path": "../escape.mp4", "kind": "file"},
+            ]),
+        );
+        let (revoked, uncertain) = revoke_presenter_intents(
+            &root,
+            "tyler-welch",
+            "2026-12-01T10:00:00Z",
+            "test revocation",
+        )
+        .unwrap();
+        assert!(uncertain.contains(&tx), "revoked={revoked:?} uncertain={uncertain:?}");
+        assert!(!revoked.contains(&tx));
+        assert_eq!(load_intent(&root, &tx).unwrap()["state"], "UNCERTAIN");
+    }
+
+    #[test]
+    fn fr1_regranted_consent_with_new_artifact_denies() {
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        drive_to_committed(&root, "job-a", &auth);
+        assert!(check_access(&root, "job", "job-a").0);
+        regrant_consent(&root, "tyler-welch");
+        let (allowed, reason) = check_access(&root, "job", "job-a");
+        assert!(!allowed, "re-granted consent must deny access");
+        assert!(reason.contains("authorization"), "{reason}");
+    }
+
+    #[test]
+    fn fr1_regranted_consent_with_new_scope_denies() {
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        drive_to_committed(&root, "job-a", &auth);
+        let pdir = root.join("presenters").join("tyler-welch");
+        let consent_path = pdir.join("consent.json");
+        let mut consent: serde_json::Value =
+            serde_json::from_slice(&fs::read(&consent_path).unwrap()).unwrap();
+        consent["scope"] = serde_json::json!(["voice", "face"]);
+        write_json(&consent_path, &consent);
+        let (allowed, reason) = check_access(&root, "job", "job-a");
+        assert!(!allowed);
+        assert!(reason.contains("authorization"), "{reason}");
+    }
+
+    #[test]
+    fn fr1_row_pointing_at_other_intent_with_same_bytes_denies() {
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let tx_a = drive_to_committed(&root, "job-a", &auth);
+        let tx_b = drive_to_committed(&root, "job-b", &auth);
+        assert_ne!(tx_a, tx_b);
+        mutate_row(&root, "job", "job-a", |r| {
+            r["transaction_id"] = serde_json::Value::String(tx_b.clone());
+        });
+        let (allowed, reason) = check_access(&root, "job", "job-a");
+        assert!(!allowed);
+        assert!(
+            reason.contains("job-b") || reason.contains("intent"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn fr1_intent_field_mismatch_denies() {
+        for (field, value) in [
+            ("presenter_id", serde_json::json!("josh-morgan")),
+            ("destination", serde_json::json!("jobs/job-a/other.mp4")),
+            ("content_bytes", serde_json::json!(999999)),
+            ("authorization", serde_json::json!({"forged": true})),
+        ] {
+            let root = temp_dir();
+            let auth = make_presenter(&root, "tyler-welch");
+            drive_to_committed(&root, "job-a", &auth);
+            mutate_row(&root, "job", "job-a", |r| {
+                r[field] = value.clone();
+            });
+            let (allowed, reason) = check_access(&root, "job", "job-a");
+            assert!(!allowed, "row {field} tamper must deny: {reason}");
+        }
+    }
+
+    #[test]
+    fn fr1_crash_prepared_with_complete_finals_finishes() {
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let intent = drive_job_to_state(&root, "job-a", &auth, "PREPARED");
+        let tx = intent["transaction_id"].as_str().unwrap().to_string();
+        let job_dir = root.join("jobs").join("job-a");
+        let (sha, len) = (sha256_hex(b"fake mp4 bytes"), b"fake mp4 bytes".len() as u64);
+        fs::write(job_dir.join("output.mp4"), b"fake mp4 bytes").unwrap();
+        write_json(
+            &job_dir.join("result.json"),
+            &serde_json::json!({"status": "done", "job_id": "job-a",
+                                "render": {"output_sha256": sha, "output_bytes": len}}),
+        );
+        let report = recover_unresolved_intents(&root).unwrap();
+        assert!(report.committed.contains(&tx), "{report:?}");
+        assert_eq!(load_intent(&root, &tx).unwrap()["state"], "COMMITTED");
+        assert!(job_dir.join(".done").is_file());
+    }
+
+    #[test]
+    fn fr1_recovery_does_not_commit_fenced_project() {
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let intent = drive_pptx_to_state(&root, "proj-a", "take-1", "step-1", &auth, "FILES_PUBLISHED");
+        let tx = intent["transaction_id"].as_str().unwrap().to_string();
+        fence_project(&root, "proj-a", "deletion in progress").unwrap();
+        let report = recover_unresolved_intents(&root).unwrap();
+        assert!(report.uncertain.contains(&tx), "{report:?}");
+        assert_eq!(load_intent(&root, &tx).unwrap()["state"], "UNCERTAIN");
+        assert!(!check_access(&root, "pptx", "take-1").0);
+    }
+
+    #[test]
+    fn fr1_malformed_fence_holds_recovery() {
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let intent = drive_pptx_to_state(&root, "proj-a", "take-1", "step-1", &auth, "FILES_PUBLISHED");
+        let tx = intent["transaction_id"].as_str().unwrap().to_string();
+        let fence_dir = root.join("project-fences");
+        fs::create_dir_all(&fence_dir).unwrap();
+        write_json(
+            &fence_dir.join("proj-a.json"),
+            &serde_json::json!({"version": 1, "project_id": "proj-B",
+                                "fenced_at": "2026-12-01T00:00:00Z", "reason": "x"}),
+        );
+        let report = recover_unresolved_intents(&root).unwrap();
+        assert!(report.uncertain.contains(&tx), "{report:?}");
+        assert_eq!(load_intent(&root, &tx).unwrap()["state"], "UNCERTAIN");
+    }
+
+    #[test]
+    fn fr1_recovery_conflicting_row_quarantines() {
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let committed_tx = drive_to_committed(&root, "job-a", &auth);
+        let intent2 = drive_job_to_state(&root, "job-a", &auth, "FILES_PUBLISHED");
+        let tx2 = intent2["transaction_id"].as_str().unwrap().to_string();
+        assert_ne!(tx2, committed_tx);
+        let report = recover_unresolved_intents(&root).unwrap();
+        assert!(report.uncertain.contains(&tx2), "{report:?}");
+        assert_eq!(load_intent(&root, &tx2).unwrap()["state"], "UNCERTAIN");
+        let doc = read_registry(&root).unwrap();
+        assert_eq!(
+            find_row(&doc, "job", "job-a").unwrap()["transaction_id"],
+            committed_tx
+        );
+    }
+
+    #[test]
+    fn fr1_recovery_same_transaction_row_mismatch_quarantines() {
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let intent = drive_job_to_state(&root, "job-a", &auth, "REGISTERED");
+        let tx = intent["transaction_id"].as_str().unwrap().to_string();
+        mutate_row(&root, "job", "job-a", |r| {
+            r["destination"] = serde_json::Value::String("jobs/job-a/other.mp4".to_string());
+        });
+        let report = recover_unresolved_intents(&root).unwrap();
+        assert!(report.uncertain.contains(&tx), "{report:?}");
+        assert_eq!(load_intent(&root, &tx).unwrap()["state"], "UNCERTAIN");
+        let doc = read_registry(&root).unwrap();
+        assert_eq!(
+            find_row(&doc, "job", "job-a").unwrap()["destination"],
+            "jobs/job-a/other.mp4"
+        );
+    }
+
+    #[test]
+    fn fr1_fence_waits_for_in_flight_publication() {
+        let root = temp_dir();
+        let _auth = make_presenter(&root, "tyler-welch");
+        // Hold the registry lock on this thread; the fence must wait
+        // for it, not land underneath an in-flight publication.
+        let (tx_done, rx_done) = std::sync::mpsc::channel::<Result<serde_json::Value, String>>();
+        let root2 = root.clone();
+        let _held = acquire_registry_lock(&root).unwrap();
+        let handle = std::thread::spawn(move || {
+            let res = fence_project(&root2, "proj-a", "deletion");
+            let _ = tx_done.send(res);
+        });
+        // The fence thread must still be waiting 300 ms in.
+        assert!(
+            rx_done.recv_timeout(std::time::Duration::from_millis(300)).is_err(),
+            "fence must wait for the in-flight publication's lock"
+        );
+        drop(_held);
+        let record = rx_done
+            .recv_timeout(std::time::Duration::from_secs(35))
+            .expect("fence never completed")
+            .expect("fence failed");
+        assert_eq!(record["project_id"], "proj-a");
+        assert!(is_project_fenced(&root, "proj-a"));
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn fr1_unfence_refuses_when_problems_exist() {
+        let root = temp_dir();
+        let _auth = make_presenter(&root, "tyler-welch");
+        fence_project(&root, "proj-a", "deletion in progress").unwrap();
+        let intents_dir = root.join("publication-intents");
+        fs::create_dir_all(&intents_dir).unwrap();
+        fs::write(intents_dir.join("deadbeef.json"), b"{not json").unwrap();
+        assert!(unfence_project(&root, "proj-a").is_err());
+        assert!(is_project_fenced(&root, "proj-a"));
+    }
+
+    #[test]
+    fn fr1_delete_owned_derivatives_reports_per_path_outcome() {
+        // Direct API test for the deletion outcome: present files are
+        // deleted and reported, absent paths are reported absent, and
+        // an invalid path / a directory declared as a file are
+        // reported uncertain — never silently skipped.
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let intent = drive_job_to_state(&root, "job-a", &auth, "PREPARED");
+        let job_dir = root.join("jobs").join("job-a");
+        fs::write(job_dir.join("output.mp4"), b"fake mp4 bytes").unwrap();
+        fs::create_dir(job_dir.join("captions.vtt")).unwrap();
+        set_intent_derivatives(
+            &root,
+            intent["transaction_id"].as_str().unwrap(),
+            serde_json::json!([
+                {"path": "jobs/job-a/output.mp4", "kind": "file"},
+                {"path": "jobs/job-a/captions.vtt", "kind": "file"},
+                {"path": "jobs/job-a/missing.vtt", "kind": "file"},
+                {"path": "../escape.mp4", "kind": "file"},
+            ]),
+        );
+        let intent = load_intent(&root, intent["transaction_id"].as_str().unwrap()).unwrap();
+        let outcome = delete_owned_derivatives(&root, &intent);
+        assert_eq!(outcome.deleted, vec!["jobs/job-a/output.mp4".to_string()]);
+        assert_eq!(outcome.absent, vec!["jobs/job-a/missing.vtt".to_string()]);
+        assert_eq!(outcome.uncertain.len(), 2);
+        assert!(outcome.uncertain.iter().any(|(p, _)| p == "jobs/job-a/captions.vtt"));
+        assert!(outcome.uncertain.iter().any(|(p, _)| p == "../escape.mp4"));
+        assert!(!job_dir.join("output.mp4").exists());
+        // The directory-as-file was never touched.
+        assert!(job_dir.join("captions.vtt").is_dir());
     }
 }

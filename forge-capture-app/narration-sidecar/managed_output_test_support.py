@@ -13,6 +13,7 @@ with real SHA-256s.
 
 import hashlib
 import json
+import shutil
 import sys
 from pathlib import Path
 
@@ -85,11 +86,27 @@ def publish_job(root, job_id, auth_snapshot, render, *, result_status="done"):
     job_dir = root / "jobs" / job_id
     job_dir.mkdir(parents=True, exist_ok=True)
     (job_dir / ".processing").touch(exist_ok=True)
+    # FR1: the runner renders into a private staging area and the store
+    # publishes from there. Simulate that path: copy the pre-rendered
+    # final into staging and hand the staging dir to the store. (Copy,
+    # not move: the destination keeps its copy, as the runner's
+    # destination already holds the committed final on a replay — a
+    # move would destroy the only copy when the publish replays.)
+    staging = job_dir / ".staging"
+    staging.mkdir(parents=True, exist_ok=True)
+    for name in ("output.mp4", "captions.vtt"):
+        src = job_dir / name
+        if src.is_file():
+            shutil.copy2(src, staging / name)
+    seg_dir = job_dir / "segments"
+    if seg_dir.is_dir():
+        shutil.copytree(seg_dir, staging / "segments", dirs_exist_ok=True)
     result = {"status": result_status, "job_id": job_id,
               "segments": [], "render": render}
     return store.publish_job_output(
         root, job_dir=job_dir, job_id=job_id, presenter_id=PRESENTER,
-        result=result, render=render, authorization=auth_snapshot)
+        result=result, render=render, authorization=auth_snapshot,
+        staged_dir=staging)
 
 
 def _drive_to_state(root, job_id, auth, target_state):
@@ -150,19 +167,21 @@ def _publish_cli(root: Path, presenter: str, kind: str, row_id: str,
     auth_snapshot = store.capture_authorization(root, presenter)
     if kind == "job":
         data = f"fake mp4 {row_id} {presenter}".encode()
-        out = root / "jobs" / row_id / "output.mp4"
-        out.parent.mkdir(parents=True, exist_ok=True)
+        job_dir = root / "jobs" / row_id
+        staging = job_dir / ".staging"
+        staging.mkdir(parents=True, exist_ok=True)
+        out = staging / "output.mp4"
         out.write_bytes(data)
         render = {"output_sha256": sha256_bytes(data),
                   "output_bytes": len(data), "output_file": str(out)}
-        job_dir = root / "jobs" / row_id
         job_dir.mkdir(parents=True, exist_ok=True)
         (job_dir / ".processing").touch(exist_ok=True)
         store.publish_job_output(
             root, job_dir=job_dir, job_id=row_id, presenter_id=presenter,
             result={"status": "done", "job_id": row_id, "segments": [],
                     "render": render},
-            render=render, authorization=auth_snapshot)
+            render=render, authorization=auth_snapshot,
+            staged_dir=staging)
     else:
         data = f"fake wav {row_id} {presenter}".encode()
         wav = root.parent / "PptxVideos" / project / "takes" / f"{row_id}.wav"

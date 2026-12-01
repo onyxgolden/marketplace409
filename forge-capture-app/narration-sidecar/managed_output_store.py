@@ -40,6 +40,7 @@ import contextlib
 import hashlib
 import json
 import os
+import shutil
 import time
 import uuid
 from pathlib import Path
@@ -79,7 +80,13 @@ ALLOWED_TRANSITIONS = {
     "COMMITTED": (),
     "ABORTED": (),
     "REVOKED": (),
-    "UNCERTAIN": ("ABORTED", "REVOKED"),
+    # FR1: UNCERTAIN re-enters the forward chain at FILES_PUBLISHED so
+    # a later recovery can complete a publication whose quarantine
+    # cause has cleared (fence lifted, obstruction removed). The
+    # re-entry is evidence-gated — recovery only takes it when the
+    # publication is provably complete — never a blind resume. A
+    # direct UNCERTAIN -> COMMITTED jump stays illegal.
+    "UNCERTAIN": ("FILES_PUBLISHED", "ABORTED", "REVOKED"),
 }
 TERMINAL_STATES = ("COMMITTED", "ABORTED", "REVOKED")
 
@@ -886,43 +893,70 @@ def _destination_exists_and_matches(root, intent: dict) -> bool:
         return False
 
 
-def _delete_owned_derivatives(root, intent: dict) -> list:
+def _delete_owned_derivatives(root, intent: dict) -> dict:
     """Delete ONLY the intent's proven owned derivatives (destination +
     listed derivatives), each validated against its owner directory
-    first. Returns the list of paths actually removed. Missing files are
-    skipped (already gone). A path that fails validation is never
-    touched — the caller must treat that as UNCERTAIN, not as deleted."""
-    removed = []
+    first. Returns {"deleted": [...], "absent": [...], "uncertain":
+    [{"path": ..., "reason": ...}]} — one entry per owned path, verified.
+    A path that fails validation or whose delete fails is reported
+    UNCERTAIN, never silently skipped: the caller must treat ANY
+    uncertain entry as a failed deletion, never as deleted. A path
+    that is already gone is "absent" (deletion is idempotent)."""
+    deleted, absent, uncertain = [], [], []
     entries = [{"path": intent["destination"], "kind": "file"}]
     entries.extend(intent.get("derivatives") or [])
+    seen = set()
     for entry in entries:
         rel = entry.get("path")
+        if not rel or rel in seen:
+            continue
+        seen.add(rel)
         try:
             path = validate_owned_destination(
                 root, rel, kind=intent["kind"], row_id=intent["id"],
                 project_id=intent.get("project_id"))
-        except RegistryError:
+        except RegistryError as exc:
+            uncertain.append({"path": rel,
+                              "reason": f"not an owned destination: {exc}"})
             continue
         try:
             if entry.get("kind", "file") == "dir":
-                import shutil
-
                 if path.is_dir():
                     shutil.rmtree(path)
-                    removed.append(rel)
+                    deleted.append(rel)
+                elif path.exists():
+                    uncertain.append({
+                        "path": rel,
+                        "reason": "declared as a directory but is not one"})
+                else:
+                    absent.append(rel)
             elif path.is_file():
                 path.unlink()
-                removed.append(rel)
-        except OSError:
-            continue
-    return removed
+                deleted.append(rel)
+            elif path.exists():
+                uncertain.append({
+                    "path": rel,
+                    "reason": "declared as a file but is not one"})
+            else:
+                absent.append(rel)
+        except OSError as exc:
+            uncertain.append({"path": rel, "reason": str(exc)})
+    return {"deleted": deleted, "absent": absent, "uncertain": uncertain}
 
 
 def _resolve_unresolved_for_identity(root, kind: str, row_id: str) -> None:
     """Before a new publication for an identity, resolve any unresolved
     intent for the same identity. An intent that recovery leaves
-    UNCERTAIN raises RegistryError — never publish over it."""
-    intents, _malformed = list_intents(root)
+    UNCERTAIN raises RegistryError — never publish over it. A malformed
+    intent file cannot be attributed to any identity, so its presence
+    HOLDS every new publication until the corruption is resolved: no
+    mutation may proceed while an unattributable intent exists."""
+    intents, malformed = list_intents(root)
+    if malformed:
+        raise RegistryError(
+            f"malformed intent files present {malformed} — HOLD: "
+            "unattributable corruption must be resolved before any new "
+            "publication")
     for intent in intents:
         if intent["kind"] == kind and intent["id"] == row_id \
                 and intent["state"] not in TERMINAL_STATES:
@@ -931,6 +965,215 @@ def _resolve_unresolved_for_identity(root, kind: str, row_id: str) -> None:
                 raise RegistryError(
                     f"unresolved intent {intent['transaction_id']} for "
                     f"({kind}, {row_id}) is UNCERTAIN — refusing publication")
+
+
+def _row_matches_intent(row: dict, intent: dict, version: int):
+    """Full row-intent binding: every identity field of the registry row
+    must equal the intent it names. Returns (True, "") or (False, the
+    first differing field). A hash-only match is NOT binding — a row
+    that names another intent with the same bytes, or a row whose
+    presenter/destination/authorization was tampered with, fails here."""
+    checks = (
+        ("kind", row.get("kind"), intent.get("kind")),
+        ("id", row.get("id"), intent.get("id")),
+        ("presenter_id", row.get("presenter_id"), intent.get("presenter_id")),
+        ("project_id", row.get("project_id"), intent.get("project_id")),
+        ("step_id", row.get("step_id"), intent.get("step_id")),
+        ("destination", row.get("destination"), intent.get("destination")),
+        ("content_sha256", row.get("content_sha256"),
+         intent.get("content_sha256")),
+        ("content_bytes", row.get("content_bytes"),
+         intent.get("content_bytes")),
+        ("authorization", row.get("authorization"),
+         intent.get("authorization")),
+    )
+    for field, row_val, intent_val in checks:
+        if row_val != intent_val:
+            return False, (f"row {field} {row_val!r} != intent {field} "
+                           f"{intent_val!r}")
+    if row.get("transaction_id") != intent.get("transaction_id"):
+        return False, ("row transaction_id "
+                       f"{row.get('transaction_id')!r} != intent "
+                       f"{intent.get('transaction_id')!r}")
+    return True, ""
+
+
+def _fence_state(root, project_id):
+    """The fence state for a project: (fenced, malformed, reason).
+    A missing fence file is (False, False, ""). A present, valid fence
+    is (True, False, reason). A present but malformed fence (unparseable
+    or naming another project) is (True, True, reason) — it HOLDS, it
+    is never treated as "not fenced"."""
+    if not project_id:
+        return False, False, ""
+    path = _fence_path(root, project_id)
+    if not path.is_file():
+        return False, False, ""
+    try:
+        doc = _load_json_strict(path)
+    except RegistryError as exc:
+        return True, True, f"fence record for {project_id!r} is unreadable: {exc}"
+    if not isinstance(doc, dict) or doc.get("project_id") != project_id:
+        return True, True, (f"fence record for {project_id!r} is malformed "
+                            "(HOLD)")
+    return True, False, doc.get("reason") or ""
+
+
+def _derivatives_verified(root, intent: dict) -> bool:
+    """True when every declared derivative is present and matches its
+    recorded identity: a file derivative with a recorded SHA-256 must
+    exist with that hash and size; one without a recorded hash must at
+    least exist; a directory derivative must be a directory. The
+    destination itself is checked separately by
+    _destination_exists_and_matches."""
+    for entry in intent.get("derivatives") or []:
+        rel = entry.get("path")
+        try:
+            path = validate_owned_destination(
+                root, rel, kind=intent["kind"], row_id=intent["id"],
+                project_id=intent.get("project_id"))
+        except RegistryError:
+            return False
+        if entry.get("kind", "file") == "dir":
+            if not path.is_dir():
+                return False
+            continue
+        if not path.is_file():
+            return False
+        expected_sha = entry.get("sha256")
+        if expected_sha:
+            try:
+                if path.stat().st_size != entry.get("bytes"):
+                    return False
+                if sha256_file(path) != expected_sha:
+                    return False
+            except OSError:
+                return False
+    return True
+
+
+def _result_binding_ok(root, intent: dict):
+    """Bind a job's result.json to its intent. Returns (True, "") when
+    the result parses, is done, names this job, and its render hash +
+    size equal the intent's — and every segment it lists exists under
+    the job dir with its recorded hash. Anything else is (False,
+    reason): a done result for other bytes is not proof this render
+    completed."""
+    job_dir = Path(root) / "jobs" / intent["id"]
+    result_path = job_dir / "result.json"
+    if not result_path.is_file():
+        return False, "result.json missing"
+    try:
+        result = _load_json_strict(result_path)
+    except RegistryError as exc:
+        return False, f"result.json unreadable: {exc}"
+    if not isinstance(result, dict) or result.get("status") != "done":
+        return False, "result.json is not done"
+    if result.get("job_id") != intent["id"]:
+        return False, (f"result job_id {result.get('job_id')!r} != "
+                       f"intent id {intent['id']!r}")
+    render = result.get("render") or {}
+    if render.get("output_sha256") != intent.get("content_sha256") \
+            or render.get("output_bytes") != intent.get("content_bytes"):
+        return False, "result render does not match the intent"
+    for seg in result.get("segments") or []:
+        audio_rel = seg.get("audio_file")
+        if not audio_rel:
+            return False, f"segment {seg.get('step_id')!r} has no audio_file"
+        seg_path = job_dir / audio_rel
+        segments_dir = (job_dir / "segments").resolve()
+        try:
+            resolved = seg_path.resolve()
+        except OSError:
+            return False, f"segment {audio_rel!r} unreadable"
+        if not resolved.is_relative_to(segments_dir):
+            return False, f"segment {audio_rel!r} escapes the segments dir"
+        if not seg_path.is_file():
+            return False, f"segment file missing: {audio_rel!r}"
+        expected = seg.get("audio_sha256")
+        if expected:
+            try:
+                if sha256_file(seg_path) != expected:
+                    return False, f"segment hash mismatch: {audio_rel!r}"
+            except OSError as exc:
+                return False, f"segment unreadable: {audio_rel!r}: {exc}"
+    return True, ""
+
+
+def _conflict_or_replay(root, *, kind: str, row_id: str, presenter_id: str,
+                        project_id, step_id, destination: str,
+                        content_sha256: str, content_bytes: int,
+                        authorization: dict):
+    """The conflict / exact-replay check. The caller MUST hold the
+    registry lock. Returns the existing row on an exact replay (an
+    active row whose full identity matches this publication AND whose
+    intent is COMMITTED), None to proceed, and raises RegistryError on
+    any conflict. A same-hash row naming another intent, or a row for
+    another owner/destination/authorization, is a conflict, never a
+    replay. A dead publication's row (intent ABORTED/REVOKED) is not a
+    live take and does not block; a legacy row (no transaction) may be
+    replaced only on an exact hash match."""
+    doc = read_registry(root)
+    existing = find_row(doc, kind, row_id)
+    if existing is None or existing.get("status") != "active":
+        return None
+    existing_tx = existing.get("transaction_id")
+    if existing_tx:
+        try:
+            existing_intent = load_intent(root, existing_tx)
+        except RegistryError as exc:
+            raise RegistryError(
+                f"conflicting active registry row for ({kind}, {row_id}): "
+                f"its transaction {existing_tx} is unreadable: {exc}")
+        if existing_intent.get("state") == "COMMITTED":
+            # (a) The row must match the intent it names in EVERY
+            # identity field — a row repointed at another intent with
+            # the same bytes fails here.
+            ok, why = _row_matches_intent(
+                existing, existing_intent, doc.get(
+                    "version", REGISTRY_SCHEMA_VERSION))
+            if not ok:
+                raise RegistryError(
+                    f"conflicting active registry row for ({kind}, "
+                    f"{row_id}): row does not match its intent: {why}")
+            # (b) The new publication must be the SAME publication
+            # (full identity), not merely the same bytes under another
+            # owner/destination/authorization.
+            new_identity = {
+                "kind": kind, "id": row_id,
+                "presenter_id": presenter_id,
+                "project_id": project_id, "step_id": step_id,
+                "destination": destination,
+                "content_sha256": content_sha256,
+                "content_bytes": int(content_bytes),
+                "transaction_id": existing_tx,
+                "authorization": authorization,
+            }
+            ok, why = _row_matches_intent(
+                existing, new_identity, doc.get(
+                    "version", REGISTRY_SCHEMA_VERSION))
+            if not ok:
+                raise RegistryError(
+                    f"conflicting active registry row for ({kind}, "
+                    f"{row_id}): new publication differs: {why}")
+            return existing
+        if existing_intent.get("state") in TERMINAL_STATES:
+            # A dead publication's row is not a live take; the new
+            # publication replaces it.
+            return None
+        raise RegistryError(
+            f"conflicting active registry row for ({kind}, {row_id}): "
+            f"its transaction {existing_tx} is "
+            f"{existing_intent.get('state')}, not COMMITTED")
+    # Legacy row (no transaction): a hash-only match cannot prove
+    # identity, so only an exact-hash legacy row may be replaced.
+    existing_hash = _row_content_hash(
+        existing, doc.get("version", REGISTRY_SCHEMA_VERSION))
+    if existing_hash != content_sha256:
+        raise RegistryError(
+            f"conflicting active registry row for ({kind}, {row_id}): "
+            f"existing hash {existing_hash}, new {content_sha256}")
+    return None
 
 
 def publish_output(root, *, kind: str, row_id: str, presenter_id: str,
@@ -954,28 +1197,37 @@ def publish_output(root, *, kind: str, row_id: str, presenter_id: str,
     file replace. On ANY failure the intent stays at its last durable
     state for recovery — the exception propagates and no success is
     reported. Returns the committed registry row.
+
+    The project fence is re-checked UNDER the registry lock (a fence
+    written between the pre-check and the intent creation is caught).
+    An exact replay — an active row whose full identity matches this
+    publication and whose intent is COMMITTED — returns the existing
+    row without creating a new intent or touching finals. Any other
+    active row for the identity is a hard conflict: a refused duplicate
+    must not clobber result.json, the registry row, or the previous
+    take.
     """
-    if kind == "pptx" and is_project_fenced(root, project_id):
-        raise RegistryError(
-            f"project {project_id!r} is fenced — refusing publication")
     verify_authorization(root, presenter_id, authorization)
     with registry_lock(root):
-        _resolve_unresolved_for_identity(root, kind, row_id)
-        # Conflict check BEFORE any final is written: an active row for
-        # the same identity with a different content hash is a hard
-        # error. A refused duplicate must not clobber result.json, the
-        # registry row, or the previous take. An exact retry (same
-        # hash) is legitimate and proceeds.
-        doc = read_registry(root)
-        existing = find_row(doc, kind, row_id)
-        if existing is not None:
-            existing_hash = _row_content_hash(
-                existing, doc.get("version", REGISTRY_SCHEMA_VERSION))
-            if existing.get("status") == "active" \
-                    and existing_hash != content_sha256:
+        # Fence re-check under the lock: the fence write takes this
+        # same lock, so no fence can land between this check and the
+        # intent creation below. A malformed fence HOLDS.
+        if kind == "pptx":
+            fenced, malformed, fence_reason = _fence_state(root, project_id)
+            if fenced:
                 raise RegistryError(
-                    f"conflicting active registry row for ({kind}, {row_id}): "
-                    f"existing hash {existing_hash}, new {content_sha256}")
+                    f"project {project_id!r} is fenced — refusing "
+                    f"publication ({fence_reason})")
+        _resolve_unresolved_for_identity(root, kind, row_id)
+        # Conflict / exact-replay check BEFORE any final is written or
+        # any intent created (the authoritative check, under the lock).
+        replay_row = _conflict_or_replay(
+            root, kind=kind, row_id=row_id, presenter_id=presenter_id,
+            project_id=project_id, step_id=step_id, destination=destination,
+            content_sha256=content_sha256, content_bytes=content_bytes,
+            authorization=authorization)
+        if replay_row is not None:
+            return replay_row
         intent = create_intent(
             root, kind=kind, row_id=row_id, presenter_id=presenter_id,
             project_id=project_id, step_id=step_id, destination=destination,
@@ -984,6 +1236,11 @@ def publish_output(root, *, kind: str, row_id: str, presenter_id: str,
         tx_id = intent["transaction_id"]
         try:
             write_finals()
+        except RegistryError:
+            # A precise refusal from the finals writer (e.g. a final
+            # already sitting at the destination) is kept as-is; the
+            # intent stays PREPARED for recovery.
+            raise
         except Exception:
             # Intent stays PREPARED; recovery aborts it (no finals or
             # partial finals are never visible).
@@ -995,6 +1252,11 @@ def publish_output(root, *, kind: str, row_id: str, presenter_id: str,
                 f"publication {tx_id} finals do not match the intent "
                 "(missing file, wrong size or wrong hash); intent left "
                 "PREPARED for recovery")
+        if not _derivatives_verified(root, intent):
+            raise RegistryError(
+                f"publication {tx_id} finals do not match the intent "
+                "(a declared derivative is missing or mismatched); "
+                "intent left PREPARED for recovery")
         transition_intent(root, tx_id, "FILES_PUBLISHED",
                           note="finals verified (hash + size)")
         # Registry upsert (REGISTERED). The conflict check already ran
@@ -1043,27 +1305,164 @@ def publish_output(root, *, kind: str, row_id: str, presenter_id: str,
         return row
 
 
+def _collect_staged_derivatives(staged_dir: Path, job_id: str,
+                                result: dict, render: dict):
+    """Verify a staged job render BEFORE any intent is created and
+    return (derivatives, moves). ``derivatives`` is the intent's
+    derivative list (row-relative paths with recorded hashes, plus a
+    dir entry for the segments tree); ``moves`` is [(staged_path,
+    row-relative destination)] — one entry per top-level item (the
+    segments tree moves as a whole). The staged output.mp4 must hash
+    to render.output_sha256; every segment in result["segments"] must
+    exist in staging with its recorded hash; the render's captions
+    file (when claimed) must be staged; a staged render-manifest.json
+    is bound as a derivative when present. A mismatch raises
+    RegistryError ("finals do not match") and nothing is created,
+    moved, or published."""
+    job_rel = f"jobs/{job_id}"
+    staged = Path(staged_dir)
+    derivatives, moves = [], []
+
+    def verify_file(rel_name, expected_sha=None, expected_bytes=None,
+                    required=True):
+        src = staged / rel_name
+        if not src.is_file():
+            if required:
+                raise RegistryError(
+                    f"staged output is missing {rel_name!r}: finals do "
+                    "not match the declared render")
+            return None
+        try:
+            data_sha = sha256_file(src)
+            data_len = src.stat().st_size
+        except OSError as exc:
+            raise RegistryError(
+                f"staged output {rel_name!r} unreadable: {exc}")
+        if expected_sha is not None and data_sha != expected_sha:
+            raise RegistryError(
+                f"staged {rel_name!r} hash {data_sha} != declared "
+                f"{expected_sha}: finals do not match the declared render")
+        if expected_bytes is not None and data_len != expected_bytes:
+            raise RegistryError(
+                f"staged {rel_name!r} size {data_len} != declared "
+                f"{expected_bytes}: finals do not match the declared render")
+        derivatives.append({"path": f"{job_rel}/{rel_name}", "kind": "file",
+                            "sha256": data_sha, "bytes": data_len})
+        return src
+
+    # The main output is required and must match the declared render.
+    src = verify_file("output.mp4",
+                      expected_sha=render.get("output_sha256"),
+                      expected_bytes=render.get("output_bytes"))
+    moves.append((src, f"{job_rel}/output.mp4"))
+    # Segments: every segment the result claims must be staged with
+    # its recorded hash. The tree moves as one dir; the per-file
+    # hashes ride in the derivative list (and the result binding).
+    seg_files = []
+    for seg in result.get("segments") or []:
+        audio_rel = seg.get("audio_file")
+        if not audio_rel or not audio_rel.startswith("segments/"):
+            raise RegistryError(
+                f"result segment {seg.get('step_id')!r} has no staged "
+                "audio_file under segments/")
+        if verify_file(audio_rel, expected_sha=seg.get("audio_sha256")):
+            seg_files.append(audio_rel)
+    if seg_files:
+        derivatives.append({"path": f"{job_rel}/segments", "kind": "dir"})
+        moves.append((staged / "segments", f"{job_rel}/segments"))
+    # Captions: required when the render claims them.
+    if render.get("captions_file"):
+        src = verify_file(render["captions_file"])
+        moves.append((src, f"{job_rel}/{render['captions_file']}"))
+    # Render manifest: bound when the renderer wrote one.
+    src = verify_file("render-manifest.json", required=False)
+    if src is not None:
+        moves.append((src, f"{job_rel}/render-manifest.json"))
+    return derivatives, moves
+
+
 def publish_job_output(root, *, job_dir, job_id: str, presenter_id: str,
                        result: dict, render: dict,
-                       authorization: dict) -> dict:
+                       authorization: dict, staged_dir=None) -> dict:
     """The job-render publication transaction used by the runner's
-    completion block. Preserves the existing observable effects
-    (result.json -> registry -> .done -> audit job_completed) in the
-    same order and content, now under the shared transaction protocol
-    with the audit event before the visibility marker.
+    completion block. The runner renders into a private staging area
+    (``staged_dir``) and the store verifies the staged files, persists
+    the intent, then moves the staged files to their visible final
+    paths — so a crash before the intent leaves nothing visible, and
+    a crash after the intent leaves the staged evidence for recovery.
+    Preserves the existing observable effects (result.json -> registry
+    -> .done -> audit job_completed) in the same order and content,
+    now under the shared transaction protocol with the audit event
+    before the visibility marker.
+
+    ``staged_dir`` is REQUIRED: a publication with no staged output is
+    refused (fail closed). On an exact replay the staged files are
+    redundant and the staging area is removed. On failure the staging
+    area is left in place as evidence.
 
     The caller MUST hold the presenter lock. Returns the committed
     registry row.
     """
     job_dir = Path(job_dir)
     destination = f"jobs/{job_id}/output.mp4"
-    derivatives = [
-        {"path": destination, "kind": "file"},
-        {"path": f"jobs/{job_id}/captions.vtt", "kind": "file"},
-        {"path": f"jobs/{job_id}/segments", "kind": "dir"},
-    ]
+    # Conflict / exact-replay pre-check (best-effort, under a brief
+    # lock) BEFORE any staged file is verified, so a conflicting
+    # publication is refused at the registry conflict — before the
+    # staged-hash check can mask it. The authoritative check still
+    # runs inside publish_output under the transaction lock.
+    with registry_lock(root):
+        replay_row = _conflict_or_replay(
+            root, kind="job", row_id=job_id, presenter_id=presenter_id,
+            project_id=None, step_id=None, destination=destination,
+            content_sha256=render["output_sha256"],
+            content_bytes=int(render["output_bytes"]),
+            authorization=authorization)
+    if replay_row is not None:
+        if staged_dir is not None:
+            shutil.rmtree(Path(staged_dir), ignore_errors=True)
+        return replay_row
+    if staged_dir is None:
+        # No staged output: the conflict check above already ran, so a
+        # fresh publication reaches write_finals, which refuses (the
+        # intent stays PREPARED for recovery — fail closed).
+        derivatives, moves = [], []
+        move_pairs = []
+    else:
+        staged_dir = Path(staged_dir)
+        derivatives, moves = _collect_staged_derivatives(
+            staged_dir, job_id, result, render)
+        root_path = Path(root)
+        move_pairs = [(src, root_path / dest_rel)
+                      for src, dest_rel in moves]
 
     def write_finals():
+        if staged_dir is None:
+            raise RegistryError(
+                "publish_job_output requires a staged output directory "
+                "— refusing to publish finals that were never staged")
+        for src, dest in move_pairs:
+            if dest.exists():
+                # A final already sits at the destination. It is only
+                # harmless when it is byte-identical to the staged
+                # file (an idempotent re-write); anything else is a
+                # conflict that must not be overwritten.
+                if dest.is_file() and src.is_file():
+                    try:
+                        if sha256_file(dest) == sha256_file(src) \
+                                and dest.stat().st_size \
+                                == src.stat().st_size:
+                            continue
+                    except OSError:
+                        pass
+                raise RegistryError(
+                    f"final file already exists at {dest} — refusing to "
+                    "overwrite a visible final outside the transaction")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                os.replace(src, dest)
+            except OSError as exc:
+                raise RegistryError(
+                    f"could not move staged {src} to {dest}: {exc}")
         _atomic_write_json(job_dir / "result.json", result)
 
     def mark_committed():
@@ -1072,7 +1471,7 @@ def publish_job_output(root, *, job_dir, job_id: str, presenter_id: str,
             processing.unlink()
         (job_dir / ".done").touch(exist_ok=True)
 
-    return publish_output(
+    row = publish_output(
         root, kind="job", row_id=job_id, presenter_id=presenter_id,
         destination=destination,
         content_sha256=render["output_sha256"],
@@ -1082,6 +1481,11 @@ def publish_job_output(root, *, job_dir, job_id: str, presenter_id: str,
         audit_event={"event": "job_completed", "job_id": job_id,
                      "presenter_id": presenter_id,
                      "output_sha256": render["output_sha256"]})
+    # Success (including an exact replay, where publish_output returned
+    # without moving anything): the staging area is empty or redundant.
+    if staged_dir is not None:
+        shutil.rmtree(Path(staged_dir), ignore_errors=True)
+    return row
 
 
 # --- recovery ----------------------------------------------------------------
@@ -1090,18 +1494,34 @@ def _recover_intent_locked(root, intent: dict) -> str:
     """Resolve one unresolved intent. The caller MUST hold the registry
     lock. Returns 'committed' | 'aborted' | 'revoked' | 'uncertain'.
 
-    Rules (in order): revoked/replaced authorization -> delete owned
-    derivatives + REVOKED; publication provably complete (live bytes +
-    registry row + visibility marker + authorization agree) -> finish
-    idempotently + COMMITTED; job terminally failed or publication
-    provably not completed (PREPARED with no finals) -> delete owned
-    finals + ABORTED; anything else -> UNCERTAIN (quarantine, deny
-    access, retain evidence).
+    Evidence-based and re-evaluated on every recovery: an UNCERTAIN
+    intent is NOT sticky — a later recovery retries it (its recorded
+    state is a hint, not a verdict). Rules in order:
+
+    (1) Revoked/replaced authorization -> delete owned derivatives;
+        REVOKED only when every path is verified gone, else UNCERTAIN.
+    (2) PPTX project fenced (or fence malformed) -> UNCERTAIN (HOLD):
+        recovery never commits a fenced project.
+    (3) Job terminally failed (failed marker + non-done result) ->
+        delete + ABORTED when verified, else UNCERTAIN.
+    (4) Publication provably complete (live bytes + result binding +
+        derivatives + row agreement) -> finish idempotently +
+        COMMITTED. A row naming another transaction, or a
+        same-transaction row that fails the full field binding, or a
+        non-active row, quarantines (UNCERTAIN) — recovery never
+        overwrites a conflicting row or a prior immutable take.
+    (5) Publication provably never completed (state PREPARED or
+        UNCERTAIN, incomplete evidence) -> delete owned derivatives;
+        ABORTED only when every path is verified gone, else UNCERTAIN.
+    (6) Anything else -> UNCERTAIN (quarantine, deny access, retain
+        evidence). Never pretend success, never delete what is not
+        proven.
     """
     tx_id = intent["transaction_id"]
     kind, row_id = intent["kind"], intent["id"]
-    # Authorization first: a revoked/replaced identity invalidates the
-    # work no matter how far publication got.
+    state = intent["state"]
+    # (1) Authorization first: a revoked/replaced identity invalidates
+    # the work no matter how far publication got.
     try:
         verify_authorization(root, intent["presenter_id"],
                              intent["authorization"])
@@ -1109,144 +1529,109 @@ def _recover_intent_locked(root, intent: dict) -> str:
     except RegistryError:
         auth_ok = False
     if not auth_ok:
-        _delete_owned_derivatives(root, intent)
+        outcome = _delete_owned_derivatives(root, intent)
+        if outcome["uncertain"]:
+            if state != "UNCERTAIN":
+                transition_intent(
+                    root, tx_id, "UNCERTAIN",
+                    note="revocation cleanup uncertain — HOLD")
+            return "uncertain"
         transition_intent(
             root, tx_id, "REVOKED",
             note="authorization revoked or replaced while unresolved")
         return "revoked"
-    state = intent["state"]
-    if state == "PREPARED" and not _destination_exists_and_matches(root, intent):
-        # Nothing was ever published (no finals, or finals that do not
-        # match the intent) — safe to abort; nothing visible to delete
-        # beyond the owned derivatives.
-        _delete_owned_derivatives(root, intent)
-        transition_intent(
-            root, tx_id, "ABORTED",
-            note="no matching finals at PREPARED — publication never started")
-        return "aborted"
+    # (2) Project fence (pptx only): a fenced project never commits in
+    # recovery, and a malformed fence HOLDS rather than reading as
+    # "not fenced".
+    if kind == "pptx":
+        fenced, _malformed, fence_reason = _fence_state(
+            root, intent.get("project_id"))
+        if fenced:
+            if state != "UNCERTAIN":
+                transition_intent(
+                    root, tx_id, "UNCERTAIN",
+                    note=f"project fenced — HOLD ({fence_reason})")
+            return "uncertain"
+    # (3) Evidence.
+    bytes_ok = _destination_exists_and_matches(root, intent)
+    derivatives_ok = _derivatives_verified(root, intent)
     if kind == "job":
         job_dir = Path(root) / "jobs" / row_id
         done = (job_dir / ".done").is_file()
         failed = (job_dir / ".failed").is_file()
-        result_path = job_dir / "result.json"
-        result_done = False
-        if result_path.is_file():
-            try:
-                result = _load_json_strict(result_path)
-                result_done = isinstance(result, dict) \
-                    and result.get("status") == "done"
-            except RegistryError:
-                result_done = False
-        bytes_ok = _destination_exists_and_matches(root, intent)
-        if failed and not result_done:
-            _delete_owned_derivatives(root, intent)
-            transition_intent(
-                root, tx_id, "ABORTED",
-                note="job terminally failed — publication did not complete")
-            return "aborted"
-        # Provably complete: the done result record and the final bytes
-        # agree with the intent, and either the visibility marker was
-        # already flipped (crash after mark_committed) or the intent had
-        # already reached a post-finals state (crash after result.json
-        # but before the marker). Finish idempotently: ensure the
-        # registry row, ensure the audit event, flip the marker if
-        # missing, then COMMITTED. A present result.json is atomic, so
-        # a done result + matching bytes proves the render completed;
-        # a missing/non-done result cannot be fabricated here, so that
-        # case stays UNCERTAIN below.
-        if result_done and bytes_ok and (
-                done or state in ("FILES_PUBLISHED", "REGISTERED", "AUDITED")):
-            doc = read_registry(root)
-            row = find_row(doc, kind, row_id)
-            if row is None or row.get("transaction_id") != tx_id:
-                row = {
-                    "kind": kind, "id": row_id,
-                    "presenter_id": intent["presenter_id"],
-                    "project_id": intent.get("project_id"),
-                    "step_id": intent.get("step_id"),
-                    "destination": intent["destination"],
-                    "content_sha256": intent["content_sha256"],
-                    "content_bytes": intent["content_bytes"],
-                    "status": "active", "transaction_id": tx_id,
-                    "publication_state": "committed",
-                    "authorization": intent["authorization"],
-                    "job_id": row_id,
-                    "output_file": intent["destination"],
-                    "output_sha256": intent["content_sha256"],
-                }
-                version = doc.get("version", REGISTRY_SCHEMA_VERSION)
-                doc["outputs"] = [
-                    r for r in doc["outputs"]
-                    if _row_identity({**r, "_registry_version": version})
-                    != (kind, row_id)
-                ]
-                doc["outputs"].append(row)
-                doc["version"] = REGISTRY_SCHEMA_VERSION
-                write_registry(root, doc)
-            # Advance only through states not yet reached.
-            if state == "PREPARED":
-                transition_intent(root, tx_id, "FILES_PUBLISHED",
-                                  note="recovery: finals verified")
-                state = "FILES_PUBLISHED"
-            if state == "FILES_PUBLISHED":
-                transition_intent(root, tx_id, "REGISTERED",
-                                  note="recovery: registry row ensured")
-                state = "REGISTERED"
-            if state == "REGISTERED":
-                events, _torn = read_audit_events(root)
-                if not any(
-                        e.get("transaction_id") == tx_id
-                        and e.get("event") == "job_completed"
-                        for e in events):
-                    _append_audit_locked(root, {
-                        "event": "job_completed", "job_id": row_id,
-                        "presenter_id": intent["presenter_id"],
-                        "output_sha256": intent["content_sha256"],
-                        "transaction_id": tx_id,
-                        "destination": intent["destination"],
-                        "content_sha256": intent["content_sha256"],
-                    })
-                transition_intent(root, tx_id, "AUDITED",
-                                  note="recovery: audit event ensured")
-                state = "AUDITED"
-            if not done:
-                (job_dir / ".done").touch(exist_ok=True)
-                processing = job_dir / ".processing"
-                if processing.exists():
-                    processing.unlink()
-            transition_intent(root, tx_id, "COMMITTED",
-                              note="recovery: publication provably complete")
-            return "committed"
-    else:  # pptx: no job markers; the registry row + live bytes decide.
+        result_ok, _result_why = _result_binding_ok(root, intent)
+        complete = result_ok and bytes_ok and derivatives_ok
+        audit_event = {
+            "event": "job_completed", "job_id": row_id,
+            "presenter_id": intent["presenter_id"],
+            "output_sha256": intent["content_sha256"],
+            "transaction_id": tx_id,
+            "destination": intent["destination"],
+            "content_sha256": intent["content_sha256"],
+        }
+        event_name = "job_completed"
+    else:  # pptx: no job markers and no result record; live bytes decide.
+        job_dir = None
+        done = False
+        failed = False
+        result_ok = True
+        complete = bytes_ok and derivatives_ok
+        audit_event = {
+            "event": "pptx_output_published",
+            "project_id": intent.get("project_id"),
+            "step_id": intent.get("step_id"),
+            "presenter_id": intent["presenter_id"],
+            "transaction_id": tx_id,
+            "destination": intent["destination"],
+            "content_sha256": intent["content_sha256"],
+        }
+        event_name = "pptx_output_published"
+    # (3) Terminally failed job: the publication did not complete.
+    if kind == "job" and failed and not result_ok:
+        outcome = _delete_owned_derivatives(root, intent)
+        if outcome["uncertain"]:
+            if state != "UNCERTAIN":
+                transition_intent(
+                    root, tx_id, "UNCERTAIN",
+                    note="failed-job cleanup uncertain — HOLD")
+            return "uncertain"
+        transition_intent(
+            root, tx_id, "ABORTED",
+            note="job terminally failed — publication did not complete")
+        return "aborted"
+    # (4) Provably complete: finish idempotently.
+    if complete:
         doc = read_registry(root)
+        version = doc.get("version", REGISTRY_SCHEMA_VERSION)
         row = find_row(doc, kind, row_id)
-        if state in ("REGISTERED", "AUDITED") and row is not None \
-                and row.get("transaction_id") == tx_id \
-                and _destination_exists_and_matches(root, intent):
-            # Registry + audit may be partially done: finish them.
-            if state == "REGISTERED":
-                events, _torn = read_audit_events(root)
-                if not any(e.get("transaction_id") == tx_id
-                           for e in events):
-                    _append_audit_locked(root, {
-                        "event": "pptx_output_published",
-                        "project_id": intent.get("project_id"),
-                        "step_id": intent.get("step_id"),
-                        "presenter_id": intent["presenter_id"],
-                        "transaction_id": tx_id,
-                        "destination": intent["destination"],
-                        "content_sha256": intent["content_sha256"],
-                    })
-                transition_intent(root, tx_id, "AUDITED",
-                                  note="recovery: audit event ensured")
-            transition_intent(root, tx_id, "COMMITTED",
-                              note="recovery: publication provably complete")
-            return "committed"
-        if state == "FILES_PUBLISHED" \
-                and _destination_exists_and_matches(root, intent):
-            # Finals exist but the registry row was never written:
-            # register + audit + commit idempotently.
-            row = {
+        if row is not None:
+            if row.get("transaction_id") != tx_id:
+                if state != "UNCERTAIN":
+                    transition_intent(
+                        root, tx_id, "UNCERTAIN",
+                        note=f"registry row for ({kind}, {row_id}) names "
+                        f"another transaction {row.get('transaction_id')} "
+                        "— conflict HOLD")
+                return "uncertain"
+            ok, why = _row_matches_intent(row, intent, version)
+            if not ok:
+                if state != "UNCERTAIN":
+                    transition_intent(
+                        root, tx_id, "UNCERTAIN",
+                        note="registry row disagrees with the intent — "
+                        f"HOLD: {why}")
+                return "uncertain"
+            if row.get("status") != "active":
+                if state != "UNCERTAIN":
+                    transition_intent(
+                        root, tx_id, "UNCERTAIN",
+                        note=f"registry row status is "
+                        f"{row.get('status')!r} — HOLD")
+                return "uncertain"
+        else:
+            # No row yet: write it from the intent (never from a
+            # conflicting row — that case returned above).
+            new_row = {
                 "kind": kind, "id": row_id,
                 "presenter_id": intent["presenter_id"],
                 "project_id": intent.get("project_id"),
@@ -1258,44 +1643,93 @@ def _recover_intent_locked(root, intent: dict) -> str:
                 "publication_state": "committed",
                 "authorization": intent["authorization"],
             }
-            version = doc.get("version", REGISTRY_SCHEMA_VERSION)
+            if kind == "job":
+                new_row["job_id"] = row_id
+                new_row["output_file"] = intent["destination"]
+                new_row["output_sha256"] = intent["content_sha256"]
             doc["outputs"] = [
                 r for r in doc["outputs"]
                 if _row_identity({**r, "_registry_version": version})
                 != (kind, row_id)
             ]
-            doc["outputs"].append(row)
+            doc["outputs"].append(new_row)
             doc["version"] = REGISTRY_SCHEMA_VERSION
             write_registry(root, doc)
+        # Advance through the forward chain from the current state.
+        # An UNCERTAIN intent re-enters at FILES_PUBLISHED (its finals
+        # are verified); a PREPARED intent does the same.
+        if state in ("PREPARED", "UNCERTAIN"):
+            transition_intent(root, tx_id, "FILES_PUBLISHED",
+                              note="recovery: finals verified")
+            state = "FILES_PUBLISHED"
+        if state == "FILES_PUBLISHED":
             transition_intent(root, tx_id, "REGISTERED",
-                              note="recovery: registry row written")
-            _append_audit_locked(root, {
-                "event": "pptx_output_published",
-                "project_id": intent.get("project_id"),
-                "step_id": intent.get("step_id"),
-                "presenter_id": intent["presenter_id"],
-                "transaction_id": tx_id,
-                "destination": intent["destination"],
-                "content_sha256": intent["content_sha256"],
-            })
+                              note="recovery: registry row ensured")
+            state = "REGISTERED"
+        if state == "REGISTERED":
+            events, _torn = read_audit_events(root)
+            if not any(e.get("transaction_id") == tx_id
+                       and e.get("event") == event_name for e in events):
+                _append_audit_locked(root, audit_event)
             transition_intent(root, tx_id, "AUDITED",
-                              note="recovery: audit event appended")
+                              note="recovery: audit event ensured")
+            state = "AUDITED"
+        if state == "AUDITED":
+            # The audit event is ensured exactly once per transaction
+            # (defensive: it should already exist at AUDITED).
+            events, _torn = read_audit_events(root)
+            if not any(e.get("transaction_id") == tx_id
+                       and e.get("event") == event_name for e in events):
+                _append_audit_locked(root, audit_event)
+            if kind == "job" and not done:
+                (job_dir / ".done").touch(exist_ok=True)
+                processing = job_dir / ".processing"
+                if processing.exists():
+                    processing.unlink()
             transition_intent(root, tx_id, "COMMITTED",
-                              note="recovery: publication completed")
+                              note="recovery: publication provably complete")
             return "committed"
-        if state == "PREPARED" and not _destination_exists_and_matches(root, intent):
-            _delete_owned_derivatives(root, intent)
-            transition_intent(
-                root, tx_id, "ABORTED",
-                note="no matching finals at PREPARED — publication never started")
-            return "aborted"
-    # Anything else is ambiguous: quarantine, deny access, retain
+        # Already COMMITTED (unreachable: terminal states are skipped).
+        return "uncertain"
+    # (5) Provably never completed: the publication never reached
+    # FILES_PUBLISHED, so no row/marker/audit can exist for it. Delete
+    # the owned derivatives and certify the abort ONLY when every path
+    # is verified gone; any uncertain path quarantines instead.
+    if state in ("PREPARED", "UNCERTAIN"):
+        outcome = _delete_owned_derivatives(root, intent)
+        if outcome["uncertain"]:
+            if state != "UNCERTAIN":
+                transition_intent(
+                    root, tx_id, "UNCERTAIN",
+                    note="cleanup uncertain — HOLD")
+            return "uncertain"
+        transition_intent(
+            root, tx_id, "ABORTED",
+            note="publication never completed — finals removed")
+        return "aborted"
+    # (6) Anything else is ambiguous: quarantine, deny access, retain
     # evidence. Never pretend success, never delete what is not proven.
     if state != "UNCERTAIN":
         transition_intent(
             root, tx_id, "UNCERTAIN",
             note="recovery cannot prove the publication state — HOLD")
     return "uncertain"
+
+def has_durable_intent(root, *, kind: str, row_id: str) -> bool:
+    """True when an intent exists for (kind, row_id) in any state other
+    than ABORTED/REVOKED — i.e. the publication reached a durable
+    state (PREPARED, FILES_PUBLISHED, REGISTERED, AUDITED, UNCERTAIN,
+    or COMMITTED) that only recovery may resolve. A caller that hits a
+    RegistryError after publication must preserve the state and return
+    without ordinary failure cleanup when this is True; only when it
+    is False (no intent, or a dead one) is failure cleanup safe."""
+    with registry_lock(root):
+        intents, _ = list_intents(root)
+        for intent in intents:
+            if intent.get("kind") == kind and intent.get("id") == row_id \
+                    and intent["state"] not in ("ABORTED", "REVOKED"):
+                return True
+        return False
 
 
 def recover_unresolved_intents(root) -> dict:
@@ -1325,11 +1759,19 @@ def recover_unresolved_intents(root) -> dict:
 def check_access(root, *, kind: str, row_id: str) -> dict:
     """Whether a registered output may be accessed. Allowed ONLY when:
     a registry row exists for (kind, id) with status 'active'; the row's
-    transaction names an intent in state COMMITTED (legacy v1 rows have
-    no transaction id: they are allowed only when the live file exists,
-    its hash equals the row, and the presenter's consent is currently
-    active); the destination is the canonical owned path and its live
-    SHA-256 equals the row; the presenter's current consent is active.
+    transaction names an intent in state COMMITTED whose EVERY identity
+    field matches the row (kind/id/presenter/project/step/destination/
+    hash/bytes/authorization — a hash-only match is not binding) AND
+    whose authorization still verifies live against the presenter's
+    current consent/enrollment/embedding/model identity (a re-granted
+    consent with a new artifact or scope denies, even with an active
+    status); the destination is the canonical owned path and its live
+    SHA-256 equals the row. Legacy v1 rows (no transaction id) are
+    allowed ONLY under the explicit legacy policy below: live file +
+    matching hash + currently active consent with the 'voice' scope
+    (+ artifact-hash agreement when the row records one). Ambiguity
+    denies: a row that cannot be bound to exactly one committed intent
+    and one live authorization is refused.
 
     Returns {"allowed": bool, "reason": str, "row": dict|None}. Denial
     reasons name the exact failing condition. A registry entry alone
@@ -1371,9 +1813,27 @@ def check_access(root, *, kind: str, row_id: str) -> dict:
                         "reason": f"publication intent {tx_id} is "
                         f"{intent['state']}, not COMMITTED",
                         "row": row}
-            if intent["content_sha256"] != content_hash:
+            # Full row-intent binding, not a hash-only check: a row
+            # repointed at another intent with the same bytes, or a
+            # row whose presenter/destination/authorization was
+            # tampered with, fails here.
+            ok, why = _row_matches_intent(row, intent, version)
+            if not ok:
                 return {"allowed": False,
-                        "reason": "intent hash disagrees with registry row",
+                        "reason": "registry row does not match its "
+                        f"intent: {why}",
+                        "row": row}
+            # Live exact authorization: the intent's snapshot must
+            # still verify against the presenter's CURRENT
+            # consent/enrollment/embedding/model identity. A replaced
+            # consent with an active status but a wrong scope or hash
+            # denies here.
+            try:
+                verify_authorization(root, row.get("presenter_id"),
+                                     intent.get("authorization"))
+            except RegistryError as exc:
+                return {"allowed": False,
+                        "reason": f"authorization no longer valid: {exc}",
                         "row": row}
         try:
             path = validate_owned_destination(
@@ -1394,9 +1854,19 @@ def check_access(root, *, kind: str, row_id: str) -> dict:
             return {"allowed": False,
                     "reason": "live file hash differs from the registry row",
                     "row": row}
-        # Second line of defence: the presenter's CURRENT consent must be
-        # active. (Revocation normally unpublished the row already; this
-        # catches a stale active row.)
+        if tx_id:
+            # The live exact authorization was already verified above
+            # (the intent's snapshot against the presenter's current
+            # identity); the live bytes agree, so access is proven.
+            return {"allowed": True,
+                    "reason": "committed + live bytes + authorization verified",
+                    "row": row}
+        # Explicit legacy policy (v1 rows carry no transaction, so no
+        # publication proof exists): allow ONLY when the live file
+        # exists with a matching hash AND the presenter's CURRENT
+        # consent is active with the 'voice' scope AND the consent
+        # artifact hash matches the row's recorded artifact hash (when
+        # the row records one). Anything else denies.
         try:
             consent = _read_presenter_json(root, row.get("presenter_id"),
                                            "consent.json")
@@ -1407,7 +1877,23 @@ def check_access(root, *, kind: str, row_id: str) -> dict:
             return {"allowed": False,
                     "reason": "presenter consent is not currently active",
                     "row": row}
-        return {"allowed": True, "reason": "committed + live bytes + consent active",
+        if "voice" not in (consent.get("scope") or []):
+            return {"allowed": False,
+                    "reason": "presenter consent scope lacks 'voice'",
+                    "row": row}
+        recorded_artifact = row.get("artifact_sha256")
+        if recorded_artifact is None \
+                and isinstance(row.get("authorization"), dict):
+            recorded_artifact = row["authorization"].get(
+                "consent_artifact_sha256")
+        if recorded_artifact is not None \
+                and recorded_artifact != consent.get("artifact_sha256"):
+            return {"allowed": False,
+                    "reason": "legacy row artifact hash disagrees with "
+                    "the live consent receipt",
+                    "row": row}
+        return {"allowed": True,
+                "reason": "legacy row + live bytes + consent active",
                 "row": row}
 
 
@@ -1433,7 +1919,16 @@ def revoke_presenter_intents(root, presenter_id: str, revoked_at: str,
                 continue
             if intent["state"] in TERMINAL_STATES:
                 continue
-            _delete_owned_derivatives(root, intent)
+            # Certify the revocation ONLY when every owned path is
+            # verified gone; any uncertain path quarantines the intent
+            # instead of recording a REVOKED that leaves files behind.
+            outcome = _delete_owned_derivatives(root, intent)
+            if outcome["uncertain"]:
+                transition_intent(
+                    root, intent["transaction_id"], "UNCERTAIN",
+                    note="revocation cleanup uncertain — HOLD")
+                report["uncertain"].append(intent["transaction_id"])
+                continue
             transition_intent(
                 root, intent["transaction_id"], "REVOKED",
                 note=f"revoked {revoked_at}: {reason}")
@@ -1451,9 +1946,21 @@ def fence_project(root, project_id: str, reason: str) -> dict:
     """Fence a project: no new publication for it may start and no new
     attempt may be created for it until unfenced. Create-exclusive; an
     existing fence is returned unchanged (idempotent). Returns the fence
-    record."""
+    record. The fence is written UNDER the registry lock — the same
+    lock publications hold through intent creation — so a fence can
+    never land between a publication's fence check and its intent
+    creation, and a fence request waits for an in-flight publication
+    instead of slipping underneath it. The caller must NOT already
+    hold the registry lock (the lock is not re-entrant)."""
     if not _project_id_valid(project_id):
         raise RegistryError(f"invalid project id: {project_id!r}")
+    with registry_lock(root):
+        return _fence_project_locked(root, project_id, reason)
+
+
+def _fence_project_locked(root, project_id: str, reason: str) -> dict:
+    """The locked core of fence_project: the caller MUST hold the
+    registry lock."""
     fence_dir = Path(root) / FENCES_DIRNAME
     fence_dir.mkdir(parents=True, exist_ok=True)
     path = _fence_path(root, project_id)
@@ -1504,61 +2011,80 @@ def reconcile_project(root, project_id: str) -> dict:
               "rows": [], "unresolved_intents": [],
               "verified": [], "problems": []}
     with registry_lock(root):
-        try:
-            doc = read_registry(root)
-        except RegistryError as exc:
-            report["problems"].append(f"registry HOLD: {exc}")
-            return report
-        for row in doc.get("outputs", []):
-            if not isinstance(row, dict):
-                continue
-            if row.get("kind") == "pptx" \
-                    and row.get("project_id") == project_id:
-                report["rows"].append(row.get("id"))
-                # Access check needs the lock we already hold; verify
-                # the row's bytes directly instead of re-locking.
-                destination = row.get("destination")
-                try:
-                    path = validate_owned_destination(
-                        root, destination, kind="pptx", row_id=row.get("id"),
-                        project_id=project_id)
-                    live = sha256_file(path) if path.is_file() else None
-                    if live == row.get("content_sha256") \
-                            and row.get("status") == "active":
-                        report["verified"].append(row.get("id"))
-                    else:
-                        report["problems"].append(
-                            f"row {row.get('id')}: file missing, hash "
-                            "mismatch or status not active")
-                except RegistryError as exc:
-                    report["problems"].append(
-                        f"row {row.get('id')}: {exc}")
-                except OSError as exc:
-                    report["problems"].append(
-                        f"row {row.get('id')}: unreadable: {exc}")
-        intents, malformed = list_intents(root)
-        for name in malformed:
-            report["problems"].append(f"malformed intent file {name}")
-        for intent in intents:
-            if intent.get("kind") == "pptx" \
-                    and intent.get("project_id") == project_id \
-                    and intent["state"] not in TERMINAL_STATES:
-                report["unresolved_intents"].append(intent["transaction_id"])
+        _reconcile_project_locked(root, project_id, report)
     return report
+
+
+def _reconcile_project_locked(root, project_id: str, report: dict) -> None:
+    """The locked core of reconcile_project: the caller MUST hold the
+    registry lock. Fills in report["rows"], ["verified"], ["problems"]
+    and ["unresolved_intents"] for the project."""
+    try:
+        doc = read_registry(root)
+    except RegistryError as exc:
+        report["problems"].append(f"registry HOLD: {exc}")
+        return
+    for row in doc.get("outputs", []):
+        if not isinstance(row, dict):
+            continue
+        if row.get("kind") == "pptx" \
+                and row.get("project_id") == project_id:
+            report["rows"].append(row.get("id"))
+            # Access check needs the lock we already hold; verify
+            # the row's bytes directly instead of re-locking.
+            destination = row.get("destination")
+            try:
+                path = validate_owned_destination(
+                    root, destination, kind="pptx", row_id=row.get("id"),
+                    project_id=project_id)
+                live = sha256_file(path) if path.is_file() else None
+                if live == row.get("content_sha256") \
+                        and row.get("status") == "active":
+                    report["verified"].append(row.get("id"))
+                else:
+                    report["problems"].append(
+                        f"row {row.get('id')}: file missing, hash "
+                        "mismatch or status not active")
+            except RegistryError as exc:
+                report["problems"].append(
+                    f"row {row.get('id')}: {exc}")
+            except OSError as exc:
+                report["problems"].append(
+                    f"row {row.get('id')}: unreadable: {exc}")
+    intents, malformed = list_intents(root)
+    for name in malformed:
+        report["problems"].append(f"malformed intent file {name}")
+    for intent in intents:
+        if intent.get("kind") == "pptx" \
+                and intent.get("project_id") == project_id \
+                and intent["state"] not in TERMINAL_STATES:
+            report["unresolved_intents"].append(intent["transaction_id"])
 
 
 def unfence_project(root, project_id: str) -> None:
     """Remove a project's fence. Allowed only after reconciliation shows
-    no in-flight intent for the project; otherwise HOLD (the fence stays
-    and the caller must resolve the in-flight work first)."""
+    no in-flight intent AND no problems for the project; otherwise HOLD
+    (the fence stays and the caller must resolve the in-flight work or
+    the problems first). The reconciliation and the fence removal run
+    under ONE registry lock, so no publication can land between the
+    check and the removal."""
     if not _project_id_valid(project_id):
         raise RegistryError(f"invalid project id: {project_id!r}")
     path = _fence_path(root, project_id)
     if not path.is_file():
         return
-    report = reconcile_project(root, project_id)
-    if report["unresolved_intents"]:
-        raise RegistryError(
-            f"project {project_id!r} has in-flight intents "
-            f"{report['unresolved_intents']} — resolve them before unfencing")
-    path.unlink()
+    with registry_lock(root):
+        report = {"project_id": project_id, "fenced": True,
+                  "rows": [], "unresolved_intents": [],
+                  "verified": [], "problems": []}
+        _reconcile_project_locked(root, project_id, report)
+        if report["unresolved_intents"]:
+            raise RegistryError(
+                f"project {project_id!r} has in-flight intents "
+                f"{report['unresolved_intents']} — resolve them before "
+                "unfencing")
+        if report["problems"]:
+            raise RegistryError(
+                f"project {project_id!r} has unresolved problems "
+                f"{report['problems']} — resolve them before unfencing")
+        path.unlink()
