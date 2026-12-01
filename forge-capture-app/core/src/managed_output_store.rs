@@ -78,6 +78,18 @@ fn is_sha256_hex(s: &str) -> bool {
             .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
 }
 
+/// FR7/P1.2 — a job acceptance must carry a valid exact manifest
+/// SHA256 on every certification path. Missing, empty, or
+/// malformed hashes HOLD; the PPTX kind carries no manifest, so
+/// its contract is unchanged. A valid hash is equality-checked
+/// against the manifest bytes by the callers that have them.
+fn manifest_hash_valid(event: &serde_json::Value) -> bool {
+    event
+        .get("manifest_sha256")
+        .and_then(|v| v.as_str())
+        .is_some_and(is_sha256_hex)
+}
+
 fn project_id_valid(id: &str) -> bool {
     // Mirror of `is_valid_project_id` in app/src/pptx_video.rs (and
     // `isValidProjectId` in ui/pptx-project-core.js).
@@ -1208,7 +1220,49 @@ fn audit_sync_dir(root: &Path, dir: &Path) -> std::io::Result<()> {
             "injected audit directory sync failure (test seam)",
         ));
     }
-    std::fs::File::open(dir)?.sync_all()
+    open_dir_for_sync(dir)?.sync_all()
+}
+
+/// Open a directory for syncing. On Unix a directory opens like a
+/// file; on Windows it needs FILE_FLAG_BACKUP_SEMANTICS, without
+/// which an ordinary open fails with ERROR_ACCESS_DENIED. The
+/// handle is read-only: syncing a directory commits its entries,
+/// it never writes through the handle.
+/// FR7/P1.1 — the Windows leg of the durability proof: without
+/// this flag the directory sync (and therefore every
+/// certification) fails on Windows instead of silently passing.
+#[cfg(windows)]
+fn open_dir_for_sync(dir: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // FILE_FLAG_BACKUP_SEMANTICS (0x02000000): required to open a
+    // directory handle on Windows.
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(dir)
+}
+
+#[cfg(not(windows))]
+fn open_dir_for_sync(dir: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(dir)
+}
+
+/// Re-open the audit log for a durability sync. On Unix a
+/// read-only handle syncs; on Windows FlushFileBuffers requires
+/// write access on the handle, so the reopen is read+write there.
+/// The handle is only synced, never written through.
+/// FR7/P1.1 — without the write leg, the file-sync leg of the
+/// durability proof fails with ERROR_ACCESS_DENIED on Windows
+/// instead of proving anything.
+#[cfg(windows)]
+fn open_audit_log_for_sync(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new().read(true).write(true).open(path)
+}
+
+#[cfg(not(windows))]
+fn open_audit_log_for_sync(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(path)
 }
 
 /// Audit file write through the test seam: the real `write_all`
@@ -3053,6 +3107,18 @@ fn strict_accepted_history(
                 identity.kind, identity.row_id
             ));
         }
+        // FR7/P1.2 — a job acceptance always records its exact
+        // manifest SHA256: a job event without one, or with a
+        // malformed one, is not this acceptance and HOLDs. No
+        // healing from unbound intent: the hash is part of the
+        // binding, not an optional annotation. The pptx kind
+        // carries no manifest, so the rule does not apply to it.
+        if identity.kind == "job" && !manifest_hash_valid(e) {
+            return Err(format!(
+                "output_accepted event for ({}, {}) lacks a valid manifest SHA256 — HOLD: a job acceptance is never certified without its exact manifest hash",
+                identity.kind, identity.row_id
+            ));
+        }
     }
     // Manifest hashes must agree when present.
     let mut manifest_hashes: Vec<&str> = matching
@@ -3400,7 +3466,10 @@ fn verify_audit_event_durable(
     }
     let audit_dir = root.join("audit");
     let path = audit_dir.join(AUDIT_FILENAME);
-    let f = fs::File::open(&path).map_err(|e| format!("cannot reopen audit log: {e}"))?;
+    // FR7/P1.1 — the reopen must carry write access on Windows:
+    // FlushFileBuffers (File::sync_all) fails on a read-only
+    // handle there. See `open_audit_log_for_sync`.
+    let f = open_audit_log_for_sync(&path).map_err(|e| format!("cannot reopen audit log: {e}"))?;
     audit_sync_file(root, &f).map_err(|e| e.to_string())?;
     audit_sync_dir(root, &audit_dir).map_err(|e| e.to_string())?;
     audit_sync_dir(root, root).map_err(|e| e.to_string())?;
@@ -3506,7 +3575,24 @@ fn accepted_decision_locked(root: &Path, kind: &str, row_id: &str) -> Option<ser
     {
         return None;
     }
-    if let Some(recorded_manifest_sha) = event.get("manifest_sha256").and_then(|v| v.as_str())
+    // FR7/P1.2 — the manifest hash is mandatory for a job: the
+    // event must carry a valid exact SHA256 and it must equal the
+    // manifest bytes. A missing or malformed hash denies, even
+    // though the strict history read above already enforces it
+    // (this path must not depend on a single upstream check).
+    // The pptx kind carries no manifest.
+    if kind == "job" {
+        if !manifest_hash_valid(&event)
+            || sha256_hex(&manifest_bytes)
+                != event
+                    .get("manifest_sha256")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+        {
+            return None;
+        }
+    } else if let Some(recorded_manifest_sha) =
+        event.get("manifest_sha256").and_then(|v| v.as_str())
     {
         if !recorded_manifest_sha.is_empty()
             && sha256_hex(&manifest_bytes) != recorded_manifest_sha
@@ -3552,6 +3638,15 @@ fn verify_and_return_committed(
         .get("manifest_sha256")
         .and_then(|v| v.as_str())
         .unwrap_or("");
+    // FR7/P1.2 — a job acceptance without a valid exact manifest
+    // hash never certifies, even if the event survived the strict
+    // history read (defense in depth: this path must not depend
+    // on a single upstream check).
+    if kind == "job" && !manifest_hash_valid(event) {
+        return Err(format!(
+            "cannot certify the committed acceptance for ({kind}, {row_id}): the audit event lacks a valid manifest SHA256 — HOLD"
+        ));
+    }
     if kind == "pptx" {
         let intent = match read_acceptance_intent(root, kind, row_id) {
             AcceptanceIntentRead::Ok(i) => i,
@@ -3777,7 +3872,15 @@ fn audit_event_matches(
     if manifest_required {
         match (am, bm) {
             (Some(x), Some(y)) => {
-                if x.is_empty() || y.is_empty() || x != y {
+                // FR7/P1.2 — the hash must be a valid SHA256 hex
+                // string, not merely equal: two equally malformed
+                // hashes are not a match.
+                if x.is_empty()
+                    || y.is_empty()
+                    || x != y
+                    || !is_sha256_hex(x)
+                    || !is_sha256_hex(y)
+                {
                     return false;
                 }
             }
@@ -3842,6 +3945,40 @@ fn reconcile_failed_audit_append(
         Ok(None) => AuditAppendReconcile::Absent,
         Err(why) => AuditAppendReconcile::Unknown(why),
     }
+}
+
+/// FR7/P1.1 — the funnel every successful acceptance runs
+/// through. A just-appended audit event is never certified on
+/// the append call's word alone: the recorded event is read back
+/// from the strict log (including the `at` field the append
+/// generates, which the constructed event does not carry), it
+/// must match the acceptance exactly, and its durability must
+/// be proven (file sync AND directory syncs) before the
+/// verified committed artifacts are returned. A successful file
+/// append whose directory sync fails HOLDs here — the event is
+/// visible in the page cache but not proven durable — and the
+/// retry certifies the one committed event with no duplicate.
+/// No healing from unbound intent: the recorded event must match
+/// the acceptance exactly.
+fn verify_appended_acceptance(
+    root: &Path,
+    kind: &str,
+    row_id: &str,
+    identity: &AcceptanceIdentity,
+    event: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let (events, torn) = read_audit_events_strict(root)?;
+    let recorded = strict_accepted_history(&events, torn, identity)?.ok_or_else(|| {
+        format!(
+            "cannot certify the committed acceptance for ({kind}, {row_id}): the audit event is absent after append — HOLD"
+        )
+    })?;
+    if !audit_event_matches(&recorded, event, kind == "job") {
+        return Err(format!(
+            "cannot certify the committed acceptance for ({kind}, {row_id}): the recorded audit event does not match the acceptance — HOLD"
+        ));
+    }
+    verify_and_return_committed(root, kind, row_id, identity, &recorded)
 }
 
 pub fn accept_managed_output<F>(
@@ -4188,7 +4325,12 @@ where
                     }
                 }
             }
-            return Ok(prior.receipt.clone());
+            // FR7/P1.1 — a successful append is not yet a
+            // certified acceptance: funnel through strict
+            // readback + durability proof before returning.
+            // A directory sync failure HOLDs here; the retry
+            // certifies the one committed event.
+            return verify_appended_acceptance(root, kind, row_id, &identity, &event);
         }
         // Different decision, nothing committed: the prior intent
         // is superseded below (fall through to the fresh commit).
@@ -4268,7 +4410,11 @@ where
             }
         }
     }
-    Ok(receipt)
+    // FR7/P1.1 — a successful append is not yet a certified
+    // acceptance: funnel through strict readback + durability
+    // proof before returning. A directory sync failure HOLDs
+    // here; the retry certifies the one committed event.
+    verify_appended_acceptance(root, kind, row_id, &identity, &event)
 }
 
 /// The typed durable-intent state for one identity.
@@ -8958,6 +9104,365 @@ mod tests {
             accepted_decision(&root, "job", "job-a").is_some(),
             "the same event certifies once sync works"
         );
+    }
+
+    // --- FR7: P1.1 certification bypass + P1.2 manifest binding --------
+
+    /// Rewrite every audit-log line through `f` (framed, synced).
+    /// Used to strip or corrupt one event field in place while
+    /// keeping the log otherwise intact.
+    fn rewrite_audit_log_events(root: &Path, f: impl Fn(&mut serde_json::Value)) {
+        let path = root.join("audit").join("audit-log.jsonl");
+        let raw = fs::read(&path).unwrap();
+        let mut out = String::new();
+        for line in raw.split(|b| *b == b'\n') {
+            if line.iter().all(|b| b.is_ascii_whitespace()) {
+                continue;
+            }
+            let mut v: serde_json::Value = serde_json::from_slice(line).unwrap();
+            f(&mut v);
+            out.push_str(&serde_json::to_string(&v).unwrap());
+            out.push('\n');
+        }
+        fs::write(&path, out).unwrap();
+    }
+
+    #[test]
+    fn fr7_fresh_accept_dir_sync_failure_holds_then_retry_succeeds_without_duplicate() {
+        // FR7/P1.1 — the file append succeeds but the directory
+        // sync (which makes the audit entry durable) fails: the
+        // fresh acceptance must HOLD, not return success on a
+        // merely visible event. The retry — once sync works —
+        // completes the exact retry with exactly one audit event.
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let intent = committed_job_as(&root, "job-a", "tyler-welch", &auth);
+        let sha = intent["content_sha256"].as_str().unwrap().to_string();
+        let len = intent["content_bytes"].as_u64().unwrap();
+        write_accept_fixtures(&root, "job-a", "tyler-welch", &sha, len);
+        inject_audit_dir_sync_failures(&root, 10);
+        let err = accept_managed_output(
+            &root,
+            "job",
+            "job-a",
+            "tyler-welch",
+            accept_callback_pure("approved", "approved", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("HOLD") || err.contains("durab"),
+            "a failed directory sync must HOLD the fresh accept, got {err}"
+        );
+        assert_eq!(
+            accepted_events(&root).len(),
+            1,
+            "the complete write landed once; the HOLD must not duplicate it"
+        );
+        assert!(
+            acceptance_intent_path(&root, "job", "job-a").is_file(),
+            "the intent must survive the HOLD for the retry"
+        );
+        clear_injected_audit_fs_failures(&root);
+        let receipt = accept_managed_output(
+            &root,
+            "job",
+            "job-a",
+            "tyler-welch",
+            accept_callback_pure("approved", "approved", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap();
+        assert_eq!(receipt["verdict"], "PASS");
+        assert_eq!(
+            accepted_events(&root).len(),
+            1,
+            "the retry must certify the one committed event, not append a second"
+        );
+    }
+
+    #[test]
+    fn fr7_resume_accept_dir_sync_failure_holds_then_retry_succeeds() {
+        // FR7/P1.1 — same bypass on the RESUME branch: an intent
+        // survives a failed first append (write failure, event
+        // provably absent); the resume's successful file append
+        // with a failing directory sync must still HOLD, and the
+        // retry completes with exactly one event.
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let intent = committed_job_as(&root, "job-a", "tyler-welch", &auth);
+        let sha = intent["content_sha256"].as_str().unwrap().to_string();
+        let len = intent["content_bytes"].as_u64().unwrap();
+        write_accept_fixtures(&root, "job-a", "tyler-welch", &sha, len);
+        inject_audit_write_failures(&root, 1);
+        let err = accept_managed_output(
+            &root,
+            "job",
+            "job-a",
+            "tyler-welch",
+            accept_callback_pure("approved", "approved", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap_err();
+        assert!(err.contains("absent"), "a failed write must reconcile Absent, got {err}");
+        assert_eq!(accepted_events(&root).len(), 0);
+        inject_audit_dir_sync_failures(&root, 10);
+        let err = accept_managed_output(
+            &root,
+            "job",
+            "job-a",
+            "tyler-welch",
+            accept_callback_pure("approved", "approved", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("HOLD") || err.contains("durab"),
+            "a failed directory sync must HOLD the resume accept, got {err}"
+        );
+        assert_eq!(
+            accepted_events(&root).len(),
+            1,
+            "the resume append landed once; the HOLD must not duplicate it"
+        );
+        assert!(
+            acceptance_intent_path(&root, "job", "job-a").is_file(),
+            "the intent must survive the HOLD for the retry"
+        );
+        clear_injected_audit_fs_failures(&root);
+        let receipt = accept_managed_output(
+            &root,
+            "job",
+            "job-a",
+            "tyler-welch",
+            accept_callback_pure("approved", "approved", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap();
+        assert_eq!(receipt["verdict"], "PASS");
+        assert_eq!(
+            accepted_events(&root).len(),
+            1,
+            "the retry must certify the one committed event, not append a second"
+        );
+    }
+
+    #[test]
+    fn fr7_strict_history_requires_job_manifest_hash() {
+        // FR7/P1.2 — for a job, the manifest hash is part of the
+        // binding: a matching event without one, with an empty one,
+        // or with a malformed one HOLDs; conflicting hashes HOLD;
+        // a valid hash certifies. The pptx kind carries no
+        // manifest, so the rule must not apply to it.
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let intent = committed_job_as(&root, "job-a", "tyler-welch", &auth);
+        let sha = intent["content_sha256"].as_str().unwrap().to_string();
+        let len = intent["content_bytes"].as_u64().unwrap();
+        write_accept_fixtures(&root, "job-a", "tyler-welch", &sha, len);
+        let _receipt = accept_managed_output(
+            &root,
+            "job",
+            "job-a",
+            "tyler-welch",
+            accept_callback_pure("approved", "approved", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap();
+        let events = accepted_events(&root);
+        assert_eq!(events.len(), 1);
+        let event = events[0].clone();
+        let identity = fr5_identity_for(&intent);
+        assert!(
+            event
+                .get("manifest_sha256")
+                .and_then(|v| v.as_str())
+                .is_some_and(is_sha256_hex),
+            "fixture: the committed job event must carry a valid manifest hash"
+        );
+        // Valid hash: certifies.
+        assert!(
+            strict_accepted_history(&[event.clone()], 0, &identity)
+                .unwrap()
+                .is_some(),
+            "a valid manifest hash must certify"
+        );
+        // Missing hash: HOLD.
+        let mut no_hash = event.clone();
+        if let Some(map) = no_hash.as_object_mut() {
+            map.remove("manifest_sha256");
+        }
+        assert!(
+            strict_accepted_history(&[no_hash], 0, &identity).is_err(),
+            "a job event without a manifest hash must HOLD"
+        );
+        // Empty hash: HOLD.
+        let mut empty_hash = event.clone();
+        empty_hash["manifest_sha256"] = serde_json::json!("");
+        assert!(
+            strict_accepted_history(&[empty_hash], 0, &identity).is_err(),
+            "a job event with an empty manifest hash must HOLD"
+        );
+        // Malformed hash: HOLD.
+        let mut bad_hash = event.clone();
+        bad_hash["manifest_sha256"] = serde_json::json!("not-a-sha256");
+        assert!(
+            strict_accepted_history(&[bad_hash], 0, &identity).is_err(),
+            "a job event with a malformed manifest hash must HOLD"
+        );
+        // Conflicting hashes: HOLD.
+        let mut other_hash = event.clone();
+        other_hash["manifest_sha256"] = serde_json::json!(hex_64('f'));
+        assert!(
+            strict_accepted_history(&[event.clone(), other_hash], 0, &identity).is_err(),
+            "conflicting manifest hashes must HOLD"
+        );
+        // PPTX: no manifest hash is the contract, and it certifies.
+        let proot = temp_dir();
+        let pauth = make_presenter(&proot, "tyler-welch");
+        let _pintent = committed_pptx_as(&proot, "take-a", "tyler-welch", &pauth);
+        let _preceipt = accept_managed_output(
+            &proot,
+            "pptx",
+            "take-a",
+            "tyler-welch",
+            accept_callback_pptx_pure("approved", "approved", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap();
+        let pevents = accepted_events(&proot);
+        assert_eq!(pevents.len(), 1);
+        assert!(
+            pevents[0].get("manifest_sha256").is_none(),
+            "fixture: the pptx event must carry no manifest hash"
+        );
+        let pidentity = AcceptanceIdentity {
+            kind: "pptx".to_string(),
+            row_id: "take-a".to_string(),
+            transaction_id: pevents[0]["transaction_id"].as_str().unwrap().to_string(),
+            output_sha256: pevents[0]["output_sha256"].as_str().unwrap().to_string(),
+        };
+        assert!(
+            strict_accepted_history(&pevents, 0, &pidentity)
+                .unwrap()
+                .is_some(),
+            "a pptx event without a manifest hash must still certify"
+        );
+    }
+
+    #[test]
+    fn fr7_accepted_decision_denies_job_event_without_manifest_hash() {
+        // FR7/P1.2 — the consumer query must not certify a job
+        // acceptance whose audit event lost its manifest hash:
+        // strip it from the log and the decision denies; restore
+        // it and the same event certifies.
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let intent = committed_job_as(&root, "job-a", "tyler-welch", &auth);
+        let sha = intent["content_sha256"].as_str().unwrap().to_string();
+        let len = intent["content_bytes"].as_u64().unwrap();
+        write_accept_fixtures(&root, "job-a", "tyler-welch", &sha, len);
+        let _receipt = accept_managed_output(
+            &root,
+            "job",
+            "job-a",
+            "tyler-welch",
+            accept_callback_pure("approved", "approved", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap();
+        assert!(accepted_decision(&root, "job", "job-a").is_some());
+        rewrite_audit_log_events(&root, |e| {
+            if let Some(map) = e.as_object_mut() {
+                map.remove("manifest_sha256");
+            }
+        });
+        assert!(
+            accepted_decision(&root, "job", "job-a").is_none(),
+            "a job event without a manifest hash must not certify"
+        );
+        // Restore the hash from the manifest file bytes: the same
+        // event certifies again.
+        let job_dir = root.join("jobs").join("job-a");
+        let manifest_bytes = fs::read(job_dir.join("render-manifest.json")).unwrap();
+        let manifest_sha = sha256_hex(&manifest_bytes);
+        rewrite_audit_log_events(&root, |e| {
+            e["manifest_sha256"] = serde_json::Value::String(manifest_sha.clone());
+        });
+        assert!(
+            accepted_decision(&root, "job", "job-a").is_some(),
+            "the restored hash must certify again"
+        );
+    }
+
+    #[test]
+    fn fr7_exact_retry_holds_when_job_manifest_hash_stripped() {
+        // FR7/P1.2 — an exact retry must not certify (or heal)
+        // from an audit event whose manifest hash was stripped:
+        // the retry HOLDs instead of returning the committed
+        // receipt, and restores nothing.
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let intent = committed_job_as(&root, "job-a", "tyler-welch", &auth);
+        let sha = intent["content_sha256"].as_str().unwrap().to_string();
+        let len = intent["content_bytes"].as_u64().unwrap();
+        write_accept_fixtures(&root, "job-a", "tyler-welch", &sha, len);
+        let receipt = accept_managed_output(
+            &root,
+            "job",
+            "job-a",
+            "tyler-welch",
+            accept_callback_pure("approved", "approved", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap();
+        assert_eq!(receipt["verdict"], "PASS");
+        rewrite_audit_log_events(&root, |e| {
+            if let Some(map) = e.as_object_mut() {
+                map.remove("manifest_sha256");
+            }
+        });
+        let err = accept_managed_output(
+            &root,
+            "job",
+            "job-a",
+            "tyler-welch",
+            accept_callback_pure("approved", "approved", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("manifest") || err.contains("HOLD"),
+            "an exact retry over a hash-stripped event must HOLD, got {err}"
+        );
+        assert_eq!(
+            accepted_events(&root).len(),
+            1,
+            "the HOLD must not append a second event"
+        );
+    }
+
+    #[test]
+    fn fr7_reconcile_holds_when_recorded_manifest_hash_malformed() {
+        // FR7/P1.2 — append reconciliation: a recorded event whose
+        // manifest hash is malformed must not reconcile Committed,
+        // even when the candidate matches everything else.
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let intent = committed_job_as(&root, "job-a", "tyler-welch", &auth);
+        let sha = intent["content_sha256"].as_str().unwrap().to_string();
+        let len = intent["content_bytes"].as_u64().unwrap();
+        write_accept_fixtures(&root, "job-a", "tyler-welch", &sha, len);
+        let _receipt = accept_managed_output(
+            &root,
+            "job",
+            "job-a",
+            "tyler-welch",
+            accept_callback_pure("approved", "approved", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap();
+        let events = accepted_events(&root);
+        let event = events[0].clone();
+        let identity = fr5_identity_for(&intent);
+        rewrite_audit_log_events(&root, |e| {
+            e["manifest_sha256"] = serde_json::json!("not-a-sha256");
+        });
+        match reconcile_failed_audit_append(&root, &identity, &event) {
+            AuditAppendReconcile::Unknown(why) => {
+                assert!(why.contains("manifest"), "why: {why}");
+            }
+            other => panic!("expected Unknown (malformed manifest hash), got {other:?}"),
+        }
     }
 
     #[test]

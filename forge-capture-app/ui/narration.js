@@ -44,6 +44,30 @@ export const PLAY_RECHECK_MS = 10_000;
 // cleared); a late answer is discarded, never applied.
 export const PLAY_AUTH_LEASE_MS = 10_000;
 
+// FR7/P1.3 — one visibility listener per preview container at a
+// time. A replacement render detaches the previous render's
+// listener (a stale handler must never act on a newer video),
+// and denial/disposal detaches the current one. Keyed by
+// container (WeakMap, so a discarded container releases its
+// entry).
+const previewVisibilityListeners = new WeakMap();
+
+function attachVisibilityListener(container, doc, handler) {
+  detachVisibilityListener(container, doc);
+  previewVisibilityListeners.set(container, { doc, handler });
+  doc.addEventListener("visibilitychange", handler);
+}
+
+function detachVisibilityListener(container, doc) {
+  const current = previewVisibilityListeners.get(container);
+  if (!current) return;
+  const target = doc || current.doc;
+  if (target && typeof target.removeEventListener === "function") {
+    target.removeEventListener("visibilitychange", current.handler);
+  }
+  previewVisibilityListeners.delete(container);
+}
+
 function defaultInvoke(cmd, args) {
   return window.__TAURI_INTERNALS__.invoke(cmd, args);
 }
@@ -313,6 +337,11 @@ export async function renderNarrationPreview(jobResultEl, result, deps = {}) {
         : Date.now());
   const setTimeoutFn = deps.setTimeout || setTimeout;
   const clearTimeoutFn = deps.clearTimeout || clearTimeout;
+  // FR7/P1.3 — the document is resolved up here, before any gate
+  // helper, so no helper can ever run before it initializes (the
+  // hidden guards in gateAndResume/resumeAuthorized read it).
+  const doc =
+    deps.document || (typeof document !== "undefined" ? document : null);
   // FR5/P1.1 — gate sequence: every gate start bumps `gateSeq`, so
   // a late answer (superseded by a newer gate, or by a lease
   // expiry) is discarded, never applied. The one-shot resume is
@@ -354,6 +383,25 @@ export async function renderNarrationPreview(jobResultEl, result, deps = {}) {
     }
   }
 
+  // FR7/P1.3 — invalidate the pending authorization: bump the
+  // gate sequence so any late answer is discarded, drop the
+  // revalidating flag and the one-shot resume, clear the lease
+  // and the active timer, and expire both deadlines. Hiding the
+  // page invalidates the gate instead of merely pausing: a gate
+  // that answers while hidden must never resume playback unseen.
+  // The video itself is left in place (paused by the caller) so
+  // a later user press can gate fresh — only the authorization
+  // is withdrawn.
+  function invalidatePendingGate() {
+    gateSeq += 1;
+    revalidating = false;
+    authorizedResume = false;
+    clearLease();
+    clearActiveTimer();
+    pendingDeadline = 0;
+    activeDeadline = 0;
+  }
+
   // FR6/P1.1 — arm the independent active-expiry timer: it fires
   // at the active deadline even when no timeupdate arrives
   // (suppressed or throttled media events must not extend
@@ -376,6 +424,9 @@ export async function renderNarrationPreview(jobResultEl, result, deps = {}) {
   // request is still current, show a note. A late denial never
   // clears a newer render's video.
   function denyCurrent(text) {
+    // FR7/P1.3 — denial removes the visibility listener: a
+    // denied preview has no gate left to guard.
+    detachVisibilityListener(jobResultEl, doc);
     clearLease();
     clearActiveTimer();
     activeDeadline = 0;
@@ -416,6 +467,10 @@ export async function renderNarrationPreview(jobResultEl, result, deps = {}) {
   // whose deadline passed between the response and the play must
   // never play.
   function resumeAuthorized(seq) {
+    // FR7/P1.3 — never resume while hidden, even if the gate
+    // answered before the page hid (defense in depth: the gate
+    // itself already refuses to resume while hidden).
+    if (doc && doc.hidden) return;
     if (monoNow() >= pendingDeadline) {
       // The gate answered after its deadline (the lease timer
       // itself may be delayed): the authorization is stale.
@@ -450,6 +505,13 @@ export async function renderNarrationPreview(jobResultEl, result, deps = {}) {
         jobId: result.job_id,
       });
       if (seq !== gateSeq) return; // a newer gate owns the answer
+      // FR7/P1.3 — never resume while hidden: the page hid after
+      // this gate started, so the answer is discarded even when
+      // the sequence is still current (a gate started while the
+      // page was hidden must not play either). Visible return
+      // plays nothing on its own — the next user press gates
+      // fresh.
+      if (doc && doc.hidden) return;
       if (monoNow() >= pendingDeadline) {
         // The answer arrived after its deadline (the lease timer
         // itself may have fired late): it is stale, never applied.
@@ -539,19 +601,26 @@ export async function renderNarrationPreview(jobResultEl, result, deps = {}) {
   // return to view with an expired lease must re-prove before any
   // more playback. The active timer is the primary enforcement;
   // this is the backstop for throttled timers.
-  const doc =
-    deps.document || (typeof document !== "undefined" ? document : null);
+  // FR7/P1.3 — hiding invalidates the pending gate (sequence,
+  // timers, deadlines), not just the playback: a gate that
+  // answers while hidden is discarded, never applied. Returning
+  // to view plays nothing on its own — the next user press gates
+  // fresh. The listener is render-local: it is detached on
+  // denial, on replacement (a newer render for the same
+  // container), and on disposal.
+  function onVisibilityChange() {
+    if (!isCurrent()) return;
+    if (doc.hidden) {
+      pauseVideo(video);
+      invalidatePendingGate();
+      return;
+    }
+    if (!video.paused && monoNow() >= activeDeadline) {
+      startRecheckGate();
+    }
+  }
   if (doc && typeof doc.addEventListener === "function") {
-    doc.addEventListener("visibilitychange", () => {
-      if (!isCurrent()) return;
-      if (doc.hidden) {
-        pauseVideo(video);
-        return;
-      }
-      if (!video.paused && monoNow() >= activeDeadline) {
-        startRecheckGate();
-      }
-    });
+    attachVisibilityListener(jobResultEl, doc, onVisibilityChange);
   }
   jobResultEl.appendChild(video);
 }
@@ -751,6 +820,10 @@ export function renderNarrationControls(container, deps = {}) {
   // change, and on disposal. Never restores a preview.
   function invalidatePreview() {
     previewEpoch++;
+    // FR7/P1.3 — disposal removes the preview's visibility
+    // listener (the stored document is used: this closure has no
+    // `doc` of its own).
+    detachVisibilityListener(jobResultEl);
     for (const video of videosIn(jobResultEl)) {
       // Clear the source as well as pausing: a revoked file must
       // have no playable source left behind (FR5/P1.1). A paused

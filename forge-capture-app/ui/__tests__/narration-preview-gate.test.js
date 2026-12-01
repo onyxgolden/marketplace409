@@ -1400,6 +1400,11 @@ function makeFakeDocument() {
     addEventListener(type, fn) {
       (this._handlers[type] ??= []).push(fn);
     },
+    removeEventListener(type, fn) {
+      const list = this._handlers[type] || [];
+      const at = list.indexOf(fn);
+      if (at >= 0) list.splice(at, 1);
+    },
     dispatch(type) {
       for (const fn of this._handlers[type] || []) fn();
     },
@@ -1720,6 +1725,169 @@ describe("FR6 active lease enforcement and visibility (P1.1)", () => {
     expect(video._playCalls).toBe(2);
     expect(video._paused).toBe(false);
     expect(findVideos(jobResultEl)).toHaveLength(1);
+  });
+});
+
+// --- FR7: P1.3 visibility race ----------------------------------------
+// Hiding the page must invalidate the pending authorization, not
+// just pause: a gate that answers while hidden must never resume
+// playback unseen, and returning to view must re-prove before any
+// user playback. The visibility listener and timers are removed
+// on denial and on replacement.
+
+describe("FR7 visibility race (P1.3)", () => {
+  const OUT = "/abs/narration/jobs/narr-0123456789abcdef/output.mp4";
+  const createElement = (tag) => makeFakeEl(tag);
+  const previewSrcForPath = (p) => `asset://${p}`;
+
+  async function authorizedPreview({ doc, timers } = {}) {
+    const jobResultEl = makeFakeEl();
+    let fakeMono = 1_000_000;
+    const t = timers || makeManualTimers();
+    let gate = null;
+    const invoke = async () => (gate ? gate.promise : OUT);
+    const api = {
+      jobResultEl,
+      get fakeMono() {
+        return fakeMono;
+      },
+      set fakeMono(v) {
+        fakeMono = v;
+      },
+      timers: t,
+      invoke,
+      setGate(d) {
+        gate = d;
+      },
+      getGate() {
+        return gate;
+      },
+    };
+    await renderNarrationPreview(jobResultEl, doneResult(), {
+      invoke,
+      createElement,
+      previewSrcForPath,
+      isCurrent: () => true,
+      monotonicNow: () => fakeMono,
+      setTimeout: t.setTimeout,
+      clearTimeout: t.clearTimeout,
+      document: doc,
+    });
+    const [video] = findVideos(jobResultEl);
+    api.video = video;
+    gate = deferred();
+    video.dispatch("play");
+    await gate.resolve(OUT);
+    await flush();
+    await flush();
+    expect(video._playCalls).toBe(1);
+    expect(video._paused).toBe(false);
+    return api;
+  }
+
+  it("deferred allow after hide never resumes playback", async () => {
+    const doc = makeFakeDocument();
+    const api = await authorizedPreview({ doc });
+    const { video } = api;
+    // A recheck gate starts, then the page hides before it
+    // answers: the deferred allow must be discarded, never
+    // applied to the hidden video.
+    api.fakeMono += 60_000;
+    api.setGate(deferred());
+    video.dispatch("timeupdate");
+    expect(video._paused).toBe(true);
+    doc.hidden = true;
+    doc.dispatch("visibilitychange");
+    await api.getGate().resolve(OUT);
+    await flush();
+    await flush();
+    expect(video._playCalls).toBe(1);
+    expect(video._paused).toBe(true);
+    expect(findVideos(api.jobResultEl)).toHaveLength(1);
+  });
+
+  it("hide during an active recheck discards the gate; visible return needs fresh proof", async () => {
+    const doc = makeFakeDocument();
+    const api = await authorizedPreview({ doc });
+    const { video } = api;
+    // Recheck gate pending, then hide: its allow is discarded.
+    api.fakeMono += 60_000;
+    api.setGate(deferred());
+    video.dispatch("timeupdate");
+    expect(video._paused).toBe(true);
+    doc.hidden = true;
+    doc.dispatch("visibilitychange");
+    await api.getGate().resolve(OUT);
+    await flush();
+    await flush();
+    expect(video._playCalls).toBe(1);
+    expect(video._paused).toBe(true);
+    // Visible again: nothing plays on its own — the video stays
+    // paused until the user presses play, and that press gates
+    // fresh before any playback.
+    doc.hidden = false;
+    doc.dispatch("visibilitychange");
+    expect(video._paused).toBe(true);
+    expect(video._playCalls).toBe(1);
+    api.setGate(deferred());
+    video.dispatch("play");
+    expect(video._paused).toBe(true);
+    await api.getGate().resolve(OUT);
+    await flush();
+    await flush();
+    expect(video._playCalls).toBe(2);
+    expect(video._paused).toBe(false);
+    expect(findVideos(api.jobResultEl)).toHaveLength(1);
+  });
+
+  it("denial removes the visibility listener and all timers", async () => {
+    const jobResultEl = makeFakeEl();
+    const doc = makeFakeDocument();
+    const timers = makeManualTimers();
+    let gate = null;
+    const invoke = async () => (gate ? gate.promise : OUT);
+    await renderNarrationPreview(jobResultEl, doneResult(), {
+      invoke,
+      createElement,
+      previewSrcForPath,
+      isCurrent: () => true,
+      monotonicNow: () => 1_000_000,
+      setTimeout: timers.setTimeout,
+      clearTimeout: timers.clearTimeout,
+      document: doc,
+    });
+    expect((doc._handlers.visibilitychange || []).length).toBe(1);
+    const [video] = findVideos(jobResultEl);
+    gate = deferred();
+    video.dispatch("play");
+    await gate.reject(new Error("denied"));
+    await flush();
+    await flush();
+    expect(findVideos(jobResultEl)).toHaveLength(0);
+    expect((doc._handlers.visibilitychange || []).length).toBe(0);
+    expect(timers.pendingCount()).toBe(0);
+  });
+
+  it("a replacement render detaches the previous visibility listener", async () => {
+    const jobResultEl = makeFakeEl();
+    const doc = makeFakeDocument();
+    const invoke = async () => OUT;
+    await renderNarrationPreview(jobResultEl, doneResult(), {
+      invoke,
+      createElement,
+      previewSrcForPath,
+      isCurrent: () => true,
+      document: doc,
+    });
+    expect((doc._handlers.visibilitychange || []).length).toBe(1);
+    await renderNarrationPreview(jobResultEl, doneResult(), {
+      invoke,
+      createElement,
+      previewSrcForPath,
+      isCurrent: () => true,
+      document: doc,
+    });
+    expect((doc._handlers.visibilitychange || []).length).toBe(1);
   });
 });
 
