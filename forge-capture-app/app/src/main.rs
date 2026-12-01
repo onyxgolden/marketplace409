@@ -5330,31 +5330,11 @@ fn narration_append_audit(
     root: &std::path::Path,
     event: serde_json::Value,
 ) -> Result<(), String> {
-    use std::io::Write;
-    let audit_dir = root.join("audit");
-    std::fs::create_dir_all(&audit_dir)
-        .map_err(|e| format!("cannot create audit dir: {e}"))?;
-    let mut line = serde_json::Map::new();
-    line.insert(
-        "at".to_string(),
-        serde_json::Value::String(forge_capture_core::timestamp::now_utc_iso8601()),
-    );
-    if let serde_json::Value::Object(map) = event {
-        for (k, v) in map {
-            line.insert(k, v);
-        }
-    }
-    let text = serde_json::to_string(&serde_json::Value::Object(line))
-        .map_err(|e| format!("cannot encode audit event: {e}"))?;
-    let mut f = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(audit_dir.join("audit-log.jsonl"))
-        .map_err(|e| format!("cannot open audit log: {e}"))?;
-    f.write_all(text.as_bytes())
-        .and_then(|_| f.write_all(b"\n"))
-        .map_err(|e| format!("cannot append to audit log: {e}"))?;
-    Ok(())
+    // Delegates to the shared managed-output store's coordinated
+    // writer: every audit append goes through the registry lock, so
+    // concurrent processes cannot interleave bytes. Same line format
+    // as before (`at` + event fields).
+    forge_capture_core::managed_output_store::append_audit_event(root, &event)
 }
 
 fn narration_sha256_file_hex(path: &std::path::Path) -> Result<String, String> {
@@ -6314,6 +6294,15 @@ fn narration_accept_output(
     // attachment below.
     let (output_sha256, mut manifest) =
         narr::verify_acceptance_output(&job_dir, &result)?;
+    // Shared managed-output gate: recover any unresolved publication
+    // intents first, then require a COMMITTED registry entry with
+    // matching live bytes and currently active consent. A revoked
+    // output cannot be accepted, regardless of any stale UI manifest.
+    forge_capture_core::managed_output_store::recover_unresolved_intents(&root)
+        .map_err(|e| format!("managed-output recovery failed: {e}"))?;
+    forge_capture_core::managed_output_store::verify_managed_access(
+        &root, "job", &dto.job_id,
+    )?;
     let now = forge_capture_core::timestamp::now_utc_iso8601();
     let mut receipt = narr::AcceptanceReceipt {
         version: 1,

@@ -1010,11 +1010,31 @@ def _completion_spool(tmp_path, monkeypatch):
     pdir.mkdir(parents=True)
     artifact = pdir / "consent-artifact.mp4"
     artifact.write_bytes(b"fake video bytes")
+    artifact_sha = lib.sha256_bytes(b"fake video bytes")
     (pdir / "consent.json").write_text(json.dumps({
         "version": 1, "presenter_id": "tyler-welch", "status": "active",
         "scope": ["voice"],
-        "artifact_sha256": lib.sha256_bytes(b"fake video bytes"),
+        "artifact_sha256": artifact_sha,
         "consent_artifact_path": "consent-artifact.mp4"}))
+    # The shared managed-output store captures the exact dispatch
+    # authorization (consent + enrollment + model identity) after
+    # enrollment and re-checks it at publication, so the spool needs a
+    # real enrollment file — the stubbed enroll_presenter does not
+    # write one.
+    (pdir / "enrollment.json").write_text(json.dumps({
+        "version": 1, "presenter_id": "tyler-welch",
+        "consent_receipt_version": 1,
+        "consent_artifact_sha256": artifact_sha,
+        "model_id": "openvoice-v2",
+        "model_version": "checkpoints_v2_0417",
+        "model_code_commit": "74a1d147b17a8c3092dd5430504bd83ef6c7eb23",
+        "weights_sha256": runner.WEIGHTS_SHA256_PINNED,
+        "reference_audio_sha256": "a" * 64,
+        "preprocessing_version": "1",
+        "speaker_embedding_path": "speaker_embedding.json",
+        "reference_clip_path": "reference.wav",
+        "created_at": "2026-12-01T00:00:00Z", "last_used_at": None,
+        "status": "active"}))
     capture = tmp_path / "capture.mp4"
     capture.write_bytes(b"fake capture bytes")
     capture_sha = lib.sha256_file(capture)
@@ -1123,22 +1143,24 @@ def test_runner_completion_holds_presenter_lock(tmp_path, monkeypatch):
     """Publication happens UNDER the presenter lock: a nested lock
     acquisition attempted while result.json is being written must
     time out — proving the completion critical section is serialized
-    against revocation, not merely checked before it."""
+    against revocation, not merely checked before it. (The store
+    writes result.json through its own atomic writer now, so the spy
+    hooks that writer instead of the runner's write_json.)"""
     root, job_dir, job_id, receipt_path = _completion_spool(tmp_path, monkeypatch)
     _stub_heavy_runner(monkeypatch)
-    real_write_json = runner.write_json
+    real_atomic_write = runner.store._atomic_write_json
     lock_seen_held = []
 
-    def spying_write_json(path, data):
+    def spying_atomic_write(path, data):
         if Path(path).name == "result.json" and Path(path).parent == job_dir:
             try:
                 with lib.presenter_lock(root, "tyler-welch", timeout=0.3):
                     lock_seen_held.append(False)
             except TimeoutError:
                 lock_seen_held.append(True)
-        return real_write_json(path, data)
+        return real_atomic_write(path, data)
 
-    monkeypatch.setattr(runner, "write_json", spying_write_json)
+    monkeypatch.setattr(runner.store, "_atomic_write_json", spying_atomic_write)
     rc = runner.process_job(root, job_dir, tmp_path / "ckpt",
                             "ffmpeg", "ffprobe", receipt_path)
     assert rc == 0

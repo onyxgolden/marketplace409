@@ -91,6 +91,7 @@ pub mod dxgi_duplication;
 pub mod engines;
 pub mod hotkey;
 pub mod library_index;
+pub mod managed_output_store;
 pub mod meeting;
 pub mod model_pack;
 pub mod narration;

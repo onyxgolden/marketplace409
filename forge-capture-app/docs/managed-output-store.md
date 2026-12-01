@@ -1,0 +1,320 @@
+# Shared managed-output publication / consent / revocation store — design
+
+Date: 2026-12-01. Base: marketplace409 main `bce5405b`. Parent: PR #872 FR3
+verdict `ce4b44ab7`; scope brief `capture-pptx-shared-registry-scope-2026-12-01.md`.
+One local managed-output authority for existing job renders and PPTX takes.
+Implemented in two languages against ONE on-disk contract so the Python sidecar
+and the Rust core genuinely cooperate: `narration-sidecar/managed_output_store.py`
+and `core/src/managed_output_store.rs`. Wire format, lock file, schema, state
+machine and recovery rules are identical; neither language keeps a parallel
+registry.
+
+## 1. On-disk layout (under the narration root `<root>`)
+
+| Path | Contents |
+|---|---|
+| `managed-outputs.json` | The authoritative registry. Strict versioned typed schema (§3). |
+| `.managed-outputs-lock` | The registry lock file. Created once, never deleted or recreated. OS advisory lock on this file (flock / LockFileEx) — the same mechanism as the presenter lock. |
+| `publication-intents/<txid>.json` | Write-ahead intent records (§4), one per transaction, create-exclusive. |
+| `project-fences/<project_id>.json` | Project deletion fences (§6), one per fenced project, create-exclusive. |
+| `audit/audit-log.jsonl` | Append-only audit log (format unchanged). Publication audit events are written under the registry lock; all other existing events are routed through the same coordinated writer. |
+| `presenters/<id>/.narration-lock` | The existing presenter lock (unchanged). |
+
+No other files are owned by the store. The store never writes outside `<root>`
+except the destination file itself, which must be a validated owned path
+inside `<root>` (§5).
+
+## 2. Locking and lock order
+
+- **Registry lock**: one cross-process OS-backed lock at the narration root,
+  file `.managed-outputs-lock`. Bounded acquisition (30 s, same as the
+  presenter lock), timeout fails closed. Owner death releases the OS lock.
+  The file identity is stable: it is opened with create-if-missing and never
+  unlinked or recreated — deleting/recreating it would break the lock.
+- **Lock order (mandatory, both languages):**
+  `project lifecycle fence (when required) → presenter lock → registry lock`.
+  A presenter/project lock is NEVER acquired while the registry lock is held.
+  Recovery enumerates intents under the registry lock, releases it, then
+  acquires ordered locks and revalidates before applying any effect.
+- **Revocation**: closes consent under the presenter lock BEFORE taking the
+  inventory, then takes the registry lock. No model work and no long waits
+  while the registry lock is held.
+- **Audit coordination**: every audit append goes through the registry lock
+  (short critical section). This is what makes R01's "no audit corruption"
+  hold across processes. Callers that already hold the presenter lock
+  acquire the registry lock after it (legal order); callers holding no lock
+  acquire it directly.
+- No claim of protection against arbitrary noncooperating OS access: a
+  process that bypasses the store can still corrupt the files. The store
+  detects it (strict validation + HOLD) instead of silently adopting it.
+
+## 3. Registry schema (strict, versioned, lossless)
+
+Document: `{"version": 2, "outputs": [...]}`. Version 1 documents (the
+current on-disk shape) are accepted and preserved losslessly: valid legacy
+rows keep every field verbatim, including unknown fields; unknown fields on
+any row are preserved on write-back. Anything else is a HOLD, never a
+filter or reset:
+
+- doc must be a JSON object; `version` must be the integer 1 or 2
+  (any other version → HOLD — mixed-version writer coexistence is prohibited);
+- `outputs` must be a list (missing / non-list → HOLD);
+- every row must be an object; required fields per version (v1:
+  `job_id, presenter_id, output_file, output_sha256, status`; v2:
+  `kind, id, presenter_id, destination, content_sha256, status,
+  transaction_id, authorization`);
+- `status` must be `"active"` or `"consent_revoked"`;
+- SHA fields must be 64 lowercase hex;
+- duplicate identity `(kind, id)` → HOLD; two active rows for the same
+  identity with different content hashes → HOLD (conflicting state);
+- malformed JSON, unreadable file, or a directory in place of the file →
+  HOLD, original bytes untouched, no new visible final.
+
+Row identity: `(kind, id)` with `kind` in `{"job", "pptx"}`. Legacy v1 rows
+infer `kind="job"`, `id=job_id`. New rows additionally bind:
+`presenter_id`, `project_id`/`step_id` (PPTX only), `destination` (normalized
+root-relative owned path), `content_sha256`, `content_bytes`,
+`authorization` (exact consent receipt identity/version/digest/scope and
+enrollment/embedding/validated model receipt digests — see §7),
+`transaction_id`, `publication_state` (`"committed"`), plus unknown fields
+preserved. No raw narration text and no voice samples are stored in the
+registry or the audit log.
+
+## 4. Durable transaction contract (write-ahead intents)
+
+Intent record (`publication-intents/<txid>.json`, create-exclusive, versioned
+typed):
+
+```
+{version: 1, transaction_id, kind, id, presenter_id, project_id, step_id,
+ destination, content_sha256, content_bytes,
+ authorization: {consent_receipt_version, consent_artifact_sha256,
+   consent_scope, enrollment_reference_audio_sha256, enrollment_weights_sha256,
+   model_id, model_version, model_code_commit, enrollment_status},
+ state, created_at, updated_at,
+ history: [{state, at, note}]}
+```
+
+State sequence (names fixed, semantics mandatory):
+
+```
+PREPARED -> FILES_PUBLISHED -> REGISTERED -> AUDITED -> COMMITTED
+```
+
+- `PREPARED`: intent persisted BEFORE any final file becomes visible. Carries
+  all owned derivative paths/hashes and the exact authorization snapshot.
+- `FILES_PUBLISHED`: the final files exist at their owned destinations with
+  verified hashes (exclusive staging, no-replace final publication — never a
+  check-then-`os.replace` on an existing final).
+- `REGISTERED`: the registry row is durably written.
+- `AUDITED`: the publication audit event is durably appended (stable
+  transaction id, exactly-once logical effect; a torn append is handled by
+  retrying the append without deleting prior audit lines).
+- `COMMITTED`: the visibility marker is flipped (job `.done`, PPTX success
+  reply). Only now may any consumer treat the output as published.
+
+Each transition is idempotent and recoverable: the intent file is updated by
+atomic temp+replace (+fsync of file and directory where the platform
+supports it). No public success is reported before COMMITTED. A transaction
+may also end in `ABORTED` (failed publication, owned finals deleted),
+`REVOKED` (authorization revoked/replaced while unresolved, owned finals
+deleted/unpublished), or `UNCERTAIN` (ambiguity/read/permission error:
+quarantined logically — access denied, evidence retained, explicit HOLD;
+never pretended success). `UNCERTAIN` resolves only to `ABORTED` or
+`REVOKED` with a recorded reason; re-publication always uses a NEW
+transaction id — an old intent is never resurrected.
+
+Crash guarantees (documented, not overstated): each intent transition is a
+single atomic file replace on the local filesystem; the registry write and
+the audit append are each single durable writes; there is NO claim of atomic
+multi-file rename. Recovery (§5) is what makes multi-file crashes safe: it
+re-derives the true state from the intent + live bytes + registry + markers
+and finishes or aborts idempotently.
+
+## 5. Recovery (on restart, before affected access)
+
+`recover_unresolved_intents` runs under the registry lock at runner startup,
+before revocation inventory, and before acceptance access. For each
+non-terminal intent, in order:
+
+1. Validate the intent record and the destination path/ownership/hash.
+   Malformed intent → leave the file, report UNCERTAIN, deny access.
+2. If the authorization is revoked/replaced (consent revoked, enrollment
+   replaced, receipt changed) → delete/unpublish ONLY the proven owned
+   derivatives, record the aborted/revoked result, transition to `REVOKED`.
+3. Else if the live bytes, registry row, markers and authorization all agree
+   the publication actually completed (e.g. crash after COMMITTED marker but
+   before the intent transition) → finish idempotently, transition to
+   `COMMITTED`. Exact logical output/audit exactly once.
+4. Else if the job is terminally failed (`.failed` + failed `result.json`) or
+   the publication can be proven not to have completed → delete owned finals,
+   transition to `ABORTED`.
+5. Else (ambiguity, read/permission error) → `UNCERTAIN`, deny access,
+   retain evidence, explicit HOLD.
+
+A registry entry alone — especially a stale active entry — never proves a
+successful publication: access requires the committed intent + live bytes +
+current authorization (§8). Legacy untracked files are inventoried separately,
+never adopted as published, and require evidence or manual disposition.
+Existing revoked outputs cannot resurrect on retry. No automatic
+re-enrollment or regrant.
+
+## 6. Project deletion fencing
+
+No project-delete command exists at this base, so the fence is the primitive
+the future delete command and in-flight attempts will use — implemented and
+tested here, not just documented:
+
+- `fence_project(root, project_id, reason)`: create-exclusive fence record.
+  While fenced, no new publication for that project may start, and no new
+  attempt may be created for it.
+- Publication checks the fence before creating an intent (PPTX intents carry
+  `project_id`; job intents carry none and are unaffected).
+- `reconcile_project(root, project_id)`: enumerates the project's registry
+  rows and intents, verifies each committed row's file exists with matching
+  hash, lists unresolved intents, and proves no other project's data was
+  touched (the function only ever names the given project).
+- `unfence_project(root, project_id)`: allowed only after reconciliation
+  shows no in-flight intent for the project; otherwise HOLD.
+- Reopen/delete isolation is verified by tests (fence → publish refused;
+  in-flight intent listed by reconcile; unfence → publish allowed;
+  other-project rows untouched).
+
+## 7. Consent and revocation
+
+- **Dispatch/start**: capture the exact qualified receipt and
+  enrollment/embedding/model identity (`capture_authorization`): consent
+  receipt version + artifact SHA-256 + typed scope, enrollment status +
+  consent receipt version + consent artifact SHA-256 + model id/version/code
+  commit + weights SHA-256 + reference-audio SHA-256 + preprocessing
+  version. Typed scope, matching presenter, approved artifact digest, active
+  enrollment.
+- **Publication**: re-check the SAME identities under the presenter lock
+  (`verify_authorization`), not merely active status. Revoke/regrant or
+  enrollment/embedding/receipt replacement during generation invalidates the
+  work — publication is refused and the job fails closed.
+- **Revocation**: the durable pending transaction's inventory now includes
+  registered outputs AND unresolved intents for the presenter (including
+  final-without-registry and stage-only cases). Gate closes first, pending /
+  in-flight publication is blocked, exact owned files are enumerated,
+  unpublished, and the existing explicit deletion policy is performed
+  (derived voice assets deleted; source capture, consent artifact and
+  immutable audit preserved; exported/unmanaged user files and cross-project
+  paths never deleted). Each effect is confirmed before success; a failed
+  delete remains a restartable HOLD.
+- **Access after revoke** fails regardless of any stale UI manifest: the
+  access check (§8) reads the registry row status + committed intent +
+  current authorization, never a cached manifest.
+
+## 8. Access check (the committed-proof consumer)
+
+`check_access(root, kind, id)` returns allowed/denied with a reason.
+Allowed only when ALL hold:
+
+1. a registry row exists for `(kind, id)` with status `"active"`;
+2. the row's `transaction_id` names an intent in state `COMMITTED`
+   (legacy v1 rows have no transaction id: they are allowed only when the
+   live file exists, its hash equals the row, and the presenter's consent is
+   currently active — the best provable statement for pre-store rows, and
+   the limitation is documented, not hidden);
+3. the destination file exists, is the canonical owned path (no alias /
+   reparse / junction escape, no case-alias on case-insensitive filesystems,
+   no external destination), and its live SHA-256 equals the row;
+4. the presenter's current consent is active (a revoked receipt denies,
+   even with a stale active row — the row would already have been
+   unpublished by revocation, and this is the second line of defence).
+
+Wrong digest / presenter / model / attempt, a duplicate active row, or a
+stale revoked entry all deny. The acceptance command calls this before
+recording any verdict; a denied check fails the command, never the output.
+The previous take is preserved: a new attempt uses a new identity, so the
+old committed row is untouched until the new publication commits.
+
+## 9. What this PR does NOT do
+
+- No PPTX production path: the store implements the `pptx` kind and its
+  tests, but no caller publishes PPTX takes yet. The production PPTX path
+  stays disabled until the combined review with #872 (which re-bases onto
+  this store at the reviewed head).
+- No new enrollment, no model weights, no paid services, no network
+  inference, no rendering rewrite. Existing job-render behavior and lock
+  ordering are preserved; the completion block's observable effects
+  (result.json → registry → .done → audit) keep their order and content.
+- No process-lifecycle work (Windows Job Object / process-tree ownership):
+  that is the separate dependency the FR3 verdict calls for.
+- No live migration or test in this scope. Mixed-version writers are
+  prohibited by the strict version check, not migrated.
+- Deployment: quiesce all writers before first running the new store,
+  preserve existing data, roll back only to a compatible safe implementation
+  or to disabled access (never to the old uncoordinated writers while new
+  intents exist). Rollback rehearsal is R10.
+
+## 10. Acceptance battery (R01–R10) — where each is proven
+
+- R01 concurrent distinct presenters (PPTX/PPTX, job/job, job/PPTX): Python
+  multiprocessing test with real subprocess writers + Rust thread test +
+  a cross-language test (Python subprocess publishes, Rust test consumes
+  and verifies). No lost entries, no audit corruption; same
+  identity/destination duplicate refused without clobber.
+- R02 lock contention, timeout, process death while held, recovery,
+  lock-order stress: subprocess killed while holding the registry lock →
+  OS releases it, next acquire succeeds; timeout fails closed; no deadlock
+  or unowned lock deletion (the lock file is never unlinked).
+- R03 fault/kill at every persisted state and between intent/rename/
+  registry/audit/done/reply; restart twice; exact logical output/audit once
+  or explicit denied recovery; no invisible orphan, no duplicate final.
+- R04 malformed JSON and valid-JSON wrong schema/version/missing
+  outputs/non-object rows/duplicate/conflicting entries, unreadable file:
+  original bytes unchanged, no new visible final.
+- R05 revoke during model work, before rename, after rename before
+  registry, after registry before audit, after committed publication;
+  revoke/regrant and embedding/enrollment/receipt replacement; old attempt
+  never published as current.
+- R06 actual Rust `execute_revocation` on Python-created legacy job +
+  PPTX registered/unregistered intent-owned output; deletion/unpublish
+  confirmed; permission failure restartable; source/consent/audit and
+  unrelated project preserved.
+- R07 canonical owned paths, case alias, symlink/junction, wrong
+  project/step, duplicate attempt across paths, final appeared before
+  publish; real Windows test for junctions (`#[cfg(windows)]`, fails loudly
+  if the junction cannot be created — a privilege skip is not proof);
+  in-flight project deletion/reopen.
+- R08 normal result, nonzero exit, timeout/cancel after publish and poll
+  error consume the same committed proof (`check_access`); wrong
+  digest/presenter/model/attempt, duplicate active row, stale revoked entry
+  deny; previous take preserved.
+- R09 existing job-render completion, result/manifest/acceptance/markers,
+  legacy registry read, revoked output handling, no lazy enrollment; full
+  regression Rust core/app, Python and Capture JS. Clean-base Python
+  failures established in the identical environment before the change
+  (122 passed, 0 failed).
+- R10 documented recovery/rollback rehearsal with synthetic historical data,
+  exact hashes, no reset/delete to fix tests.
+
+## Implementation notes (as built, 2026-12-01)
+
+- **Cross-language proof.** `core/tests/managed_output_store_crosslang.rs`
+  (R01/R06): real Python publisher subprocesses publish job + PPTX rows;
+  the Rust store reads them, `check_access` allows them, and the actual
+  Rust `execute_revocation` consumes them (unpublishes the job + PPTX
+  rows, revokes the unresolved intent and deletes its finals, leaves the
+  unrelated presenter's job active). The fixture/publisher helpers live in
+  `narration-sidecar/managed_output_test_support.py` — stdlib only, no
+  pytest import — so the Rust tests can drive them with a plain `python3`
+  on any machine that runs the app (the pytest battery imports from it).
+- **Canonical job ids.** `narration::scan_jobs` only inventories valid
+  job ids (`narr-` + 16 hex chars); a registry row with a non-canonical
+  job id is still unpublished by revocation through the registry path
+  (step f), but the `.queued`-blocking path (step e) cannot see it.
+  Production job ids are always canonical (the app generates them), so
+  this is a fixture rule, not a production gap; the cross-language test
+  uses canonical ids for job rows.
+- **App crate on Linux.** `cargo check -p forge-capture-app` fails on
+  this VM at the `gdk-sys` system build script — a pre-existing
+  Linux/GTK platform limitation, unrelated to this change. App-crate
+  tests and the Windows junction test (`#[cfg(windows)]`) are Windows-side
+  evidence, owed on the iBUYPOWER inside the Norton window (disabled
+  ~09:55–14:55 CST Dec 1) or documented as owed after it.
+- **Error wording.** The store's not-a-file error says "managed outputs
+  registry … is not a file (HOLD)" — the wording is load-bearing: the
+  existing revocation test asserts the failure names "managed outputs".
