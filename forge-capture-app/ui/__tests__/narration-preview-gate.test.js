@@ -21,6 +21,9 @@ function makeFakeEl(tag = "div") {
     src: null,
     _innerHTML: "",
     _handlers: {},
+    _parent: null,
+    _removed: false,
+    _paused: false,
     get innerHTML() {
       return this._innerHTML;
     },
@@ -32,6 +35,7 @@ function makeFakeEl(tag = "div") {
       return this.children.filter((c) => c.tagName === "OPTION");
     },
     appendChild(child) {
+      child._parent = this;
       this.children.push(child);
       return child;
     },
@@ -40,6 +44,19 @@ function makeFakeEl(tag = "div") {
     },
     setAttribute() {},
     removeAttribute() {},
+    remove() {
+      this._removed = true;
+      if (this._parent) {
+        const at = this._parent.children.indexOf(this);
+        if (at >= 0) this._parent.children.splice(at, 1);
+      }
+    },
+    pause() {
+      this._paused = true;
+    },
+    dispatch(type) {
+      for (const fn of this._handlers[type] || []) fn();
+    },
   };
   return el;
 }
@@ -288,6 +305,392 @@ describe("revocation clears the preview (controls integration)", () => {
     expect(jobResultEl.children).toHaveLength(0);
     expect(findVideos(jobResultEl)).toHaveLength(0);
     expect(els["narration-record-acceptance"].disabled).toBe(true);
+    controls.dispose();
+  });
+});
+
+// --- FR3: P1.2 stale asynchronous preview authorization ----------------------
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function fireClick(el) {
+  const handlers = el._handlers.click || [];
+  return (async () => {
+    for (const fn of handlers) await fn();
+  })();
+}
+
+describe("FR3 preview generation binding (P1.2)", () => {
+  it("a deferred gate resolving after invalidation appends no video", async () => {
+    const jobResultEl = makeFakeEl();
+    const gate = deferred();
+    let current = true;
+    const p = renderNarrationPreview(jobResultEl, doneResult(), {
+      invoke: () => gate.promise,
+      createElement: (tag) => makeFakeEl(tag),
+      previewSrcForPath: (p) => `asset://${p}`,
+      isCurrent: () => current,
+    });
+    await flush();
+    // Job switched / consent revoked while the gate was in flight.
+    current = false;
+    gate.resolve("/abs/narration/jobs/narr-0123456789abcdef/output.mp4");
+    await p;
+    await flush();
+    expect(findVideos(jobResultEl)).toHaveLength(0);
+  });
+
+  it("an earlier job's late gate response never attaches to the newer job", async () => {
+    const jobResultEl = makeFakeEl();
+    const gateA = deferred();
+    let currentA = true;
+    const pA = renderNarrationPreview(jobResultEl, doneResult(), {
+      invoke: () => gateA.promise,
+      createElement: (tag) => makeFakeEl(tag),
+      previewSrcForPath: (p) => `asset://${p}`,
+      isCurrent: () => currentA,
+    });
+    await flush();
+    // Job switch: A's request is stale; B renders immediately.
+    currentA = false;
+    const resultB = doneResult();
+    resultB.job_id = "narr-aaaaaaaaaaaaaaaa";
+    await renderNarrationPreview(jobResultEl, resultB, {
+      invoke: async () => "/abs/other/output.mp4",
+      createElement: (tag) => makeFakeEl(tag),
+      previewSrcForPath: (p) => `asset://${p}`,
+      isCurrent: () => true,
+    });
+    expect(findVideos(jobResultEl)).toHaveLength(1);
+    expect(findVideos(jobResultEl)[0].src).toBe("asset:///abs/other/output.mp4");
+    gateA.resolve("/abs/narration/jobs/narr-0123456789abcdef/output.mp4");
+    await pA;
+    await flush();
+    expect(findVideos(jobResultEl)).toHaveLength(1);
+    expect(findVideos(jobResultEl)[0].src).toBe("asset:///abs/other/output.mp4");
+  });
+
+  it("a denied preview pauses and removes an existing video and never sends the user to an external player", async () => {
+    const jobResultEl = makeFakeEl();
+    const stale = makeFakeEl("video");
+    jobResultEl.appendChild(stale);
+    const invoke = async () => {
+      throw new Error("managed-output access denied for (job, narr-0123456789abcdef)");
+    };
+    await renderNarrationPreview(jobResultEl, doneResult(), {
+      invoke,
+      createElement: (tag) => makeFakeEl(tag),
+      previewSrcForPath: (p) => `asset://${p}`,
+    });
+    expect(findVideos(jobResultEl)).toHaveLength(0);
+    expect(stale._paused).toBe(true);
+    const notes = findNotes(jobResultEl);
+    expect(notes.length).toBeGreaterThanOrEqual(1);
+    for (const n of notes) expect(n.textContent).not.toMatch(/video player/i);
+  });
+
+  it("a non-string gate return also clears an existing video without an external-player instruction", async () => {
+    const jobResultEl = makeFakeEl();
+    const stale = makeFakeEl("video");
+    jobResultEl.appendChild(stale);
+    await renderNarrationPreview(jobResultEl, doneResult(), {
+      invoke: async () => null,
+      createElement: (tag) => makeFakeEl(tag),
+      previewSrcForPath: (p) => `asset://${p}`,
+    });
+    expect(findVideos(jobResultEl)).toHaveLength(0);
+    expect(stale._paused).toBe(true);
+    for (const n of findNotes(jobResultEl)) {
+      expect(n.textContent).not.toMatch(/video player/i);
+    }
+  });
+
+  it("playback revalidates the gate; a denial pauses and removes the video", async () => {
+    const jobResultEl = makeFakeEl();
+    let gateCalls = 0;
+    let allow = true;
+    const invoke = async (cmd, args) => {
+      gateCalls++;
+      expect(cmd).toBe("narration_preview_output");
+      expect(args).toEqual({ jobId: JOB_ID });
+      if (!allow) throw new Error("managed-output access denied");
+      return "/abs/narration/jobs/narr-0123456789abcdef/output.mp4";
+    };
+    await renderNarrationPreview(jobResultEl, doneResult(), {
+      invoke,
+      createElement: (tag) => makeFakeEl(tag),
+      previewSrcForPath: (p) => `asset://${p}`,
+    });
+    const videos = findVideos(jobResultEl);
+    expect(videos).toHaveLength(1);
+    // External consent change: the gate now denies.
+    allow = false;
+    videos[0].dispatch("play");
+    await flush();
+    expect(videos[0]._paused).toBe(true);
+    expect(findVideos(jobResultEl)).toHaveLength(0);
+    expect(gateCalls).toBe(2);
+    expect(
+      findNotes(jobResultEl).some((n) =>
+        /no longer available/i.test(n.textContent),
+      ),
+    ).toBe(true);
+  });
+
+  it("playback revalidation keeps the video when the gate still allows", async () => {
+    const jobResultEl = makeFakeEl();
+    let gateCalls = 0;
+    const invoke = async () => {
+      gateCalls++;
+      return "/abs/narration/jobs/narr-0123456789abcdef/output.mp4";
+    };
+    await renderNarrationPreview(jobResultEl, doneResult(), {
+      invoke,
+      createElement: (tag) => makeFakeEl(tag),
+      previewSrcForPath: (p) => `asset://${p}`,
+    });
+    expect(findVideos(jobResultEl)).toHaveLength(1);
+    findVideos(jobResultEl)[0].dispatch("play");
+    await flush();
+    expect(findVideos(jobResultEl)).toHaveLength(1);
+    expect(gateCalls).toBe(2);
+  });
+});
+
+describe("FR3 controls integration (P1.2)", () => {
+  let savedDocument;
+  let savedWindow;
+
+  beforeEach(() => {
+    savedDocument = globalThis.document;
+    savedWindow = globalThis.window;
+    globalThis.document = { createElement: (tag) => makeFakeEl(tag) };
+    globalThis.window = {
+      confirm: () => true,
+      prompt: () => "test reason",
+      __TAURI_INTERNALS__: { convertFileSrc: (p) => `asset://${p}` },
+    };
+  });
+
+  afterEach(() => {
+    if (savedDocument === undefined) delete globalThis.document;
+    else globalThis.document = savedDocument;
+    if (savedWindow === undefined) delete globalThis.window;
+    else globalThis.window = savedWindow;
+  });
+
+  const CONTROL_IDS = [
+    "narration-root", "narration-presenter", "narration-presenter-status",
+    "narration-consent-detail", "narration-revoke", "narration-revoke-status",
+    "narration-consent-status", "narration-capture-path",
+    "narration-capture-duration", "narration-segments-body",
+    "narration-script-status", "narration-create-job", "narration-job-status",
+    "narration-job-result", "narration-record-acceptance",
+    "narration-acceptance-status", "narration-jobs", "narration-jobs-status",
+    "narration-refresh-jobs", "narration-refresh-presenters",
+    "narration-consent-id", "narration-consent-name",
+    "narration-consent-artifact", "narration-consent-recorded-at",
+    "narration-consent-reviewed-by", "narration-register-consent",
+    "narration-add-step", "narration-presenter-decision",
+    "narration-presenter-by", "narration-reviewer-decision",
+    "narration-reviewer-by", "narration-acceptance-notes",
+  ];
+
+  function mountControls(invoke) {
+    const els = {};
+    for (const id of CONTROL_IDS) els[id] = makeFakeEl();
+    els["narration-presenter"].value = "tyler-welch";
+    els["narration-record-acceptance"].disabled = true;
+    const container = {
+      innerHTML: "",
+      dataset: {},
+      querySelector(sel) {
+        return els[sel.slice(1)] || null;
+      },
+    };
+    const controls = renderNarrationControls(container, { invoke });
+    return { els, container, controls };
+  }
+
+  function baseInvoke(overrides = {}) {
+    const calls = [];
+    const invoke = async (cmd, args) => {
+      calls.push({ cmd, args });
+      if (overrides[cmd]) return overrides[cmd](args);
+      switch (cmd) {
+        case "narration_root_path":
+          return "/fake/narration";
+        case "narration_list_presenters":
+          return [{ presenter_id: "tyler-welch", display_name: "Tyler Welch" }];
+        case "narration_get_presenter":
+          return { receipt: { status: "active" }, enrollment: { status: "active" } };
+        case "narration_list_jobs":
+          return [];
+        case "narration_create_job":
+          return { jobId: JOB_ID, status: "created" };
+        case "narration_poll_job":
+          return { status: "done", result: doneResult() };
+        case "narration_preview_output":
+          return "/abs/narration/jobs/narr-0123456789abcdef/output.mp4";
+        case "narration_revoke_consent":
+          return {
+            revoked_at: "2026-12-01T00:00:00Z",
+            deleted_assets: [],
+            blocked_jobs: [],
+            unpublished_outputs: [JOB_ID],
+          };
+        default:
+          throw new Error(`unexpected invoke ${cmd}`);
+      }
+    };
+    return { invoke, calls };
+  }
+
+  function fillScript(els) {
+    const segmentsBody = els["narration-segments-body"];
+    const textInput = segmentsBody.children[0].children[1].children[0];
+    textInput.value = "Open the valve slowly.";
+    for (const fn of textInput._handlers.input || []) fn();
+    els["narration-capture-path"].value = "/fake/capture.mp4";
+    els["narration-capture-duration"].value = "10";
+  }
+
+  it("revocation invalidates the preview synchronously, before the backend answers", async () => {
+    const revoke = deferred();
+    const { invoke } = baseInvoke({
+      narration_revoke_consent: () => revoke.promise,
+    });
+    const { els, controls } = mountControls(invoke);
+    await flush();
+    await flush();
+    fillScript(els);
+    await click(els["narration-create-job"]);
+    await flush();
+    await flush();
+    const jobResultEl = els["narration-job-result"];
+    expect(findVideos(jobResultEl)).toHaveLength(1);
+    expect(els["narration-record-acceptance"].disabled).toBe(false);
+    // Fire the revoke click without awaiting: the backend is deferred.
+    const revokeClick = fireClick(els["narration-revoke"]);
+    await flush();
+    // Already invalidated, before the backend answered.
+    expect(findVideos(jobResultEl)).toHaveLength(0);
+    expect(jobResultEl.children).toHaveLength(0);
+    expect(els["narration-record-acceptance"].disabled).toBe(true);
+    revoke.resolve({
+      revoked_at: "2026-12-01T00:00:00Z",
+      deleted_assets: [],
+      blocked_jobs: [],
+      unpublished_outputs: [JOB_ID],
+    });
+    await revokeClick;
+    await flush();
+    expect(findVideos(jobResultEl)).toHaveLength(0);
+    controls.dispose();
+  });
+
+  it("a failed revocation still clears the preview (partial failure is fail-closed)", async () => {
+    const { invoke } = baseInvoke({
+      narration_revoke_consent: async () => {
+        throw new Error("revocation partially failed");
+      },
+    });
+    const { els, controls } = mountControls(invoke);
+    await flush();
+    await flush();
+    fillScript(els);
+    await click(els["narration-create-job"]);
+    await flush();
+    await flush();
+    const jobResultEl = els["narration-job-result"];
+    expect(findVideos(jobResultEl)).toHaveLength(1);
+    await click(els["narration-revoke"]);
+    await flush();
+    expect(findVideos(jobResultEl)).toHaveLength(0);
+    expect(jobResultEl.children).toHaveLength(0);
+    expect(els["narration-record-acceptance"].disabled).toBe(true);
+    expect(els["narration-revoke-status"].textContent).toMatch(/could not revoke/i);
+    controls.dispose();
+  });
+
+  it("a preview gate resolving after revocation appends no video", async () => {
+    const gate = deferred();
+    const { invoke } = baseInvoke({
+      narration_preview_output: () => gate.promise,
+    });
+    const { els, controls } = mountControls(invoke);
+    await flush();
+    await flush();
+    fillScript(els);
+    // Fire the create click without awaiting: its preview gate is deferred.
+    const createClick = fireClick(els["narration-create-job"]);
+    await flush();
+    await flush();
+    await click(els["narration-revoke"]);
+    await flush();
+    // The stale gate resolves after the revocation: nothing may append.
+    gate.resolve("/abs/narration/jobs/narr-0123456789abcdef/output.mp4");
+    await createClick;
+    await flush();
+    await flush();
+    expect(findVideos(els["narration-job-result"])).toHaveLength(0);
+    controls.dispose();
+  });
+
+  it("an out-of-order poll result is discarded after a job switch", async () => {
+    const pollA = deferred();
+    const jobB = "narr-bbbbbbbbbbbbbbbb";
+    const created = [];
+    const { invoke } = baseInvoke({
+      narration_create_job: () => {
+        const id = created.length === 0 ? JOB_ID : jobB;
+        created.push(id);
+        return { jobId: id, status: "created" };
+      },
+      narration_poll_job: ({ jobId }) => {
+        if (jobId === JOB_ID) return pollA.promise;
+        const resultB = doneResult();
+        resultB.job_id = jobB;
+        return { status: "done", result: resultB };
+      },
+      narration_preview_output: ({ jobId }) =>
+        `/abs/narration/jobs/${jobId}/output.mp4`,
+    });
+    const { els, controls } = mountControls(invoke);
+    await flush();
+    await flush();
+    fillScript(els);
+    // First create: its poll is deferred.
+    const createA = fireClick(els["narration-create-job"]);
+    await flush();
+    await flush();
+    // Second create (job B): its poll resolves done immediately.
+    await click(els["narration-create-job"]);
+    await flush();
+    await flush();
+    const jobResultEl = els["narration-job-result"];
+    expect(findVideos(jobResultEl)).toHaveLength(1);
+    expect(findVideos(jobResultEl)[0].src).toBe(
+      `asset:///abs/narration/jobs/${jobB}/output.mp4`,
+    );
+    // A's deferred poll now resolves as done — it must be discarded.
+    pollA.resolve({ status: "done", result: doneResult() });
+    await createA;
+    await flush();
+    await flush();
+    const videos = findVideos(jobResultEl);
+    expect(videos).toHaveLength(1);
+    expect(videos[0].src).toBe(
+      `asset:///abs/narration/jobs/${jobB}/output.mp4`,
+    );
     controls.dispose();
   });
 });

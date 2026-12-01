@@ -75,6 +75,30 @@ function previewSrcForPath(path) {
   return null;
 }
 
+/** Every <video> under an element, by tree walk (no querySelectorAll
+ * dependency, so fake DOMs work too). */
+function videosIn(el) {
+  const out = [];
+  const walk = (node) => {
+    if (!node) return;
+    if (node.tagName === "VIDEO") out.push(node);
+    for (const child of node.children || []) walk(child);
+  };
+  walk(el);
+  return out;
+}
+
+/** Pause a video element if it can be paused; never throws. */
+function pauseVideo(video) {
+  if (video && typeof video.pause === "function") {
+    try {
+      video.pause();
+    } catch {
+      /* a detached or already-paused element */
+    }
+  }
+}
+
 /**
  * Render one job's preview, gated on the managed-output store.
  *
@@ -82,24 +106,62 @@ function previewSrcForPath(path) {
  * exempt (FR2/P1.3): the path comes from the backend gate
  * (`narration_preview_output`), which returns the absolute path only
  * when the row is active, the intent COMMITTED, the authorization
- * live, and the bytes live — resolved under the registry lock. The
- * result record's `output_file` is a bare file name and is NEVER
- * fed to convertFileSrc: it is shown as text only. A denial, an
- * error, or a non-string gate return shows a note and no <video>.
- * `deps` is { invoke, createElement, previewSrcForPath } for tests;
- * production defaults are the Tauri invoke, document.createElement,
- * and the module's previewSrcForPath.
+ * live, and the bytes live — resolved under the presenter lock then
+ * the registry lock. The result record's `output_file` is a bare
+ * file name and is NEVER fed to convertFileSrc: it is shown as text
+ * only. A denial, an error, or a non-string gate return pauses +
+ * removes any video already in the container and shows a note — and
+ * never directs the user to open the file in an external player:
+ * a denial means "not authorized", not "the bridge could not do it".
+ *
+ * FR3/P1.2 — the preview is bound to the generation that asked for
+ * it. `deps.isCurrent` (supplied by the controls) must stay true
+ * from the gate call until the video is appended; a request that
+ * resolves after a job switch, a revocation, a new render, or
+ * disposal is discarded, never appended. Playback revalidates the
+ * gate on every play: a denial pauses + removes the video and shows
+ * a note. There is no cross-process push for revocation — the
+ * supported mechanism is this bounded recheck (on render and on
+ * play); a revocation in another process is observed at the next
+ * recheck, and files already exported outside managed storage
+ * cannot be recalled. `deps` is { invoke, createElement,
+ * previewSrcForPath, isCurrent } for tests; production defaults are
+ * the Tauri invoke, document.createElement, the module's
+ * previewSrcForPath, and always-current.
  */
 export async function renderNarrationPreview(jobResultEl, result, deps = {}) {
   const invoke = deps.invoke || defaultInvoke;
   const createEl = deps.createElement || ((tag) => document.createElement(tag));
   const toSrc = deps.previewSrcForPath || previewSrcForPath;
+  const isCurrent = deps.isCurrent || (() => true);
   const render = (result && result.render) || {};
   if (!render.output_file) return;
 
   const outLabel = createEl("p");
   outLabel.textContent = `Narrated output: ${render.output_file}`;
   jobResultEl.appendChild(outLabel);
+
+  // A denial must not leave a stale video playing: pause + remove
+  // every video in the container, then show the note — but only
+  // when this request is still current, so a late denial never
+  // clears a newer render's video.
+  function denyNote(text) {
+    if (!isCurrent()) return;
+    for (const video of videosIn(jobResultEl)) {
+      pauseVideo(video);
+      if (typeof video.remove === "function") {
+        try {
+          video.remove();
+        } catch {
+          /* already detached */
+        }
+      }
+    }
+    const note = createEl("p");
+    note.className = "hint";
+    note.textContent = text;
+    jobResultEl.appendChild(note);
+  }
 
   // Preview mirrors record.js: a <video> element fed from the local
   // file. No blob exists here (the render lives on disk), so the path
@@ -111,36 +173,78 @@ export async function renderNarrationPreview(jobResultEl, result, deps = {}) {
   try {
     gatedPath = await invoke("narration_preview_output", { jobId: result.job_id });
   } catch (err) {
-    const note = createEl("p");
-    note.className = "hint";
-    note.textContent =
-      `In-app preview is unavailable: ${errText(err)} — open the file above in your video player.`;
-    jobResultEl.appendChild(note);
+    denyNote(
+      `In-app preview is unavailable for this output: ${errText(err)}`,
+    );
     return;
   }
+  if (!isCurrent()) return;
   if (!gatedPath || typeof gatedPath !== "string") {
-    const note = createEl("p");
-    note.className = "hint";
-    note.textContent =
-      "In-app preview is unavailable for this output — open the file above in your video player.";
-    jobResultEl.appendChild(note);
+    denyNote("In-app preview is unavailable for this output.");
     return;
   }
   const src = toSrc(gatedPath);
-  if (src) {
-    const video = createEl("video");
-    video.controls = true;
-    video.preload = "metadata";
-    video.style.maxWidth = "100%";
-    video.src = src;
-    jobResultEl.appendChild(video);
-  } else {
-    const note = createEl("p");
-    note.className = "hint";
-    note.textContent =
-      "In-app preview is unavailable for this file path in this build — open the file above in your video player.";
-    jobResultEl.appendChild(note);
+  if (!src) {
+    denyNote(
+      "In-app preview is unavailable for this file path in this build.",
+    );
+    return;
   }
+  const video = createEl("video");
+  video.controls = true;
+  video.preload = "metadata";
+  video.style.maxWidth = "100%";
+  video.src = src;
+  // Playback revalidation: the authorization that issued this path
+  // may have been revoked since (possibly in another process).
+  // Re-invoke the gate on every play; a denial pauses + removes the
+  // video instead of letting revoked output play. A stale request
+  // (job switched while the revalidation was in flight) is removed
+  // without a note.
+  let revalidating = false;
+  video.addEventListener("play", () => {
+    if (revalidating) return;
+    revalidating = true;
+    void (async () => {
+      try {
+        const fresh = await invoke("narration_preview_output", {
+          jobId: result.job_id,
+        });
+        if (!fresh || typeof fresh !== "string") {
+          throw new Error("preview denied");
+        }
+        if (!isCurrent()) {
+          pauseVideo(video);
+          if (typeof video.remove === "function") {
+            try {
+              video.remove();
+            } catch {
+              /* already detached */
+            }
+          }
+        }
+      } catch (err) {
+        pauseVideo(video);
+        if (typeof video.remove === "function") {
+          try {
+            video.remove();
+          } catch {
+            /* already detached */
+          }
+        }
+        if (isCurrent()) {
+          const note = createEl("p");
+          note.className = "hint";
+          note.textContent =
+            "In-app preview is no longer available for this output.";
+          jobResultEl.appendChild(note);
+        }
+      } finally {
+        revalidating = false;
+      }
+    })();
+  });
+  jobResultEl.appendChild(video);
 }
 
 export function renderNarrationControls(container, deps = {}) {
@@ -302,6 +406,13 @@ export function renderNarrationControls(container, deps = {}) {
   let currentJobId = null;
   let currentResult = null;
   let pollTimer = null;
+  // FR3/P1.2 generations: previewEpoch invalidates in-flight
+  // preview gate responses (bumped by every render, revocation,
+  // job change, and disposal); pollEpoch invalidates in-flight poll
+  // responses (bumped by every stopPolling). A response that
+  // resolves after its generation moved is discarded, never rendered.
+  let previewEpoch = 0;
+  let pollEpoch = 0;
 
   function setStatus(el, text, kind) {
     el.textContent = text || "";
@@ -309,10 +420,25 @@ export function renderNarrationControls(container, deps = {}) {
   }
 
   function stopPolling() {
+    pollEpoch++;
     if (pollTimer !== null) {
       clearInterval(pollTimer);
       pollTimer = null;
     }
+  }
+
+  // Synchronously invalidate the rendered preview: bump the preview
+  // generation so in-flight gate responses are discarded, pause any
+  // playing video, clear the result area, and drop the result +
+  // acceptance. Called BEFORE the revoke backend call (a revoke
+  // that fails halfway must not leave a stale preview), on job
+  // change, and on disposal. Never restores a preview.
+  function invalidatePreview() {
+    previewEpoch++;
+    for (const video of videosIn(jobResultEl)) pauseVideo(video);
+    jobResultEl.innerHTML = "";
+    currentResult = null;
+    acceptanceBtn.disabled = true;
   }
 
   function captureDurationSec() {
@@ -435,6 +561,13 @@ export function renderNarrationControls(container, deps = {}) {
       setStatus(revokeStatusEl, "Revocation cancelled — a reason is required.", "");
       return;
     }
+    // Invalidate synchronously, BEFORE the backend answers:
+    // revocation unpublishes this presenter's outputs, so a preview
+    // rendered from the old result would be a stale path bypass —
+    // and a revoke that fails halfway must not leave it behind
+    // either. The preview stays cleared on failure; a re-poll
+    // re-validates through the gate.
+    invalidatePreview();
     try {
       const receipt = await invoke("narration_revoke_consent", {
         presenterId,
@@ -450,13 +583,6 @@ export function renderNarrationControls(container, deps = {}) {
           `Note: files already exported outside managed storage cannot be recalled.`,
         "ok",
       );
-      // FR2/P1.3: revocation unpublishes this presenter's outputs, so
-      // a preview rendered from the old result would be a stale path
-      // bypass — clear it (and the acceptance button) now; the job
-      // re-validates through the preview gate on the next poll.
-      currentResult = null;
-      jobResultEl.innerHTML = "";
-      acceptanceBtn.disabled = true;
       await loadPresenterDetail();
     } catch (err) {
       setStatus(revokeStatusEl, `Could not revoke consent: ${errText(err)}`, "error");
@@ -575,6 +701,10 @@ export function renderNarrationControls(container, deps = {}) {
   // --- job --------------------------------------------------------------------
 
   async function renderJobResult(result) {
+    // A new render invalidates any in-flight preview gate response
+    // from an earlier render of this (or another) result: the guard
+    // below binds the preview to this render's generation.
+    const epoch = ++previewEpoch;
     jobResultEl.innerHTML = "";
     if (!result) return;
 
@@ -617,7 +747,13 @@ export function renderNarrationControls(container, deps = {}) {
       // Gated preview: the backend returns the absolute path only
       // for committed authorized output (see renderNarrationPreview);
       // the result's bare file name is never fed to convertFileSrc.
-      await renderNarrationPreview(jobResultEl, result, { invoke });
+      // The guard binds the preview to this render's generation:
+      // a gate response that resolves after a newer render, a
+      // revocation, or a job switch is discarded.
+      await renderNarrationPreview(jobResultEl, result, {
+        invoke,
+        isCurrent: () => previewEpoch === epoch && currentResult === result,
+      });
 
       // Save to FORGE does not fit the finished render: the existing
       // opt-in upload takes in-memory PNG/JPEG/WebM bytes (<=25 MB) and
@@ -644,14 +780,19 @@ export function renderNarrationControls(container, deps = {}) {
   }
 
   async function pollJobOnce(jobId) {
+    const epoch = pollEpoch;
     let res;
     try {
       res = await invoke("narration_poll_job", { jobId });
     } catch (err) {
+      if (epoch !== pollEpoch || currentJobId !== jobId) return null;
       stopPolling();
       setStatus(jobStatusEl, `Could not poll job ${jobId}: ${errText(err)}`, "error");
       return null;
     }
+    // A poll that resolves after a job switch or disposal is stale:
+    // never render it, never overwrite the current job's status.
+    if (epoch !== pollEpoch || currentJobId !== jobId) return null;
     const status = res && res.status;
     if (status === "done") {
       stopPolling();
@@ -685,9 +826,7 @@ export function renderNarrationControls(container, deps = {}) {
       return;
     }
     stopPolling();
-    currentResult = null;
-    jobResultEl.innerHTML = "";
-    acceptanceBtn.disabled = true;
+    invalidatePreview();
     setStatus(acceptanceStatusEl, "", "");
     setStatus(jobStatusEl, "Creating narration job…", "");
     try {
@@ -834,6 +973,7 @@ export function renderNarrationControls(container, deps = {}) {
     },
     dispose() {
       stopPolling();
+      invalidatePreview();
     },
   };
 }

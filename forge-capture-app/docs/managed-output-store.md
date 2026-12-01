@@ -297,25 +297,56 @@ live hash must equal the row hash) — nothing is read outside the locks,
 so a stale manifest or row can never reach the receipt. The callback
 receives an `AcceptanceContext` (verified row, job manifest, typed result,
 verified render manifest, output hash, job dir) and writes the receipt +
-render-manifest attachment; the gate is re-verified after the callback,
-and the `output_accepted` audit is appended inside the SAME locks,
-deduped on (event, job_id, transaction_id). Durable partial failure is
-specified: no success on partial — a failed callback, a failed
-post-gate re-verification, or a failed audit fails the command and no
-`output_accepted` event is written; a retry is idempotent. The receipt +
-manifest attachment alone are never read as acceptance.
+render-manifest attachment. FR3 binds the audit to the ACTUAL decision,
+not to a (job, transaction) key: the acceptance is identified by an
+immutable `AcceptanceIdentity` (kind, row id, transaction id, output
+hash) plus a SHA-256 `acceptance_decision_digest` over the decision
+fields only (verdict, reviewer, notes — timestamps excluded, so an exact
+retry has the same digest). Before the callback the store snapshots the
+receipt + manifest; on any post-callback failure (receipt binding, gate
+re-verification, audit append) it restores the snapshot, so a partial
+acceptance is never visible. The post-gate re-verification compares the
+post-gate identity to the ORIGINAL identity (job, presenter, manifest
+job_id, output hash) — not merely to "allowed". The audit is appended
+inside the same locks and deduped on (identity, digest): an exact retry
+returns the recorded receipt byte-identical without overwriting it; a
+changed decision (verdict, reviewer, or notes, in either direction) is
+REFUSED and the previous receipt + manifest are restored — never silently
+overwritten. A legacy empty transaction id still binds: the digest then
+covers the output hash (and the audit records the empty id), so a
+different file cannot reuse the legacy identity. The receipt is never
+read alone as acceptance: `accepted_decision` returns the audit event
+only when it agrees with the receipt file's digest (for `pptx`, the
+audit alone). A receipt without an audit event is healed by a retry
+(the retry completes the audit, it does not overwrite the receipt); an
+audit event without a receipt is never completed by inventing one — the
+next accept re-runs the callback and writes a fresh receipt. No success
+on partial, ever.
 
 **Preview gate.** The in-app preview is a managed-output consumer, not
 exempt: the UI never feeds a result record's path to `convertFileSrc`
 (the record's `output_file` is a bare file name). It calls
 `narration_preview_output`, which resolves the destination from the
-verified row under the registry lock and returns the absolute path only
-when access is allowed (active row, COMMITTED intent, live authorization,
-live bytes). A denial, an error, or a non-string return shows a note and
-the path as text, with no `<video>`. On a successful revocation the UI
-clears the rendered preview and disables acceptance — a re-poll
-re-validates through the gate. No claim is made to revoke external copies
-or arbitrary OS access.
+verified row under the presenter lock then the registry lock and
+revalidates the row, the presenter binding, the destination, and the
+live file under BOTH locks — returning the absolute path only when
+access is allowed (active row, COMMITTED intent, live authorization,
+live bytes). A denial, an error, or a non-string return pauses +
+removes any video already in the container and shows a note — and never
+directs the user to open the file in an external player: a denial
+means "not authorized", not "the bridge could not do it". FR3 binds
+every preview to the generation that asked for it: the controls pass an
+`isCurrent` guard (job, transaction, render generation) and a gate
+response that resolves after a job switch, a revocation, a new render,
+or disposal is discarded, never appended. Revocation invalidates
+synchronously, BEFORE the backend answers — a revoke that fails
+halfway still leaves no stale preview. A denial pauses + removes the
+existing video. Playback revalidates the gate on every play; a denial
+pauses + removes the video. There is no cross-process push for
+revocation: the supported mechanism is this bounded recheck (on render
+and on play), and a revocation in another process is observed at the
+next recheck. No claim is made to recall files already exported
+outside managed storage or arbitrary OS access.
 
 ## 9. What this PR does NOT do
 
@@ -375,7 +406,18 @@ or arbitrary OS access.
   failure writes no audit and returns no success; a revocation between
   gate and callback is caught by the post-gate re-verification; the
   preview gate returns a path only for committed authorized output and
-  the UI clears it on revocation (see §8).
+  the UI clears it on revocation (see §8). FR3 acceptance proofs: a
+  changed decision (verdict either direction, reviewer, notes) is
+  refused and the previous receipt is restored; an exact retry returns
+  the recorded receipt byte-identical; an audit failure after the
+  callback restores the receipt + manifest and fails the command; a
+  legacy empty transaction id binds by output hash; a receipt without
+  an audit event is healed by a retry; a stale manifest is caught.
+  FR3 preview proofs: a deferred gate response after revoke or job
+  switch appends no video; an out-of-order poll is discarded; a
+  partial revoke failure still clears the preview; a denied preview
+  pauses + removes the existing video and never sends the user to an
+  external player; playback revalidates the gate on every play.
 - R09 existing job-render completion, result/manifest/acceptance/markers,
   legacy registry read, revoked output handling, no lazy enrollment; full
   regression Rust core/app, Python and Capture JS. Clean-base Python

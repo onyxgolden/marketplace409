@@ -6364,17 +6364,23 @@ fn narration_accept_output(
     Ok(receipt)
 }
 
-/// Preview gate (FR2/P1.3): return the absolute output path for a job
-/// ONLY when the managed-output gate allows access (active row,
-/// COMMITTED intent, live authorization, live bytes — resolved from
-/// the verified row under the registry lock). The UI must never feed
-/// a result record's stale path to convertFileSrc directly. Returns
-/// Err on any denial — the UI shows the path as text instead.
+/// Preview gate (FR2/P1.3, FR3/P1.2): return the absolute output path
+/// for a job ONLY when the managed-output gate allows access (active
+/// row, COMMITTED intent, live authorization, live bytes — resolved
+/// from the verified row under the presenter lock THEN the registry
+/// lock, with the row, presenter binding, destination, and live file
+/// revalidated under both locks). The UI must never feed a result
+/// record's stale path to convertFileSrc directly. Returns Err on
+/// any denial — the UI shows the path as text instead.
 #[tauri::command]
 fn narration_preview_output(jobId: String) -> Result<String, String> {
     let root = narration_root_dir()?;
-    let path = forge_capture_core::managed_output_store::preview_output_path(
-        &root, "job", &jobId,
+    let path = forge_capture_core::managed_output_store::preview_output_path_with_timeouts(
+        &root,
+        "job",
+        &jobId,
+        std::time::Duration::from_secs(forge_capture_core::narration::PRESENTER_LOCK_TIMEOUT_SECS),
+        forge_capture_core::managed_output_store::REGISTRY_LOCK_TIMEOUT,
     )?;
     Ok(path.to_string_lossy().into_owned())
 }
