@@ -1891,6 +1891,273 @@ describe("FR7 visibility race (P1.3)", () => {
   });
 });
 
+// --- FR8: P1 residual — stale preview listener ownership ------------
+// A stale preview's late denial/timeout must never detach a newer
+// preview's visibility guard: listener removal is bound to the
+// exact preview instance, and replacement/disposal synchronously
+// invalidates the old preview (sequence, timers, media source).
+// No redesign of the accepted lease.
+
+describe("FR8 stale preview listener ownership (P1 residual)", () => {
+  const OUT = "/abs/narration/jobs/narr-0123456789abcdef/output.mp4";
+  const createElement = (tag) => makeFakeEl(tag);
+  const previewSrcForPath = (p) => `asset://${p}`;
+
+  // Render one preview into `jobResultEl` and authorize it with a
+  // single successful play. Later gates stay controllable through
+  // the returned gate slot; the caller advances the fake monotonic
+  // clock to force rechecks. `isCurrent` is stubbed true for both
+  // previews, so the ONLY protection in these tests is listener
+  // ownership / synchronous disposal — exactly what the verdict
+  // requires.
+  async function renderAuthorized(jobResultEl, { doc, timers, mono } = {}) {
+    let fakeMono = mono ?? 1_000_000;
+    const t = timers || makeManualTimers();
+    let gate = null;
+    const invoke = async () => (gate ? gate.promise : OUT);
+    await renderNarrationPreview(jobResultEl, doneResult(), {
+      invoke,
+      createElement,
+      previewSrcForPath,
+      isCurrent: () => true,
+      monotonicNow: () => fakeMono,
+      setTimeout: t.setTimeout,
+      clearTimeout: t.clearTimeout,
+      document: doc,
+    });
+    const videos = findVideos(jobResultEl);
+    const video = videos[videos.length - 1];
+    gate = deferred();
+    video.dispatch("play");
+    await gate.resolve(OUT);
+    await flush();
+    await flush();
+    expect(video._playCalls).toBe(1);
+    expect(video._paused).toBe(false);
+    return {
+      video,
+      timers: t,
+      get fakeMono() {
+        return fakeMono;
+      },
+      set fakeMono(v) {
+        fakeMono = v;
+      },
+      setGate(d) {
+        gate = d;
+      },
+      getGate() {
+        return gate;
+      },
+    };
+  }
+
+  // Start a deferred recheck gate on an authorized preview (the
+  // clock is advanced past its active deadline first).
+  function startRecheck(api) {
+    api.fakeMono += 60_000;
+    api.setGate(deferred());
+    api.video.dispatch("timeupdate");
+    expect(api.video._paused).toBe(true);
+  }
+
+  it("a stale preview's deferred rejection after replacement leaves the new listener in place", async () => {
+    const doc = makeFakeDocument();
+    const jobResultEl = makeFakeEl();
+    const a = await renderAuthorized(jobResultEl, { doc });
+    startRecheck(a);
+    const b = await renderAuthorized(jobResultEl, { doc });
+    expect((doc._handlers.visibilitychange || []).length).toBe(1);
+    // The stale gate now rejects: its denial must not touch the
+    // new preview's listener or video.
+    await a.getGate().reject(new Error("denied"));
+    await flush();
+    await flush();
+    expect((doc._handlers.visibilitychange || []).length).toBe(1);
+    expect(findVideos(jobResultEl)).toHaveLength(1);
+    expect(findVideos(jobResultEl)[0]).toBe(b.video);
+    expect(b.video._paused).toBe(false);
+    expect(b.video._playCalls).toBe(1);
+    expect(b.video.src).toContain("output.mp4");
+  });
+
+  it("a stale preview's lease timeout after replacement leaves the new listener in place", async () => {
+    const doc = makeFakeDocument();
+    const jobResultEl = makeFakeEl();
+    const a = await renderAuthorized(jobResultEl, { doc });
+    startRecheck(a);
+    const b = await renderAuthorized(jobResultEl, { doc });
+    expect((doc._handlers.visibilitychange || []).length).toBe(1);
+    // Firing the old preview's timers must be a no-op now: its
+    // lease was cleared when the replacement disposed it.
+    a.timers.fireAll();
+    await flush();
+    expect((doc._handlers.visibilitychange || []).length).toBe(1);
+    expect(findVideos(jobResultEl)).toHaveLength(1);
+    expect(findVideos(jobResultEl)[0]).toBe(b.video);
+    expect(b.video._paused).toBe(false);
+    expect(b.video._playCalls).toBe(1);
+  });
+
+  it("hide the new preview while its gate is pending: no hidden resume and the listener survives a stale rejection", async () => {
+    const doc = makeFakeDocument();
+    const jobResultEl = makeFakeEl();
+    const a = await renderAuthorized(jobResultEl, { doc });
+    startRecheck(a);
+    const b = await renderAuthorized(jobResultEl, { doc });
+    // The new preview's own recheck gate is pending when the page hides.
+    startRecheck(b);
+    doc.hidden = true;
+    doc.dispatch("visibilitychange");
+    expect(b.video._paused).toBe(true);
+    // The stale preview's gate now rejects: it must not remove the
+    // new preview's guard.
+    await a.getGate().reject(new Error("denied"));
+    await flush();
+    await flush();
+    expect((doc._handlers.visibilitychange || []).length).toBe(1);
+    // The new preview's own deferred allow arrives while hidden:
+    // discarded, never applied.
+    await b.getGate().resolve(OUT);
+    await flush();
+    await flush();
+    expect(b.video._playCalls).toBe(1);
+    expect(b.video._paused).toBe(true);
+    // Visible again: nothing plays on its own, and the guard still
+    // works — the next user press gates fresh before any playback.
+    doc.hidden = false;
+    doc.dispatch("visibilitychange");
+    expect(b.video._paused).toBe(true);
+    expect(b.video._playCalls).toBe(1);
+    b.setGate(deferred());
+    b.video.dispatch("play");
+    expect(b.video._paused).toBe(true);
+    await b.getGate().resolve(OUT);
+    await flush();
+    await flush();
+    expect(b.video._playCalls).toBe(2);
+    expect(b.video._paused).toBe(false);
+    expect(findVideos(jobResultEl)).toHaveLength(1);
+  });
+
+  it("replacement synchronously disposes the old preview: its timers are cleared and its media source is removed", async () => {
+    const doc = makeFakeDocument();
+    const jobResultEl = makeFakeEl();
+    const a = await renderAuthorized(jobResultEl, { doc });
+    expect(a.timers.pendingCount()).toBe(1); // the active-expiry timer
+    await renderNarrationPreview(jobResultEl, doneResult(), {
+      invoke: async () => OUT,
+      createElement,
+      previewSrcForPath,
+      isCurrent: () => true,
+      document: doc,
+    });
+    expect(a.timers.pendingCount()).toBe(0);
+    expect(findVideos(jobResultEl)).toHaveLength(1);
+    expect(a.video.src).toBe("");
+    expect(a.video._removed).toBe(true);
+  });
+
+  it("revocation through controls disposes the preview listener and clears the video", async () => {
+    const savedDocument = globalThis.document;
+    const savedWindow = globalThis.window;
+    const doc = makeFakeDocument();
+    doc.createElement = (tag) => makeFakeEl(tag);
+    globalThis.document = doc;
+    globalThis.window = {
+      confirm: () => true,
+      prompt: () => "test reason",
+      __TAURI_INTERNALS__: { convertFileSrc: (p) => `asset://${p}` },
+    };
+    try {
+      const CONTROL_IDS = [
+        "narration-root", "narration-presenter", "narration-presenter-status",
+        "narration-consent-detail", "narration-revoke", "narration-revoke-status",
+        "narration-consent-status", "narration-capture-path",
+        "narration-capture-duration", "narration-segments-body",
+        "narration-script-status", "narration-create-job", "narration-job-status",
+        "narration-job-result", "narration-record-acceptance",
+        "narration-acceptance-status", "narration-jobs", "narration-jobs-status",
+        "narration-refresh-jobs", "narration-refresh-presenters",
+        "narration-consent-id", "narration-consent-name",
+        "narration-consent-artifact", "narration-consent-recorded-at",
+        "narration-consent-reviewed-by", "narration-register-consent",
+        "narration-add-step", "narration-presenter-decision",
+        "narration-presenter-by", "narration-reviewer-decision",
+        "narration-reviewer-by", "narration-acceptance-notes",
+      ];
+      const els = {};
+      for (const id of CONTROL_IDS) els[id] = makeFakeEl();
+      els["narration-presenter"].value = "tyler-welch";
+      els["narration-record-acceptance"].disabled = true;
+      const container = {
+        innerHTML: "",
+        dataset: {},
+        querySelector(sel) {
+          return els[sel.slice(1)] || null;
+        },
+      };
+      const invoke = async (cmd) => {
+        switch (cmd) {
+          case "narration_root_path":
+            return "/fake/narration";
+          case "narration_list_presenters":
+            return [{ presenter_id: "tyler-welch", display_name: "Tyler Welch" }];
+          case "narration_get_presenter":
+            return { receipt: { status: "active" }, enrollment: { status: "active" } };
+          case "narration_list_jobs":
+            return [];
+          case "narration_create_job":
+            return { jobId: JOB_ID, status: "created" };
+          case "narration_poll_job":
+            return { status: "done", result: doneResult() };
+          case "narration_preview_output":
+            return OUT;
+          case "narration_revoke_consent":
+            return {
+              revoked_at: "2026-12-01T00:00:00Z",
+              deleted_assets: [],
+              blocked_jobs: [],
+              unpublished_outputs: [JOB_ID],
+            };
+          default:
+            throw new Error(`unexpected invoke ${cmd}`);
+        }
+      };
+      const controls = renderNarrationControls(container, { invoke });
+      await flush();
+      await flush();
+      const segmentsBody = els["narration-segments-body"];
+      const textInput = segmentsBody.children[0].children[1].children[0];
+      textInput.value = "Open the valve slowly.";
+      for (const fn of textInput._handlers.input || []) fn();
+      els["narration-capture-path"].value = "/fake/capture.mp4";
+      els["narration-capture-duration"].value = "10";
+      await click(els["narration-create-job"]);
+      await flush();
+      await flush();
+      const jobResultEl = els["narration-job-result"];
+      const videos = findVideos(jobResultEl);
+      expect(videos).toHaveLength(1);
+      const [video] = videos;
+      expect((doc._handlers.visibilitychange || []).length).toBe(1);
+      await click(els["narration-revoke"]);
+      await flush();
+      // Disposal through invalidatePreview removes the listener
+      // and the video, and clears its source.
+      expect((doc._handlers.visibilitychange || []).length).toBe(0);
+      expect(findVideos(jobResultEl)).toHaveLength(0);
+      expect(video.src).toBe("");
+      controls.dispose();
+    } finally {
+      if (savedDocument === undefined) delete globalThis.document;
+      else globalThis.document = savedDocument;
+      if (savedWindow === undefined) delete globalThis.window;
+      else globalThis.window = savedWindow;
+    }
+  });
+});
+
 describe("FR5 controls integration (P1.1)", () => {
   let savedDocument;
   let savedWindow;

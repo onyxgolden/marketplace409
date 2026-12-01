@@ -50,20 +50,60 @@ export const PLAY_AUTH_LEASE_MS = 10_000;
 // and denial/disposal detaches the current one. Keyed by
 // container (WeakMap, so a discarded container releases its
 // entry).
+// FR8/P1 — the entry is OWNER-SPECIFIC: it stores the owning
+// preview's disposal closure and a unique owner token. A stale
+// preview's late denial/timeout must never detach a newer
+// preview's listener, and replacing/disposing a preview must
+// synchronously invalidate the old preview (its gate sequence,
+// timers, and media source) — not merely remove its handler.
 const previewVisibilityListeners = new WeakMap();
 
-function attachVisibilityListener(container, doc, handler) {
-  detachVisibilityListener(container, doc);
-  previewVisibilityListeners.set(container, { doc, handler });
+function attachVisibilityListener(container, doc, handler, dispose) {
+  // Replacing a preview first synchronously disposes the previous
+  // owner: its pending gate is invalidated (so late answers are
+  // discarded by generation), its timers are cleared, and its
+  // media source is removed — before the new guard is installed.
+  disposePreviewVisibility(container);
+  const owner = {};
+  previewVisibilityListeners.set(container, { doc, handler, dispose, owner });
   doc.addEventListener("visibilitychange", handler);
+  return owner;
 }
 
-function detachVisibilityListener(container, doc) {
+function detachVisibilityListener(container, owner) {
   const current = previewVisibilityListeners.get(container);
   if (!current) return;
-  const target = doc || current.doc;
-  if (target && typeof target.removeEventListener === "function") {
-    target.removeEventListener("visibilitychange", current.handler);
+  // Detach only when the caller still owns the entry: a stale
+  // preview's denial must never remove a newer preview's
+  // listener. A null owner (no preview ever attached) matches
+  // any entry, for callers without an owner token.
+  if (owner != null && current.owner !== owner) return;
+  // The stored document is used: a stale caller must not supply
+  // a document that detaches someone else's handler.
+  if (current.doc && typeof current.doc.removeEventListener === "function") {
+    current.doc.removeEventListener("visibilitychange", current.handler);
+  }
+  previewVisibilityListeners.delete(container);
+}
+
+// Synchronously dispose whichever preview currently owns the
+// container's visibility guard: invoke its owner-specific
+// disposal (invalidate its pending gate, clear its timers and
+// media source), then remove its handler. Used on replacement
+// (before the new guard is installed) and on disposal/
+// invalidation. A throwing disposal must not break the detach.
+function disposePreviewVisibility(container) {
+  const current = previewVisibilityListeners.get(container);
+  if (!current) return;
+  if (typeof current.dispose === "function") {
+    try {
+      current.dispose();
+    } catch {
+      /* disposal is best-effort; the detach below still runs */
+    }
+  }
+  if (current.doc && typeof current.doc.removeEventListener === "function") {
+    current.doc.removeEventListener("visibilitychange", current.handler);
   }
   previewVisibilityListeners.delete(container);
 }
@@ -359,6 +399,11 @@ export async function renderNarrationPreview(jobResultEl, result, deps = {}) {
   let pendingDeadline = 0;
   let activeDeadline = 0;
   let activeTimer = null;
+  // FR8/P1 — the owner token for this preview's visibility
+  // listener, returned by attachVisibilityListener. Only this
+  // preview may detach its own entry; a stale preview's denial
+  // passes a token that no longer matches and detaches nothing.
+  let visibilityOwner = null;
 
   function clearLease() {
     if (leaseTimer !== null) {
@@ -402,6 +447,18 @@ export async function renderNarrationPreview(jobResultEl, result, deps = {}) {
     activeDeadline = 0;
   }
 
+  // FR8/P1 — this preview's owner-specific disposal, stored in
+  // the container's visibility entry and invoked synchronously
+  // when the preview is replaced or disposed: invalidate its
+  // pending gate (a late answer is then discarded by generation),
+  // clear its timers, and remove its media source, so no stale
+  // callback or timer from this preview can act after a newer
+  // preview owns the container.
+  function disposePreview() {
+    invalidatePendingGate();
+    clearVideo(video);
+  }
+
   // FR6/P1.1 — arm the independent active-expiry timer: it fires
   // at the active deadline even when no timeupdate arrives
   // (suppressed or throttled media events must not extend
@@ -426,7 +483,10 @@ export async function renderNarrationPreview(jobResultEl, result, deps = {}) {
   function denyCurrent(text) {
     // FR7/P1.3 — denial removes the visibility listener: a
     // denied preview has no gate left to guard.
-    detachVisibilityListener(jobResultEl, doc);
+    // FR8/P1 — ownership-checked: a stale preview's denial
+    // passes a token that no longer matches the entry (a newer
+    // preview owns it) and detaches nothing.
+    detachVisibilityListener(jobResultEl, visibilityOwner);
     clearLease();
     clearActiveTimer();
     activeDeadline = 0;
@@ -620,7 +680,16 @@ export async function renderNarrationPreview(jobResultEl, result, deps = {}) {
     }
   }
   if (doc && typeof doc.addEventListener === "function") {
-    attachVisibilityListener(jobResultEl, doc, onVisibilityChange);
+    // FR8/P1 — the preview's owner-specific disposal is stored
+    // with its listener: replacing this preview later invokes it
+    // synchronously (gate invalidated, timers cleared, source
+    // removed) before the new guard is installed.
+    visibilityOwner = attachVisibilityListener(
+      jobResultEl,
+      doc,
+      onVisibilityChange,
+      disposePreview,
+    );
   }
   jobResultEl.appendChild(video);
 }
@@ -823,7 +892,11 @@ export function renderNarrationControls(container, deps = {}) {
     // FR7/P1.3 — disposal removes the preview's visibility
     // listener (the stored document is used: this closure has no
     // `doc` of its own).
-    detachVisibilityListener(jobResultEl);
+    // FR8/P1 — disposal synchronously invokes the owning
+    // preview's disposal first: its pending gate is invalidated,
+    // its timers cleared, and its media source removed, so no
+    // stale callback from the old preview can act after this.
+    disposePreviewVisibility(jobResultEl);
     for (const video of videosIn(jobResultEl)) {
       // Clear the source as well as pausing: a revoked file must
       // have no playable source left behind (FR5/P1.1). A paused
