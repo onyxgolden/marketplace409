@@ -30,6 +30,14 @@ import {
   acceptanceVerdictLabel,
 } from "./narration-core.js";
 
+/**
+ * Bounded active-play recheck window (FR4/P1.2): while a preview
+ * video plays, the gate is re-invoked at most once per this long
+ * (on `timeupdate`). A revocation in another process is observed at
+ * the next recheck at the latest.
+ */
+export const PLAY_RECHECK_MS = 10_000;
+
 function defaultInvoke(cmd, args) {
   return window.__TAURI_INTERNALS__.invoke(cmd, args);
 }
@@ -125,9 +133,16 @@ function pauseVideo(video) {
  * play); a revocation in another process is observed at the next
  * recheck, and files already exported outside managed storage
  * cannot be recalled. `deps` is { invoke, createElement,
- * previewSrcForPath, isCurrent } for tests; production defaults are
- * the Tauri invoke, document.createElement, the module's
- * previewSrcForPath, and always-current.
+ * previewSrcForPath, isCurrent, now } for tests; production defaults
+ * are the Tauri invoke, document.createElement, the module's
+ * previewSrcForPath, always-current, and Date.now.
+ *
+ * FR4/P1.2 — play authorization happens BEFORE playback, not after:
+ * the `play` handler pauses synchronously, then gates, and resumes
+ * only on a one-shot authorization bound to the exact path this
+ * preview was issued for (a changed path denies). While the video
+ * plays, a bounded recheck (PLAY_RECHECK_MS, on `timeupdate`)
+ * re-gates; a denial clears the source and removes the video.
  */
 export async function renderNarrationPreview(jobResultEl, result, deps = {}) {
   const invoke = deps.invoke || defaultInvoke;
@@ -195,15 +210,61 @@ export async function renderNarrationPreview(jobResultEl, result, deps = {}) {
   video.preload = "metadata";
   video.style.maxWidth = "100%";
   video.src = src;
-  // Playback revalidation: the authorization that issued this path
-  // may have been revoked since (possibly in another process).
-  // Re-invoke the gate on every play; a denial pauses + removes the
-  // video instead of letting revoked output play. A stale request
-  // (job switched while the revalidation was in flight) is removed
-  // without a note.
+  // Clear a video completely: pause, drop the source so no further
+  // frame can play, and detach it. Used on every denial and
+  // revocation, including partial failure — a denied video must
+  // never keep its source around for a later play.
+  function clearVideo(video) {
+    pauseVideo(video);
+    try {
+      video.removeAttribute("src");
+    } catch {
+      /* no src to drop */
+    }
+    try {
+      if (typeof video.load === "function") video.load();
+    } catch {
+      /* already detached */
+    }
+    if (typeof video.remove === "function") {
+      try {
+        video.remove();
+      } catch {
+        /* already detached */
+      }
+    }
+  }
+
+  // Playback authorization (FR4/P1.2): the native `play` event is a
+  // notification, not a cancellable pre-play authorization — by the
+  // time it fires the media is already starting. So the handler
+  // PAUSES synchronously first, then gates, and only resumes (via
+  // one authorized play() call) when the gate returns the exact path
+  // this preview was issued for. A denial, a changed path, or a
+  // stale request clears the video — nothing plays while
+  // authorization is pending. While the video plays, a bounded
+  // recheck (PLAY_RECHECK_MS, on `timeupdate`) re-gates; a denial
+  // then clears the media the same way. There is no cross-process
+  // push for revocation — the supported mechanism is this bounded
+  // recheck (on render, on play, and while playing); a revocation
+  // in another process is observed at the next recheck, and files
+  // already exported outside managed storage cannot be recalled.
+  const now = deps.now || (() => Date.now());
   let revalidating = false;
+  let authorizedResume = false;
+  let lastAuthorizedAt = 0;
   video.addEventListener("play", () => {
+    // A resume this handler itself authorized: let it through once.
+    if (authorizedResume) {
+      authorizedResume = false;
+      lastAuthorizedAt = now();
+      return;
+    }
     if (revalidating) return;
+    // Pause SYNCHRONOUSLY, before the async gate: the native play
+    // event cannot cancel playback, so the pause is the only thing
+    // standing between a revoked file and the speakers.
+    pauseVideo(video);
     revalidating = true;
     void (async () => {
       try {
@@ -213,25 +274,62 @@ export async function renderNarrationPreview(jobResultEl, result, deps = {}) {
         if (!fresh || typeof fresh !== "string") {
           throw new Error("preview denied");
         }
+        // One-shot authorization, bound to the exact path this
+        // preview was issued for: a gate that returns a different
+        // path (another job's output, a re-published file) is a
+        // denial, never a resume.
+        if (fresh !== gatedPath) {
+          throw new Error("preview path changed");
+        }
         if (!isCurrent()) {
-          pauseVideo(video);
-          if (typeof video.remove === "function") {
-            try {
-              video.remove();
-            } catch {
-              /* already detached */
-            }
+          clearVideo(video);
+          return;
+        }
+        authorizedResume = true;
+        try {
+          const playPromise = video.play();
+          if (playPromise && typeof playPromise.catch === "function") {
+            playPromise.catch(() => {
+              authorizedResume = false;
+            });
           }
+        } catch {
+          authorizedResume = false;
         }
       } catch (err) {
-        pauseVideo(video);
-        if (typeof video.remove === "function") {
-          try {
-            video.remove();
-          } catch {
-            /* already detached */
-          }
+        clearVideo(video);
+        if (isCurrent()) {
+          const note = createEl("p");
+          note.className = "hint";
+          note.textContent =
+            "In-app preview is no longer available for this output.";
+          jobResultEl.appendChild(note);
         }
+      } finally {
+        revalidating = false;
+      }
+    })();
+  });
+  video.addEventListener("timeupdate", () => {
+    if (revalidating) return;
+    if (video.paused) return;
+    const at = now();
+    if (at - lastAuthorizedAt < PLAY_RECHECK_MS) return;
+    lastAuthorizedAt = at;
+    revalidating = true;
+    void (async () => {
+      try {
+        const fresh = await invoke("narration_preview_output", {
+          jobId: result.job_id,
+        });
+        if (!fresh || typeof fresh !== "string" || fresh !== gatedPath) {
+          throw new Error("preview denied");
+        }
+        if (!isCurrent()) {
+          clearVideo(video);
+        }
+      } catch (err) {
+        clearVideo(video);
         if (isCurrent()) {
           const note = createEl("p");
           note.className = "hint";
@@ -413,6 +511,13 @@ export function renderNarrationControls(container, deps = {}) {
   // resolves after its generation moved is discarded, never rendered.
   let previewEpoch = 0;
   let pollEpoch = 0;
+  // FR4/P1.2: a revocation in flight. Set synchronously when the
+  // revoke starts (with the preview invalidation + stopPolling)
+  // and cleared when the backend answers: a poll started during
+  // the revoke must be discarded even though its epoch still
+  // matches, because the backend has not confirmed the revocation
+  // yet and the poll's render would land on a revoked presenter.
+  let revokeInFlight = false;
 
   function setStatus(el, text, kind) {
     el.textContent = text || "";
@@ -567,7 +672,14 @@ export function renderNarrationControls(container, deps = {}) {
     // and a revoke that fails halfway must not leave it behind
     // either. The preview stays cleared on failure; a re-poll
     // re-validates through the gate.
+    // FR4/P1.2: a revocation invalidates BOTH generations — the
+    // preview (above) AND the polls. stopPolling() bumps pollEpoch
+    // so a pending poll is discarded, and revokeInFlight blocks
+    // any poll STARTED during the revoke (its epoch still matches)
+    // until the backend answers.
     invalidatePreview();
+    revokeInFlight = true;
+    stopPolling();
     try {
       const receipt = await invoke("narration_revoke_consent", {
         presenterId,
@@ -586,6 +698,8 @@ export function renderNarrationControls(container, deps = {}) {
       await loadPresenterDetail();
     } catch (err) {
       setStatus(revokeStatusEl, `Could not revoke consent: ${errText(err)}`, "error");
+    } finally {
+      revokeInFlight = false;
     }
   });
 
@@ -705,6 +819,9 @@ export function renderNarrationControls(container, deps = {}) {
     // from an earlier render of this (or another) result: the guard
     // below binds the preview to this render's generation.
     const epoch = ++previewEpoch;
+    // Pause the old media BEFORE clearing it: a render must never
+    // detach a playing video and leave it playing off-screen.
+    for (const video of videosIn(jobResultEl)) pauseVideo(video);
     jobResultEl.innerHTML = "";
     if (!result) return;
 
@@ -755,6 +872,13 @@ export function renderNarrationControls(container, deps = {}) {
         isCurrent: () => previewEpoch === epoch && currentResult === result,
       });
 
+      // Post-await currency: a revocation, job switch, or dispose
+      // that landed while the preview gate was in flight must not
+      // leave this render's metadata (or an acceptance enable)
+      // behind. The preview itself is already generation-guarded;
+      // this guards everything appended after it.
+      if (previewEpoch !== epoch || currentResult !== result) return;
+
       // Save to FORGE does not fit the finished render: the existing
       // opt-in upload takes in-memory PNG/JPEG/WebM bytes (<=25 MB) and
       // rejects MP4, and no command reads the render's bytes back. Plain
@@ -790,15 +914,28 @@ export function renderNarrationControls(container, deps = {}) {
       setStatus(jobStatusEl, `Could not poll job ${jobId}: ${errText(err)}`, "error");
       return null;
     }
-    // A poll that resolves after a job switch or disposal is stale:
-    // never render it, never overwrite the current job's status.
-    if (epoch !== pollEpoch || currentJobId !== jobId) return null;
+    // A poll that resolves after a job switch, a disposal, or a
+    // revocation is stale: never render it, never overwrite the
+    // current job's status. A revocation in flight blocks it too —
+    // the poll started during the revoke, so its epoch still
+    // matches, but the presenter is being revoked.
+    if (epoch !== pollEpoch || currentJobId !== jobId || revokeInFlight) return null;
     const status = res && res.status;
     if (status === "done") {
       stopPolling();
+      // The epoch AFTER our own stop: a later stopPolling (job
+      // switch, revoke, dispose) during the render is the signal
+      // that this result is no longer current.
+      const renderEpoch = pollEpoch;
       currentResult = res.result || null;
       setStatus(jobStatusEl, `Job ${jobId} done.`, "ok");
       await renderJobResult(currentResult);
+      // Post-await currency: a revocation, job switch, or dispose
+      // that landed while the render was in flight must not enable
+      // acceptance for a result that is no longer current. The
+      // render itself is generation-guarded; this guards the
+      // acceptance state that follows it.
+      if (renderEpoch !== pollEpoch || currentJobId !== jobId || revokeInFlight) return res;
       acceptanceBtn.disabled = false;
       void refreshJobs();
     } else if (status === "failed") {
@@ -922,12 +1059,22 @@ export function renderNarrationControls(container, deps = {}) {
         pollBtn.className = "ghost-btn small";
         pollBtn.textContent = "Poll";
         pollBtn.addEventListener("click", async () => {
+          // FR4/P1.2: capture the poll generation before the await —
+          // a revoke, job switch, or dispose that lands while the
+          // poll is in flight discards it, and a poll started
+          // during a revoke is blocked even though its epoch still
+          // matches.
+          const epoch = pollEpoch;
           try {
             const res = await invoke("narration_poll_job", { jobId: job.jobId });
+            if (revokeInFlight || epoch !== pollEpoch) return;
             state.textContent = `${job.presenterId} · ${res.status}`;
             if (res.status === "done" && job.jobId === currentJobId) {
               currentResult = res.result || null;
               await renderJobResult(currentResult);
+              // Post-await currency, as in pollJobOnce: the render
+              // may have been superseded while it was in flight.
+              if (revokeInFlight || epoch !== pollEpoch) return;
               acceptanceBtn.disabled = false;
             }
             if (res.status === "done" || res.status === "failed") {

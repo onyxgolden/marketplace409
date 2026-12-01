@@ -54,6 +54,14 @@ function makeFakeEl(tag = "div") {
     pause() {
       this._paused = true;
     },
+    get paused() {
+      return this._paused;
+    },
+    play() {
+      this._paused = false;
+      this._playCalls = (this._playCalls || 0) + 1;
+      this.dispatch("play");
+    },
     dispatch(type) {
       for (const fn of this._handlers[type] || []) fn();
     },
@@ -691,6 +699,441 @@ describe("FR3 controls integration (P1.2)", () => {
     expect(videos[0].src).toBe(
       `asset:///abs/narration/jobs/${jobB}/output.mp4`,
     );
+    controls.dispose();
+  });
+});
+
+// --- FR4: P1.2 play authorization and poll invalidation -------------------
+//
+// P1.2: the play handler started the async gate without pausing first, so
+// revoked media could play during the whole IPC wait; and revocation did
+// not invalidate pollEpoch, so pending polls could create a fresh render
+// during revoke and stale continuations could enable acceptance or append
+// metadata after revoke / job switch / dispose.
+
+describe("FR4 play authorization and poll invalidation (P1.2)", () => {
+  const OUT = "/abs/narration/jobs/narr-0123456789abcdef/output.mp4";
+  const createElement = (tag) => makeFakeEl(tag);
+  const previewSrcForPath = (p) => `asset://${p}`;
+
+  it("play pauses synchronously and a denied gate never resumes playback", async () => {
+    const jobResultEl = makeFakeEl();
+    let gate = null;
+    const invoke = async () => (gate ? gate.promise : OUT);
+    await renderNarrationPreview(jobResultEl, doneResult(), {
+      invoke,
+      createElement,
+      previewSrcForPath,
+      isCurrent: () => true,
+    });
+    const [video] = findVideos(jobResultEl);
+    expect(video).toBeDefined();
+    gate = deferred();
+    video._paused = false; // simulate the media starting to play
+    video.dispatch("play");
+    // The pause must already have happened synchronously, before the
+    // gate promise resolves; nothing may play while authorization is
+    // still pending.
+    expect(video._paused).toBe(true);
+    expect(video._playCalls || 0).toBe(0);
+    await gate.reject(new Error("denied"));
+    await flush();
+    await flush();
+    expect(video._playCalls || 0).toBe(0);
+    expect(findVideos(jobResultEl)).toHaveLength(0);
+  });
+
+  it("play resumes only after a matching authorization; a changed path denies", async () => {
+    const jobResultEl = makeFakeEl();
+    let gate = null;
+    const invoke = async () => (gate ? gate.promise : OUT);
+    await renderNarrationPreview(jobResultEl, doneResult(), {
+      invoke,
+      createElement,
+      previewSrcForPath,
+      isCurrent: () => true,
+    });
+    const [video] = findVideos(jobResultEl);
+    gate = deferred();
+    video._paused = false;
+    video.dispatch("play");
+    expect(video._paused).toBe(true);
+    await gate.resolve(OUT);
+    await flush();
+    await flush();
+    expect(video._playCalls).toBe(1);
+    expect(findVideos(jobResultEl)).toHaveLength(1);
+    // A second play whose gate returns a DIFFERENT path must deny and
+    // remove the video; the stale resume must never happen.
+    gate = deferred();
+    video.dispatch("play");
+    expect(video._paused).toBe(true);
+    await gate.resolve("/abs/narration/jobs/narr-OTHER/output.mp4");
+    await flush();
+    await flush();
+    expect(video._playCalls).toBe(1);
+    expect(findVideos(jobResultEl)).toHaveLength(0);
+  });
+
+  it("continuous playback rechecks and revokes after the window; inside the window no re-gate", async () => {
+    const jobResultEl = makeFakeEl();
+    let fakeNow = 1_000_000;
+    let allow = true;
+    let gateCalls = 0;
+    await renderNarrationPreview(jobResultEl, doneResult(), {
+      invoke: async () => {
+        gateCalls += 1;
+        if (!allow) throw new Error("denied");
+        return OUT;
+      },
+      createElement,
+      previewSrcForPath,
+      isCurrent: () => true,
+      now: () => fakeNow,
+    });
+    const [video] = findVideos(jobResultEl);
+    video.dispatch("play");
+    await flush();
+    await flush();
+    expect(video._playCalls).toBe(1);
+    // Inside the recheck window a timeupdate must not re-gate.
+    fakeNow += 1_000;
+    video.dispatch("timeupdate");
+    await flush();
+    expect(gateCalls).toBe(2);
+    expect(findVideos(jobResultEl)).toHaveLength(1);
+    // Consent revoked; after the window the next timeupdate must deny
+    // and clear the media.
+    allow = false;
+    fakeNow += 60_000;
+    video.dispatch("timeupdate");
+    await flush();
+    await flush();
+    expect(findVideos(jobResultEl)).toHaveLength(0);
+  });
+
+  it("continuous playback recheck keeps the video while still authorized", async () => {
+    const jobResultEl = makeFakeEl();
+    let fakeNow = 1_000_000;
+    let gateCalls = 0;
+    await renderNarrationPreview(jobResultEl, doneResult(), {
+      invoke: async () => {
+        gateCalls += 1;
+        return OUT;
+      },
+      createElement,
+      previewSrcForPath,
+      isCurrent: () => true,
+      now: () => fakeNow,
+    });
+    const [video] = findVideos(jobResultEl);
+    video.dispatch("play");
+    await flush();
+    await flush();
+    expect(video._playCalls).toBe(1);
+    fakeNow += 60_000;
+    video.dispatch("timeupdate");
+    await flush();
+    await flush();
+    expect(gateCalls).toBe(3);
+    expect(findVideos(jobResultEl)).toHaveLength(1);
+    expect(video._paused).toBe(false);
+  });
+});
+
+describe("FR4 controls integration (P1.2)", () => {
+  let savedDocument;
+  let savedWindow;
+
+  beforeEach(() => {
+    savedDocument = globalThis.document;
+    savedWindow = globalThis.window;
+    globalThis.document = { createElement: (tag) => makeFakeEl(tag) };
+    globalThis.window = {
+      confirm: () => true,
+      prompt: () => "test reason",
+      __TAURI_INTERNALS__: { convertFileSrc: (p) => `asset://${p}` },
+    };
+  });
+
+  afterEach(() => {
+    if (savedDocument === undefined) delete globalThis.document;
+    else globalThis.document = savedDocument;
+    if (savedWindow === undefined) delete globalThis.window;
+    else globalThis.window = savedWindow;
+  });
+
+  const CONTROL_IDS = [
+    "narration-root", "narration-presenter", "narration-presenter-status",
+    "narration-consent-detail", "narration-revoke", "narration-revoke-status",
+    "narration-consent-status", "narration-capture-path",
+    "narration-capture-duration", "narration-segments-body",
+    "narration-script-status", "narration-create-job", "narration-job-status",
+    "narration-job-result", "narration-record-acceptance",
+    "narration-acceptance-status", "narration-jobs", "narration-jobs-status",
+    "narration-refresh-jobs", "narration-refresh-presenters",
+    "narration-consent-id", "narration-consent-name",
+    "narration-consent-artifact", "narration-consent-recorded-at",
+    "narration-consent-reviewed-by", "narration-register-consent",
+    "narration-add-step", "narration-presenter-decision",
+    "narration-presenter-by", "narration-reviewer-decision",
+    "narration-reviewer-by", "narration-acceptance-notes",
+  ];
+
+  function mountControls(invoke) {
+    const els = {};
+    for (const id of CONTROL_IDS) els[id] = makeFakeEl();
+    els["narration-presenter"].value = "tyler-welch";
+    els["narration-record-acceptance"].disabled = true;
+    const container = {
+      innerHTML: "",
+      dataset: {},
+      querySelector(sel) {
+        return els[sel.slice(1)] || null;
+      },
+    };
+    const controls = renderNarrationControls(container, { invoke });
+    return { els, container, controls };
+  }
+
+  function baseInvoke(overrides = {}) {
+    const calls = [];
+    const invoke = async (cmd, args) => {
+      calls.push({ cmd, args });
+      if (overrides[cmd]) return overrides[cmd](args);
+      switch (cmd) {
+        case "narration_root_path":
+          return "/fake/narration";
+        case "narration_list_presenters":
+          return [{ presenter_id: "tyler-welch", display_name: "Tyler Welch" }];
+        case "narration_get_presenter":
+          return { receipt: { status: "active" }, enrollment: { status: "active" } };
+        case "narration_list_jobs":
+          return [];
+        case "narration_create_job":
+          return { jobId: JOB_ID, status: "created" };
+        case "narration_poll_job":
+          return { status: "done", result: doneResult() };
+        case "narration_preview_output":
+          return "/abs/narration/jobs/narr-0123456789abcdef/output.mp4";
+        case "narration_revoke_consent":
+          return {
+            revoked_at: "2026-12-01T00:00:00Z",
+            deleted_assets: [],
+            blocked_jobs: [],
+            unpublished_outputs: [JOB_ID],
+          };
+        default:
+          throw new Error(`unexpected invoke ${cmd}`);
+      }
+    };
+    return { invoke, calls };
+  }
+
+  function fillScript(els) {
+    const segmentsBody = els["narration-segments-body"];
+    const textInput = segmentsBody.children[0].children[1].children[0];
+    textInput.value = "Open the valve slowly.";
+    for (const fn of textInput._handlers.input || []) fn();
+    els["narration-capture-path"].value = "/fake/capture.mp4";
+    els["narration-capture-duration"].value = "10";
+  }
+
+  // The jobs-list Poll button for the single listed job (li children:
+  // name span, state span, Poll button).
+  function pollButton(els) {
+    return els["narration-jobs"].children[0].children[2];
+  }
+
+  it("pending poll discarded after revocation; acceptance stays disabled", async () => {
+    const poll = deferred();
+    const { invoke } = baseInvoke({
+      narration_poll_job: () => poll.promise,
+    });
+    const { els, controls } = mountControls(invoke);
+    await flush();
+    await flush();
+    fillScript(els);
+    const createClick = fireClick(els["narration-create-job"]);
+    await flush();
+    await flush();
+    // The create flow is suspended on the deferred poll; revoke now.
+    await click(els["narration-revoke"]);
+    // The poll finally resolves done -- it must create nothing.
+    await poll.resolve({ status: "done", result: doneResult() });
+    await createClick;
+    await flush();
+    await flush();
+    expect(els["narration-job-result"].children.length).toBe(0);
+    expect(els["narration-record-acceptance"].disabled).toBe(true);
+    controls.dispose();
+  });
+
+  it("stale render during revoke appends no metadata and enables nothing", async () => {
+    const gate = deferred();
+    const { invoke } = baseInvoke({
+      narration_preview_output: () => gate.promise,
+    });
+    const { els, controls } = mountControls(invoke);
+    await flush();
+    await flush();
+    fillScript(els);
+    const createClick = fireClick(els["narration-create-job"]);
+    await flush();
+    await flush();
+    // The render is suspended on the deferred preview gate; revoke now.
+    await click(els["narration-revoke"]);
+    await gate.resolve("/abs/narration/jobs/narr-0123456789abcdef/output.mp4");
+    await createClick;
+    await flush();
+    await flush();
+    expect(els["narration-job-result"].children.length).toBe(0);
+    expect(findNotes(els["narration-job-result"])).toHaveLength(0);
+    expect(els["narration-record-acceptance"].disabled).toBe(true);
+    controls.dispose();
+  });
+
+  it("job switch during render appends no stale metadata", async () => {
+    const gateA = deferred();
+    const pollA = deferred();
+    const jobB = "narr-bbbbbbbbbbbbbbbb";
+    let created = 0;
+    const { invoke } = baseInvoke({
+      narration_create_job: () => {
+        created += 1;
+        return { jobId: created === 1 ? JOB_ID : jobB, status: "created" };
+      },
+      narration_poll_job: ({ jobId }) => {
+        if (jobId === JOB_ID) return pollA.promise;
+        const resultB = doneResult();
+        resultB.job_id = jobB;
+        return { status: "done", result: resultB };
+      },
+      narration_preview_output: ({ jobId }) => {
+        if (jobId === JOB_ID) return gateA.promise;
+        return `/abs/narration/jobs/${jobId}/output.mp4`;
+      },
+    });
+    const { els, controls } = mountControls(invoke);
+    await flush();
+    await flush();
+    fillScript(els);
+    const clickA = fireClick(els["narration-create-job"]);
+    await flush();
+    await flush();
+    await pollA.resolve({ status: "done", result: doneResult() });
+    await flush();
+    await flush();
+    // Job A's render is suspended on its deferred gate; start job B.
+    const clickB = fireClick(els["narration-create-job"]);
+    await flush();
+    await flush();
+    await clickB;
+    await flush();
+    await flush();
+    // Job B has rendered (exactly one save note); now A's stale gate
+    // resolves -- it must append nothing.
+    await gateA.resolve("/abs/narration/jobs/narr-0123456789abcdef/output.mp4");
+    await clickA;
+    await flush();
+    await flush();
+    expect(findNotes(els["narration-job-result"])).toHaveLength(1);
+    controls.dispose();
+  });
+
+  it("poll button refresh pauses old media on re-render", async () => {
+    const { invoke } = baseInvoke({
+      narration_list_jobs: () => [
+        { jobId: JOB_ID, presenterId: "tyler-welch", status: "done" },
+      ],
+    });
+    const { els, controls } = mountControls(invoke);
+    await flush();
+    await flush();
+    fillScript(els);
+    await click(els["narration-create-job"]);
+    await flush();
+    await flush();
+    await flush();
+    const [video] = findVideos(els["narration-job-result"]);
+    expect(video).toBeDefined();
+    video._paused = false; // playing
+    // Refresh via the jobs-list Poll button: the re-render must pause
+    // the old media before clearing it.
+    await click(pollButton(els));
+    await flush();
+    await flush();
+    expect(video._paused).toBe(true);
+    controls.dispose();
+  });
+
+  it("poll button is stale after revoke", async () => {
+    let pollImpl = () => ({ status: "done", result: doneResult() });
+    const pollDeferred = deferred();
+    const { invoke } = baseInvoke({
+      narration_list_jobs: () => [
+        { jobId: JOB_ID, presenterId: "tyler-welch", status: "done" },
+      ],
+      narration_poll_job: (args) => pollImpl(args),
+    });
+    const { els, controls } = mountControls(invoke);
+    await flush();
+    await flush();
+    fillScript(els);
+    await click(els["narration-create-job"]);
+    await flush();
+    await flush();
+    await flush();
+    expect(findVideos(els["narration-job-result"])).toHaveLength(1);
+    expect(els["narration-record-acceptance"].disabled).toBe(false);
+    pollImpl = () => pollDeferred.promise;
+    const pollClick = fireClick(pollButton(els));
+    await flush();
+    await click(els["narration-revoke"]);
+    await pollDeferred.resolve({ status: "done", result: doneResult() });
+    await pollClick;
+    await flush();
+    await flush();
+    expect(els["narration-job-result"].children.length).toBe(0);
+    expect(els["narration-record-acceptance"].disabled).toBe(true);
+    controls.dispose();
+  });
+
+  it("new poll during revoke is blocked", async () => {
+    const revoke = deferred();
+    const { invoke } = baseInvoke({
+      narration_list_jobs: () => [
+        { jobId: JOB_ID, presenterId: "tyler-welch", status: "done" },
+      ],
+      narration_revoke_consent: () => revoke.promise,
+    });
+    const { els, controls } = mountControls(invoke);
+    await flush();
+    await flush();
+    fillScript(els);
+    await click(els["narration-create-job"]);
+    await flush();
+    await flush();
+    await flush();
+    expect(findVideos(els["narration-job-result"])).toHaveLength(1);
+    const revokeClick = fireClick(els["narration-revoke"]);
+    await flush();
+    // Revocation is in flight; a poll started now must be discarded.
+    await click(pollButton(els));
+    await flush();
+    await flush();
+    expect(els["narration-job-result"].children.length).toBe(0);
+    expect(els["narration-record-acceptance"].disabled).toBe(true);
+    await revoke.resolve({
+      revoked_at: "2026-12-01T00:00:00Z",
+      deleted_assets: [],
+      blocked_jobs: [],
+      unpublished_outputs: [JOB_ID],
+    });
+    await revokeClick;
+    await flush();
+    expect(els["narration-job-result"].children.length).toBe(0);
+    expect(els["narration-record-acceptance"].disabled).toBe(true);
     controls.dispose();
   });
 });

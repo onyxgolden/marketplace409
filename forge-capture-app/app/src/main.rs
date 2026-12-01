@@ -6297,12 +6297,17 @@ fn narration_accept_output(
             .map_err(|e| format!("job {} job.json is corrupt: {e}", dto.job_id))?;
     let presenter_id = job_manifest.presenter_id.clone();
     let now = forge_capture_core::timestamp::now_utc_iso8601();
-    // The gate, the receipt write, the render-manifest attachment,
-    // AND the output_accepted audit run under ONE held transaction
-    // (presenter lock, then registry lock): a revocation cannot
-    // interleave between the gate check and the receipt, the gate is
-    // re-verified after the writes and before the audit, and a failed
-    // audit fails the command — no success on partial. The receipt
+    // The gate, the receipt construction, the render-manifest
+    // attachment, AND the output_accepted audit run under ONE held
+    // transaction (presenter lock, then registry lock): a revocation
+    // cannot interleave between the gate check and the receipt, the
+    // gate is re-verified after the callback and before the audit,
+    // and a failed audit fails the command — no success on partial.
+    // The callback is PURE construction: it builds the receipt
+    // value and returns it, and writes NOTHING. The store owns
+    // every write (acceptance intent, receipt, manifest, audit)
+    // after the immutable decision comparison — a callback that
+    // wrote before the comparison was the FR3 defect. The receipt
     // binds the exact verified row (transaction_id, output hash,
     // authorization snapshot) from the context the store hands the
     // callback.
@@ -6339,22 +6344,6 @@ fn narration_accept_output(
                 };
                 let verdict = narr::acceptance_verdict(&receipt);
                 receipt.verdict = verdict.to_string();
-                narration_write_json_two_phase(&job_dir.join("acceptance.json"), &receipt)?;
-                // Attach the verdict AND the receipt artifact reference
-                // to the VERIFIED render manifest from the context —
-                // never a copy read outside the locks. This write is
-                // checked: a failed manifest update fails the command
-                // rather than silently dropping the linkage.
-                let mut manifest: narr::RenderManifest =
-                    serde_json::from_value(ctx.render_manifest.clone()).map_err(|e| {
-                        format!("verified render manifest is corrupt: {e}")
-                    })?;
-                manifest.acceptance_receipt = Some(verdict.to_string());
-                manifest.acceptance_receipt_path = Some("acceptance.json".to_string());
-                narration_write_json_two_phase(
-                    &job_dir.join("render-manifest.json"),
-                    &manifest,
-                )?;
                 serde_json::to_value(&receipt)
                     .map_err(|e| format!("cannot encode acceptance receipt: {e}"))
             },

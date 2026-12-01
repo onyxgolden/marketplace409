@@ -296,8 +296,10 @@ under the locks and validates the digest and identity through
 live hash must equal the row hash) — nothing is read outside the locks,
 so a stale manifest or row can never reach the receipt. The callback
 receives an `AcceptanceContext` (verified row, job manifest, typed result,
-verified render manifest, output hash, job dir) and writes the receipt +
-render-manifest attachment. FR3 binds the audit to the ACTUAL decision,
+verified render manifest, output hash, job dir) and returns the receipt
+value — it is pure construction and writes nothing; the STORE owns every
+write (the production callback in `main.rs` writes no file at all). FR3
+binds the audit to the ACTUAL decision,
 not to a (job, transaction) key: the acceptance is identified by an
 immutable `AcceptanceIdentity` (kind, row id, transaction id, output
 hash) plus a SHA-256 `acceptance_decision_digest` over the decision
@@ -307,8 +309,30 @@ receipt + manifest; on any post-callback failure (receipt binding, gate
 re-verification, audit append) it restores the snapshot, so a partial
 acceptance is never visible. The post-gate re-verification compares the
 post-gate identity to the ORIGINAL identity (job, presenter, manifest
-job_id, output hash) — not merely to "allowed". The audit is appended
-inside the same locks and deduped on (identity, digest): an exact retry
+job_id, output hash) — not merely to "allowed". FR4 splits construction
+from effects completely: the immutable identity + decision digest are
+compared BEFORE any write; an exact retry reads the verified original
+with zero writes; a changed decision (verdict, reviewer, or notes, in
+either direction) is REFUSED with zero writes. A first acceptance
+persists a recoverable acceptance intent
+(`acceptance-intents/<kind>__<row-id>.json`, holding the exact
+receipt/manifest bytes + decision digest + byte hashes) BEFORE any
+receipt or manifest write, so a kill after any write is recoverable to
+the exact bytes; the audit event binds the exact committed receipt bytes
+(`receipt_sha256`) and the manifest bytes (`manifest_sha256`) separately
+from the decision digest, and the store verifies the actual persisted
+receipt/attachment before commit. The snapshot is checked, not
+collapsed: an unreadable receipt/manifest is a HOLD, and a restore
+writes verified bytes (tmp + fsync + rename + read-back) or fails loud.
+`accepted_decision_locked` verifies the receipt file's bytes hash to the
+audit's `receipt_sha256`, the receipt authorization equals the row's, and
+the manifest attachment (`acceptance_receipt`, `acceptance_receipt_path`)
+plus manifest bytes hash to the event — digest alone never certifies.
+Audit reads are strict and fail closed: a torn log, conflicting digests,
+or a legacy event without `receipt_digest`/`receipt_sha256` is a HOLD;
+legacy audit rows are never certified by verdict/names alone, and a
+legacy row is never migrated by inventing a decision. The audit is
+appended inside the same locks and deduped on (identity, digest): an exact retry
 returns the recorded receipt byte-identical without overwriting it; a
 changed decision (verdict, reviewer, or notes, in either direction) is
 REFUSED and the previous receipt + manifest are restored — never silently
@@ -341,12 +365,26 @@ response that resolves after a job switch, a revocation, a new render,
 or disposal is discarded, never appended. Revocation invalidates
 synchronously, BEFORE the backend answers — a revoke that fails
 halfway still leaves no stale preview. A denial pauses + removes the
-existing video. Playback revalidates the gate on every play; a denial
-pauses + removes the video. There is no cross-process push for
-revocation: the supported mechanism is this bounded recheck (on render
-and on play), and a revocation in another process is observed at the
-next recheck. No claim is made to recall files already exported
-outside managed storage or arbitrary OS access.
+existing video. FR4 play authorization happens BEFORE playback, not
+after: the native `play` event is a notification, not a cancellable
+pre-play authorization, so the `play` handler pauses synchronously,
+then gates, and resumes only on a one-shot authorization bound to the
+exact path the preview was issued for — a changed path denies, and
+nothing plays while authorization is pending. While the video plays, a
+bounded recheck (PLAY_RECHECK_MS, 10 s, on `timeupdate`) re-gates; a
+denial clears the source (`removeAttribute("src")` + `load()`) and
+removes the video. Playback revalidates the gate on every play; a
+denial pauses + removes the video. Revocation invalidates BOTH
+generations — the preview AND the polls: pending polls are discarded,
+a poll started during a revoke is blocked, and `pollJobOnce` /
+`refreshJobs` never enable acceptance after an awaited render unless
+the result is still current; `renderJobResult` pauses the old media
+before clearing it and appends no metadata after a stale await.
+There is no cross-process push for revocation: the supported mechanism
+is this bounded recheck (on render, on play, and while playing), and
+a revocation in another process is observed at the next recheck. No
+claim is made to recall files already exported outside managed storage
+or arbitrary OS access.
 
 ## 9. What this PR does NOT do
 
@@ -418,6 +456,29 @@ outside managed storage or arbitrary OS access.
   partial revoke failure still clears the preview; a denied preview
   pauses + removes the existing video and never sends the user to an
   external player; playback revalidates the gate on every play.
+  FR4 acceptance proofs: a changed decision is refused with zero
+  writes and the original receipt/manifest untouched; an exact retry
+  returns the recorded receipt with zero writes; a kill after the
+  intent write (before the receipt) recovers the exact bytes; an
+  intent for a different decision is superseded before commit; an
+  audit event without a receipt is healed from the intent's exact
+  bytes (and HOLDs without an intent); legacy, conflicting, and torn
+  audit histories all HOLD; a locked decision denies a missing
+  manifest attachment, a changed receipt authorization, and a
+  changed receipt bytes; an unreadable partial receipt HOLDs; a
+  corrupt intent HOLDs when the receipt is missing and never blocks
+  an intact retry; an audit failure after the intent keeps the intent
+  for retry; a PPTX first acceptance persists intent + audit and an
+  exact retry returns the original; a manifest-only partial heals.
+  FR4 preview proofs: a play pauses synchronously and a denied gate
+  never resumes playback; a resume requires the exact returned path
+  (a changed path denies); continuous playback rechecks after the
+  window and revokes, and keeps the video while still authorized; a
+  pending poll is discarded after revocation and acceptance stays
+  disabled; a stale render during revoke appends no metadata and
+  enables nothing; a job switch during render appends no stale
+  metadata; a poll-button refresh pauses old media on re-render and
+  is stale after revoke; a new poll during revoke is blocked.
 - R09 existing job-render completion, result/manifest/acceptance/markers,
   legacy registry read, revoked output handling, no lazy enrollment; full
   regression Rust core/app, Python and Capture JS. Clean-base Python

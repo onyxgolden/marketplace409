@@ -1153,24 +1153,11 @@ pub fn append_audit_event(root: &Path, event: &serde_json::Value) -> Result<(), 
 
 /// Read the audit log as parsed JSON lines. A torn trailing line (crash
 /// mid-append) is skipped and counted — never deleted, never treated as
-/// an event. Returns (events, torn_tail).
+/// an event. Returns (events, torn_tail). An unreadable audit file
+/// reads as empty here (the lenient reader); the acceptance paths
+/// use [`read_audit_events_strict`] instead and HOLD on it.
 pub fn read_audit_events(root: &Path) -> (Vec<serde_json::Value>, usize) {
-    let path = root.join("audit").join(AUDIT_FILENAME);
-    let Ok(raw) = fs::read(&path) else {
-        return (Vec::new(), 0);
-    };
-    let mut events = Vec::new();
-    let mut torn = 0;
-    for line in raw.split(|b| *b == b'\n') {
-        if line.iter().all(|b| b.is_ascii_whitespace()) {
-            continue;
-        }
-        match serde_json::from_slice::<serde_json::Value>(line) {
-            Ok(v) => events.push(v),
-            Err(_) => torn += 1,
-        }
-    }
-    (events, torn)
+    read_audit_events_strict(root).unwrap_or((Vec::new(), 0))
 }
 
 // --- recovery ------------------------------------------------------------------
@@ -2566,108 +2553,598 @@ fn acceptance_decision_digest(receipt: &serde_json::Value) -> String {
     format!("{:x}", h.finalize())
 }
 
-/// The recorded `output_accepted` audit event for an acceptance
-/// identity, if one exists. Current events carry the full identity
-/// (kind, job_id, transaction_id, output_sha256) and the decision
-/// digest; pre-FR3 events carry only (job_id, transaction_id) and
-/// no digest — those match on the legacy key and report no digest,
-/// so a retry compares the recorded decision fields instead. The
-/// latest matching event wins (the log is append-only; dedup
-/// normally leaves exactly one).
-fn find_accepted_event<'a>(
-    events: &'a [serde_json::Value],
-    identity: &AcceptanceIdentity,
-) -> Option<&'a serde_json::Value> {
-    events.iter().rev().find(|e| {
-        if e.get("event").and_then(|v| v.as_str()) != Some("output_accepted") {
-            return false;
-        }
-        if e.get("job_id").and_then(|v| v.as_str()) != Some(identity.row_id.as_str()) {
-            return false;
-        }
-        if e.get("transaction_id").and_then(|v| v.as_str())
-            != Some(identity.transaction_id.as_str())
-        {
-            return false;
-        }
-        if let Some(kind) = e.get("kind").and_then(|v| v.as_str()) {
-            if kind != identity.kind {
-                return false;
+/// SHA-256 hex of in-memory bytes (the file variant is
+/// [`sha256_file_hex`]).
+fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+/// Exact bytes the store writes for a JSON value: pretty-printed
+/// plus a trailing newline — the atomic writer's format
+/// ([`atomic_write_json`]). Every receipt/manifest/intent byte
+/// hash in this section is over exactly these bytes.
+fn acceptance_json_bytes(value: &serde_json::Value) -> Result<Vec<u8>, String> {
+    let mut text = serde_json::to_string_pretty(value)
+        .map_err(|e| format!("cannot encode JSON: {e}"))?;
+    text.push('\n');
+    Ok(text.into_bytes())
+}
+
+/// The acceptance-intent file for one (kind, row_id): the durable
+/// record of the EXACT receipt + manifest bytes of an in-flight
+/// acceptance, persisted before any receipt/manifest write so a
+/// crash at any point can be recovered byte-identically (never by
+/// re-running the callback with new timestamps). One file per
+/// (kind, row_id); a superseding uncommitted intent overwrites it.
+/// The file is a RECOVERY record, not a commit: only the audit
+/// event commits.
+pub(crate) fn acceptance_intent_path(root: &Path, kind: &str, row_id: &str) -> PathBuf {
+    let safe: String = row_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
             }
+        })
+        .collect();
+    root.join("acceptance-intents")
+        .join(format!("{kind}__{safe}.json"))
+}
+
+/// Build the acceptance-intent document for a candidate decision:
+/// the decision digest, the SHA-256 of the exact receipt/manifest
+/// bytes the store will write, and those bytes themselves (as
+/// strings, so a restore is byte-identical by construction).
+pub(crate) fn build_acceptance_intent(
+    kind: &str,
+    row_id: &str,
+    transaction_id: &str,
+    output_sha256: &str,
+    receipt: &serde_json::Value,
+    manifest: Option<&serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    let receipt_bytes = acceptance_json_bytes(receipt)?;
+    let (manifest_json, manifest_sha) = match manifest {
+        Some(m) => {
+            let b = acceptance_json_bytes(m)?;
+            (
+                serde_json::Value::String(
+                    String::from_utf8(b.clone())
+                        .map_err(|e| format!("manifest bytes are not UTF-8: {e}"))?,
+                ),
+                sha256_hex(&b),
+            )
         }
-        if let Some(hash) = e.get("output_sha256").and_then(|v| v.as_str()) {
-            if hash != identity.output_sha256 {
-                return false;
+        None => (serde_json::Value::Null, String::new()),
+    };
+    Ok(serde_json::json!({
+        "version": 1,
+        "kind": kind,
+        "row_id": row_id,
+        "transaction_id": transaction_id,
+        "output_sha256": output_sha256,
+        "receipt_digest": acceptance_decision_digest(receipt),
+        "receipt_sha256": sha256_hex(&receipt_bytes),
+        "manifest_sha256": manifest_sha,
+        "receipt_json": String::from_utf8(receipt_bytes)
+            .map_err(|e| format!("receipt bytes are not UTF-8: {e}"))?,
+        "manifest_json": manifest_json,
+    }))
+}
+
+/// Persist an acceptance intent (atomic write; the parent
+/// directory is created).
+pub(crate) fn write_acceptance_intent(
+    root: &Path,
+    kind: &str,
+    row_id: &str,
+    intent: &serde_json::Value,
+) -> Result<(), String> {
+    atomic_write_json(&acceptance_intent_path(root, kind, row_id), intent)
+}
+
+/// A validated acceptance intent: the exact committed-candidate
+/// bytes, with the hashes the audit event must agree with.
+pub(crate) struct AcceptanceIntent {
+    pub transaction_id: String,
+    pub output_sha256: String,
+    pub receipt_digest: String,
+    pub receipt_sha256: String,
+    pub manifest_sha256: String,
+    pub receipt: serde_json::Value,
+    pub receipt_bytes: Vec<u8>,
+    pub manifest_bytes: Option<Vec<u8>>,
+}
+
+/// The outcome of reading an acceptance intent: absent (no
+/// in-flight acceptance), validated, or corrupt. Corrupt is a
+/// HOLD, never a silent absence: the file may hold the only
+/// record of the committed bytes.
+pub(crate) enum AcceptanceIntentRead {
+    Absent,
+    Ok(AcceptanceIntent),
+    Corrupt(String),
+}
+
+/// Read + strictly validate the acceptance intent for (kind,
+/// row_id). The stored bytes must re-serialize to exactly the
+/// stored strings and hash to the stored hashes, and the receipt
+/// must digest to the stored decision digest — an intent that
+/// fails any of these cannot certify a restore.
+pub(crate) fn read_acceptance_intent(
+    root: &Path,
+    kind: &str,
+    row_id: &str,
+) -> AcceptanceIntentRead {
+    let path = acceptance_intent_path(root, kind, row_id);
+    let raw = match fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return AcceptanceIntentRead::Absent
+        }
+        Err(e) => {
+            return AcceptanceIntentRead::Corrupt(format!(
+                "cannot read {}: {e}",
+                path.display()
+            ))
+        }
+    };
+    let value: serde_json::Value = match serde_json::from_slice(&raw) {
+        Ok(v) => v,
+        Err(e) => {
+            return AcceptanceIntentRead::Corrupt(format!(
+                "intent {} is not valid JSON: {e}",
+                path.display()
+            ))
+        }
+    };
+    let corrupt = |why: &str| {
+        AcceptanceIntentRead::Corrupt(format!("intent {}: {why}", path.display()))
+    };
+    let Some(obj) = value.as_object() else {
+        return corrupt("must be a JSON object");
+    };
+    if obj.get("version").and_then(|v| v.as_u64()) != Some(1) {
+        return corrupt("version must be 1");
+    }
+    if obj.get("kind").and_then(|v| v.as_str()) != Some(kind) {
+        return corrupt("kind does not match the intent path");
+    }
+    if obj.get("row_id").and_then(|v| v.as_str()) != Some(row_id) {
+        return corrupt("row_id does not match the intent path");
+    }
+    let Some(transaction_id) = obj
+        .get("transaction_id")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+    else {
+        return corrupt("transaction_id is required");
+    };
+    let Some(output_sha256) = obj
+        .get("output_sha256")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+    else {
+        return corrupt("output_sha256 is required");
+    };
+    let is_hex64 = |v: Option<&serde_json::Value>| {
+        v.and_then(|x| x.as_str())
+            .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+    };
+    if !is_hex64(obj.get("receipt_digest")) {
+        return corrupt("receipt_digest must be a 64-hex string");
+    }
+    if !is_hex64(obj.get("receipt_sha256")) {
+        return corrupt("receipt_sha256 must be a 64-hex string");
+    }
+    let receipt_digest = obj["receipt_digest"].as_str().unwrap().to_string();
+    let receipt_sha256 = obj["receipt_sha256"].as_str().unwrap().to_string();
+    let Some(receipt_json) = obj.get("receipt_json").and_then(|v| v.as_str()) else {
+        return corrupt("receipt_json is required");
+    };
+    let receipt: serde_json::Value = match serde_json::from_str(receipt_json) {
+        Ok(v) => v,
+        Err(e) => return corrupt(&format!("receipt_json is not valid JSON: {e}")),
+    };
+    let receipt_bytes = match acceptance_json_bytes(&receipt) {
+        Ok(b) => b,
+        Err(e) => return corrupt(&format!("receipt_json cannot be re-encoded: {e}")),
+    };
+    if receipt_bytes != receipt_json.as_bytes() {
+        return corrupt("receipt_json is not the canonical pretty bytes");
+    }
+    if sha256_hex(&receipt_bytes) != receipt_sha256 {
+        return corrupt("receipt bytes do not hash to receipt_sha256");
+    }
+    if acceptance_decision_digest(&receipt) != receipt_digest {
+        return corrupt("receipt does not digest to receipt_digest");
+    }
+    let manifest_sha256 = match obj.get("manifest_sha256") {
+        Some(serde_json::Value::String(s)) => s.clone(),
+        _ => String::new(),
+    };
+    let manifest_bytes = match obj.get("manifest_json") {
+        Some(serde_json::Value::Null) | None => {
+            if !manifest_sha256.is_empty() {
+                return corrupt("manifest_sha256 must be empty without a manifest");
             }
+            None
         }
-        true
+        Some(serde_json::Value::String(text)) => {
+            if !is_hex64(obj.get("manifest_sha256")) {
+                return corrupt("manifest_sha256 must be a 64-hex string with a manifest");
+            }
+            let parsed: serde_json::Value = match serde_json::from_str(text) {
+                Ok(v) => v,
+                Err(e) => {
+                    return corrupt(&format!("manifest_json is not valid JSON: {e}"));
+                }
+            };
+            let bytes = match acceptance_json_bytes(&parsed) {
+                Ok(b) => b,
+                Err(e) => {
+                    return corrupt(&format!("manifest_json cannot be re-encoded: {e}"));
+                }
+            };
+            if bytes != text.as_bytes() {
+                return corrupt("manifest_json is not the canonical pretty bytes");
+            }
+            if sha256_hex(&bytes) != manifest_sha256 {
+                return corrupt("manifest bytes do not hash to manifest_sha256");
+            }
+            Some(bytes)
+        }
+        Some(_) => return corrupt("manifest_json must be a string or null"),
+    };
+    AcceptanceIntentRead::Ok(AcceptanceIntent {
+        transaction_id,
+        output_sha256,
+        receipt_digest,
+        receipt_sha256,
+        manifest_sha256,
+        receipt,
+        receipt_bytes,
+        manifest_bytes,
     })
 }
 
-/// Whether a pre-FR3 audit event (no receipt digest) records the
-/// same decision as a receipt: same verdict and both names. The
-/// legacy event's recorded fields are the authority.
-fn legacy_event_matches_receipt(event: &serde_json::Value, receipt: &serde_json::Value) -> bool {
-    let field_eq = |name: &str| {
-        event.get(name).and_then(|v| v.as_str()).unwrap_or("")
-            == receipt.get(name).and_then(|v| v.as_str()).unwrap_or("")
+/// Read the audit log strictly: an audit file that exists but
+/// cannot be read is an unreadable history (HOLD), not an empty
+/// one. A missing file is an empty history.
+fn read_audit_events_strict(root: &Path) -> Result<(Vec<serde_json::Value>, usize), String> {
+    let path = root.join("audit").join(AUDIT_FILENAME);
+    let raw = match fs::read(&path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), 0)),
+        Err(e) => {
+            return Err(format!(
+                "audit log {} is unreadable: {e} — HOLD",
+                path.display()
+            ))
+        }
     };
-    field_eq("verdict") && field_eq("presenter_by") && field_eq("reviewer_by")
-}
-
-/// The acceptance receipt file for a job publication, if present
-/// and parseable. `None` covers missing, unreadable, and corrupt —
-/// all three deny, never heal silently.
-fn read_acceptance_receipt_file(job_dir: &Path) -> Option<serde_json::Value> {
-    if job_dir.as_os_str().is_empty() {
-        return None;
+    let mut events = Vec::new();
+    let mut torn = 0;
+    for line in raw.split(|b| *b == b'\n') {
+        if line.iter().all(|b| b.is_ascii_whitespace()) {
+            continue;
+        }
+        match serde_json::from_slice::<serde_json::Value>(line) {
+            Ok(v) => events.push(v),
+            Err(_) => torn += 1,
+        }
     }
-    let raw = fs::read(job_dir.join("acceptance.json")).ok()?;
-    serde_json::from_slice(&raw).ok()
+    Ok((events, torn))
 }
 
-/// The pre-callback acceptance files: a failed acceptance restores
-/// them, so a failed command never leaves a new receipt or manifest
-/// attachment visible. Only meaningful for the "job" kind (the
-/// pptx kind has no job directory).
+/// The committed `output_accepted` audit event for an acceptance
+/// identity, under strict rules: the history must be readable (no
+/// torn/malformed lines), every matching event must carry the full
+/// binding (decision digest + receipt-bytes hash), and all matching
+/// events must agree. Anything else is a HOLD, never a
+/// latest-match-wins guess. Legacy events (no digest/hash) HOLD
+/// explicitly — a decision is never certified by verdict/names
+/// alone, and there is no independently bound migration for them.
+/// Returns Ok(None) when no event matches the identity (nothing
+/// committed yet). Events for other publications (a different
+/// transaction or output hash) are other history, not a conflict.
+fn strict_accepted_history(
+    events: &[serde_json::Value],
+    torn: usize,
+    identity: &AcceptanceIdentity,
+) -> Result<Option<serde_json::Value>, String> {
+    if torn > 0 {
+        return Err(format!(
+            "audit log has {torn} torn/malformed line(s) — HOLD: reconcile the audit log by hand before accepting ({}, {})",
+            identity.kind, identity.row_id
+        ));
+    }
+    let matching: Vec<&serde_json::Value> = events
+        .iter()
+        .filter(|e| {
+            e.get("event").and_then(|v| v.as_str()) == Some("output_accepted")
+                && e.get("job_id").and_then(|v| v.as_str())
+                    == Some(identity.row_id.as_str())
+                && e.get("transaction_id").and_then(|v| v.as_str())
+                    == Some(identity.transaction_id.as_str())
+                && e.get("output_sha256").and_then(|v| v.as_str())
+                    == Some(identity.output_sha256.as_str())
+                && e.get("kind")
+                    .and_then(|v| v.as_str())
+                    .map_or(true, |k| k == identity.kind)
+        })
+        .collect();
+    // Conflicting digests among the matching events: ambiguous.
+    let mut digests: Vec<&str> = matching
+        .iter()
+        .filter_map(|e| e.get("receipt_digest").and_then(|v| v.as_str()))
+        .collect();
+    digests.sort_unstable();
+    digests.dedup();
+    if digests.len() > 1 {
+        return Err(format!(
+            "conflicting output_accepted events for ({}, {}) — HOLD: the audit history records different decisions for one publication",
+            identity.kind, identity.row_id
+        ));
+    }
+    // Every matching event must carry the full binding.
+    for e in &matching {
+        let digest_ok = e
+            .get("receipt_digest")
+            .and_then(|v| v.as_str())
+            .is_some_and(|d| d.len() == 64);
+        let receipt_ok = e
+            .get("receipt_sha256")
+            .and_then(|v| v.as_str())
+            .is_some_and(|h| h.len() == 64);
+        if !digest_ok || !receipt_ok {
+            return Err(format!(
+                "legacy output_accepted event for ({}, {}) lacks the decision digest / receipt-bytes hash — HOLD: a legacy decision is never certified by verdict/names alone",
+                identity.kind, identity.row_id
+            ));
+        }
+    }
+    // Manifest hashes must agree when present.
+    let mut manifest_hashes: Vec<&str> = matching
+        .iter()
+        .filter_map(|e| e.get("manifest_sha256").and_then(|v| v.as_str()))
+        .collect();
+    manifest_hashes.sort_unstable();
+    manifest_hashes.dedup();
+    if manifest_hashes.len() > 1 {
+        return Err(format!(
+            "conflicting manifest hashes for ({}, {}) — HOLD: the audit history disagrees about the committed manifest",
+            identity.kind, identity.row_id
+        ));
+    }
+    Ok(matching.last().cloned().cloned())
+}
+
+/// One pre-callback acceptance file: absent, present with exact
+/// bytes, or present-but-unreadable. Unreadable is NEVER collapsed
+/// into absent: an unreadable file is a HOLD, never an invitation
+/// to overwrite blind.
+enum SnapshotFile {
+    Absent,
+    Present(Vec<u8>),
+    Unreadable(String),
+}
+
+/// The pre-callback acceptance files. A failed acceptance restores
+/// them — CHECKED, never silent: a restore that cannot verify the
+/// files are back to their pre-callback bytes fails the command
+/// loudly. Only meaningful for the "job" kind (the pptx kind has
+/// no job directory, so both files are Absent).
 struct AcceptanceSnapshot {
-    receipt: Option<Vec<u8>>,
-    manifest: Option<Vec<u8>>,
+    receipt: SnapshotFile,
+    manifest: SnapshotFile,
 }
 
 impl AcceptanceSnapshot {
     fn capture(job_dir: &Path) -> Self {
+        let read = |name: &str| -> SnapshotFile {
+            if job_dir.as_os_str().is_empty() {
+                return SnapshotFile::Absent;
+            }
+            match fs::read(job_dir.join(name)) {
+                Ok(b) => SnapshotFile::Present(b),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => SnapshotFile::Absent,
+                Err(e) => SnapshotFile::Unreadable(format!("cannot read {name}: {e}")),
+            }
+        };
         AcceptanceSnapshot {
-            receipt: fs::read(job_dir.join("acceptance.json")).ok(),
-            manifest: fs::read(job_dir.join("render-manifest.json")).ok(),
+            receipt: read("acceptance.json"),
+            manifest: read("render-manifest.json"),
         }
     }
 
-    /// Best-effort restore: rewrite what existed, remove what did
-    /// not. A restore failure is ignored — the audit remains the
-    /// authority, and `accepted_decision` denies anything the audit
-    /// does not record.
-    fn restore(&self, job_dir: &Path) {
+    /// The first unreadable file, if any — the caller HOLDs before
+    /// the callback runs.
+    fn unreadable(&self) -> Option<String> {
+        for (name, file) in [
+            ("acceptance.json", &self.receipt),
+            ("render-manifest.json", &self.manifest),
+        ] {
+            if let SnapshotFile::Unreadable(why) = file {
+                return Some(format!("{name} is unreadable ({why}) — HOLD"));
+            }
+        }
+        None
+    }
+
+    /// Restore both files to their pre-callback bytes, CHECKED: a
+    /// file that already holds the snapshot bytes is left untouched
+    /// (zero writes on a refusal when nothing changed); a written
+    /// file is fsynced and read back and compared; a removed file
+    /// is verified absent. Any failure — including a snapshot file
+    /// that was unreadable at capture — is an Err, never a silent
+    /// best-effort. The caller reports the restore failure
+    /// alongside the original failure.
+    fn restore_checked(&self, job_dir: &Path) -> Result<(), String> {
         if job_dir.as_os_str().is_empty() {
-            return;
+            return Ok(());
         }
-        match &self.receipt {
-            Some(bytes) => {
-                let _ = fs::write(job_dir.join("acceptance.json"), bytes);
+        self.restore_one(job_dir, "acceptance.json", &self.receipt)?;
+        self.restore_one(job_dir, "render-manifest.json", &self.manifest)?;
+        Ok(())
+    }
+
+    fn restore_one(
+        &self,
+        job_dir: &Path,
+        name: &str,
+        file: &SnapshotFile,
+    ) -> Result<(), String> {
+        let path = job_dir.join(name);
+        match file {
+            SnapshotFile::Absent => {
+                if path.exists() {
+                    remove_file_verified(&path)?;
+                }
+                Ok(())
             }
-            None => {
-                let _ = fs::remove_file(job_dir.join("acceptance.json"));
+            SnapshotFile::Present(bytes) => {
+                if let Ok(current) = fs::read(&path) {
+                    if current == *bytes {
+                        return Ok(()); // already the snapshot bytes: zero writes
+                    }
+                }
+                write_bytes_verified(&path, bytes).map_err(|e| {
+                    format!("cannot restore {name} during acceptance restore: {e}")
+                })?;
+                Ok(())
             }
-        }
-        match &self.manifest {
-            Some(bytes) => {
-                let _ = fs::write(job_dir.join("render-manifest.json"), bytes);
-            }
-            None => {
-                let _ = fs::remove_file(job_dir.join("render-manifest.json"));
-            }
+            SnapshotFile::Unreadable(why) => Err(format!(
+                "{name} was unreadable before the callback ({why}) — cannot restore it, HOLD"
+            )),
         }
     }
+}
+
+/// One file's read state: present with exact bytes, absent, or
+/// present-but-unreadable. Unreadable is never collapsed into
+/// absent.
+enum FileState {
+    Present(Vec<u8>),
+    Absent,
+    Unreadable(String),
+}
+
+fn read_file_state(path: &Path) -> FileState {
+    match fs::read(path) {
+        Ok(b) => FileState::Present(b),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => FileState::Absent,
+        Err(e) => FileState::Unreadable(format!("{e}")),
+    }
+}
+
+/// Write exact bytes to a path (tmp file + fsync + rename, the
+/// atomic writer's discipline for raw bytes) and verify by
+/// read-back. A write that cannot be verified is an error, never
+/// a silent partial.
+fn write_bytes_verified(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = path.with_file_name(format!(
+        ".{}.{}.{}.tmp",
+        path.file_name().unwrap_or_default().to_string_lossy(),
+        std::process::id(),
+        stamp
+    ));
+    {
+        let mut f = fs::File::create(&tmp)
+            .map_err(|e| format!("cannot create {}: {e}", tmp.display()))?;
+        f.write_all(bytes)
+            .and_then(|_| f.sync_all())
+            .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    }
+    fs::rename(&tmp, path)
+        .map_err(|e| format!("cannot replace {}: {e}", path.display()))?;
+    let back = fs::read(path)
+        .map_err(|e| format!("cannot verify {} after write: {e}", path.display()))?;
+    if back != bytes {
+        return Err(format!(
+            "{} does not hold the written bytes after write",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Remove a file and verify it is gone. A missing file is already
+/// gone (Ok). A removal that cannot be verified is an error.
+fn remove_file_verified(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(format!("cannot remove {}: {e}", path.display()));
+        }
+    }
+    if path.exists() {
+        return Err(format!("{} still exists after removal", path.display()));
+    }
+    Ok(())
+}
+
+/// The render manifest with the acceptance attachment for a
+/// receipt: the verified manifest's fields preserved, plus the
+/// verdict + receipt path. The store — not the callback — owns
+/// this attachment, so the manifest a consumer reads is always
+/// the one the store committed.
+fn manifest_with_receipt_attachment(
+    render_manifest: &serde_json::Value,
+    receipt: &serde_json::Value,
+) -> serde_json::Value {
+    let mut manifest = render_manifest.clone();
+    manifest["acceptance_receipt"] = receipt
+        .get("verdict")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    manifest["acceptance_receipt_path"] =
+        serde_json::Value::String("acceptance.json".to_string());
+    manifest
+}
+
+/// The `output_accepted` audit event for a decision: the immutable
+/// identity + decision digest + the SHA-256 of the EXACT receipt
+/// bytes committed (+ the manifest bytes hash for jobs). The audit
+/// binds the committed bytes separately from the decision digest:
+/// the digest says WHAT was decided, the hashes say WHICH bytes
+/// were committed.
+fn acceptance_audit_event(
+    kind: &str,
+    row_id: &str,
+    identity: &AcceptanceIdentity,
+    receipt: &serde_json::Value,
+    digest: &str,
+    receipt_sha256: &str,
+    manifest_sha256: &str,
+) -> serde_json::Value {
+    let mut event = serde_json::json!({
+        "event": "output_accepted",
+        "kind": kind,
+        "job_id": row_id,
+        "transaction_id": identity.transaction_id,
+        "output_sha256": identity.output_sha256,
+        "receipt_digest": digest,
+        "receipt_sha256": receipt_sha256,
+        "verdict": receipt.get("verdict").and_then(|v| v.as_str()).unwrap_or(""),
+        "presenter_by": receipt.get("presenter_by").and_then(|v| v.as_str()).unwrap_or(""),
+        "reviewer_by": receipt.get("reviewer_by").and_then(|v| v.as_str()).unwrap_or(""),
+    });
+    if kind == "job" {
+        event["manifest_sha256"] = serde_json::Value::String(manifest_sha256.to_string());
+    }
+    event
 }
 
 /// The receipt the callback returned must bind the verified
@@ -2726,17 +3203,20 @@ fn acceptance_context_identity(ctx: &AcceptanceContext) -> serde_json::Value {
 }
 
 /// The recorded acceptance decision for (kind, row_id), if the
-/// acceptance is COMMITTED: an `output_accepted` audit event
-/// exists for the row's CURRENT publication identity AND the
-/// receipt file on disk agrees with the recorded decision digest.
-/// Anything else — receipt without audit, audit without a
-/// matching receipt, corrupted receipt — is NOT an acceptance:
-/// partial acceptance is denied, never inferred. For the pptx
-/// kind there is no receipt file; the audit event alone is the
-/// record. This is the ONLY consumer query for "was this output
-/// accepted": acceptance.json and the render manifest's
-/// `acceptance_receipt` field are display hints, never signals.
-/// Returns the recorded audit event (verdict, digest, identity).
+/// acceptance is COMMITTED and its artifacts VERIFY: a strict-clean
+/// `output_accepted` audit event for the row's CURRENT publication
+/// identity, the receipt file holding exactly the bytes the event's
+/// `receipt_sha256` binds (hash + decision digest + authorization
+/// vs the row), and the manifest carrying the attachment for THIS
+/// receipt (verdict + path + manifest hash). For the pptx kind
+/// there is no receipt file; the acceptance intent must agree with
+/// the event. Anything else — receipt without audit, audit without
+/// verified artifacts, corrupted/tampered receipt or manifest — is
+/// NOT an acceptance: partial acceptance is denied, never inferred.
+/// This is the ONLY consumer query for "was this output accepted":
+/// acceptance.json and the render manifest's `acceptance_receipt`
+/// field are display hints, never signals. Returns the recorded
+/// audit event (verdict, digest, identity).
 pub fn accepted_decision(root: &Path, kind: &str, row_id: &str) -> Option<serde_json::Value> {
     if kind != "job" && kind != "pptx" {
         return None;
@@ -2746,7 +3226,18 @@ pub fn accepted_decision(root: &Path, kind: &str, row_id: &str) -> Option<serde_
 }
 
 /// The locked core of [`accepted_decision`]: the caller MUST hold
-/// the registry lock. Same agreement rules.
+/// the registry lock. The consumer query verifies the COMMITTED
+/// artifacts, not just the digest: the audit history must be
+/// strict-clean, the receipt file must hold exactly the bytes the
+/// audit event's `receipt_sha256` binds (hash + decision digest +
+/// authorization vs the row), and the manifest must carry the
+/// attachment for THIS receipt (verdict + path + manifest hash).
+/// For the pptx kind there is no receipt file; the acceptance
+/// intent is the durable record of the exact committed bytes and
+/// must agree with the event. Anything else — receipt without
+/// audit, audit without verified artifacts, a tampered receipt or
+/// manifest — is NOT an acceptance: partial acceptance is denied,
+/// never inferred.
 fn accepted_decision_locked(root: &Path, kind: &str, row_id: &str) -> Option<serde_json::Value> {
     let doc = read_registry(root).ok()?;
     let row = find_row(&doc, kind, row_id)?;
@@ -2765,29 +3256,270 @@ fn accepted_decision_locked(root: &Path, kind: &str, row_id: &str) -> Option<ser
             .to_string(),
         output_sha256: hash,
     };
-    let (events, _) = read_audit_events(root);
-    let event = find_accepted_event(&events, &identity)?;
+    let (events, torn) = read_audit_events_strict(root).ok()?;
+    let event = strict_accepted_history(&events, torn, &identity).ok()??;
+    let recorded_digest = event.get("receipt_digest").and_then(|v| v.as_str())?;
+    let recorded_receipt_sha = event.get("receipt_sha256").and_then(|v| v.as_str())?;
     if kind == "pptx" {
+        // No receipt file: the acceptance intent is the durable
+        // record of the exact committed bytes.
+        let intent = match read_acceptance_intent(root, kind, row_id) {
+            AcceptanceIntentRead::Ok(i) => i,
+            _ => return None,
+        };
+        if intent.receipt_sha256 != recorded_receipt_sha
+            || intent.receipt_digest != recorded_digest
+            || intent.transaction_id != identity.transaction_id
+            || intent.output_sha256 != identity.output_sha256
+        {
+            return None;
+        }
         return Some(event.clone());
     }
     let job_dir = root.join("jobs").join(row_id);
-    let stored = read_acceptance_receipt_file(&job_dir)?;
-    match event.get("receipt_digest").and_then(|v| v.as_str()) {
-        Some(recorded) => {
-            if acceptance_decision_digest(&stored) == recorded {
-                Some(event.clone())
-            } else {
-                None
-            }
-        }
-        None => {
-            if legacy_event_matches_receipt(event, &stored) {
-                Some(event.clone())
-            } else {
-                None
-            }
+    // The receipt file must hold EXACTLY the committed bytes.
+    let receipt_bytes = fs::read(job_dir.join("acceptance.json")).ok()?;
+    if sha256_hex(&receipt_bytes) != recorded_receipt_sha {
+        return None;
+    }
+    let receipt: serde_json::Value = serde_json::from_slice(&receipt_bytes).ok()?;
+    if acceptance_decision_digest(&receipt) != recorded_digest {
+        return None;
+    }
+    // The receipt's authorization snapshot must still be the row's:
+    // a receipt whose authorization was swapped for another
+    // authorization (or a revocation) is not the committed
+    // decision. A receipt that carries no authorization is bound by
+    // its bytes alone (pre-FR4 receipts carry none).
+    if let Some(auth) = receipt.get("authorization") {
+        if *auth != row
+            .get("authorization")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null)
+        {
+            return None;
         }
     }
+    // The manifest must carry the attachment for THIS receipt.
+    let manifest_bytes = fs::read(job_dir.join("render-manifest.json")).ok()?;
+    let manifest: serde_json::Value = serde_json::from_slice(&manifest_bytes).ok()?;
+    if manifest.get("acceptance_receipt").and_then(|v| v.as_str())
+        != receipt.get("verdict").and_then(|v| v.as_str())
+    {
+        return None;
+    }
+    if manifest.get("acceptance_receipt_path").and_then(|v| v.as_str())
+        != Some("acceptance.json")
+    {
+        return None;
+    }
+    if let Some(recorded_manifest_sha) = event.get("manifest_sha256").and_then(|v| v.as_str())
+    {
+        if !recorded_manifest_sha.is_empty()
+            && sha256_hex(&manifest_bytes) != recorded_manifest_sha
+        {
+            return None;
+        }
+    }
+    Some(event.clone())
+}
+
+/// Verify the committed artifacts for an exact retry and return
+/// the committed receipt. Intact artifacts are returned with zero
+/// writes; a missing or unverifiable artifact heals from the
+/// acceptance intent (exact committed bytes, verified against the
+/// event's hashes); without a matching intent the retry HOLDs — the
+/// original is never re-invented by re-running the callback.
+fn verify_and_return_committed(
+    root: &Path,
+    kind: &str,
+    row_id: &str,
+    identity: &AcceptanceIdentity,
+    event: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let recorded_digest = event
+        .get("receipt_digest")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let recorded_receipt_sha = event
+        .get("receipt_sha256")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let recorded_manifest_sha = event
+        .get("manifest_sha256")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if kind == "pptx" {
+        let intent = match read_acceptance_intent(root, kind, row_id) {
+            AcceptanceIntentRead::Ok(i) => i,
+            AcceptanceIntentRead::Absent => {
+                return Err(format!(
+                    "cannot certify the committed pptx acceptance for ({kind}, {row_id}): no acceptance intent survives — HOLD"
+                ));
+            }
+            AcceptanceIntentRead::Corrupt(why) => {
+                return Err(format!(
+                    "cannot certify the committed pptx acceptance for ({kind}, {row_id}): the acceptance intent is corrupt ({why}) — HOLD"
+                ));
+            }
+        };
+        if intent.receipt_sha256 != recorded_receipt_sha
+            || intent.receipt_digest != recorded_digest
+            || intent.transaction_id != identity.transaction_id
+            || intent.output_sha256 != identity.output_sha256
+        {
+            return Err(format!(
+                "cannot certify the committed pptx acceptance for ({kind}, {row_id}): the acceptance intent does not match the audit event — HOLD"
+            ));
+        }
+        return Ok(intent.receipt);
+    }
+    let job_dir = root.join("jobs").join(row_id);
+    // The intent is a RECOVERY record, not a gate: it is read only
+    // when an artifact needs healing. A corrupt intent never
+    // blocks an intact retry.
+    let intent = read_acceptance_intent(root, kind, row_id);
+    let heal_from_intent = |name: &str,
+                            expected_sha: &str,
+                            intent_manifest: bool|
+     -> Result<Vec<u8>, String> {
+        let prior = match &intent {
+            AcceptanceIntentRead::Ok(i) => i,
+            AcceptanceIntentRead::Absent => {
+                return Err(format!(
+                    "cannot certify the committed acceptance for ({kind}, {row_id}): {name} is missing or unverifiable and no acceptance intent survives — HOLD"
+                ));
+            }
+            AcceptanceIntentRead::Corrupt(why) => {
+                return Err(format!(
+                    "cannot certify the committed acceptance for ({kind}, {row_id}): {name} is missing or unverifiable and the acceptance intent is corrupt ({why}) — HOLD"
+                ));
+            }
+        };
+        if prior.transaction_id != identity.transaction_id
+            || prior.output_sha256 != identity.output_sha256
+        {
+            return Err(format!(
+                "cannot certify the committed acceptance for ({kind}, {row_id}): the acceptance intent belongs to a different publication — HOLD"
+            ));
+        }
+        let (bytes, sha) = if intent_manifest {
+            match (&prior.manifest_bytes, prior.manifest_sha256.as_str()) {
+                (Some(b), s) => (b.clone(), s.to_string()),
+                _ => {
+                    return Err(format!(
+                        "cannot certify the committed acceptance for ({kind}, {row_id}): the acceptance intent holds no manifest — HOLD"
+                    ));
+                }
+            }
+        } else {
+            (
+                prior.receipt_bytes.clone(),
+                prior.receipt_sha256.clone(),
+            )
+        };
+        if sha != expected_sha {
+            return Err(format!(
+                "cannot certify the committed acceptance for ({kind}, {row_id}): the acceptance intent does not match the audit event — HOLD"
+            ));
+        }
+        write_bytes_verified(&job_dir.join(name), &bytes)?;
+        Ok(bytes)
+    };
+    // The receipt: intact + verified, or healed from the intent.
+    let receipt_bytes = match read_file_state(&job_dir.join("acceptance.json")) {
+        FileState::Present(bytes) => {
+            if sha256_hex(&bytes) == recorded_receipt_sha {
+                let parsed: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| {
+                    format!(
+                        "committed receipt for ({kind}, {row_id}) is corrupt: {e} — HOLD"
+                    )
+                })?;
+                if acceptance_decision_digest(&parsed) != recorded_digest {
+                    return Err(format!(
+                        "committed receipt for ({kind}, {row_id}) does not match the recorded decision digest — HOLD"
+                    ));
+                }
+                bytes
+            } else {
+                heal_from_intent("acceptance.json", recorded_receipt_sha, false)?
+            }
+        }
+        FileState::Absent => {
+            heal_from_intent("acceptance.json", recorded_receipt_sha, false)?
+        }
+        FileState::Unreadable(why) => {
+            return Err(format!(
+                "committed receipt for ({kind}, {row_id}) is unreadable ({why}) — HOLD"
+            ));
+        }
+    };
+    // The manifest: attachment + hash verified, or healed from the
+    // intent. A missing manifest hash on the event means the heal
+    // cannot be verified, so it HOLDs instead.
+    let receipt: serde_json::Value = serde_json::from_slice(&receipt_bytes).map_err(|e| {
+        format!("committed receipt for ({kind}, {row_id}) is corrupt: {e} — HOLD")
+    })?;
+    let manifest_ok = |bytes: &[u8]| -> bool {
+        let Ok(manifest) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+            return false;
+        };
+        if manifest.get("acceptance_receipt").and_then(|v| v.as_str())
+            != receipt.get("verdict").and_then(|v| v.as_str())
+        {
+            return false;
+        }
+        if manifest.get("acceptance_receipt_path").and_then(|v| v.as_str())
+            != Some("acceptance.json")
+        {
+            return false;
+        }
+        if !recorded_manifest_sha.is_empty() && sha256_hex(bytes) != recorded_manifest_sha {
+            return false;
+        }
+        true
+    };
+    match read_file_state(&job_dir.join("render-manifest.json")) {
+        FileState::Present(bytes) => {
+            if !manifest_ok(&bytes) {
+                if recorded_manifest_sha.is_empty() {
+                    return Err(format!(
+                        "committed manifest for ({kind}, {row_id}) is unverifiable and the audit event carries no manifest hash — HOLD"
+                    ));
+                }
+                let healed = heal_from_intent(
+                    "render-manifest.json",
+                    recorded_manifest_sha,
+                    true,
+                )?;
+                if !manifest_ok(&healed) {
+                    return Err(format!(
+                        "restored manifest for ({kind}, {row_id}) does not verify against the committed acceptance — HOLD"
+                    ));
+                }
+            }
+        }
+        FileState::Absent => {
+            if recorded_manifest_sha.is_empty() {
+                return Err(format!(
+                    "committed manifest for ({kind}, {row_id}) is missing and the audit event carries no manifest hash — HOLD"
+                ));
+            }
+            let healed =
+                heal_from_intent("render-manifest.json", recorded_manifest_sha, true)?;
+            if !manifest_ok(&healed) {
+                return Err(format!(
+                    "restored manifest for ({kind}, {row_id}) does not verify against the committed acceptance — HOLD"
+                ));
+            }
+        }
+        FileState::Unreadable(why) => {
+            return Err(format!(
+                "committed manifest for ({kind}, {row_id}) is unreadable ({why}) — HOLD"
+            ));
+        }
+    }
+    Ok(receipt)
 }
 
 pub fn accept_managed_output<F>(
@@ -2919,21 +3651,45 @@ where
     };
     let ctx = gate(root)?;
     let identity = AcceptanceIdentity::of(&ctx, kind, row_id);
-    // Was this acceptance already committed with a payload that
-    // still agrees? The exact-retry path below restores the
-    // recorded receipt instead of the callback's rewrite — but the
-    // callback still runs, so a changed decision is caught and
-    // refused rather than silently returning the old receipt for a
-    // new decision.
-    let pre_committed = accepted_decision_locked(root, kind, row_id).is_some();
-    // Snapshot the pre-callback receipt + manifest: any failure
-    // after the callback restores them, so a failed acceptance
-    // never leaves a new receipt visible.
+    // The acceptance history, read STRICTLY before any write: a
+    // torn, malformed, conflicting, or legacy history HOLDs — the
+    // command never proceeds on an ambiguous record, and a decision
+    // is never certified by verdict/names alone. The audit file
+    // itself may be unreadable (a directory at the path, an I/O
+    // error): the history is then unknown, and the append below
+    // would fail on the same file. The command is doomed — but the
+    // intent is still written first (below), so the retry can
+    // complete instead of starting over. Remember the failure and
+    // HOLD after the intent is durable, before any receipt or
+    // manifest write.
+    let (committed, audit_unreadable) = match read_audit_events_strict(root) {
+        Ok((events, torn)) => (
+            strict_accepted_history(&events, torn, &identity)?,
+            None,
+        ),
+        Err(why) => (None, Some(why)),
+    };
+    // Snapshot the pre-callback receipt + manifest (checked): a
+    // refusal after the callback restores them, and an unreadable
+    // pre-callback file HOLDs before the callback runs — never
+    // overwrite an unreadable partial blind.
     let snapshot = AcceptanceSnapshot::capture(&ctx.job_dir);
+    if let Some(why) = snapshot.unreadable() {
+        return Err(why);
+    }
+    // The callback is PURE candidate construction: it builds the
+    // receipt value and returns it. It writes nothing — every
+    // write below happens after the immutable comparison. A
+    // callback that still writes (a foreign writer) has its files
+    // restored by the snapshot on any refusal path.
     let receipt = match accept(&ctx) {
         Ok(r) => r,
         Err(e) => {
-            snapshot.restore(&ctx.job_dir);
+            if let Err(restore) = snapshot.restore_checked(&ctx.job_dir) {
+                return Err(format!(
+                    "{e} (and the pre-callback restore failed: {restore})"
+                ));
+            }
             return Err(e);
         }
     };
@@ -2941,79 +3697,194 @@ where
     // hash, transaction) — a stale-manifest receipt is refused
     // even though the gate passed.
     if let Err(why) = receipt_binds_identity(&receipt, &identity) {
-        snapshot.restore(&ctx.job_dir);
+        if let Err(restore) = snapshot.restore_checked(&ctx.job_dir) {
+            return Err(format!(
+                "{why} (and the pre-callback restore failed: {restore})"
+            ));
+        }
         return Err(why);
     }
     let digest = acceptance_decision_digest(&receipt);
-    // Re-verify the gate after the callback BEFORE auditing, and
+    // Re-verify the gate after the callback BEFORE any write, and
     // compare the returned context's identity with the original —
     // not merely "allowed": a revocation that landed during the
-    // writes, or a row/manifest replaced by a concurrent writer,
+    // callback, or a row/manifest replaced by a concurrent writer,
     // is caught before anything is recorded as accepted, even when
     // the new state would pass the gate on its own.
     let ctx_after = match gate(root) {
         Ok(c) => c,
         Err(e) => {
-            snapshot.restore(&ctx.job_dir);
+            if let Err(restore) = snapshot.restore_checked(&ctx.job_dir) {
+                return Err(format!(
+                    "{e} (and the pre-callback restore failed: {restore})"
+                ));
+            }
             return Err(e);
         }
     };
     if acceptance_context_identity(&ctx_after) != acceptance_context_identity(&ctx) {
-        snapshot.restore(&ctx.job_dir);
-        return Err(format!(
+        let why = format!(
             "publication changed during acceptance of ({kind}, {row_id}) — refusing acceptance"
-        ));
+        );
+        if let Err(restore) = snapshot.restore_checked(&ctx.job_dir) {
+            return Err(format!(
+                "{why} (and the pre-callback restore failed: {restore})"
+            ));
+        }
+        return Err(why);
     }
-    // The audit is the acceptance COMMIT: appended under the same
-    // locks, keyed on the full identity + decision digest. An exact
-    // retry (same identity, same digest) audits nothing new; a
-    // changed decision is REFUSED — never overwritten, never
-    // silently suppressed. A failed append fails the command and
-    // restores the snapshot: no success on partial. A receipt
-    // without this audit event is not an acceptance
-    // (`accepted_decision` denies it), so a crash between the
-    // callback and the audit leaves only a partial that the next
-    // attempt heals (same decision) or replaces (nothing was ever
-    // committed).
-    let (events, _) = read_audit_events(root);
-    if let Some(existing) = find_accepted_event(&events, &identity) {
-        let matches = match existing.get("receipt_digest").and_then(|v| v.as_str()) {
-            Some(recorded) => recorded == digest,
-            None => legacy_event_matches_receipt(existing, &receipt),
-        };
-        if matches {
-            // Exact retry: the recorded receipt stands. When the
-            // payload already agreed, restore the pre-callback
-            // files so a retry never rewrites the recorded receipt
-            // (timestamps included) and return the recorded
-            // receipt; when the payload was missing or corrupt,
-            // the callback's rewrite is the heal — keep it.
-            if pre_committed {
-                snapshot.restore(&ctx.job_dir);
-                if let Some(stored) = read_acceptance_receipt_file(&ctx.job_dir) {
-                    return Ok(stored);
+    // The candidate manifest: the verified manifest's fields
+    // preserved, plus the acceptance attachment. The store owns
+    // this attachment (the callback never writes it).
+    let candidate_manifest = if kind == "job" {
+        Some(manifest_with_receipt_attachment(
+            &ctx.render_manifest,
+            &receipt,
+        ))
+    } else {
+        None
+    };
+    let receipt_bytes = acceptance_json_bytes(&receipt)?;
+    let receipt_sha = sha256_hex(&receipt_bytes);
+    let manifest_bytes = match &candidate_manifest {
+        Some(m) => Some(acceptance_json_bytes(m)?),
+        None => None,
+    };
+    let manifest_sha = manifest_bytes
+        .as_ref()
+        .map(|b| sha256_hex(b))
+        .unwrap_or_default();
+    // The audit is the acceptance COMMIT. An exact retry (same
+    // identity, same digest) audits nothing new and returns the
+    // COMMITTED receipt, verified against the audit event — never
+    // the callback's fresh rewrite. A changed decision is REFUSED
+    // with zero writes — never overwritten, never silently
+    // suppressed. A receipt without this audit event is not an
+    // acceptance (`accepted_decision` denies it).
+    if let Some(event) = &committed {
+        let recorded_digest = event
+            .get("receipt_digest")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if digest != recorded_digest {
+            let why = format!(
+                "acceptance already recorded for ({kind}, {row_id}) with a different decision — refusing changed decision"
+            );
+            if let Err(restore) = snapshot.restore_checked(&ctx.job_dir) {
+                return Err(format!(
+                    "{why} (and the pre-callback restore failed: {restore})"
+                ));
+            }
+            return Err(why);
+        }
+        return verify_and_return_committed(root, kind, row_id, &identity, event);
+    }
+    // Uncommitted: commit the candidate through the acceptance
+    // intent. The intent is the recovery record for a crash at
+    // any later step; only the audit event commits.
+    let intent = match read_acceptance_intent(root, kind, row_id) {
+        AcceptanceIntentRead::Ok(i) => Some(i),
+        AcceptanceIntentRead::Absent => None,
+        AcceptanceIntentRead::Corrupt(why) => {
+            return Err(format!(
+                "acceptance intent for ({kind}, {row_id}) is corrupt ({why}) — HOLD"
+            ));
+        }
+    };
+    if let Some(prior) = &intent {
+        // The intent must belong to THIS publication.
+        if prior.transaction_id != identity.transaction_id
+            || prior.output_sha256 != identity.output_sha256
+        {
+            return Err(format!(
+                "acceptance intent for ({kind}, {row_id}) belongs to a different publication — HOLD"
+            ));
+        }
+        if prior.receipt_digest == digest {
+            // RESUME: the same decision crashed mid-commit. Restore
+            // the intent's EXACT bytes (original timestamps, not
+            // the callback's fresh ones) and append the audit
+            // event from the intent. The candidate is discarded.
+            // (An unreadable audit log HOLDs here: the intent is
+            // already durable, so there is nothing to write first.)
+            if let Some(why) = &audit_unreadable {
+                return Err(why.clone());
+            }
+            if kind == "job" {
+                write_bytes_verified(
+                    &ctx.job_dir.join("acceptance.json"),
+                    &prior.receipt_bytes,
+                )?;
+                if let Some(mb) = &prior.manifest_bytes {
+                    write_bytes_verified(&ctx.job_dir.join("render-manifest.json"), mb)?;
                 }
             }
-            return Ok(receipt);
+            let event = acceptance_audit_event(
+                kind,
+                row_id,
+                &identity,
+                &prior.receipt,
+                &prior.receipt_digest,
+                &prior.receipt_sha256,
+                &prior.manifest_sha256,
+            );
+            if let Err(e) = append_audit_locked(root, &event) {
+                // Uncommitted: clean up the files just restored,
+                // keep the intent for the next retry.
+                if let Err(cleanup) = snapshot.restore_checked(&ctx.job_dir) {
+                    return Err(format!(
+                        "acceptance audit append failed: {e} (and the cleanup failed: {cleanup})"
+                    ));
+                }
+                return Err(format!("acceptance audit append failed: {e}"));
+            }
+            return Ok(prior.receipt.clone());
         }
-        snapshot.restore(&ctx.job_dir);
-        return Err(format!(
-            "acceptance already recorded for ({kind}, {row_id}) with a different decision — refusing changed decision"
-        ));
+        // Different decision, nothing committed: the prior intent
+        // is superseded below (fall through to the fresh commit).
     }
-    let event = serde_json::json!({
-        "event": "output_accepted",
-        "kind": kind,
-        "job_id": row_id,
-        "transaction_id": identity.transaction_id,
-        "output_sha256": identity.output_sha256,
-        "receipt_digest": digest,
-        "verdict": receipt.get("verdict").and_then(|v| v.as_str()).unwrap_or(""),
-        "presenter_by": receipt.get("presenter_by").and_then(|v| v.as_str()).unwrap_or(""),
-        "reviewer_by": receipt.get("reviewer_by").and_then(|v| v.as_str()).unwrap_or(""),
-    });
+    // Fresh commit (or superseding an uncommitted intent): persist
+    // the intent FIRST, then the receipt/manifest, then the audit.
+    // A crash after any step is recoverable from the intent.
+    let intent_value = build_acceptance_intent(
+        kind,
+        row_id,
+        &identity.transaction_id,
+        &identity.output_sha256,
+        &receipt,
+        candidate_manifest.as_ref(),
+    )?;
+    write_acceptance_intent(root, kind, row_id, &intent_value)?;
+    // An unreadable audit log HOLDs here, after the intent is
+    // durable and before any receipt/manifest write: the retry
+    // completes from the intent once the log is reconciled.
+    if let Some(why) = &audit_unreadable {
+        return Err(why.clone());
+    }
+    if kind == "job" {
+        write_bytes_verified(&ctx.job_dir.join("acceptance.json"), &receipt_bytes)?;
+        write_bytes_verified(
+            &ctx.job_dir.join("render-manifest.json"),
+            manifest_bytes.as_ref().unwrap(),
+        )?;
+    }
+    let event = acceptance_audit_event(
+        kind,
+        row_id,
+        &identity,
+        &receipt,
+        &digest,
+        &receipt_sha,
+        &manifest_sha,
+    );
     if let Err(e) = append_audit_locked(root, &event) {
-        snapshot.restore(&ctx.job_dir);
+        // Uncommitted: clean up the files just written, keep the
+        // intent for the next retry.
+        if let Err(cleanup) = snapshot.restore_checked(&ctx.job_dir) {
+            return Err(format!(
+                "acceptance audit append failed: {e} (and the cleanup failed: {cleanup})"
+            ));
+        }
         return Err(format!("acceptance audit append failed: {e}"));
     }
     Ok(receipt)
@@ -3495,11 +4366,6 @@ mod tests {
             fs::create_dir_all(parent).unwrap();
         }
         fs::write(path, serde_json::to_string_pretty(value).unwrap()).unwrap();
-    }
-
-    fn sha256_hex(bytes: &[u8]) -> String {
-        let digest = Sha256::digest(bytes);
-        digest.iter().map(|b| format!("{b:02x}")).collect()
     }
 
     /// Synthetic consent + enrollment fixture. Returns the captured
@@ -5105,8 +5971,10 @@ mod tests {
     }
 
     /// The production callback shape, reduced: build a receipt from
-    /// the verified context, write acceptance.json + attach the
-    /// verdict to the verified render manifest, return the receipt.
+    /// the verified context and return it WITHOUT writing any file.
+    /// The store performs every write (intent, receipt, manifest,
+    /// audit) after the immutable comparison — a callback that
+    /// writes before the comparison is the FR3 defect FR4 removes.
     fn accept_callback_ok(ctx: &AcceptanceContext) -> Result<serde_json::Value, String> {
         let job_id = ctx.row["id"].as_str().unwrap_or("").to_string();
         let receipt = serde_json::json!({
@@ -5117,21 +5985,6 @@ mod tests {
             "verdict": "PASS",
             "transaction_id": ctx.row["transaction_id"],
         });
-        let job_dir = ctx.job_dir.clone();
-        fs::write(
-            job_dir.join("acceptance.json"),
-            serde_json::to_string_pretty(&receipt).unwrap(),
-        )
-        .map_err(|e| format!("cannot write acceptance.json: {e}"))?;
-        let mut manifest = ctx.render_manifest.clone();
-        manifest["acceptance_receipt"] = serde_json::Value::String("PASS".to_string());
-        manifest["acceptance_receipt_path"] =
-            serde_json::Value::String("acceptance.json".to_string());
-        fs::write(
-            job_dir.join("render-manifest.json"),
-            serde_json::to_string_pretty(&manifest).unwrap(),
-        )
-        .map_err(|e| format!("cannot write render-manifest.json: {e}"))?;
         Ok(receipt)
     }
 
@@ -5417,10 +6270,10 @@ mod tests {
     // --- FR3: P1.1 acceptance audit binds the actual decision ----------
 
     /// The production callback shape with a chosen decision: build a
-    /// receipt from the verified context, write acceptance.json +
-    /// attach the verdict to the verified render manifest, return the
-    /// receipt. Mirrors the main.rs callback (including the notes
-    /// field) so changed-decision tests exercise the real shape.
+    /// receipt from the verified context and return it WITHOUT
+    /// writing any file. The store performs every write. Mirrors
+    /// the main.rs callback (including the notes field) so
+    /// changed-decision tests exercise the real shape.
     fn accept_callback_decision(
         presenter_decision: &'static str,
         reviewer_decision: &'static str,
@@ -5491,21 +6344,6 @@ mod tests {
                 "verdict": verdict,
                 "transaction_id": ctx.row["transaction_id"],
             });
-            let job_dir = ctx.job_dir.clone();
-            fs::write(
-                job_dir.join("acceptance.json"),
-                serde_json::to_string_pretty(&receipt).unwrap(),
-            )
-            .map_err(|e| format!("cannot write acceptance.json: {e}"))?;
-            let mut manifest = ctx.render_manifest.clone();
-            manifest["acceptance_receipt"] = serde_json::Value::String(verdict.to_string());
-            manifest["acceptance_receipt_path"] =
-                serde_json::Value::String("acceptance.json".to_string());
-            fs::write(
-                job_dir.join("render-manifest.json"),
-                serde_json::to_string_pretty(&manifest).unwrap(),
-            )
-            .map_err(|e| format!("cannot write render-manifest.json: {e}"))?;
             Ok(receipt)
         }
     }
@@ -6157,5 +6995,939 @@ mod tests {
         // Once the holder releases, the gate serves the path again.
         let path = preview_output_path(&root, "job", "job-a").unwrap();
         assert_eq!(path, root.join("jobs").join("job-a").join("output.mp4"));
+    }
+
+    // --- FR4: P1.1 acceptance commit protocol --------------------------
+
+    /// Exact bytes the store writes for a JSON value: pretty-printed
+    /// plus a trailing newline (the atomic writer's format).
+    fn pretty_bytes(value: &serde_json::Value) -> Vec<u8> {
+        let mut text = serde_json::to_string_pretty(value).unwrap();
+        text.push('\n');
+        text.into_bytes()
+    }
+
+    /// A PURE acceptance callback: constructs the candidate receipt
+    /// value from the verified context and returns it WITHOUT writing
+    /// any file. The store performs every write (intent, receipt,
+    /// manifest, audit) after the immutable comparison — a callback
+    /// that writes before the comparison is the FR3 defect this round
+    /// removes. Mirrors the production main.rs callback shape.
+    fn accept_callback_pure(
+        presenter_decision: &'static str,
+        reviewer_decision: &'static str,
+        presenter_by: &'static str,
+        reviewer_by: &'static str,
+        notes: &'static str,
+    ) -> impl FnOnce(&AcceptanceContext) -> Result<serde_json::Value, String> {
+        accept_callback_pure_stamped(
+            presenter_decision,
+            reviewer_decision,
+            presenter_by,
+            reviewer_by,
+            notes,
+            "2026-12-01T00:00:00Z",
+            "2026-12-01T00:00:00Z",
+        )
+    }
+
+    fn accept_callback_pure_stamped(
+        presenter_decision: &'static str,
+        reviewer_decision: &'static str,
+        presenter_by: &'static str,
+        reviewer_by: &'static str,
+        notes: &'static str,
+        presenter_at: &'static str,
+        reviewer_at: &'static str,
+    ) -> impl FnOnce(&AcceptanceContext) -> Result<serde_json::Value, String> {
+        move |ctx: &AcceptanceContext| {
+            let verdict = if presenter_decision == "approved" && reviewer_decision == "approved" {
+                "PASS"
+            } else {
+                "FAIL"
+            };
+            let job_id = ctx
+                .job_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.to_string())
+                .or_else(|| {
+                    ctx.row
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                })
+                .or_else(|| {
+                    ctx.row
+                        .get("job_id")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                })
+                .unwrap_or_default();
+            Ok(serde_json::json!({
+                "version": 1,
+                "job_id": job_id,
+                "output_sha256": ctx.output_sha256,
+                "presenter_decision": presenter_decision, "presenter_by": presenter_by,
+                "presenter_at": presenter_at,
+                "reviewer_decision": reviewer_decision, "reviewer_by": reviewer_by,
+                "reviewer_at": reviewer_at,
+                "notes": notes,
+                "verdict": verdict,
+                "transaction_id": ctx.row["transaction_id"],
+                "authorization": ctx.row["authorization"],
+            }))
+        }
+    }
+
+    /// A pure callback for the pptx kind (no job directory): the
+    /// receipt is built from the verified row only.
+    fn accept_callback_pptx_pure(
+        presenter_decision: &'static str,
+        reviewer_decision: &'static str,
+        presenter_by: &'static str,
+        reviewer_by: &'static str,
+        notes: &'static str,
+    ) -> impl FnOnce(&AcceptanceContext) -> Result<serde_json::Value, String> {
+        move |ctx: &AcceptanceContext| {
+            let verdict = if presenter_decision == "approved" && reviewer_decision == "approved" {
+                "PASS"
+            } else {
+                "FAIL"
+            };
+            Ok(serde_json::json!({
+                "version": 1,
+                "job_id": ctx.row["id"],
+                "output_sha256": ctx.output_sha256,
+                "presenter_decision": presenter_decision, "presenter_by": presenter_by,
+                "presenter_at": "2026-12-01T00:00:00Z",
+                "reviewer_decision": reviewer_decision, "reviewer_by": reviewer_by,
+                "reviewer_at": "2026-12-01T00:00:00Z",
+                "notes": notes,
+                "verdict": verdict,
+                "transaction_id": ctx.row["transaction_id"],
+                "authorization": ctx.row["authorization"],
+            }))
+        }
+    }
+
+    /// A committed pptx row, mirroring committed_job_as: drive the
+    /// take to AUDITED, then recover it to COMMITTED.
+    fn committed_pptx_as(
+        root: &Path,
+        take: &str,
+        _presenter: &str,
+        auth: &serde_json::Value,
+    ) -> serde_json::Value {
+        let intent =
+            drive_pptx_to_state(root, "proj-a", take, "step-1", auth, "AUDITED");
+        let tx = intent["transaction_id"].as_str().unwrap().to_string();
+        let report = recover_unresolved_intents(root).unwrap();
+        assert!(
+            report.committed.contains(&tx),
+            "pptx take {take} must commit on recovery, got {report:?}"
+        );
+        load_intent(root, &tx).unwrap()
+    }
+
+    /// Hand-append one audit event (caller must hold no lock: this
+    /// helper acquires it).
+    fn append_audit_event(root: &Path, event: &serde_json::Value) {
+        let _lock = acquire_registry_lock(root).unwrap();
+        append_audit_locked(root, event).unwrap();
+    }
+
+    /// The render manifest with the acceptance attachment for the
+    /// given verdict, as the store writes it.
+    fn manifest_with_acceptance(root: &Path, job_id: &str, verdict: &str) -> serde_json::Value {
+        let raw = fs::read(root.join("jobs").join(job_id).join("render-manifest.json")).unwrap();
+        let mut manifest: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        manifest["acceptance_receipt"] = serde_json::Value::String(verdict.to_string());
+        manifest["acceptance_receipt_path"] =
+            serde_json::Value::String("acceptance.json".to_string());
+        manifest
+    }
+
+    #[test]
+    fn fr4_accept_changed_decision_refuses_without_touching_original() {
+        // The FR3 defect, stated as the FR4 bar: a changed decision
+        // is refused with ZERO writes — the original receipt and
+        // manifest stay byte-identical (not merely restored after an
+        // overwrite), and no second audit event appears.
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let intent = committed_job_as(&root, "job-a", "tyler-welch", &auth);
+        let sha = intent["content_sha256"].as_str().unwrap().to_string();
+        let len = intent["content_bytes"].as_u64().unwrap();
+        write_accept_fixtures(&root, "job-a", "tyler-welch", &sha, len);
+        accept_managed_output(
+            &root,
+            "job",
+            "job-a",
+            "tyler-welch",
+            accept_callback_pure("approved", "approved", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap();
+        let receipt_before =
+            fs::read(root.join("jobs").join("job-a").join("acceptance.json")).unwrap();
+        let manifest_before = fs::read(
+            root.join("jobs").join("job-a").join("render-manifest.json"),
+        )
+        .unwrap();
+        let err = accept_managed_output(
+            &root,
+            "job",
+            "job-a",
+            "tyler-welch",
+            accept_callback_pure("approved", "rejected", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("different decision") || err.contains("already recorded"),
+            "changed decision must be refused, got {err}"
+        );
+        assert_eq!(accepted_events(&root).len(), 1);
+        assert_eq!(accepted_events(&root)[0]["verdict"], "PASS");
+        assert_eq!(
+            fs::read(root.join("jobs").join("job-a").join("acceptance.json")).unwrap(),
+            receipt_before,
+            "refused changed decision must not touch the recorded receipt"
+        );
+        assert_eq!(
+            fs::read(root.join("jobs").join("job-a").join("render-manifest.json")).unwrap(),
+            manifest_before,
+            "refused changed decision must not touch the recorded manifest"
+        );
+        assert_eq!(read_receipt(&root, "job-a").unwrap()["verdict"], "PASS");
+    }
+
+    #[test]
+    fn fr4_accept_exact_retry_returns_original_without_rewrite() {
+        // An exact retry (same decision, new timestamps) returns the
+        // recorded receipt — original timestamps included — with one
+        // audit event and the recorded files byte-identical.
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let intent = committed_job_as(&root, "job-a", "tyler-welch", &auth);
+        let sha = intent["content_sha256"].as_str().unwrap().to_string();
+        let len = intent["content_bytes"].as_u64().unwrap();
+        write_accept_fixtures(&root, "job-a", "tyler-welch", &sha, len);
+        accept_managed_output(
+            &root,
+            "job",
+            "job-a",
+            "tyler-welch",
+            accept_callback_pure_stamped(
+                "approved", "approved", "Tyler Welch", "Muse", "ok",
+                "2026-12-01T00:00:00Z", "2026-12-01T00:00:00Z",
+            ),
+        )
+        .unwrap();
+        let recorded_bytes =
+            fs::read(root.join("jobs").join("job-a").join("acceptance.json")).unwrap();
+        let manifest_bytes = fs::read(
+            root.join("jobs").join("job-a").join("render-manifest.json"),
+        )
+        .unwrap();
+        let receipt2 = accept_managed_output(
+            &root,
+            "job",
+            "job-a",
+            "tyler-welch",
+            accept_callback_pure_stamped(
+                "approved", "approved", "Tyler Welch", "Muse", "ok",
+                "2026-12-01T02:00:00Z", "2026-12-01T02:00:00Z",
+            ),
+        )
+        .unwrap();
+        assert_eq!(receipt2["verdict"], "PASS");
+        assert_eq!(receipt2["presenter_at"], "2026-12-01T00:00:00Z");
+        assert_eq!(
+            fs::read(root.join("jobs").join("job-a").join("acceptance.json")).unwrap(),
+            recorded_bytes,
+            "exact retry must not rewrite the recorded receipt"
+        );
+        assert_eq!(
+            fs::read(root.join("jobs").join("job-a").join("render-manifest.json")).unwrap(),
+            manifest_bytes,
+            "exact retry must not rewrite the recorded manifest"
+        );
+        assert_eq!(accepted_events(&root).len(), 1);
+    }
+
+    #[test]
+    fn fr4_accept_intent_only_crash_recovers_exact_bytes() {
+        // Kill after the intent write (pre-placed intent, no receipt,
+        // no manifest attachment, no audit): the retry completes from
+        // the intent's EXACT bytes — original timestamps, not the
+        // callback's fresh ones — with one audit event.
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let intent = committed_job_as(&root, "job-a", "tyler-welch", &auth);
+        let sha = intent["content_sha256"].as_str().unwrap().to_string();
+        let len = intent["content_bytes"].as_u64().unwrap();
+        let tx = intent["transaction_id"].as_str().unwrap().to_string();
+        write_accept_fixtures(&root, "job-a", "tyler-welch", &sha, len);
+        let receipt = serde_json::json!({
+            "version": 1, "job_id": "job-a", "output_sha256": sha,
+            "presenter_decision": "approved", "presenter_by": "Tyler Welch",
+            "presenter_at": "2026-12-01T00:00:00Z",
+            "reviewer_decision": "approved", "reviewer_by": "Muse",
+            "reviewer_at": "2026-12-01T00:00:00Z",
+            "notes": "", "verdict": "PASS", "transaction_id": tx,
+            "authorization": auth,
+        });
+        let manifest = manifest_with_acceptance(&root, "job-a", "PASS");
+        let intent_value = build_acceptance_intent(
+            "job", "job-a", &tx, &sha, &receipt, Some(&manifest),
+        )
+        .unwrap();
+        write_acceptance_intent(&root, "job", "job-a", &intent_value).unwrap();
+        assert_eq!(accepted_events(&root).len(), 0);
+        let returned = accept_managed_output(
+            &root,
+            "job",
+            "job-a",
+            "tyler-welch",
+            accept_callback_pure_stamped(
+                "approved", "approved", "Tyler Welch", "Muse", "",
+                "2026-12-01T05:00:00Z", "2026-12-01T05:00:00Z",
+            ),
+        )
+        .unwrap();
+        assert_eq!(returned["verdict"], "PASS");
+        assert_eq!(
+            returned["presenter_at"], "2026-12-01T00:00:00Z",
+            "the retry must return the intent's original receipt, not the callback's fresh timestamps"
+        );
+        assert_eq!(
+            fs::read(root.join("jobs").join("job-a").join("acceptance.json")).unwrap(),
+            pretty_bytes(&receipt),
+            "the receipt file must be the intent's exact bytes"
+        );
+        assert_eq!(
+            fs::read(root.join("jobs").join("job-a").join("render-manifest.json")).unwrap(),
+            pretty_bytes(&manifest),
+            "the manifest must be the intent's exact bytes"
+        );
+        assert_eq!(accepted_events(&root).len(), 1);
+        assert!(accepted_decision(&root, "job", "job-a").is_some());
+    }
+
+    #[test]
+    fn fr4_accept_intent_with_different_decision_is_superseded_before_commit() {
+        // The intent records an in-flight PASS, but nothing was ever
+        // committed: a FAIL retry may supersede it (pre-commit, the
+        // intent is not a commit) and records exactly one FAIL event.
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let intent = committed_job_as(&root, "job-a", "tyler-welch", &auth);
+        let sha = intent["content_sha256"].as_str().unwrap().to_string();
+        let len = intent["content_bytes"].as_u64().unwrap();
+        let tx = intent["transaction_id"].as_str().unwrap().to_string();
+        write_accept_fixtures(&root, "job-a", "tyler-welch", &sha, len);
+        let receipt = serde_json::json!({
+            "version": 1, "job_id": "job-a", "output_sha256": sha,
+            "presenter_decision": "approved", "presenter_by": "Tyler Welch",
+            "presenter_at": "2026-12-01T00:00:00Z",
+            "reviewer_decision": "approved", "reviewer_by": "Muse",
+            "reviewer_at": "2026-12-01T00:00:00Z",
+            "notes": "", "verdict": "PASS", "transaction_id": tx,
+            "authorization": auth,
+        });
+        let manifest = manifest_with_acceptance(&root, "job-a", "PASS");
+        let intent_value = build_acceptance_intent(
+            "job", "job-a", &tx, &sha, &receipt, Some(&manifest),
+        )
+        .unwrap();
+        write_acceptance_intent(&root, "job", "job-a", &intent_value).unwrap();
+        let returned = accept_managed_output(
+            &root,
+            "job",
+            "job-a",
+            "tyler-welch",
+            accept_callback_pure("approved", "rejected", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap();
+        assert_eq!(returned["verdict"], "FAIL");
+        assert_eq!(accepted_events(&root).len(), 1);
+        assert_eq!(accepted_events(&root)[0]["verdict"], "FAIL");
+        assert_eq!(read_receipt(&root, "job-a").unwrap()["verdict"], "FAIL");
+        assert!(accepted_decision(&root, "job", "job-a").is_some());
+    }
+
+    #[test]
+    fn fr4_accept_audit_without_receipt_restores_exact_bytes_from_intent() {
+        // Crash after the audit, receipt file lost afterwards: the
+        // retry restores the ORIGINAL bytes from the intent (original
+        // timestamps), still one event — never a fresh rewrite.
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let intent = committed_job_as(&root, "job-a", "tyler-welch", &auth);
+        let sha = intent["content_sha256"].as_str().unwrap().to_string();
+        let len = intent["content_bytes"].as_u64().unwrap();
+        write_accept_fixtures(&root, "job-a", "tyler-welch", &sha, len);
+        accept_managed_output(
+            &root,
+            "job",
+            "job-a",
+            "tyler-welch",
+            accept_callback_pure_stamped(
+                "approved", "approved", "Tyler Welch", "Muse", "ok",
+                "2026-12-01T00:00:00Z", "2026-12-01T00:00:00Z",
+            ),
+        )
+        .unwrap();
+        let original_bytes =
+            fs::read(root.join("jobs").join("job-a").join("acceptance.json")).unwrap();
+        fs::remove_file(root.join("jobs").join("job-a").join("acceptance.json")).unwrap();
+        assert!(accepted_decision(&root, "job", "job-a").is_none());
+        let receipt = accept_managed_output(
+            &root,
+            "job",
+            "job-a",
+            "tyler-welch",
+            accept_callback_pure_stamped(
+                "approved", "approved", "Tyler Welch", "Muse", "ok",
+                "2026-12-01T03:00:00Z", "2026-12-01T03:00:00Z",
+            ),
+        )
+        .unwrap();
+        assert_eq!(receipt["verdict"], "PASS");
+        assert_eq!(receipt["presenter_at"], "2026-12-01T00:00:00Z");
+        assert_eq!(
+            fs::read(root.join("jobs").join("job-a").join("acceptance.json")).unwrap(),
+            original_bytes,
+            "the restored receipt must be byte-identical to the committed original"
+        );
+        assert_eq!(accepted_events(&root).len(), 1);
+        assert!(accepted_decision(&root, "job", "job-a").is_some());
+    }
+
+    #[test]
+    fn fr4_accept_audit_without_receipt_and_without_intent_holds() {
+        // The audit says PASS but the receipt bytes are gone AND no
+        // intent survives to certify them: the original cannot be
+        // recovered, so the retry HOLDS — never invents a receipt by
+        // re-running the callback with fresh timestamps.
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let intent = committed_job_as(&root, "job-a", "tyler-welch", &auth);
+        let sha = intent["content_sha256"].as_str().unwrap().to_string();
+        let len = intent["content_bytes"].as_u64().unwrap();
+        write_accept_fixtures(&root, "job-a", "tyler-welch", &sha, len);
+        accept_managed_output(
+            &root,
+            "job",
+            "job-a",
+            "tyler-welch",
+            accept_callback_pure("approved", "approved", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap();
+        fs::remove_file(root.join("jobs").join("job-a").join("acceptance.json")).unwrap();
+        fs::remove_file(acceptance_intent_path(&root, "job", "job-a")).unwrap();
+        assert!(accepted_decision(&root, "job", "job-a").is_none());
+        let err = accept_managed_output(
+            &root,
+            "job",
+            "job-a",
+            "tyler-welch",
+            accept_callback_pure("approved", "approved", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("HOLD") || err.contains("cannot certify") || err.contains("intent"),
+            "unrecoverable original must HOLD, got {err}"
+        );
+        assert_eq!(accepted_events(&root).len(), 1);
+        assert!(!root.join("jobs").join("job-a").join("acceptance.json").exists());
+    }
+
+    #[test]
+    fn fr4_accept_legacy_audit_event_holds() {
+        // A pre-FR3 audit event (no receipt digest) cannot certify an
+        // exact retry by verdict/names alone: the accept HOLDS and
+        // the consumer query denies, even for the same decision.
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let intent = committed_job_as(&root, "job-a", "tyler-welch", &auth);
+        let sha = intent["content_sha256"].as_str().unwrap().to_string();
+        let len = intent["content_bytes"].as_u64().unwrap();
+        let tx = intent["transaction_id"].as_str().unwrap().to_string();
+        write_accept_fixtures(&root, "job-a", "tyler-welch", &sha, len);
+        append_audit_event(
+            &root,
+            &serde_json::json!({
+                "event": "output_accepted", "kind": "job", "job_id": "job-a",
+                "transaction_id": tx, "output_sha256": sha,
+                "verdict": "PASS", "presenter_by": "Tyler Welch",
+                "reviewer_by": "Muse",
+            }),
+        );
+        // Same decision, different notes: a legacy event cannot tell
+        // them apart, so it must HOLD rather than certify either.
+        let err = accept_managed_output(
+            &root,
+            "job",
+            "job-a",
+            "tyler-welch",
+            accept_callback_pure("approved", "approved", "Tyler Welch", "Muse", "new notes"),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("legacy") || err.contains("HOLD"),
+            "legacy audit history must HOLD, got {err}"
+        );
+        assert!(accepted_decision(&root, "job", "job-a").is_none());
+        assert!(!root.join("jobs").join("job-a").join("acceptance.json").exists());
+    }
+
+    #[test]
+    fn fr4_accept_conflicting_audit_history_holds() {
+        // Two output_accepted events for one identity with different
+        // digests: the history is ambiguous — latest-match-wins is
+        // gone; both accept and the consumer query fail closed.
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let intent = committed_job_as(&root, "job-a", "tyler-welch", &auth);
+        let sha = intent["content_sha256"].as_str().unwrap().to_string();
+        let len = intent["content_bytes"].as_u64().unwrap();
+        let tx = intent["transaction_id"].as_str().unwrap().to_string();
+        write_accept_fixtures(&root, "job-a", "tyler-welch", &sha, len);
+        accept_managed_output(
+            &root,
+            "job",
+            "job-a",
+            "tyler-welch",
+            accept_callback_pure("approved", "approved", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap();
+        assert_eq!(accepted_events(&root).len(), 1);
+        let conflicting = serde_json::json!({
+            "event": "output_accepted", "kind": "job", "job_id": "job-a",
+            "transaction_id": tx, "output_sha256": sha,
+            "receipt_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+            "verdict": "FAIL", "presenter_by": "Tyler Welch",
+            "reviewer_by": "Muse",
+        });
+        append_audit_event(&root, &conflicting);
+        assert_eq!(accepted_events(&root).len(), 2);
+        let err = accept_managed_output(
+            &root,
+            "job",
+            "job-a",
+            "tyler-welch",
+            accept_callback_pure("approved", "approved", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("conflict") || err.contains("HOLD"),
+            "conflicting audit history must HOLD, got {err}"
+        );
+        assert!(accepted_decision(&root, "job", "job-a").is_none());
+    }
+
+    #[test]
+    fn fr4_accept_torn_audit_log_holds() {
+        // A torn/malformed audit line makes the history unreadable:
+        // accept HOLDS and the consumer query denies until the log
+        // is reconciled by hand.
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let intent = committed_job_as(&root, "job-a", "tyler-welch", &auth);
+        let sha = intent["content_sha256"].as_str().unwrap().to_string();
+        let len = intent["content_bytes"].as_u64().unwrap();
+        write_accept_fixtures(&root, "job-a", "tyler-welch", &sha, len);
+        accept_managed_output(
+            &root,
+            "job",
+            "job-a",
+            "tyler-welch",
+            accept_callback_pure("approved", "approved", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap();
+        {
+            use std::io::Write;
+            let mut f = fs::OpenOptions::new()
+                .append(true)
+                .open(root.join("audit").join("audit-log.jsonl"))
+                .unwrap();
+            f.write_all(b"{torn mid-append").unwrap();
+            f.sync_all().unwrap();
+        }
+        let (events, torn) = read_audit_events(&root);
+        assert_eq!(torn, 1, "fixture must leave one torn line, got {events:?}");
+        let err = accept_managed_output(
+            &root,
+            "job",
+            "job-a",
+            "tyler-welch",
+            accept_callback_pure("approved", "approved", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("audit") && (err.contains("torn") || err.contains("malformed") || err.contains("HOLD")),
+            "torn audit history must HOLD, got {err}"
+        );
+        assert!(accepted_decision(&root, "job", "job-a").is_none());
+    }
+
+    #[test]
+    fn fr4_accepted_decision_denies_missing_manifest_attachment() {
+        // The consumer query verifies the committed artifacts, not
+        // just the digest: a missing or mismatched manifest
+        // attachment denies, even with a valid audit event + receipt.
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let intent = committed_job_as(&root, "job-a", "tyler-welch", &auth);
+        let sha = intent["content_sha256"].as_str().unwrap().to_string();
+        let len = intent["content_bytes"].as_u64().unwrap();
+        write_accept_fixtures(&root, "job-a", "tyler-welch", &sha, len);
+        accept_managed_output(
+            &root,
+            "job",
+            "job-a",
+            "tyler-welch",
+            accept_callback_pure("approved", "approved", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap();
+        assert!(accepted_decision(&root, "job", "job-a").is_some());
+        // Attachment removed from the manifest.
+        let job_dir = root.join("jobs").join("job-a");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(job_dir.join("render-manifest.json")).unwrap())
+                .unwrap();
+        manifest["acceptance_receipt"] = serde_json::Value::Null;
+        manifest["acceptance_receipt_path"] = serde_json::Value::Null;
+        fs::write(
+            job_dir.join("render-manifest.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            accepted_decision(&root, "job", "job-a").is_none(),
+            "missing manifest attachment must deny"
+        );
+        // Attachment naming a different verdict.
+        manifest["acceptance_receipt"] = serde_json::Value::String("FAIL".to_string());
+        manifest["acceptance_receipt_path"] =
+            serde_json::Value::String("acceptance.json".to_string());
+        fs::write(
+            job_dir.join("render-manifest.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            accepted_decision(&root, "job", "job-a").is_none(),
+            "mismatched manifest attachment must deny"
+        );
+    }
+
+    #[test]
+    fn fr4_accepted_decision_denies_changed_receipt_authorization_and_bytes() {
+        // The audit binds the EXACT committed receipt bytes: changing
+        // the authorization snapshot or any byte (a timestamp) denies,
+        // even though the decision digest still matches.
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let intent = committed_job_as(&root, "job-a", "tyler-welch", &auth);
+        let sha = intent["content_sha256"].as_str().unwrap().to_string();
+        let len = intent["content_bytes"].as_u64().unwrap();
+        write_accept_fixtures(&root, "job-a", "tyler-welch", &sha, len);
+        accept_managed_output(
+            &root,
+            "job",
+            "job-a",
+            "tyler-welch",
+            accept_callback_pure("approved", "approved", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap();
+        assert!(accepted_decision(&root, "job", "job-a").is_some());
+        let job_dir = root.join("jobs").join("job-a");
+        // Tamper with one byte: the presenter timestamp.
+        let mut receipt = read_receipt(&root, "job-a").unwrap();
+        receipt["presenter_at"] = serde_json::Value::String("2026-12-02T00:00:00Z".to_string());
+        fs::write(
+            job_dir.join("acceptance.json"),
+            serde_json::to_string_pretty(&receipt).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            accepted_decision(&root, "job", "job-a").is_none(),
+            "a receipt whose bytes differ from the committed hash must deny"
+        );
+        // Restore the exact bytes, then tamper with the authorization.
+        let mut receipt = read_receipt(&root, "job-a").unwrap();
+        receipt["presenter_at"] = serde_json::Value::String("2026-12-01T00:00:00Z".to_string());
+        receipt["authorization"] = serde_json::json!({"status": "revoked"});
+        fs::write(
+            job_dir.join("acceptance.json"),
+            serde_json::to_string_pretty(&receipt).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            accepted_decision(&root, "job", "job-a").is_none(),
+            "a receipt whose authorization no longer matches the row must deny"
+        );
+    }
+
+    #[test]
+    fn fr4_accept_unreadable_partial_receipt_holds() {
+        // A receipt path that exists but cannot be read (a directory
+        // at acceptance.json) is an unreadable partial: HOLD before
+        // any write, never overwrite blind.
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let intent = committed_job_as(&root, "job-a", "tyler-welch", &auth);
+        let sha = intent["content_sha256"].as_str().unwrap().to_string();
+        let len = intent["content_bytes"].as_u64().unwrap();
+        write_accept_fixtures(&root, "job-a", "tyler-welch", &sha, len);
+        fs::create_dir_all(root.join("jobs").join("job-a").join("acceptance.json")).unwrap();
+        let err = accept_managed_output(
+            &root,
+            "job",
+            "job-a",
+            "tyler-welch",
+            accept_callback_pure("approved", "approved", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("unreadable") || err.contains("HOLD"),
+            "unreadable partial receipt must HOLD, got {err}"
+        );
+        assert_eq!(accepted_events(&root).len(), 0);
+    }
+
+    #[test]
+    fn fr4_accept_corrupt_intent_holds_when_receipt_missing() {
+        // The intent is corrupt AND the receipt is gone: the original
+        // bytes are unrecoverable — HOLD, never re-run the callback.
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let intent = committed_job_as(&root, "job-a", "tyler-welch", &auth);
+        let sha = intent["content_sha256"].as_str().unwrap().to_string();
+        let len = intent["content_bytes"].as_u64().unwrap();
+        write_accept_fixtures(&root, "job-a", "tyler-welch", &sha, len);
+        accept_managed_output(
+            &root,
+            "job",
+            "job-a",
+            "tyler-welch",
+            accept_callback_pure("approved", "approved", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap();
+        fs::write(
+            acceptance_intent_path(&root, "job", "job-a"),
+            b"{not json",
+        )
+        .unwrap();
+        fs::remove_file(root.join("jobs").join("job-a").join("acceptance.json")).unwrap();
+        let err = accept_managed_output(
+            &root,
+            "job",
+            "job-a",
+            "tyler-welch",
+            accept_callback_pure("approved", "approved", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("HOLD") || err.contains("intent") || err.contains("cannot certify"),
+            "corrupt intent with a missing receipt must HOLD, got {err}"
+        );
+        assert_eq!(accepted_events(&root).len(), 1);
+    }
+
+    #[test]
+    fn fr4_accept_corrupt_intent_does_not_block_intact_retry() {
+        // The intent is a RECOVERY record, not a gate: when the
+        // receipt + manifest verify against the audit event, an exact
+        // retry succeeds even with a corrupt intent on disk.
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let intent = committed_job_as(&root, "job-a", "tyler-welch", &auth);
+        let sha = intent["content_sha256"].as_str().unwrap().to_string();
+        let len = intent["content_bytes"].as_u64().unwrap();
+        write_accept_fixtures(&root, "job-a", "tyler-welch", &sha, len);
+        accept_managed_output(
+            &root,
+            "job",
+            "job-a",
+            "tyler-welch",
+            accept_callback_pure("approved", "approved", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap();
+        fs::write(
+            acceptance_intent_path(&root, "job", "job-a"),
+            b"{not json",
+        )
+        .unwrap();
+        let receipt = accept_managed_output(
+            &root,
+            "job",
+            "job-a",
+            "tyler-welch",
+            accept_callback_pure("approved", "approved", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap();
+        assert_eq!(receipt["verdict"], "PASS");
+        assert_eq!(accepted_events(&root).len(), 1);
+    }
+
+    #[test]
+    fn fr4_accept_audit_failure_keeps_intent_for_retry() {
+        // The audit append fails (a directory blocks the audit log
+        // file): the command fails AND the receipt + manifest are
+        // cleaned up — but the intent REMAINS, so the retry completes
+        // instead of starting over.
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let intent = committed_job_as(&root, "job-a", "tyler-welch", &auth);
+        let sha = intent["content_sha256"].as_str().unwrap().to_string();
+        let len = intent["content_bytes"].as_u64().unwrap();
+        write_accept_fixtures(&root, "job-a", "tyler-welch", &sha, len);
+        let _ = fs::remove_file(root.join("audit").join("audit-log.jsonl"));
+        fs::create_dir_all(root.join("audit").join("audit-log.jsonl")).unwrap();
+        let err = accept_managed_output(
+            &root,
+            "job",
+            "job-a",
+            "tyler-welch",
+            accept_callback_pure("approved", "approved", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("audit"),
+            "audit failure must fail the command, got {err}"
+        );
+        assert_eq!(accepted_events(&root).len(), 0);
+        assert!(!root.join("jobs").join("job-a").join("acceptance.json").exists());
+        assert_eq!(manifest_verdict(&root, "job-a"), None);
+        assert!(
+            acceptance_intent_path(&root, "job", "job-a").is_file(),
+            "the intent must survive an audit failure so the retry can complete"
+        );
+        fs::remove_dir_all(root.join("audit").join("audit-log.jsonl")).unwrap();
+        let receipt = accept_managed_output(
+            &root,
+            "job",
+            "job-a",
+            "tyler-welch",
+            accept_callback_pure("approved", "approved", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap();
+        assert_eq!(receipt["verdict"], "PASS");
+        assert_eq!(accepted_events(&root).len(), 1);
+    }
+
+    #[test]
+    fn fr4_accept_pptx_first_acceptance_persists_intent_and_audit() {
+        // The pptx kind has no receipt file: the intent is the durable
+        // record of the exact decision bytes, and the audit event
+        // binds both the decision digest and the receipt bytes hash.
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let _intent = committed_pptx_as(&root, "take-a", "tyler-welch", &auth);
+        let receipt = accept_managed_output(
+            &root,
+            "pptx",
+            "take-a",
+            "tyler-welch",
+            accept_callback_pptx_pure("approved", "approved", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap();
+        assert_eq!(receipt["verdict"], "PASS");
+        assert_eq!(accepted_events(&root).len(), 1);
+        let event = &accepted_events(&root)[0];
+        assert!(event.get("receipt_digest").and_then(|v| v.as_str()).is_some());
+        assert!(event.get("receipt_sha256").and_then(|v| v.as_str()).is_some());
+        let intent_path = acceptance_intent_path(&root, "pptx", "take-a");
+        assert!(intent_path.is_file(), "pptx acceptance must persist an intent");
+        let stored: serde_json::Value =
+            serde_json::from_slice(&fs::read(&intent_path).unwrap()).unwrap();
+        assert_eq!(stored["receipt_digest"], event["receipt_digest"]);
+        assert_eq!(stored["receipt_sha256"], event["receipt_sha256"]);
+        assert!(accepted_decision(&root, "pptx", "take-a").is_some());
+    }
+
+    #[test]
+    fn fr4_accept_pptx_exact_retry_returns_original() {
+        // A pptx exact retry returns the intent's original receipt
+        // (original timestamps) with no new audit event.
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let _intent = committed_pptx_as(&root, "take-a", "tyler-welch", &auth);
+        let receipt = accept_managed_output(
+            &root,
+            "pptx",
+            "take-a",
+            "tyler-welch",
+            accept_callback_pptx_pure("approved", "approved", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap();
+        assert_eq!(receipt["verdict"], "PASS");
+        // The pptx callback stamps fixed times in this test helper,
+        // so use a stamped variant through the job-shaped path: retry
+        // with a different decision instead and confirm refusal, then
+        // retry the same decision and confirm one event.
+        let err = accept_managed_output(
+            &root,
+            "pptx",
+            "take-a",
+            "tyler-welch",
+            accept_callback_pptx_pure("approved", "rejected", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("different decision") || err.contains("already recorded"),
+            "changed pptx decision must be refused, got {err}"
+        );
+        assert_eq!(accepted_events(&root).len(), 1);
+        let receipt2 = accept_managed_output(
+            &root,
+            "pptx",
+            "take-a",
+            "tyler-welch",
+            accept_callback_pptx_pure("approved", "approved", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap();
+        assert_eq!(receipt2, receipt, "exact pptx retry must return the original receipt");
+        assert_eq!(accepted_events(&root).len(), 1);
+    }
+
+    #[test]
+    fn fr4_accept_manifest_only_partial_heals() {
+        // Kill after the manifest write but before the receipt write
+        // (manifest carries the attachment, no receipt, no audit):
+        // the retry completes the acceptance with one event.
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let intent = committed_job_as(&root, "job-a", "tyler-welch", &auth);
+        let sha = intent["content_sha256"].as_str().unwrap().to_string();
+        let len = intent["content_bytes"].as_u64().unwrap();
+        write_accept_fixtures(&root, "job-a", "tyler-welch", &sha, len);
+        let job_dir = root.join("jobs").join("job-a");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(job_dir.join("render-manifest.json")).unwrap())
+                .unwrap();
+        manifest["acceptance_receipt"] = serde_json::Value::String("PASS".to_string());
+        manifest["acceptance_receipt_path"] =
+            serde_json::Value::String("acceptance.json".to_string());
+        fs::write(
+            job_dir.join("render-manifest.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(accepted_events(&root).len(), 0);
+        let receipt = accept_managed_output(
+            &root,
+            "job",
+            "job-a",
+            "tyler-welch",
+            accept_callback_pure("approved", "approved", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap();
+        assert_eq!(receipt["verdict"], "PASS");
+        assert_eq!(accepted_events(&root).len(), 1);
+        assert!(accepted_decision(&root, "job", "job-a").is_some());
     }
 }
