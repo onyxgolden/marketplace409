@@ -6722,49 +6722,36 @@ impl OwnedAttempt {
         budget.min(self.remaining_dispatch_budget())
     }
 
-    /// The kill/reap budget on the cancel/timeout path (FR10),
-    /// and on the DirectExit tree-reap/reader-join path (FR11):
-    /// the dispatch deadline bounds the RUN, but the kill is the
-    /// enforcement of that bound — a timeout fires exactly when
-    /// the dispatch budget is exhausted, so a plain
-    /// `capped(terminate)` would hand `terminate_and_reap` a 0ns
-    /// budget, and a 0ns wait can never prove a real tree dead
-    /// (W05 on real Windows 11: "job did not empty within 0ns").
-    /// The same shape holds for a direct child that exits at or
-    /// near the dispatch deadline: without the floor the drain,
-    /// the reap, and the reader join all get 0ns, turning a
-    /// valid direct exit into durable `Uncertain`.
-    /// The floor is the smaller of the configured stage budget
-    /// and [`TEARDOWN_STAGE_FLOOR`]: enough for a real kill under
-    /// load, small against the configured budgets (10s/30s
-    /// terminate, 2s/5s reader join). The dispatch deadline can
-    /// still be overrun by at most the floor on this path — the
-    /// alternative (a 0ns kill budget) makes every
-    /// attempt-deadline timeout `Uncertain` instead of the `Failed`
-    /// the deadline exists to produce.
-    /// The floor grants no execution time: the dispatch deadline
-    /// still decides whether the run timed out (see `finalize`);
-    /// the allowance exists only to establish tree/reader
-    /// terminal proof.
+    /// The budget for one terminal-proof stage (FR10/FR11 floor,
+    /// FR13 enforcement): the dispatch deadline bounds the RUN,
+    /// but a stage that must still prove the outcome after the
+    /// dispatch budget is exhausted gets a floor — the smaller
+    /// of its configured budget and [`TEARDOWN_STAGE_FLOOR`] —
+    /// so a 0ns budget can never turn a provable outcome into
+    /// `Uncertain` (W05 on real Windows 11: "job did not empty
+    /// within 0ns"; the FR11 DirectExit failure). The floor is
+    /// NOT fresh time per stage: it is capped by what is left
+    /// of the one shared teardown window (FR13 — the FR12
+    /// verdict's P1: the old formula returned the floor with
+    /// no `min(remaining_teardown_budget())`, so a stage that
+    /// started after the window expired still received a
+    /// positive floor, and precomputed stage budgets could sum
+    /// past the window). A stage that starts after the window
+    /// expired gets ZERO, and the stage fails closed — a 0ns
+    /// wait cannot prove a tree dead, a 0ns reconcile cannot
+    /// confirm a publication. Every stage recomputes this
+    /// immediately before it runs, so a prior stage that
+    /// consumed the window leaves nothing for the next: the
+    /// whole terminal sequence is bounded by the dispatch
+    /// deadline plus [`Deadlines::teardown_allowance`], never
+    /// per stage in isolation. The dispatch deadline still
+    /// decides whether the run timed out (see `finalize`); the
+    /// allowance exists only to establish tree/reader terminal
+    /// proof, never more execution time.
     fn teardown_budget(&self, budget: Duration) -> Duration {
-        self.capped(budget).max(budget.min(TEARDOWN_STAGE_FLOOR))
-    }
-
-    /// Budgets for the DirectExit tree-reap and reader-join work
-    /// (FR11): the same bounded post-run teardown allowance the
-    /// cancel/timeout path gets, per stage — drain, terminate,
-    /// reader join. A direct child that exits at or near the
-    /// dispatch deadline otherwise leaves all three with a 0ns
-    /// budget. The dispatch deadline still decides whether the
-    /// run timed out; these budgets exist only to establish
-    /// tree/reader terminal proof, not to grant more execution
-    /// time.
-    fn direct_exit_teardown_budgets(&self) -> (Duration, Duration, Duration) {
-        (
-            self.teardown_budget(self.deadlines.drain),
-            self.teardown_budget(self.deadlines.terminate),
-            self.teardown_budget(self.deadlines.reader_join),
-        )
+        self.capped(budget)
+            .max(budget.min(TEARDOWN_STAGE_FLOOR))
+            .min(self.remaining_teardown_budget())
     }
 
     /// The total bounded post-run teardown allowance for this
@@ -7428,6 +7415,11 @@ impl OwnedAttempt {
         // preserves the cleanup-pending record (the key stays
         // blocked). The old `Err(_) => bump` supersede is gone.
         let mut commit_generation = claimed_generation;
+        // FR13 — the latest terminal record, retained for the
+        // pre-append deadline re-check below: if that re-check
+        // flips the disposition, the generation tie-break must
+        // be re-applied against the flipped disposition.
+        let mut latest_terminal: Option<AttemptRecord> = None;
         if let Some(dir) = record_dir {
             let (records, warnings) = load_attempt_records_locked(dir);
             if store_history_ambiguous_for_attempt(&warnings, &self.identity.attempt_id) {
@@ -7464,6 +7456,7 @@ impl OwnedAttempt {
                     }
                 };
                 if let Some(latest) = latest {
+                    latest_terminal = Some(latest.clone());
                     if latest.generation == commit_generation
                         && is_terminal_disposition(&latest.disposition)
                         && !record_matches_disposition(latest, &disp)
@@ -7477,6 +7470,36 @@ impl OwnedAttempt {
             let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if commit_generation > st.terminal_generation {
                 st.terminal_generation = commit_generation;
+            }
+        }
+        // FR13 — re-check the commit budget immediately before
+        // the durable append. The 7405 check precedes the
+        // history load above, and slow I/O in that load can
+        // cross the teardown deadline: a clean disposition
+        // decided in-budget must not be appended after the
+        // window expired. The append itself is uninterruptible
+        // I/O, so this bounds the *decision* to append clean,
+        // not the wall clock of the write — no hard wall-clock
+        // bound for uninterruptible I/O is claimed. If the
+        // re-check flips the disposition, the generation
+        // tie-break is re-applied: the flipped disposition may
+        // no longer match the latest record the first tie-break
+        // evaluated, and appending it at the same generation
+        // would create the conflicting tie FR7 P1.3 forbids.
+        // The generation/takeover fail-closed rules above are
+        // untouched: this re-check only ever flips clean to
+        // `Uncertain`, never the reverse.
+        if self.remaining_commit_budget(spawned).is_zero()
+            && !matches!(disp, AttemptDisposition::Uncertain { .. })
+        {
+            disp = self.uncertain("dispatch deadline expired before terminal commit");
+            if let Some(latest) = &latest_terminal {
+                if latest.generation == commit_generation
+                    && is_terminal_disposition(&latest.disposition)
+                    && !record_matches_disposition(latest, &disp)
+                {
+                    commit_generation += 1;
+                }
             }
         }
         // The durable append, under the lock. A failure turns
@@ -8496,19 +8519,27 @@ impl OwnedAttempt {
                 // exits. Wait for the job to actually signal empty
                 // (real OS proof, not an active-count snapshot)
                 // within the drain grace; if any remain, terminate
-                // the tree and prove it dead. All three budgets
-                // carry the bounded post-run teardown allowance
-                // (FR11): a direct child that exits at or near the
-                // dispatch deadline would otherwise leave the
-                // drain, the reap, and the reader join with a 0ns
-                // budget — the same root defect W05 demonstrated.
-                // The dispatch deadline still decided whether the
-                // run timed out; this allowance exists only to
-                // establish tree/reader terminal proof.
-                let (drain, terminate, reader_join) = self.direct_exit_teardown_budgets();
-                let tree_proof = match proc.wait_tree_empty(drain) {
+                // the tree and prove it dead. Each stage budget is
+                // recomputed immediately before its stage from
+                // the remaining shared teardown window (FR13 —
+                // the FR12 verdict's P1: FR11 precomputed all
+                // three budgets up front, so a stage that ran
+                // after a prior stage consumed the window could
+                // still spend past it). A direct child that exits
+                // at or near the dispatch deadline would
+                // otherwise leave the drain, the reap, and the
+                // reader join with a 0ns budget — the same root
+                // defect W05 demonstrated. The dispatch deadline
+                // still decided whether the run timed out; this
+                // allowance exists only to establish tree/reader
+                // terminal proof.
+                let tree_proof = match proc
+                    .wait_tree_empty(self.teardown_budget(self.deadlines.drain))
+                {
                     Ok(proof) => proof,
-                    Err(_) => match proc.terminate_and_reap(terminate) {
+                    Err(_) => match proc
+                        .terminate_and_reap(self.teardown_budget(self.deadlines.terminate))
+                    {
                         Ok(proof) => proof,
                         Err(e) => {
                             return self.uncertain(&format!(
@@ -8523,10 +8554,11 @@ impl OwnedAttempt {
                 // extracted from a partial stream. The log cap
                 // alone (`log_truncated`) is not a failure: the
                 // sentinel is retained separately past the cap.
-                let (stdout, stderr) = match proc.join_readers(reader_join) {
-                    Ok(v) => v,
-                    Err(e) => return self.uncertain(&e.to_string()),
-                };
+                let (stdout, stderr) =
+                    match proc.join_readers(self.teardown_budget(self.deadlines.reader_join)) {
+                        Ok(v) => v,
+                        Err(e) => return self.uncertain(&e.to_string()),
+                    };
                 if let Some(e) = &stdout.read_error {
                     return self.uncertain(&format!("stdout read error: {e}"));
                 }
@@ -11678,11 +11710,20 @@ mod tests {
     // dispatch deadline itself is still past, so the outcome
     // decision (DirectExit vs TimedOut in `finalize`) is
     // unaffected — only the terminal-proof work gets a budget.
+    // FR13 — each stage budget is computed immediately before
+    // its stage runs (the old `direct_exit_teardown_budgets`
+    // tuple precomputed all three up front, so a later stage
+    // could spend past the shared window); the values pinned
+    // here are the same.
     #[test]
-    fn fr11_direct_exit_teardown_budgets_floored_at_zero_dispatch_budget() {
+    fn fr11_direct_exit_stage_budgets_floored_at_zero_dispatch_budget() {
         let fresh = OwnedAttempt::reserve(test_identity(), Deadlines::for_tests());
         assert_eq!(
-            fresh.direct_exit_teardown_budgets(),
+            (
+                fresh.teardown_budget(fresh.deadlines.drain),
+                fresh.teardown_budget(fresh.deadlines.terminate),
+                fresh.teardown_budget(fresh.deadlines.reader_join),
+            ),
             (
                 Duration::from_secs(2),
                 Duration::from_secs(10),
@@ -11705,7 +11746,11 @@ mod tests {
             Duration::ZERO
         );
         assert_eq!(
-            expired.direct_exit_teardown_budgets(),
+            (
+                expired.teardown_budget(expired.deadlines.drain),
+                expired.teardown_budget(expired.deadlines.terminate),
+                expired.teardown_budget(expired.deadlines.reader_join),
+            ),
             (
                 Duration::from_secs(2),
                 Duration::from_secs(5),
@@ -11869,6 +11914,222 @@ mod tests {
             "a never-spawned attempt's clean disposition must flip to Uncertain past the deadline: {installed:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // FR13 — the FR12 verdict's P1: a stage that starts after
+    // the teardown window expired must get ZERO, not its floor.
+    // Tiny stage budgets (10 ms each) make the whole window
+    // ~5 s (10 + 10 + 10 ms + the 5 s reconcile share); sleeping
+    // past it exhausts the window. Red-before: the old
+    // `teardown_budget` returned the floor with no
+    // `min(remaining_teardown_budget())`, so every assertion
+    // below failed.
+    #[test]
+    fn fr13_teardown_budget_zero_after_teardown_expiry() {
+        let deadlines = Deadlines {
+            attempt: Duration::from_millis(1),
+            drain: Duration::from_millis(10),
+            terminate: Duration::from_millis(10),
+            reader_join: Duration::from_millis(10),
+            ..Deadlines::for_tests()
+        };
+        let expired = OwnedAttempt::reserve(test_identity(), deadlines);
+        // Sleep past the whole teardown window (1 ms dispatch +
+        // ~5.03 s allowance).
+        std::thread::sleep(Duration::from_millis(5500));
+        assert_eq!(expired.remaining_dispatch_budget(), Duration::ZERO);
+        assert_eq!(
+            expired.remaining_teardown_budget(),
+            Duration::ZERO,
+            "the teardown window must be exhausted after the sleep"
+        );
+        assert_eq!(
+            expired.teardown_budget(expired.deadlines.drain),
+            Duration::ZERO,
+            "a drain starting after teardown expiry gets zero, not its floor"
+        );
+        assert_eq!(
+            expired.teardown_budget(expired.deadlines.terminate),
+            Duration::ZERO,
+            "a reap starting after teardown expiry gets zero, not its floor"
+        );
+        assert_eq!(
+            expired.teardown_budget(expired.deadlines.reader_join),
+            Duration::ZERO,
+            "a reader join starting after teardown expiry gets zero, not its floor"
+        );
+        assert_eq!(
+            expired.remaining_commit_budget(true),
+            Duration::ZERO,
+            "a spawned attempt's commit budget is zero past the window"
+        );
+        assert_eq!(
+            expired.remaining_commit_budget(false),
+            Duration::ZERO,
+            "a never-spawned attempt's commit budget is zero past the window"
+        );
+        // The reconcile fails closed at zero: it cannot confirm
+        // a publication it had no time to ask about.
+        let confirm_reconciler: Arc<dyn PublicationReconciler> = Arc::new(Fr2ConfirmReconciler);
+        let reconciled = expired.reconcile_bounded_teardown(&confirm_reconciler, &fr2_expected());
+        assert!(
+            matches!(&reconciled, ReconcileOutcome::Uncertain { reason } if reason.contains("did not answer within 0ns")),
+            "a reconcile with no window left must time out at 0ns even for an answering reconciler: {reconciled:?}"
+        );
+    }
+
+    // FR13 — sequential stages consume the shared window: a
+    // stage budget is recomputed from what is left of the
+    // window immediately before the stage runs, never
+    // precomputed. Sleep to just inside the window end, let a
+    // simulated prior stage consume most of what is left, and
+    // the next stage's budget must drop below its floor. The
+    // sleeps only ever overshoot (never undershoot), so the
+    // remaining window at the second budget can only be
+    // smaller than the ~6 ms aimed at — the capped assertion
+    // holds under any scheduling delay.
+    #[test]
+    fn fr13_stage_budgets_cap_by_remaining_window() {
+        let deadlines = Deadlines {
+            attempt: Duration::from_millis(1),
+            drain: Duration::from_millis(10),
+            terminate: Duration::from_millis(10),
+            reader_join: Duration::from_millis(10),
+            ..Deadlines::for_tests()
+        };
+        let attempt = OwnedAttempt::reserve(test_identity(), deadlines);
+        // Sleep to just inside the window end (~31 ms left of
+        // the ~5.03 s window).
+        std::thread::sleep(Duration::from_millis(5000));
+        // A prior stage consumes ~25 ms of the window.
+        std::thread::sleep(Duration::from_millis(25));
+        let remaining_before = attempt.remaining_teardown_budget();
+        let capped = attempt.teardown_budget(attempt.deadlines.reader_join);
+        assert!(
+            capped < Duration::from_millis(10),
+            "the next stage's budget must be capped below its 10 ms floor by the remaining window: got {capped:?}, remaining {remaining_before:?}"
+        );
+        assert!(
+            capped <= remaining_before,
+            "no stage budget may exceed the remaining window: got {capped:?}, remaining {remaining_before:?}"
+        );
+    }
+
+    // FR13 — no late clean certification: a spawned attempt's
+    // clean disposition decided after the teardown window
+    // expired must flip to Uncertain — the commit gate (FR12)
+    // already enforced this, and the FR13 pre-append re-check
+    // holds it even if slow I/O crossed the deadline after the
+    // first check. Regression guard: this passed on FR12 code
+    // too; it pins the outcome the enforcement exists for.
+    // Tiny stage budgets make the window ~5 s; sleeping past
+    // it exhausts the window.
+    #[test]
+    fn fr13_commit_gate_refuses_clean_after_teardown_expiry() {
+        let dir = std::env::temp_dir().join("owned_process_fr13_commit_expired_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache_root = std::env::temp_dir().join("owned_process_fr13_commit_expired_cache");
+        let _ = std::fs::remove_dir_all(&cache_root);
+        let staging = fr6_staging_file(&cache_root);
+        let deadlines = Deadlines {
+            attempt: Duration::from_millis(1),
+            drain: Duration::from_millis(10),
+            terminate: Duration::from_millis(10),
+            reader_join: Duration::from_millis(10),
+            ..Deadlines::for_tests()
+        };
+        let attempt = OwnedAttempt::reserve(test_identity(), deadlines);
+        attempt.set_record_dir(dir.clone());
+        attempt.set_cache_root(cache_root.clone());
+        {
+            let mut st = attempt.inner.lock().unwrap_or_else(|e| e.into_inner());
+            st.spawned = true;
+            st.phase = AttemptPhase::Terminating;
+        }
+        std::thread::sleep(Duration::from_millis(5500));
+        assert_eq!(attempt.remaining_teardown_budget(), Duration::ZERO);
+        let installed = attempt.set_terminal(AttemptDisposition::Succeeded {
+            exit_code: 0,
+            result_frame: String::new(),
+            publication_proof: "test:clean".to_string(),
+            late_commit: false,
+        });
+        assert!(
+            matches!(&installed, AttemptDisposition::Uncertain { reason, .. } if reason.contains("dispatch deadline expired before terminal commit")),
+            "a spawned attempt's clean disposition must flip to Uncertain past the teardown window: {installed:?}"
+        );
+        assert_eq!(attempt.phase(), AttemptPhase::UncertainCleanup);
+        assert!(
+            staging.exists(),
+            "the cleanup must be skipped for an Uncertain install — the staging evidence is preserved"
+        );
+        let (records, warnings) = load_attempt_records(&dir);
+        assert!(warnings.is_empty(), "no warnings: {warnings:?}");
+        let dispositions: Vec<&str> = records.iter().map(|r| r.disposition.as_str()).collect();
+        assert_eq!(
+            dispositions,
+            vec!["cleanup_pending", "uncertain"],
+            "the durable sequence must never certify clean past the window: {records:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&cache_root);
+    }
+
+    /// A reconciler that answers only after a fixed delay — for
+    /// the FR13 delayed-reconciliation test.
+    struct Fr13SlowReconciler;
+    impl PublicationReconciler for Fr13SlowReconciler {
+        fn reconcile(
+            &self,
+            _attempt: &AttemptIdentity,
+            _expected: &ExpectedOutput,
+        ) -> ReconcileOutcome {
+            std::thread::sleep(Duration::from_secs(6));
+            ReconcileOutcome::Confirmed {
+                publication_proof: "test:late".to_string(),
+            }
+        }
+    }
+
+    // FR13 — delayed reconciliation shares the one absolute
+    // teardown deadline: a reconciler that answers inside the
+    // remaining window confirms; one that answers only after
+    // the window ends goes Uncertain, and its timeout budget
+    // is the remaining window — never a fresh relative budget.
+    #[test]
+    fn fr13_reconcile_delayed_shares_teardown_deadline() {
+        let deadlines = Deadlines {
+            attempt: Duration::from_millis(1),
+            drain: Duration::from_millis(10),
+            terminate: Duration::from_millis(10),
+            reader_join: Duration::from_millis(10),
+            ..Deadlines::for_tests()
+        };
+        let expired = OwnedAttempt::reserve(test_identity(), deadlines);
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(expired.remaining_dispatch_budget(), Duration::ZERO);
+        assert!(
+            expired.remaining_teardown_budget() > Duration::ZERO,
+            "the teardown window must still be open just past the dispatch deadline"
+        );
+        // A reconciler that answers at once confirms: the
+        // remaining window (~5 s) is ample.
+        let confirm_reconciler: Arc<dyn PublicationReconciler> = Arc::new(Fr2ConfirmReconciler);
+        let confirmed = expired.reconcile_bounded_teardown(&confirm_reconciler, &fr2_expected());
+        assert!(
+            matches!(&confirmed, ReconcileOutcome::Confirmed { .. }),
+            "a reconciler answering inside the remaining window must confirm: {confirmed:?}"
+        );
+        // A reconciler that answers only after the window ends
+        // goes Uncertain, and its timeout names the remaining
+        // window — not a fresh 10 s reconcile budget.
+        let slow_reconciler: Arc<dyn PublicationReconciler> = Arc::new(Fr13SlowReconciler);
+        let delayed = expired.reconcile_bounded_teardown(&slow_reconciler, &fr2_expected());
+        assert!(
+            matches!(&delayed, ReconcileOutcome::Uncertain { reason } if reason.contains("did not answer within") && !reason.contains("10s")),
+            "a reconciler answering after the window must time out on the remaining window, not a fresh budget: {delayed:?}"
+        );
     }
 
     // FR4 P1.2 — settled means the launch/finalizer workers have
