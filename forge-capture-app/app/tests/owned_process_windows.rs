@@ -2614,3 +2614,94 @@ fn fr8_frame_without_commit_never_certifies_on_windows() {
     );
     let _ = std::fs::remove_dir_all(&record_dir);
 }
+
+// FR11 P1 — DirectExit with a lingering descendant after the
+// dispatch budget reaches zero: the direct child exits at once,
+// the grandchild heartbeats on, and finalize runs after the 1s
+// attempt deadline has passed. The drain, the reap, and the
+// reader join must still get the bounded teardown allowance —
+// on the old code all three got 0ns (`capped`), so the reap
+// failed with "job did not empty within 0ns" and the attempt
+// went durable `Uncertain`. The dispatch deadline still decides
+// the timeout: this is a DirectExit (the child exited), not a
+// TimedOut, so the attempt succeeds on its RESULT ok frame and
+// the descendant is proved dead. Owed runtime proof: this test
+// only runs on real Windows, never in the Linux VM.
+#[test]
+fn fr11_direct_exit_zero_budget_lingering_descendant_succeeds() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let hb = temp_file("fr11-hb");
+    let expected_file = temp_file("fr11");
+    std::fs::write(&expected_file, b"bytes").unwrap();
+    let expected = expected_for(&expected_file);
+    let mut deadlines = Deadlines::for_tests();
+    deadlines.attempt = Duration::from_secs(1);
+    let attempt = launch_expected(
+        "fr11desc",
+        "spawn-detached",
+        &[&hb.to_string_lossy()],
+        deadlines,
+        &expected,
+    );
+    // Let the direct child exit and the dispatch deadline pass:
+    // the child exits at once, the grandchild heartbeats on.
+    std::thread::sleep(Duration::from_millis(1500));
+    let disp = attempt.finalize(Arc::new(FileExistsReconciler), Some(&expected));
+    assert!(
+        matches!(disp, AttemptDisposition::Succeeded { exit_code: 0, .. }),
+        "FR11: direct exit at zero dispatch budget must still Succeed(0), got {disp:?}"
+    );
+    assert_eq!(attempt.phase(), AttemptPhase::Reconciled);
+    assert_heartbeat_stopped(&hb);
+    let _ = std::fs::remove_file(&hb);
+    let _ = std::fs::remove_file(&expected_file);
+}
+
+// FR11 P1 — DirectExit with a blocked reader after the dispatch
+// budget reaches zero: the detached grandchild holds the direct
+// child's stdout pipe open, so the reader cannot see EOF until
+// the tree is reaped. The reader join must get the teardown
+// allowance too — with 0ns it fails the instant after the reap,
+// before the reader thread can observe EOF, and the RESULT frame
+// is lost to `Uncertain`. Success here proves the frame was read
+// out of the joined stream, not merely that the tree died.
+// Owed runtime proof: this test only runs on real Windows.
+#[test]
+fn fr11_direct_exit_zero_budget_blocked_reader_joins() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let hb = temp_file("fr11-hb-reader");
+    let expected_file = temp_file("fr11-reader");
+    std::fs::write(&expected_file, b"bytes").unwrap();
+    let expected = expected_for(&expected_file);
+    let mut deadlines = Deadlines::for_tests();
+    deadlines.attempt = Duration::from_secs(1);
+    let attempt = launch_expected(
+        "fr11reader",
+        "spawn-detached",
+        &[&hb.to_string_lossy()],
+        deadlines,
+        &expected,
+    );
+    std::thread::sleep(Duration::from_millis(1500));
+    let disp = attempt.finalize(Arc::new(FileExistsReconciler), Some(&expected));
+    assert!(
+        matches!(disp, AttemptDisposition::Succeeded { exit_code: 0, .. }),
+        "FR11: direct exit at zero dispatch budget must still Succeed(0), got {disp:?}"
+    );
+    if let AttemptDisposition::Succeeded {
+        result_frame,
+        publication_proof,
+        ..
+    } = &disp
+    {
+        assert!(
+            result_frame.contains("\"status\":\"ok\""),
+            "FR11: the RESULT frame must survive the zero-budget reader join, got {result_frame:?}"
+        );
+        assert_eq!(publication_proof, "test:file-exists");
+    }
+    assert_eq!(attempt.phase(), AttemptPhase::Reconciled);
+    assert_heartbeat_stopped(&hb);
+    let _ = std::fs::remove_file(&hb);
+    let _ = std::fs::remove_file(&expected_file);
+}

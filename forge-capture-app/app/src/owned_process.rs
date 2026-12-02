@@ -6655,13 +6655,18 @@ impl OwnedAttempt {
         budget.min(self.remaining_dispatch_budget())
     }
 
-    /// The kill/reap budget on the cancel/timeout path (FR10):
+    /// The kill/reap budget on the cancel/timeout path (FR10),
+    /// and on the DirectExit tree-reap/reader-join path (FR11):
     /// the dispatch deadline bounds the RUN, but the kill is the
     /// enforcement of that bound — a timeout fires exactly when
     /// the dispatch budget is exhausted, so a plain
     /// `capped(terminate)` would hand `terminate_and_reap` a 0ns
     /// budget, and a 0ns wait can never prove a real tree dead
     /// (W05 on real Windows 11: "job did not empty within 0ns").
+    /// The same shape holds for a direct child that exits at or
+    /// near the dispatch deadline: without the floor the drain,
+    /// the reap, and the reader join all get 0ns, turning a
+    /// valid direct exit into durable `Uncertain`.
     /// The floor is the smaller of the configured stage budget
     /// and 5s: enough for a real kill under load, small against
     /// the configured budgets (10s/30s terminate, 2s/5s reader
@@ -6669,11 +6674,29 @@ impl OwnedAttempt {
     /// most the floor on this path — the alternative (a 0ns kill
     /// budget) makes every attempt-deadline timeout `Uncertain`
     /// instead of the `Failed` the deadline exists to produce.
-    /// Scoped to the cancel/timeout path only: the DirectExit
-    /// drain path keeps plain `capped` (same latent shape, not
-    /// a failing test — left for the re-review to rule on).
+    /// The floor grants no execution time: the dispatch deadline
+    /// still decides whether the run timed out (see `finalize`);
+    /// the allowance exists only to establish tree/reader
+    /// terminal proof.
     fn teardown_budget(&self, budget: Duration) -> Duration {
         self.capped(budget).max(budget.min(Duration::from_secs(5)))
+    }
+
+    /// Budgets for the DirectExit tree-reap and reader-join work
+    /// (FR11): the same bounded post-run teardown allowance the
+    /// cancel/timeout path gets, per stage — drain, terminate,
+    /// reader join. A direct child that exits at or near the
+    /// dispatch deadline otherwise leaves all three with a 0ns
+    /// budget. The dispatch deadline still decides whether the
+    /// run timed out; these budgets exist only to establish
+    /// tree/reader terminal proof, not to grant more execution
+    /// time.
+    fn direct_exit_teardown_budgets(&self) -> (Duration, Duration, Duration) {
+        (
+            self.teardown_budget(self.deadlines.drain),
+            self.teardown_budget(self.deadlines.terminate),
+            self.teardown_budget(self.deadlines.reader_join),
+        )
     }
 
     /// Set the durable record directory. The integration layer
@@ -8344,11 +8367,19 @@ impl OwnedAttempt {
                 // exits. Wait for the job to actually signal empty
                 // (real OS proof, not an active-count snapshot)
                 // within the drain grace; if any remain, terminate
-                // the tree and prove it dead. Both budgets are
-                // capped at the remaining dispatch budget.
-                let tree_proof = match proc.wait_tree_empty(self.capped(self.deadlines.drain)) {
+                // the tree and prove it dead. All three budgets
+                // carry the bounded post-run teardown allowance
+                // (FR11): a direct child that exits at or near the
+                // dispatch deadline would otherwise leave the
+                // drain, the reap, and the reader join with a 0ns
+                // budget — the same root defect W05 demonstrated.
+                // The dispatch deadline still decided whether the
+                // run timed out; this allowance exists only to
+                // establish tree/reader terminal proof.
+                let (drain, terminate, reader_join) = self.direct_exit_teardown_budgets();
+                let tree_proof = match proc.wait_tree_empty(drain) {
                     Ok(proof) => proof,
-                    Err(_) => match proc.terminate_and_reap(self.capped(self.deadlines.terminate)) {
+                    Err(_) => match proc.terminate_and_reap(terminate) {
                         Ok(proof) => proof,
                         Err(e) => {
                             return self.uncertain(&format!(
@@ -8363,7 +8394,7 @@ impl OwnedAttempt {
                 // extracted from a partial stream. The log cap
                 // alone (`log_truncated`) is not a failure: the
                 // sentinel is retained separately past the cap.
-                let (stdout, stderr) = match proc.join_readers(self.capped(self.deadlines.reader_join)) {
+                let (stdout, stderr) = match proc.join_readers(reader_join) {
                     Ok(v) => v,
                     Err(e) => return self.uncertain(&e.to_string()),
                 };
@@ -11458,6 +11489,59 @@ mod tests {
         assert_eq!(
             expired.teardown_budget(expired.deadlines.reader_join),
             Duration::from_secs(2)
+        );
+    }
+
+    // FR11 — the DirectExit arm consumes the same teardown
+    // allowance: at the exact boundary (dispatch budget zero)
+    // the drain, the reap, and the reader join each keep a
+    // real budget instead of the 0ns `capped` would hand them.
+    // With budget left, the budgets are the configured ones —
+    // the floor never grants time the run did not already have.
+    // The allowance grants no execution time either: the
+    // dispatch deadline itself is still past, so the outcome
+    // decision (DirectExit vs TimedOut in `finalize`) is
+    // unaffected — only the terminal-proof work gets a budget.
+    #[test]
+    fn fr11_direct_exit_teardown_budgets_floored_at_zero_dispatch_budget() {
+        let fresh = OwnedAttempt::reserve(test_identity(), Deadlines::for_tests());
+        assert_eq!(
+            fresh.direct_exit_teardown_budgets(),
+            (
+                Duration::from_secs(2),
+                Duration::from_secs(10),
+                Duration::from_secs(2),
+            ),
+            "with dispatch budget left, the DirectExit budgets are the configured drain/terminate/reader-join"
+        );
+        // Exact boundary: the dispatch budget has reached zero.
+        let deadlines = Deadlines {
+            attempt: Duration::from_millis(1),
+            ..Deadlines::for_tests()
+        };
+        let expired = OwnedAttempt::reserve(test_identity(), deadlines);
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(expired.remaining_dispatch_budget(), Duration::ZERO);
+        assert_eq!(expired.capped(expired.deadlines.drain), Duration::ZERO);
+        assert_eq!(expired.capped(expired.deadlines.terminate), Duration::ZERO);
+        assert_eq!(
+            expired.capped(expired.deadlines.reader_join),
+            Duration::ZERO
+        );
+        assert_eq!(
+            expired.direct_exit_teardown_budgets(),
+            (
+                Duration::from_secs(2),
+                Duration::from_secs(5),
+                Duration::from_secs(2),
+            ),
+            "at zero dispatch budget the DirectExit drain/reap/reader-join keep their floors (min(configured, 5s))"
+        );
+        // The deadline itself has not moved: the allowance is
+        // terminal-proof time only, never more run time.
+        assert!(
+            expired.dispatch_deadline() <= std::time::Instant::now(),
+            "the dispatch deadline must still be past at the boundary"
         );
     }
 
