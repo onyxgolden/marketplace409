@@ -230,14 +230,29 @@ fn valid_id_component(value: &str) -> bool {
         && !value.contains('\\')
 }
 
+/// One per-stage floor bound for the bounded post-run teardown
+/// allowance (FR12; the 5 s bound FR10/FR11 already use for the
+/// kill/reap and DirectExit budgets). Each terminal-proof stage
+/// that runs after the dispatch deadline is exhausted gets at
+/// most the smaller of its configured budget and this floor — so
+/// the whole terminal sequence (drain, terminate, reader join,
+/// reconcile, commit) can overrun the dispatch deadline by at
+/// most the sum of the stage floors, never without bound.
+const TEARDOWN_STAGE_FLOOR: Duration = Duration::from_secs(5);
+
 /// Budgets for one attempt. A single shared absolute deadline — the
 /// dispatch deadline (`reserved_at + attempt`, default 180 s, the
-/// synthesis policy) — bounds the whole run: launch, the child's
-/// run, and every terminal stage (terminate, drain, reader join,
-/// reconcile) draw from the remaining dispatch budget, never from
-/// fresh per-stage budgets. The total worst-case wall time for one
-/// attempt is therefore bounded by `attempt` (plus the small,
-/// bounded record/cleanup tail that runs after the terminal decision).
+/// synthesis policy) — bounds the run: launch, the child's run,
+/// and every terminal stage draw from the remaining dispatch
+/// budget while it lasts. Once it is exhausted, the terminal
+/// stages that must still prove the outcome (terminate, drain,
+/// reader join, reconcile, commit) draw from one bounded
+/// post-run teardown allowance instead — the sum of the
+/// per-stage floors ([`Deadlines::teardown_allowance`], FR12) —
+/// never from fresh per-stage budgets. The total worst-case wall
+/// time for one attempt is therefore bounded by `attempt` plus
+/// that allowance (plus the small, bounded record/cleanup tail
+/// that runs after the terminal decision).
 /// Tests use injectable shortened budgets via
 /// [`Deadlines::for_tests`] and never change the production timeout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -279,12 +294,32 @@ impl Deadlines {
         }
     }
 
+    /// The bounded post-run teardown allowance (FR12): the sum
+    /// of the per-stage floors — drain, terminate, reader join,
+    /// and reconcile ([`RECONCILE_BUDGET`]) — each capped at
+    /// [`TEARDOWN_STAGE_FLOOR`]. This is the total wall time
+    /// the terminal-proof sequence may spend past the dispatch
+    /// deadline, shared across its stages: a stage that runs
+    /// after the deadline is exhausted draws from what is left
+    /// of this window, so the run cannot outlive the dispatch
+    /// deadline plus this allowance. Test deadlines: 2 + 5 + 2
+    /// + 5 = 14 s; production defaults: 5 + 5 + 5 + 5 = 20 s.
+    pub fn teardown_allowance(&self) -> Duration {
+        self.drain.min(TEARDOWN_STAGE_FLOOR)
+            + self.terminate.min(TEARDOWN_STAGE_FLOOR)
+            + self.reader_join.min(TEARDOWN_STAGE_FLOOR)
+            + RECONCILE_BUDGET.min(TEARDOWN_STAGE_FLOOR)
+    }
+
     /// The documented total upper bound for one attempt's wall time:
-    /// the dispatch deadline itself. Every terminal stage draws from
-    /// the remaining dispatch budget, so the run cannot outlive it
-    /// (apart from the small bounded record/cleanup tail).
+    /// the dispatch deadline plus the bounded post-run teardown
+    /// allowance (FR12). Every terminal stage draws from the
+    /// remaining dispatch budget while it lasts and from the
+    /// teardown allowance after it, so the run cannot outlive
+    /// this sum (apart from the small bounded record/cleanup
+    /// tail).
     pub fn total_upper_bound(&self) -> Duration {
-        self.attempt
+        self.attempt + self.teardown_allowance()
     }
 }
 
@@ -3746,19 +3781,26 @@ fn append_attempt_record_locked(
     };
     let mut file = std::fs::OpenOptions::new()
         .create(true)
-        // FR10: the handle MUST be write-capable, not
-        // append-only. The rollback below truncates with
-        // `set_len`, and on Windows `SetEndOfFile` requires
-        // write access — an append-only handle (`FILE_APPEND_DATA`
-        // alone) fails it with Access Denied, so a failed sync
-        // left the complete frame+commit pair readable on disk
-        // (fr6 on real Windows 11). `.append(true)` stays, so
-        // every write still lands at EOF; `.write(true)` only
-        // adds the access the rollback (and `sync_all`) needs.
+        // FR12: the handle MUST be a plain write handle — no
+        // `.append(true)`. FR10 added `.write(true)` beside
+        // `.append(true)` believing it made the handle
+        // write-capable, but Rust std's Windows access mapping
+        // (`get_access_mode`) matches on `append` first: with
+        // append set, the access is `FILE_GENERIC_WRITE &
+        // !FILE_WRITE_DATA` no matter what `write` says, so
+        // `.write(true)` was a no-op and the rollback's `set_len`
+        // — `SetFileInformationByHandle(FileEndOfFileInfo)`,
+        // which requires `FILE_WRITE_DATA` — stayed
+        // systematically denied on Windows (the FR11 battery
+        // still failed fr6 identically). With append dropped,
+        // the access is plain `GENERIC_WRITE` (which includes
+        // `FILE_WRITE_DATA`), so the rollback truncates. Writes
+        // still land at EOF: every append runs under the shared
+        // record-store lock, so an explicit seek-to-end before
+        // each write cannot interleave with another writer.
         // Same access-correction pattern FR9 applied to the
         // directory handle in `sync_record_dir`.
         .write(true)
-        .append(true)
         .open(&path)
         .map_err(|e| format!("cannot open record file: {e}"))?;
     // The frame line and its commit line: the record is certified
@@ -3791,12 +3833,15 @@ fn append_attempt_record_locked(
     // the authority for any complete pair a failed rollback
     // leaves behind: the pair certifies only under the compound
     // guard, never because the rollback did or did not run.
-    // FR10: the file handle above is now write-capable, so the
-    // rollback's `set_len` is no longer systematically denied
-    // on Windows (an append-only handle failed it with Access
-    // Denied, leaving a complete pair readable after a failed
-    // sync — fr6). The best-effort caveat still stands for any
-    // other `set_len` failure.
+    // FR12: the handle above is now a plain write handle (no
+    // append mode), so the rollback's `set_len` is no longer
+    // systematically denied on Windows — FR10's `.write(true)`
+    // beside `.append(true)` was a no-op under Rust std's
+    // access mapping, which is why fr6 still failed identically
+    // at FR11. The best-effort caveat still stands for any
+    // other `set_len` failure; a failed verification is logged
+    // so a battery can see it instead of silently passing an
+    // uncertain append.
     let rollback = |file: &mut std::fs::File| -> bool {
         #[cfg(test)]
         let truncate_failed = {
@@ -3814,11 +3859,26 @@ fn append_attempt_record_locked(
             let _ = file.set_len(prior_len);
             let _ = file.sync_all();
         }
-        std::fs::metadata(&path)
+        let verified = std::fs::metadata(&path)
             .map(|m| m.len() == prior_len)
-            .unwrap_or(false)
+            .unwrap_or(false);
+        if !verified {
+            eprintln!(
+                "owned_process: record rollback did not restore prior length for {}",
+                path.display()
+            );
+        }
+        verified
     };
-    use std::io::Write;
+    use std::io::{Seek, Write};
+    // Seek to EOF explicitly (see the open above): with no
+    // append mode the handle starts at offset 0, and every
+    // write must land at EOF. The store lock serializes
+    // appends, so no writer can interleave between the seek
+    // and the write.
+    if let Err(e) = file.seek(std::io::SeekFrom::End(0)) {
+        return Err(format!("cannot seek record file to end: {e}"));
+    }
     // One write for the whole frame line: a concurrent appender
     // (a terminal installer racing a takeover) cannot interleave
     // mid-line; the reader sees whole lines or none.
@@ -3893,6 +3953,13 @@ fn append_attempt_record_locked(
     }
     // The commit line: written and synced after the frame line.
     // Only when both lines are durable is the record certified.
+    // Seek to EOF again (see above): the frame sync does not
+    // move the position, but the seek makes the append explicit
+    // rather than positional.
+    if let Err(e) = file.seek(std::io::SeekFrom::End(0)) {
+        rollback(&mut file);
+        return Err(format!("cannot seek record file to end: {e}"));
+    }
     if let Err(e) = file.write_all(commit_bytes.as_bytes()) {
         rollback(&mut file);
         return Err(format!("cannot write record commit: {e}"));
@@ -6668,18 +6735,19 @@ impl OwnedAttempt {
     /// the reap, and the reader join all get 0ns, turning a
     /// valid direct exit into durable `Uncertain`.
     /// The floor is the smaller of the configured stage budget
-    /// and 5s: enough for a real kill under load, small against
-    /// the configured budgets (10s/30s terminate, 2s/5s reader
-    /// join). The dispatch deadline can still be overrun by at
-    /// most the floor on this path — the alternative (a 0ns kill
-    /// budget) makes every attempt-deadline timeout `Uncertain`
-    /// instead of the `Failed` the deadline exists to produce.
+    /// and [`TEARDOWN_STAGE_FLOOR`]: enough for a real kill under
+    /// load, small against the configured budgets (10s/30s
+    /// terminate, 2s/5s reader join). The dispatch deadline can
+    /// still be overrun by at most the floor on this path — the
+    /// alternative (a 0ns kill budget) makes every
+    /// attempt-deadline timeout `Uncertain` instead of the `Failed`
+    /// the deadline exists to produce.
     /// The floor grants no execution time: the dispatch deadline
     /// still decides whether the run timed out (see `finalize`);
     /// the allowance exists only to establish tree/reader
     /// terminal proof.
     fn teardown_budget(&self, budget: Duration) -> Duration {
-        self.capped(budget).max(budget.min(Duration::from_secs(5)))
+        self.capped(budget).max(budget.min(TEARDOWN_STAGE_FLOOR))
     }
 
     /// Budgets for the DirectExit tree-reap and reader-join work
@@ -6697,6 +6765,50 @@ impl OwnedAttempt {
             self.teardown_budget(self.deadlines.terminate),
             self.teardown_budget(self.deadlines.reader_join),
         )
+    }
+
+    /// The total bounded post-run teardown allowance for this
+    /// attempt (FR12): the sum of the per-stage floors (see
+    /// [`Deadlines::teardown_allowance`]). The terminal-proof
+    /// stages share this one window past the dispatch deadline:
+    /// each stage draws from what is left of it, so the whole
+    /// sequence — drain, terminate, reader join, reconcile,
+    /// commit — is bounded together, not per stage in isolation.
+    fn teardown_allowance(&self) -> Duration {
+        self.deadlines.teardown_allowance()
+    }
+
+    /// The instant the teardown window runs out: the dispatch
+    /// deadline plus the allowance. A terminal-proof stage that
+    /// starts before this instant may run until it; past it,
+    /// the attempt's authority is spent and only `Uncertain`
+    /// may be installed.
+    fn teardown_deadline(&self) -> Instant {
+        self.dispatch_deadline() + self.teardown_allowance()
+    }
+
+    /// Time left in the teardown window (zero once it passes).
+    fn remaining_teardown_budget(&self) -> Duration {
+        self.teardown_deadline()
+            .saturating_duration_since(Instant::now())
+    }
+
+    /// Time left before a clean terminal disposition may no
+    /// longer be committed (FR12). An attempt that spawned a
+    /// child earned the teardown allowance: its terminal proof
+    /// (kill/reap/join/reconcile) legitimately runs past the
+    /// dispatch deadline, so the commit that publishes the
+    /// proved disposition is bounded by the teardown window,
+    /// not the raw deadline. An attempt that never spawned ran
+    /// no terminal proof and earned nothing — its commit stays
+    /// bounded by the dispatch deadline itself (the FR4/FR5
+    /// rule, unchanged).
+    fn remaining_commit_budget(&self, spawned: bool) -> Duration {
+        if spawned {
+            self.remaining_teardown_budget()
+        } else {
+            self.remaining_dispatch_budget()
+        }
     }
 
     /// Set the durable record directory. The integration layer
@@ -6803,10 +6915,12 @@ impl OwnedAttempt {
     /// A clean disposition is therefore never published without a
     /// durable record behind it, and an `Uncertain` disposition
     /// never loses its evidence to a cleanup that ran first.
-    /// The record I/O is bounded by the dispatch deadline (the
-    /// pre-commit zero-budget checks): the terminal work does not
-    /// run past the total attempt budget and then publish clean
-    /// anyway.
+    /// The record I/O is bounded by the commit budget (FR12):
+    /// the dispatch deadline for an attempt that never spawned,
+    /// the teardown window for one whose terminal proof ran
+    /// past it. The terminal work does not run past the total
+    /// attempt budget (dispatch plus the bounded teardown
+    /// allowance) and then publish clean anyway.
     fn install_terminal(
         &self,
         disp: AttemptDisposition,
@@ -6947,11 +7061,15 @@ impl OwnedAttempt {
                     }
                     GenerationCheck::Current => {}
                 }
-                // Deadline decision before the commit: a clean
-                // disposition may not be committed past the
-                // dispatch deadline. The commit appends the
-                // Uncertain record when the deadline expired.
-                if self.remaining_dispatch_budget().is_zero() {
+                // Deadline decision before the commit (FR12): a
+                // clean disposition may not be committed past its
+                // commit budget — the dispatch deadline for an
+                // attempt that never spawned, the teardown window
+                // for one whose terminal proof legitimately ran
+                // past the dispatch deadline (see
+                // `remaining_commit_budget`). The commit appends
+                // the Uncertain record when the budget expired.
+                if self.remaining_commit_budget(spawned).is_zero() {
                     disp = self.uncertain("dispatch deadline expired before terminal commit");
                 }
             }
@@ -7043,7 +7161,7 @@ impl OwnedAttempt {
                 }
                 GenerationCheck::Current => {}
             }
-            if self.remaining_dispatch_budget().is_zero()
+            if self.remaining_commit_budget(spawned).is_zero()
                 && !matches!(disp, AttemptDisposition::Uncertain { .. })
             {
                 disp = self.uncertain("dispatch deadline expired before terminal commit");
@@ -7067,6 +7185,7 @@ impl OwnedAttempt {
                 &record_dir,
                 claimed_generation,
                 record_error,
+                spawned,
             ),
             Err(e) => {
                 // FR7 P1.1: the store lock cannot be acquired — the
@@ -7242,7 +7361,11 @@ impl OwnedAttempt {
     /// protocol, not a correction record). `prior_record_error`
     /// carries a record failure from the pre-commit work (a
     /// failed cleanup-pending record); it is recorded alongside
-    /// a commit failure, the earlier one first. Returns the
+    /// a commit failure, the earlier one first. `spawned`
+    /// carries whether the attempt ever spawned a child (FR12):
+    /// a spawned attempt's commit is bounded by the teardown
+    /// window, a never-spawned attempt's by the dispatch
+    /// deadline (see `remaining_commit_budget`). Returns the
     /// disposition in force.
     fn commit_terminal_locked(
         &self,
@@ -7251,6 +7374,7 @@ impl OwnedAttempt {
         record_dir: &Option<PathBuf>,
         claimed_generation: u64,
         prior_record_error: Option<String>,
+        spawned: bool,
     ) -> AttemptDisposition {
         let mut disp = disp;
         let mut record_error: Option<String> = None;
@@ -7270,10 +7394,15 @@ impl OwnedAttempt {
             GenerationCheck::Current => {}
         }
         // Deadline check, under the lock and before the append:
-        // a clean disposition may not be committed past the
-        // dispatch deadline. The commit appends the Uncertain
-        // record, never a clean one followed by a correction.
-        if self.remaining_dispatch_budget().is_zero()
+        // a clean disposition may not be committed past its
+        // commit budget — the dispatch deadline for a
+        // never-spawned attempt, the teardown window for one
+        // whose terminal proof legitimately ran past the
+        // dispatch deadline (FR12; see
+        // `remaining_commit_budget`). The commit appends the
+        // Uncertain record, never a clean one followed by a
+        // correction.
+        if self.remaining_commit_budget(spawned).is_zero()
             && !matches!(disp, AttemptDisposition::Uncertain { .. })
         {
             disp = self.uncertain("dispatch deadline expired before terminal commit");
@@ -8494,7 +8623,7 @@ impl OwnedAttempt {
                                         ),
                                     };
                                 }
-                                match self.reconcile_bounded(reconciler, exp) {
+                                match self.reconcile_bounded_teardown(reconciler, exp) {
                                 ReconcileOutcome::Confirmed { publication_proof } => {
                                     AttemptDisposition::Succeeded {
                                         exit_code: code,
@@ -8700,12 +8829,59 @@ impl OwnedAttempt {
     /// state after this function returns. A `Confirmed` that arrives
     /// after the budget is likewise downgraded to `Uncertain` — the
     /// confirmation is too late to trust for this dispatch.
+    ///
+    /// This is the dispatch-budget form, for reconciles that run
+    /// without terminal proof (pre-spawn finalize, terminal
+    /// replacement): those paths earned no teardown allowance, so
+    /// the dispatch deadline still bounds them. The terminal-proof
+    /// paths use [`Self::reconcile_bounded_teardown`] instead.
     fn reconcile_bounded(
         &self,
         reconciler: &Arc<dyn PublicationReconciler>,
         expected: &ExpectedOutput,
     ) -> ReconcileOutcome {
-        let budget = RECONCILE_BUDGET.min(self.remaining_dispatch_budget());
+        self.reconcile_bounded_with_budget(
+            reconciler,
+            expected,
+            RECONCILE_BUDGET.min(self.remaining_dispatch_budget()),
+        )
+    }
+
+    /// Time one reconcile call inside the bounded post-run
+    /// teardown window (FR12): the budget is the smaller of
+    /// [`RECONCILE_BUDGET`] and what is left of the teardown
+    /// allowance. The reconcile is terminal-proof work — it
+    /// establishes whether the expected output published — so
+    /// it draws from the same shared window as the drain, the
+    /// reap, and the reader join. FR11 floored those three but
+    /// left this call on the dispatch budget: at zero dispatch
+    /// budget it got 0ns and answered "reconciler did not
+    /// answer within 0ns" before the reconciler could run, so
+    /// both FR11 DirectExit tests went `Uncertain` on real
+    /// Windows despite the tree/reader proof succeeding. The
+    /// absolute trust bound is unchanged: a `Confirmed` that
+    /// arrives after [`RECONCILE_BUDGET`] is still downgraded
+    /// to `Uncertain`.
+    fn reconcile_bounded_teardown(
+        &self,
+        reconciler: &Arc<dyn PublicationReconciler>,
+        expected: &ExpectedOutput,
+    ) -> ReconcileOutcome {
+        self.reconcile_bounded_with_budget(
+            reconciler,
+            expected,
+            RECONCILE_BUDGET.min(self.remaining_teardown_budget()),
+        )
+    }
+
+    /// The shared reconcile worker: one timed call on a named
+    /// thread, cut off at `budget` (see [`Self::reconcile_bounded`]).
+    fn reconcile_bounded_with_budget(
+        &self,
+        reconciler: &Arc<dyn PublicationReconciler>,
+        expected: &ExpectedOutput,
+        budget: Duration,
+    ) -> ReconcileOutcome {
         let start = Instant::now();
         let (tx, rx) = std::sync::mpsc::channel();
         {
@@ -8766,7 +8942,7 @@ impl OwnedAttempt {
         let Some(exp) = expected else {
             return normal;
         };
-        match self.reconcile_bounded(reconciler, exp) {
+        match self.reconcile_bounded_teardown(reconciler, exp) {
             ReconcileOutcome::Confirmed { publication_proof } => AttemptDisposition::Succeeded {
                 exit_code: code,
                 result_frame: frame.unwrap_or_default(),
@@ -8799,7 +8975,7 @@ impl OwnedAttempt {
         exit_code: Option<i32>,
     ) -> AttemptDisposition {
         match expected {
-            Some(exp) => match self.reconcile_bounded(reconciler, exp) {
+            Some(exp) => match self.reconcile_bounded_teardown(reconciler, exp) {
                 ReconcileOutcome::Confirmed { publication_proof } => {
                     AttemptDisposition::Succeeded {
                         // No RESULT frame: the child was killed
@@ -11545,6 +11721,156 @@ mod tests {
         );
     }
 
+    // FR12 — the teardown allowance is one shared window: the
+    // sum of the per-stage floors (drain, terminate, reader
+    // join, reconcile), each capped at 5 s. Test deadlines:
+    // 2 + 5 + 2 + 5 = 14 s; production defaults: 5 + 5 + 5 + 5
+    // = 20 s. The documented total upper bound is the dispatch
+    // deadline plus the allowance.
+    #[test]
+    fn fr12_teardown_allowance_is_sum_of_stage_floors() {
+        assert_eq!(
+            Deadlines::for_tests().teardown_allowance(),
+            Duration::from_secs(14),
+            "test deadlines: drain 2 + terminate 5 + reader-join 2 + reconcile 5"
+        );
+        assert_eq!(
+            Deadlines::default().teardown_allowance(),
+            Duration::from_secs(20),
+            "production defaults: every stage floor is 5 s"
+        );
+        assert_eq!(
+            Deadlines::for_tests().total_upper_bound(),
+            Duration::from_secs(30) + Duration::from_secs(14),
+            "total upper bound is the dispatch deadline plus the allowance"
+        );
+    }
+
+    // FR12 — the reconcile draws from the teardown window, not
+    // the dispatch budget: at zero dispatch budget the
+    // dispatch-bounded call still answers "did not answer
+    // within 0ns" (the FR11 failure mode, pinned here), while
+    // the teardown-bounded call gives an immediately-answering
+    // reconciler its (bounded) time and confirms.
+    #[test]
+    fn fr12_reconcile_teardown_answers_after_dispatch_deadline() {
+        let deadlines = Deadlines {
+            attempt: Duration::from_millis(1),
+            ..Deadlines::for_tests()
+        };
+        let expired = OwnedAttempt::reserve(test_identity(), deadlines);
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(expired.remaining_dispatch_budget(), Duration::ZERO);
+        assert!(
+            expired.remaining_teardown_budget() > Duration::ZERO,
+            "the teardown window must still be open just past the dispatch deadline"
+        );
+        // Control: the dispatch-bounded reconcile gets 0ns.
+        let blocked_reconciler: Arc<dyn PublicationReconciler> = Arc::new(Fr2BlockedReconciler);
+        let blocked = expired.reconcile_bounded(&blocked_reconciler, &fr2_expected());
+        assert!(
+            matches!(&blocked, ReconcileOutcome::Uncertain { reason } if reason.contains("did not answer within 0ns")),
+            "at zero dispatch budget the dispatch-bounded reconcile must time out at 0ns: {blocked:?}"
+        );
+        // The teardown-bounded reconcile confirms.
+        let confirm_reconciler: Arc<dyn PublicationReconciler> = Arc::new(Fr2ConfirmReconciler);
+        let confirmed = expired.reconcile_bounded_teardown(&confirm_reconciler, &fr2_expected());
+        assert!(
+            matches!(&confirmed, ReconcileOutcome::Confirmed { .. }),
+            "inside the teardown window an answering reconciler must confirm: {confirmed:?}"
+        );
+        if let ReconcileOutcome::Confirmed { publication_proof } = &confirmed {
+            assert_eq!(publication_proof, "test:confirmed");
+        }
+    }
+
+    // FR12 — the commit gate honors the teardown window for a
+    // spawned attempt: at zero dispatch budget a spawned
+    // attempt's proved clean disposition still commits (w05 /
+    // FR11: the terminal proof ran inside the allowance), with
+    // the verified cleanup and the durable clean record behind
+    // it.
+    #[test]
+    fn fr12_commit_gate_allows_spawned_clean_after_deadline_within_allowance() {
+        let dir = std::env::temp_dir().join("owned_process_fr12_commit_spawned_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache_root = std::env::temp_dir().join("owned_process_fr12_commit_spawned_cache");
+        let _ = std::fs::remove_dir_all(&cache_root);
+        let staging = fr6_staging_file(&cache_root);
+        let deadlines = Deadlines {
+            attempt: Duration::from_millis(1),
+            ..Deadlines::for_tests()
+        };
+        let attempt = OwnedAttempt::reserve(test_identity(), deadlines);
+        attempt.set_record_dir(dir.clone());
+        attempt.set_cache_root(cache_root.clone());
+        {
+            let mut st = attempt.inner.lock().unwrap_or_else(|e| e.into_inner());
+            st.spawned = true;
+            st.phase = AttemptPhase::Terminating;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(attempt.remaining_dispatch_budget(), Duration::ZERO);
+        let installed = attempt.set_terminal(AttemptDisposition::Succeeded {
+            exit_code: 0,
+            result_frame: String::new(),
+            publication_proof: "test:clean".to_string(),
+            late_commit: false,
+        });
+        assert!(
+            matches!(installed, AttemptDisposition::Succeeded { .. }),
+            "a spawned attempt's clean disposition must commit inside the teardown window: {installed:?}"
+        );
+        assert_eq!(attempt.phase(), AttemptPhase::Reconciled);
+        assert!(
+            !staging.exists(),
+            "the verified cleanup must remove staging"
+        );
+        let (records, warnings) = load_attempt_records(&dir);
+        assert!(warnings.is_empty(), "no warnings: {warnings:?}");
+        let latest = records
+            .iter()
+            .max_by_key(|r| r.generation)
+            .expect("records exist");
+        assert_eq!(
+            latest.disposition, "succeeded",
+            "the durable latest must be the clean record: {records:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&cache_root);
+    }
+
+    // FR12 — control for the commit gate: a never-spawned
+    // attempt earns no teardown allowance, so the same clean
+    // disposition past the dispatch deadline flips to Uncertain
+    // exactly as FR4/FR5 specified.
+    #[test]
+    fn fr12_commit_gate_refuses_unspawned_clean_after_deadline() {
+        let dir = std::env::temp_dir().join("owned_process_fr12_commit_unspawned_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let deadlines = Deadlines {
+            attempt: Duration::from_millis(1),
+            ..Deadlines::for_tests()
+        };
+        let attempt = OwnedAttempt::reserve(test_identity(), deadlines);
+        attempt.set_record_dir(dir.clone());
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(attempt.remaining_dispatch_budget(), Duration::ZERO);
+        let installed = attempt.set_terminal(AttemptDisposition::Succeeded {
+            exit_code: 0,
+            result_frame: String::new(),
+            publication_proof: "test:clean".to_string(),
+            late_commit: false,
+        });
+        assert!(
+            matches!(&installed, AttemptDisposition::Uncertain { reason, .. } if reason.contains("dispatch deadline expired before terminal commit")),
+            "a never-spawned attempt's clean disposition must flip to Uncertain past the deadline: {installed:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // FR4 P1.2 — settled means the launch/finalizer workers have
     // actually settled, not just that no terminal installer is in
     // flight: a disposition installed while the phase is still
@@ -12891,14 +13217,20 @@ mod tests {
 
         /// Wait until an append for this store is inside its
         /// delay (the barrier). Panics on timeout instead of
-        /// hanging the suite.
+        /// hanging the suite. The bound is generous on purpose:
+        /// under the full parallel workspace run on real
+        /// hardware the installer thread can be starved of CPU
+        /// for seconds before it reaches the append (the FR11
+        /// battery lost fr6_timeout this way at 5 s) — the
+        /// test's real bound is the takeover's 1000 ms budget
+        /// below, not this entry wait.
         fn wait_entered(&self) {
             let start = std::time::Instant::now();
             loop {
                 if test_append_fault_entered(&self.dir) {
                     return;
                 }
-                if start.elapsed() > std::time::Duration::from_secs(5) {
+                if start.elapsed() > std::time::Duration::from_secs(30) {
                     panic!(
                         "timed out waiting for the record append to enter its delay for {}",
                         self.dir.display()
