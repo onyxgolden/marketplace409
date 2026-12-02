@@ -318,12 +318,89 @@ impl AttemptPhase {
 /// OS-backed proof that a process tree is empty: the job handle was
 /// waited on until signaled **and** the accounting query reported zero
 /// active processes. A bare `TerminateJobObject` return is never
-/// proof on its own.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// proof on its own. (Serde: stored in [`ReconciliationEvidence`], so
+/// a reconciliation's tree proof survives a restart.)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TreeZeroProof {
     pub active_processes: u32,
     pub job_signaled: bool,
     pub waited_ms: u64,
+}
+
+/// Typed verified evidence for a reconciliation (FR6 P1.1): a
+/// reconciled record is only proof when it carries ALL of this —
+/// a digest of a record with an arbitrary reference string is not
+/// proof that the tree, readers, publication, and cleanup were
+/// actually reconciled. `is_verified` enforces every field:
+/// the tree must be proved zero (0 active processes, job
+/// signaled), the readers must be drained, the publication must
+/// be `Confirmed` or `Denied` (positively verified absence — never
+/// `Uncertain` or `Orphan`), the cleanup must be verified, and
+/// the reference must be non-empty. `reference` is descriptive
+/// only (a ticket, a runbook step, a registry proof reference);
+/// it never substitutes for the typed fields.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ReconciliationEvidence {
+    pub tree_zero: TreeZeroProof,
+    pub readers_drained: bool,
+    pub publication: ReconcileOutcome,
+    pub cleanup_verified: bool,
+    pub reference: String,
+}
+
+impl ReconciliationEvidence {
+    /// A fully proved reconciliation: tree zero, readers drained,
+    /// publication confirmed by the registry, cleanup verified.
+    pub fn verified(reference: &str) -> Self {
+        Self {
+            tree_zero: TreeZeroProof {
+                active_processes: 0,
+                job_signaled: true,
+                waited_ms: 0,
+            },
+            readers_drained: true,
+            publication: ReconcileOutcome::Confirmed {
+                publication_proof: format!("reconciled:{reference}"),
+            },
+            cleanup_verified: true,
+            reference: reference.to_string(),
+        }
+    }
+
+    /// An unproved reconciliation: no typed proof at all. It
+    /// exists so tests (and callers) can name the failure mode
+    /// explicitly instead of passing an arbitrary string.
+    pub fn unproved(reference: &str) -> Self {
+        Self {
+            tree_zero: TreeZeroProof {
+                active_processes: 0,
+                job_signaled: false,
+                waited_ms: 0,
+            },
+            readers_drained: false,
+            publication: ReconcileOutcome::Uncertain {
+                reason: "no publication evidence".to_string(),
+            },
+            cleanup_verified: false,
+            reference: reference.to_string(),
+        }
+    }
+
+    /// True only when every typed proof holds. Any single gap —
+    /// an unproved tree, undrained readers, an unresolved
+    /// publication, an unverified cleanup, an empty reference —
+    /// is not evidence.
+    pub fn is_verified(&self) -> bool {
+        self.tree_zero.active_processes == 0
+            && self.tree_zero.job_signaled
+            && self.readers_drained
+            && matches!(
+                self.publication,
+                ReconcileOutcome::Confirmed { .. } | ReconcileOutcome::Denied { .. }
+            )
+            && self.cleanup_verified
+            && !self.reference.trim().is_empty()
+    }
 }
 
 /// Terminal disposition of one attempt. Only `Succeeded` is a success,
@@ -365,6 +442,16 @@ pub enum AttemptDisposition {
         reason: String,
         proof_reference: String,
     },
+    /// FR6 P1.3 — return-only outcome: the bounded caller returned
+    /// within its bound while the worker still owns completion.
+    /// It is NEVER stored as a disposition and NEVER written to the
+    /// record store (`from_disposition` /
+    /// `record_matches_disposition` treat it as unreachable): the
+    /// worker retains the `terminal_installing` claim and completes
+    /// the durable commit when the stall clears, and the key stays
+    /// blocked for retry in the meantime. A caller that receives
+    /// `Pending` must not treat the attempt as decided.
+    Pending,
 }
 
 impl AttemptDisposition {
@@ -466,8 +553,9 @@ pub struct ExpectedOutput {
 
 /// Outcome of reconciling a claimed output against the durable
 /// managed-output registry. Only `Confirmed` authorizes treating the
-/// output as a success.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// output as a success. (Serde: stored in [`ReconciliationEvidence`],
+/// so a reconciliation's publication proof survives a restart.)
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ReconcileOutcome {
     /// A durable, bound registry entry exactly matches the claim.
     /// `publication_proof` is the registry's opaque proof reference.
@@ -1026,6 +1114,11 @@ pub struct ReconciliationSuccessor {
     generation: u64,
     /// The stable digest of that exact record (FR5 P1.2).
     record_digest: String,
+    /// The typed verified evidence stored on that record (FR6
+    /// P1.1): the release re-verifies the stored evidence
+    /// equals this exactly, so a successor cannot release on a
+    /// record whose proof was replaced or stripped.
+    evidence: ReconciliationEvidence,
 }
 
 /// Registry of live synthesis attempts, keyed by
@@ -1594,7 +1687,11 @@ impl AttemptRegistry {
                     .to_string(),
             );
         };
-        let (records, warnings) = load_attempt_records(&record_dir);
+        // FR6 P1.1: ONE store guard across the load and the latest
+        // computation, so no writer can append between the read
+        // and the successor binding.
+        let _store_guard = record_store_lock_for(Some(&record_dir));
+        let (records, warnings) = load_attempt_records_locked(&record_dir);
         if !warnings.is_empty() {
             return Err(format!(
                 "record store has {} warning(s); first: {}; reconcile the store before verifying",
@@ -1626,6 +1723,33 @@ impl AttemptRegistry {
                 identity.attempt_id
             ));
         }
+        // FR6 P1.1: a digest of a reconciled record with an
+        // arbitrary reference is not proof of actual
+        // reconciliation. The record must carry typed verified
+        // evidence (tree zero, readers drained, publication
+        // confirmed/denied, cleanup verified), and its reference
+        // must be the verified reference.
+        let evidence = match &record.reconciliation_evidence {
+            Some(e) if e.is_verified() => e.clone(),
+            Some(_) => {
+                return Err(format!(
+                    "latest reconciled record for attempt {} carries unproved evidence; reconcile with typed verified evidence before releasing it",
+                    identity.attempt_id
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "latest reconciled record for attempt {} carries no reconciliation evidence; reconcile with typed verified evidence before releasing it",
+                    identity.attempt_id
+                ));
+            }
+        };
+        if evidence.reference != reference {
+            return Err(format!(
+                "latest reconciled record for attempt {} carries evidence for a different reference; re-verify with its exact reference",
+                identity.attempt_id
+            ));
+        }
         Ok(ReconciliationSuccessor {
             project_id: identity.project_id.clone(),
             step_id: identity.step_id.clone(),
@@ -1639,6 +1763,10 @@ impl AttemptRegistry {
             // the same record, not a lookalike.
             generation: record.generation,
             record_digest: record_digest(record),
+            // FR6 P1.1: bind the exact typed evidence, so the
+            // release re-verifies the same proof, not a record
+            // whose evidence was replaced or stripped.
+            evidence,
         })
     }
 
@@ -1664,13 +1792,16 @@ impl AttemptRegistry {
     /// releases anything here), and the successor's request token
     /// must match the registered control's token (a successor
     /// for one token never releases an attempt carrying another).
-    /// The store revalidation, successor commit and release are
-    /// serialized under the registry lock with all cooperating
-    /// writers: a later unresolved append racing the re-read
-    /// makes the successor no longer the latest, and the release
-    /// fails closed. A successful release invalidates the key's
-    /// outstanding permit, so a stale permit can never launch
-    /// after the key is freed.
+    /// FR6 P1.1 — the store revalidation, successor commit and
+    /// release are serialized under the registry guard AND the
+    /// single compound store guard held across the whole
+    /// re-read/validate/settled/remove: a later unresolved append
+    /// racing the re-read makes the successor no longer the
+    /// latest, and the release fails closed — and no writer can
+    /// append between the re-read and the removal at all. A
+    /// successful release invalidates the key's outstanding
+    /// permit, so a stale permit can never launch after the key
+    /// is freed.
     pub fn release_blocked(
         &self,
         project_id: &str,
@@ -1708,13 +1839,30 @@ impl AttemptRegistry {
                 canonical_store.display()
             ));
         }
-        // Serialize store revalidation, successor commit and
-        // release under the registry lock: a cooperating writer
-        // appending a newer record for the attempt between the
-        // re-read and the removal makes the successor stale and
-        // the release fails closed.
+        // FR6 P1.1: the registry guard AND the compound store
+        // guard are held across the whole re-read, validation,
+        // settled check, and removal — the store lock is never
+        // released between the read and the removal, so no writer
+        // can append in between. (Lock order: registry, then
+        // store — the same order restore_blocked uses; no path
+        // takes the registry lock while holding the store guard.)
         let mut guard = self.inner.lock().unwrap();
-        let (records, warnings) = load_attempt_records(&canonical_store);
+        let _store_guard = record_store_lock_for(Some(&canonical_store));
+        self.release_blocked_locked(&mut guard, &canonical_store, &key, successor)
+    }
+
+    /// The locked release (FR6 P1.1): the caller holds the
+    /// registry guard AND the compound store guard. The store is
+    /// re-read and the successor record must still be the latest
+    /// for the attempt — a release cannot race a newer record.
+    fn release_blocked_locked(
+        &self,
+        guard: &mut RegistryInner,
+        canonical_store: &Path,
+        key: &(String, String),
+        successor: &ReconciliationSuccessor,
+    ) -> Result<bool, String> {
+        let (records, warnings) = load_attempt_records_locked(canonical_store);
         if !warnings.is_empty() {
             return Err(format!(
                 "record store has {} warning(s); first: {}; re-verify the successor before releasing",
@@ -1728,10 +1876,10 @@ impl AttemptRegistry {
             &successor.attempt_id,
             &successor.request_token,
         );
-        // FR5 P1.2/P1.3: the re-read is serialized under the
-        // shared store lock (the public loader acquires it), so
+        // FR6 P1.1: the re-read is serialized under the single
+        // compound store guard held across this whole release, so
         // no writer can append between the re-read and the
-        // release. A conflicting terminal tie fails closed here.
+        // removal. A conflicting terminal tie fails closed here.
         let latest = latest_record_for_identity(&records, &successor_identity).map_err(|e| {
             format!("cannot release a blocked attempt: {e}")
         })?;
@@ -1741,25 +1889,27 @@ impl AttemptRegistry {
                 successor.attempt_id
             ));
         };
-        // FR5 P1.2: re-verify the EXACT record — disposition,
-        // reference, recording second, generation, and digest.
-        // A same-second same-reference replacement (a different
-        // record at the same generation, or the same generation
-        // with different content) fails the release.
+        // FR6 P1.1: re-verify the EXACT record — disposition,
+        // reference, recording second, generation, digest, AND
+        // typed verified evidence. A same-second same-reference
+        // replacement (a different record at the same generation,
+        // or the same generation with different content or
+        // different evidence) fails the release.
         if record.disposition != "reconciled"
             || record.reason != successor.reference
             || record.recorded_unix_secs != successor.recorded_unix_secs
             || record.generation != successor.generation
             || record_digest(record) != successor.record_digest
+            || record.reconciliation_evidence.as_ref() != Some(&successor.evidence)
         {
             return Err(format!(
                 "successor record for attempt {} is no longer the latest reconciled record; re-verify before releasing",
                 successor.attempt_id
             ));
         }
-        match guard.map.get(&key) {
+        match guard.map.get(key) {
             None => Ok(false),
-            Some(c) if c.identity().attempt_id != attempt_id => Ok(false),
+            Some(c) if c.identity().attempt_id != successor.attempt_id => Ok(false),
             Some(c) => {
                 // The successor must match the registered
                 // control's request token, not just the attempt
@@ -1773,18 +1923,20 @@ impl AttemptRegistry {
                 }
                 if !c.phase().blocks_retry() {
                     return Err(format!(
-                        "attempt {attempt_id} is in phase {:?}, not blocked; \
+                        "attempt {} is in phase {:?}, not blocked; \
                          release_blocked only releases UncertainCleanup attempts",
+                        successor.attempt_id,
                         c.phase()
                     ));
                 }
                 if !c.is_settled() {
                     return Err(format!(
-                        "attempt {attempt_id} has a launch or finalizer worker still in flight; retry the release when it settles"
+                        "attempt {} has a launch or finalizer worker still in flight; retry the release when it settles",
+                        successor.attempt_id
                     ));
                 }
-                guard.map.remove(&key);
-                if let Some(gate) = guard.permits.remove(&key) {
+                guard.map.remove(key);
+                if let Some(gate) = guard.permits.remove(key) {
                     gate.invalidate();
                 }
                 Ok(true)
@@ -2185,6 +2337,17 @@ pub struct CleanupOutcome {
     pub failed: Vec<(PathBuf, String)>,
 }
 
+impl CleanupOutcome {
+    /// True only when the cleanup is verified: every
+    /// attempt-private file was removed and nothing failed. A
+    /// cleanup that returns `Ok` with failed entries is NOT
+    /// verified (FR6 P1.2) — the staging may still be in place,
+    /// so no clean disposition may be committed on it.
+    pub fn is_verified(&self) -> bool {
+        self.failed.is_empty()
+    }
+}
+
 /// Delete only attempt-private staging files for one attempt:
 /// `<cache_root>/<project_id>/<step_id>/<attempt_id>.{partial,tmp,stage}`.
 /// Never deletes a successful take (`<attempt_id>.wav`), another
@@ -2352,6 +2515,15 @@ pub struct AttemptRecord {
     /// Records written before FR4 read as 0.
     #[serde(default)]
     pub generation: u64,
+    /// Typed verified evidence for a reconciled record (FR6
+    /// P1.1): the tree/reader/publication/cleanup proof the
+    /// reconciliation actually verified. `None` on every other
+    /// disposition and on reconciled records written before FR6
+    /// (which carry no proof and must not verify). A reconciled
+    /// record without verified evidence is not proof of
+    /// anything, whatever its reference string says.
+    #[serde(default)]
+    pub reconciliation_evidence: Option<ReconciliationEvidence>,
 }
 
 impl AttemptRecord {
@@ -2384,6 +2556,13 @@ impl AttemptRecord {
                 Some(proof_reference.clone()),
                 false,
             ),
+            // FR6 P1.3: Pending is a return-only outcome and is
+            // never stored. A caller that tries to write it has a
+            // logic error; fail loudly instead of writing a bogus
+            // record that a restart could mistake for a decision.
+            AttemptDisposition::Pending => unreachable!(
+                "AttemptDisposition::Pending is return-only and must never be written to the record store"
+            ),
         };
         let recorded_unix_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -2401,6 +2580,7 @@ impl AttemptRecord {
             late_commit,
             recorded_unix_secs,
             generation: 0,
+            reconciliation_evidence: None,
         }
     }
 
@@ -2424,6 +2604,7 @@ impl AttemptRecord {
             late_commit: false,
             recorded_unix_secs,
             generation: 0,
+            reconciliation_evidence: None,
         }
     }
 
@@ -2451,21 +2632,28 @@ impl AttemptRecord {
             late_commit: false,
             recorded_unix_secs,
             generation: 0,
+            reconciliation_evidence: None,
         }
     }
 
     /// The durable reconciliation-successor record: written by an
     /// operator (or the integration) after verifying, outside this
-    /// module, that a blocked attempt is resolved. The `reference`
-    /// is the reconciliation decision it records (a ticket, a
-    /// runbook step, a registry proof) — it is stored verbatim
-    /// (bounded) so [`AttemptRegistry::release_blocked`] can bind a
-    /// release to this exact record. Phase "Reconciled",
-    /// disposition "reconciled". A reconciled record is a terminal
-    /// successor: it unblocks the key on restart, and it is the
-    /// only disposition [`AttemptRegistry::release_blocked`]
-    /// accepts as proof.
-    pub fn reconciled(identity: &AttemptIdentity, reference: &str) -> Self {
+    /// module, that a blocked attempt is resolved. The `evidence`
+    /// is the typed verified proof of that reconciliation (tree
+    /// zero, readers drained, publication confirmed/denied,
+    /// cleanup verified) — it is stored on the record, and the
+    /// `reference` inside it is stored verbatim (bounded) as the
+    /// reason, so [`AttemptRegistry::release_blocked`] can bind a
+    /// release to this exact record AND its exact proof. An
+    /// unproved evidence (see [`ReconciliationEvidence::is_verified`])
+    /// is stored as given but never verifies: the writer is
+    /// responsible for passing proved evidence, and the verifier
+    /// refuses anything else. Phase "Reconciled", disposition
+    /// "reconciled". A reconciled record is a terminal successor:
+    /// it unblocks the key on restart, and it is the only
+    /// disposition [`AttemptRegistry::release_blocked`] accepts
+    /// as proof.
+    pub fn reconciled(identity: &AttemptIdentity, evidence: &ReconciliationEvidence) -> Self {
         let recorded_unix_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -2477,11 +2665,12 @@ impl AttemptRecord {
             request_token: identity.request_token.clone(),
             phase: format!("{:?}", AttemptPhase::Reconciled),
             disposition: "reconciled".to_string(),
-            reason: truncate_reason(reference),
+            reason: truncate_reason(&evidence.reference),
             publication_proof: None,
             late_commit: false,
             recorded_unix_secs,
             generation: 0,
+            reconciliation_evidence: Some(evidence.clone()),
         }
     }
 
@@ -2561,13 +2750,40 @@ fn latest_record_for_identity<'a>(
 /// [`AttemptRegistry::verify_reconciliation_successor`] and
 /// [`AttemptRegistry::release_blocked`]; the tests use this to
 /// simulate the operator writing the durable record.
+///
+/// FR6 P1.1: ONE store guard is held across the whole
+/// load/generation-allocation/append, so no writer can interleave
+/// between the generation read and the append (the FR5 split let
+/// two concurrent reconciliations allocate the same generation).
+/// Unproved evidence is refused at write time: only a proved
+/// reconciliation may enter the store as a reconciled record.
+/// The `evidence.reference` is the reconciliation decision
+/// recorded on the record.
 #[cfg(test)]
 fn append_reconciled_record(
     record_dir: &Path,
     identity: &AttemptIdentity,
-    reference: &str,
+    evidence: &ReconciliationEvidence,
 ) -> Result<PathBuf, String> {
-    let (records, warnings) = load_attempt_records(record_dir);
+    let _guard = record_store_lock_for(Some(record_dir));
+    append_reconciled_record_locked(record_dir, identity, evidence)
+}
+
+/// The locked reconciled-record append (FR6 P1.1): the caller
+/// holds the shared record-store guard.
+#[cfg(test)]
+fn append_reconciled_record_locked(
+    record_dir: &Path,
+    identity: &AttemptIdentity,
+    evidence: &ReconciliationEvidence,
+) -> Result<PathBuf, String> {
+    if !evidence.is_verified() {
+        return Err(
+            "reconciliation refused: the evidence is not verified (tree, readers, publication, cleanup, reference); a reconciled record requires typed verified evidence"
+                .to_string(),
+        );
+    }
+    let (records, warnings) = load_attempt_records_locked(record_dir);
     if !warnings.is_empty() {
         return Err(format!(
             "reconciliation refused: record store {dir} is not clean: {warnings:?}",
@@ -2585,9 +2801,9 @@ fn append_reconciled_record(
         .max()
         .unwrap_or(0)
         + 1;
-    append_attempt_record(
+    append_attempt_record_locked(
         record_dir,
-        &AttemptRecord::reconciled(identity, reference).with_generation(generation),
+        &AttemptRecord::reconciled(identity, evidence).with_generation(generation),
     )
 }
 
@@ -2614,9 +2830,11 @@ pub fn truncate_reason(reason: &str) -> String {
 }
 
 /// Test-only fault injection for the record append path (FR5
-/// P1.2/P1.3): a per-store delay (holding the append open so a
-/// concurrent writer or release can be sequenced against it) and
-/// a forced append failure. Compiled out in non-test builds; the
+/// P1.2/P1.3, FR6 P1.3): a per-store delay (holding the append open so a
+/// concurrent writer or release can be sequenced against it), a
+/// forced append failure, and a forced sync failure (FR6: the bytes
+/// are written, then the sync is reported failed, so the truncation
+/// on a failed sync is testable). Compiled out in non-test builds; the
 /// production append path never consults them. The fault is keyed
 /// by the record directory, so parallel tests in other stores are
 /// unaffected; a test sets a fault for its own store and clears it
@@ -2633,11 +2851,21 @@ struct TestAppendFault {
     delay_ms: u64,
     /// Fail the append without writing anything.
     fail: bool,
+    /// Fail the append AFTER writing, as if the sync failed.
+    /// The bytes are on disk but unproven; the locked append
+    /// must truncate them back off (FR6 P1.3).
+    fail_sync: bool,
     /// True while an append for this store is inside its delay.
     /// A test waits on this as a barrier: it proves the append
     /// has started and is stalled, so a concurrent operation
     /// runs strictly during it.
     entered: bool,
+    /// Number of times an append for this store entered its
+    /// delay. A test waits on this to sequence against the
+    /// SECOND stalled append (e.g. the commit after the pending
+    /// record), where the `entered` flag alone cannot tell the
+    /// two apart.
+    entered_count: u64,
 }
 
 #[cfg(test)]
@@ -2650,9 +2878,30 @@ fn test_append_fault_set(dir: &std::path::Path, delay_ms: u64, fail: bool) {
         TestAppendFault {
             delay_ms,
             fail,
+            fail_sync: false,
             entered: false,
+            entered_count: 0,
         },
     );
+}
+
+/// Set only the fail_sync fault for a store (FR6 P1.3): the bytes
+/// are written, then the sync is reported failed.
+#[cfg(test)]
+fn test_append_fault_set_sync(dir: &std::path::Path, fail_sync: bool) {
+    let mut faults = TEST_RECORD_APPEND_FAULTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let entry = faults.entry(dir.to_path_buf()).or_default();
+    entry.fail_sync = fail_sync;
+}
+
+#[cfg(test)]
+fn test_append_fault_entered_count(dir: &std::path::Path) -> u64 {
+    let faults = TEST_RECORD_APPEND_FAULTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    faults.get(dir).map(|f| f.entered_count).unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -2671,35 +2920,190 @@ fn test_append_fault_entered(dir: &std::path::Path) -> bool {
     faults.get(dir).map(|f| f.entered).unwrap_or(false)
 }
 
-/// The single shared record-store lock (FR5 P1.2/P1.3): every
-/// production writer and every release serializes through it, so
-/// a terminal commit and a takeover claim cannot interleave and a
-/// release cannot read a half-written store. Lock order is
+/// The single shared record-store lock (FR5 P1.2/P1.3, FR6 P1.1):
+/// every production writer and every release serializes through
+/// it, so a terminal commit and a takeover claim cannot interleave
+/// and a release cannot read a half-written store. Lock order is
 /// store, then attempt state (never the reverse). The lock is a
 /// plain `Mutex<()>` — it guards the directory, not a value.
+///
+/// FR6 P1.1 — scope is explicit, and it is NOT process-local
+/// alone: a [`StoreLockGuard`] holds BOTH this process-local mutex
+/// AND the OS interprocess file lock on `<store>/.store.lock`
+/// (via `fs2`: flock on Unix, LockFileEx on Windows — the same
+/// crate the core already uses for the narration lock). Two
+/// writer processes for the same store therefore exclude each
+/// other across processes, not just within one process; the OS
+/// releases the file lock if a holder dies, so no stale lock can
+/// wedge the store. Where no record dir exists (`None`), only
+/// the process mutex is held (there is no store to exclude across
+/// processes); the process mutex is in every guard, so a dir-less
+/// holder still serializes with every dir-holding holder. A file
+/// lock that cannot be opened at all (a plain I/O error, e.g. the
+/// record dir is a file) degrades to process-mutex-only — the
+/// store is unusable there anyway and every append fails — and
+/// the degradation is logged; only `WouldBlock` contention
+/// retries.
 static RECORD_STORE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Acquire the shared record-store lock (poison is recovered:
-/// a poisoned lock still guards the store; the caller re-verifies
-/// the store contents under it).
-fn record_store_lock() -> std::sync::MutexGuard<'static, ()> {
-    RECORD_STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+/// One store guard (FR6 P1.1): the process-local mutex PLUS the
+/// OS interprocess file lock for the store, held across a whole
+/// read/validate/append sequence. The file is held open for the
+/// guard's lifetime; dropping the guard closes it, which releases
+/// the OS lock. `None` when the store has no record dir (or the
+/// file lock could not be opened): the process mutex alone still
+/// serializes within this process.
+struct StoreLockGuard {
+    _process: std::sync::MutexGuard<'static, ()>,
+    _file: Option<std::fs::File>,
 }
 
-/// The stable digest of one record (FR5 P1.2): FNV-1a over the
-/// record's canonical JSON (the serialized struct fields, in
-/// order). A reconciliation successor binds to this digest, so a
-/// release can prove it releases the exact record the operator
-/// verified — not a same-generation replacement with different
-/// content.
-fn record_digest(record: &AttemptRecord) -> String {
-    let json = serde_json::to_string(record).unwrap_or_default();
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for b in json.as_bytes() {
-        hash ^= u64::from(*b);
-        hash = hash.wrapping_mul(0x100000001b3);
+/// Acquire the shared record-store guard for a store (poison is
+/// recovered: a poisoned lock still guards the store; the caller
+/// re-verifies the store contents under it). The OS file lock
+/// blocks until acquired, like the process mutex.
+fn record_store_lock_for(dir: Option<&Path>) -> StoreLockGuard {
+    let process = RECORD_STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let file = dir.and_then(|d| store_lock_file(d));
+    StoreLockGuard {
+        _process: process,
+        _file: file,
     }
-    format!("{hash:016x}")
+}
+
+/// Acquire the shared record-store guard with no store directory
+/// (process-mutex-only). Test-only: the production paths all bind
+/// a store directory; the holder test uses this to stall the
+/// process mutex without a store.
+#[cfg(test)]
+fn record_store_lock() -> StoreLockGuard {
+    record_store_lock_for(None)
+}
+
+/// Try to acquire the shared record-store guard within `bound`
+/// (FR6 P1.3): returns `None` on timeout instead of blocking.
+/// The bounded caller (a takeover, a repair) uses this so a
+/// stalled filesystem can never make it wait unbounded; the
+/// durable worker (a terminal commit) keeps the blocking
+/// acquisition. Retries on `WouldBlock` contention only; a plain
+/// I/O error opening the lock file degrades to process-mutex-only
+/// like the blocking path.
+fn try_record_store_lock_for(dir: Option<&Path>, bound: Duration) -> Option<StoreLockGuard> {
+    use fs2::FileExt;
+    let deadline = std::time::Instant::now() + bound;
+    loop {
+        let process = match RECORD_STORE_LOCK.try_lock() {
+            Ok(g) => g,
+            // A poisoned lock still guards the store; the caller
+            // re-verifies the store contents under it (the same
+            // recovery as the blocking path). Without this, a
+            // poisoned mutex would make every bounded takeover
+            // return Pending forever, even with the lock free.
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                continue;
+            }
+        };
+        let file = match dir {
+            None => None,
+            Some(d) => match open_store_lock_file(d) {
+                Ok(f) => match f.try_lock_exclusive() {
+                    Ok(()) => Some(f),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        // Another process holds the file lock;
+                        // drop the process mutex and retry
+                        // until the bound.
+                        drop(process);
+                        if std::time::Instant::now() >= deadline {
+                            return None;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(_) => {
+                        // A plain I/O error: degrade to
+                        // process-mutex-only.
+                        None
+                    }
+                },
+                Err(_) => None,
+            },
+        };
+        return Some(StoreLockGuard {
+            _process: process,
+            _file: file,
+        });
+    }
+}
+
+/// Open (creating) the store's interprocess lock file, then take
+/// the blocking exclusive OS lock on it. Returns `None` on a plain
+/// I/O error (the caller degrades to process-mutex-only).
+fn store_lock_file(dir: &Path) -> Option<std::fs::File> {
+    use fs2::FileExt;
+    let file = match open_store_lock_file(dir) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!(
+                "owned_process: cannot open record-store lock file in {}: {e}; continuing with the process-local lock only",
+                dir.display()
+            );
+            return None;
+        }
+    };
+    match file.lock_exclusive() {
+        Ok(()) => Some(file),
+        Err(e) => {
+            eprintln!(
+                "owned_process: cannot lock record-store lock file in {}: {e}; continuing with the process-local lock only",
+                dir.display()
+            );
+            None
+        }
+    }
+}
+
+/// Open (creating) `<dir>/.store.lock`. The file carries no data;
+/// its only purpose is the OS lock. Not a `.jsonl` file, so the
+/// record loader never reads it as a record. The directory is
+/// created first, so the interprocess exclusion holds from the
+/// very first write to a fresh store (not only once the dir
+/// exists); a load that creates an empty dir still reads an empty
+/// store.
+fn open_store_lock_file(dir: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::create_dir_all(dir)?;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .open(dir.join(".store.lock"))
+}
+
+/// The bound for a takeover / repair lock acquisition (FR6
+/// P1.3): a bounded caller that cannot acquire the store guard
+/// within 250 ms returns [`AttemptDisposition::Pending`] (or
+/// skips the repair) instead of waiting on the same I/O the
+/// durable worker holds. Short enough to keep a timeout waiter
+/// within its budget, long enough to absorb ordinary contention.
+const TAKEOVER_LOCK_BOUND: Duration = Duration::from_millis(250);
+
+/// The stable digest of one record (FR6 P1.1): SHA-256 hex (64
+/// chars) over the record's canonical JSON (the serialized struct
+/// fields, in order). A reconciliation successor binds to this
+/// digest, so a release can prove it releases the exact record
+/// the operator verified — not a same-generation replacement with
+/// different content. SHA-256 (not FNV-1a) is the authority
+/// digest: a 64-bit non-cryptographic hash is not proof of exact
+/// identity for a release decision.
+fn record_digest(record: &AttemptRecord) -> String {
+    use sha2::Digest;
+    let json = serde_json::to_string(record).unwrap_or_default();
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(json.as_bytes());
+    format!("{:x}", hasher.finalize())
 }
 
 /// True for a record disposition that is terminal: the attempt
@@ -2715,14 +3119,18 @@ fn is_terminal_disposition(disposition: &str) -> bool {
 
 /// True when two records agree on everything a terminal record
 /// certifies: the disposition, the reason, the publication proof,
-/// and the late-commit flag. The timestamp is deliberately not
-/// compared — a duplicate re-write of the same outcome may carry
-/// a different recording time.
+/// the late-commit flag, and — for reconciled records — the typed
+/// verified evidence. The timestamp is deliberately not compared —
+/// a duplicate re-write of the same outcome may carry a different
+/// recording time. FR6 P1.1: same-generation reconciled records
+/// with different evidence are a conflicting tie (fail closed),
+/// even when their references match.
 fn terminal_dispositions_agree(a: &AttemptRecord, b: &AttemptRecord) -> bool {
     a.disposition == b.disposition
         && a.reason == b.reason
         && a.publication_proof == b.publication_proof
         && a.late_commit == b.late_commit
+        && a.reconciliation_evidence == b.reconciliation_evidence
 }
 
 /// True when a durable record certifies the same terminal
@@ -2756,6 +3164,9 @@ fn record_matches_disposition(record: &AttemptRecord, disp: &AttemptDisposition)
             Some(proof_reference.clone()),
             false,
         ),
+        // FR6 P1.3: Pending is return-only and never has a durable
+        // record, so no record can match it. See from_disposition.
+        AttemptDisposition::Pending => return false,
     };
     record.disposition == disposition_name
         && record.reason == reason
@@ -2876,7 +3287,7 @@ fn latest_record_for_attempt<'a>(
 /// the lock (a terminal commit, a takeover claim) call the
 /// locked variant directly — the lock is not re-entrant.
 pub fn append_attempt_record(record_dir: &Path, record: &AttemptRecord) -> Result<PathBuf, String> {
-    let _guard = record_store_lock();
+    let _guard = record_store_lock_for(Some(record_dir));
     append_attempt_record_locked(record_dir, record)
 }
 
@@ -2924,6 +3335,7 @@ fn append_attempt_record_locked(
                     .unwrap_or_else(|e| e.into_inner());
                 if let Some(f) = faults.get_mut(record_dir) {
                     f.entered = true;
+                    f.entered_count += 1;
                 }
             }
             std::thread::sleep(std::time::Duration::from_millis(fault.delay_ms));
@@ -2942,6 +3354,11 @@ fn append_attempt_record_locked(
     let path = record_dir.join(format!("{}.jsonl", record.attempt_id));
     let line = serde_json::to_string(record).map_err(|e| format!("cannot serialize record: {e}"))?;
     use std::io::Write;
+    // FR6 P1.3 — the length before this append, so a failed sync
+    // can truncate the unproven bytes back off (below). A clean
+    // record that was written but never synced must never be
+    // readable as certification.
+    let prior_len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -2955,8 +3372,37 @@ fn append_attempt_record_locked(
     // Durability: the record is the evidence a restart relies on,
     // so it is fsynced before the caller is told it exists. A
     // failed sync is a failed write, never a silent success.
-    file.sync_all()
-        .map_err(|e| format!("cannot sync record file: {e}"))?;
+    // FR6 P1.3: on a sync failure the just-written bytes are
+    // truncated back to the pre-append length (best effort), so
+    // an unproven clean record can never be read back as
+    // certification — a compensating append is not safety proof.
+    // Test-only: the `fail_sync` fault reports the sync as failed
+    // after the write, so the truncation is testable.
+    #[cfg(test)]
+    let fail_sync = {
+        let faults = TEST_RECORD_APPEND_FAULTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        faults
+            .get(record_dir)
+            .map(|f| f.fail_sync)
+            .unwrap_or(false)
+    };
+    let sync_result = file.sync_all();
+    #[cfg(test)]
+    let sync_result = if fail_sync {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            "test-injected record sync failure",
+        ))
+    } else {
+        sync_result
+    };
+    if let Err(e) = sync_result {
+        let _ = file.set_len(prior_len);
+        let _ = file.sync_all();
+        return Err(format!("cannot sync record file: {e}"));
+    }
     // Best-effort directory sync (unix only) so the file's creation
     // itself survives a crash. A failure here does not fail the
     // write: the file sync above is the durability guarantee.
@@ -2976,12 +3422,12 @@ fn append_attempt_record_locked(
 /// uncertain dispositions the restart needs to see. Returns
 /// `(records, warnings)`.
 ///
-/// FR5 P1.2: every reader serializes through the shared
-/// record-store lock, so a release cannot read a half-written
+/// FR6 P1.1: every reader serializes through the shared
+/// record-store guard, so a release cannot read a half-written
 /// store. The public entry point acquires it and delegates to
 /// [`load_attempt_records_locked`].
 pub fn load_attempt_records(record_dir: &Path) -> (Vec<AttemptRecord>, Vec<String>) {
-    let _guard = record_store_lock();
+    let _guard = record_store_lock_for(Some(record_dir));
     load_attempt_records_locked(record_dir)
 }
 
@@ -5428,8 +5874,21 @@ impl OwnedAttempt {
     ///    state must never claim clean before the cleanup is
     ///    verified; a crash after this record leaves the key
     ///    blocked, never clean with staging uncleaned.
-    /// 2. The single serialized terminal commit: under the shared
-    ///    record-store lock, the generation check, the deadline
+    /// 2. FR6 P1.2 — the cleanup runs BEFORE the commit (restoring
+    ///    the accepted FR3 ordering): only for a still-clean
+    ///    disposition, after the settled-workers and deadline
+    ///    checks, and it must return `Ok` with an EMPTY `failed`
+    ///    list. A cleanup failure — an error, or an `Ok` with
+    ///    failed entries — converts the disposition to `Uncertain`
+    ///    with the failure recorded, and the commit appends the
+    ///    `Uncertain` record: the durable cleanup-pending record
+    ///    already blocks the key, and no clean record may follow
+    ///    an unverified cleanup. There is no deferred-cleanup
+    ///    path here: a deferred cleanup would need a separate
+    ///    scoped contract with durable pending state blocking
+    ///    retry, not a clean disposition.
+    /// 3. The single serialized terminal commit: under the shared
+    ///    record-store guard, the generation check, the deadline
     ///    check, the durable append, and the in-memory publish
     ///    are one atomic step. Either the whole commit lands (the
     ///    durable record and the published disposition agree) or
@@ -5439,13 +5898,6 @@ impl OwnedAttempt {
     ///    serialized commit stands. There is no post-append
     ///    deadline correction record: a compensating append is
     ///    not safety proof.
-    /// 3. The cleanup runs AFTER the commit, only for a clean
-    ///    installed disposition (post-commit hygiene, not a
-    ///    gate). A cleanup failure after a clean commit leaves
-    ///    the staging in place, records the failure, and the
-    ///    clean disposition stands — the staging evidence is
-    ///    preserved until a safe cleanup decision, never deleted
-    ///    to prove a failure.
     ///
     /// A clean disposition is therefore never published without a
     /// durable record behind it, and an `Uncertain` disposition
@@ -5597,10 +6049,48 @@ impl OwnedAttempt {
                 // Deadline decision before the commit: a clean
                 // disposition may not be committed past the
                 // dispatch deadline. The commit appends the
-                // Uncertain record — the cleanup runs after the
-                // commit, only for a clean installed disposition.
+                // Uncertain record when the deadline expired.
                 if self.remaining_dispatch_budget().is_zero() {
                     disp = self.uncertain("dispatch deadline expired before terminal commit");
+                }
+            }
+            // FR6 P1.2 — the cleanup runs BEFORE the commit, only
+            // for a still-clean disposition, and it must be
+            // VERIFIED (Ok with an empty failed list). A failure
+            // converts the disposition to Uncertain with the
+            // failure recorded; the durable cleanup-pending
+            // record already blocks the key, and the commit
+            // appends the Uncertain record — never a clean one.
+            // The staging evidence is preserved on failure until
+            // a safe cleanup decision, never deleted to prove a
+            // failure.
+            if !matches!(disp, AttemptDisposition::Uncertain { .. }) {
+                let root = cache_root.as_ref().expect("will_clean implies a cache root");
+                match cleanup_attempt_dir(
+                    root,
+                    &self.identity.project_id,
+                    &self.identity.step_id,
+                    &self.identity.attempt_id,
+                ) {
+                    Ok(outcome) if outcome.is_verified() => {
+                        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        st.last_cleanup = Some(outcome);
+                    }
+                    Ok(outcome) => {
+                        let e = format!(
+                            "cleanup could not be verified: {} entr{} could not be removed",
+                            outcome.failed.len(),
+                            if outcome.failed.len() == 1 { "y" } else { "ies" }
+                        );
+                        eprintln!("owned_process: {e}");
+                        record_error = Some(e.clone());
+                        disp = self.uncertain(&format!("cleanup failed before terminal commit: {e}"));
+                    }
+                    Err(e) => {
+                        eprintln!("owned_process: cleanup failed before terminal commit: {e}");
+                        record_error = Some(e.clone());
+                        disp = self.uncertain(&format!("cleanup failed before terminal commit: {e}"));
+                    }
                 }
             }
         } else {
@@ -5625,16 +6115,19 @@ impl OwnedAttempt {
                 disp = self.uncertain("dispatch deadline expired before terminal commit");
             }
         }
-        // 2. The single serialized terminal commit: the
+        // 3. The single serialized terminal commit: the
         // generation check, the deadline check, the durable
         // append, and the publish are one atomic step under the
-        // shared record-store lock. A takeover that serialized
+        // shared record-store guard. A takeover that serialized
         // first wins; a clean commit that serialized first
         // stands. There is no post-append deadline correction:
         // a deadline expiring during the final sync no longer
-        // flips a committed outcome.
+        // flips a committed outcome. (FR6 P1.2: there is no
+        // post-commit cleanup — the cleanup already ran and was
+        // verified before this commit, or the disposition is
+        // Uncertain and the staging is preserved as evidence.)
         let installed = {
-            let _store_guard = record_store_lock();
+            let _store_guard = record_store_lock_for(record_dir.as_deref());
             self.commit_terminal_locked(
                 disp,
                 reconciled,
@@ -5643,30 +6136,6 @@ impl OwnedAttempt {
                 record_error,
             )
         };
-        // 3. The cleanup runs AFTER the commit, only for a clean
-        // installed disposition. A failure leaves the staging in
-        // place, records the failure, and the clean disposition
-        // stands — the staging evidence is preserved until a
-        // safe cleanup decision.
-        if will_clean && !matches!(installed, AttemptDisposition::Uncertain { .. }) {
-            let root = cache_root.as_ref().expect("will_clean implies a cache root");
-            match cleanup_attempt_dir(
-                root,
-                &self.identity.project_id,
-                &self.identity.step_id,
-                &self.identity.attempt_id,
-            ) {
-                Ok(outcome) => {
-                    let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    st.last_cleanup = Some(outcome);
-                }
-                Err(e) => {
-                    eprintln!("owned_process: cleanup failed after clean commit: {e}");
-                    let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    st.last_record_error = Some(e);
-                }
-            }
-        }
         installed
     }
 
@@ -5954,7 +6423,7 @@ impl OwnedAttempt {
     ///
     /// FR5 P1.3 — the fencing protocol: the whole takeover claim
     /// (generation bump + append + publish) is serialized under
-    /// the shared record-store lock, so a clean commit can never
+    /// the shared record-store guard, so a clean commit can never
     /// land after a takeover claim, and a takeover can never
     /// claim after a clean commit has published. A failed
     /// takeover append still fences the installer, because the
@@ -5967,9 +6436,31 @@ impl OwnedAttempt {
     /// recorded and the installed disposition is still returned
     /// — the durable state then stays blocking (fail-closed)
     /// until an operator reconciles it.
+    ///
+    /// FR6 P1.3 — bounded: the takeover acquires the store guard
+    /// with [`try_record_store_lock_for`] (250 ms bound). When
+    /// the guard cannot be acquired within the bound — the worker
+    /// holds it across a stalled append/sync — the takeover
+    /// returns [`AttemptDisposition::Pending`] with ZERO mutation
+    /// (no generation bump, no append, no publish). The caller
+    /// returns within its bound while the worker retains
+    /// authority and completes the durable commit when the stall
+    /// clears; a serialized commit may legitimately finish after
+    /// the deadline. No competing terminal takeover is forced,
+    /// and the waiter never waits on the same I/O the worker
+    /// holds.
     fn install_uncertain_takeover(&self, reason: &str) -> AttemptDisposition {
-        let _guard = record_store_lock();
-        self.install_uncertain_takeover_locked(reason)
+        let record_dir = {
+            self.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_dir
+                .clone()
+        };
+        match try_record_store_lock_for(record_dir.as_deref(), TAKEOVER_LOCK_BOUND) {
+            Some(_guard) => self.install_uncertain_takeover_locked(reason),
+            None => AttemptDisposition::Pending,
+        }
     }
 
     /// The locked takeover claim (FR5 P1.3): the caller holds
@@ -6049,14 +6540,32 @@ impl OwnedAttempt {
     /// thing that keeps durable and in-memory in agreement.
     /// The caller must hold no state guard when calling this
     /// (it locks). FR5 P1.3: the repair is serialized under the
-    /// shared record-store lock.
+    /// shared record-store guard. FR6 P1.3: bounded — when the
+    /// guard cannot be acquired within [`TAKEOVER_LOCK_BOUND`],
+    /// the repair append is SKIPPED (never forced on a stalled
+    /// store), the skip is recorded in `last_record_error`, and
+    /// the installed disposition is still returned. The durable
+    /// latest may lag the installed disposition until the worker
+    /// holding the lock completes its commit or an operator
+    /// reconciles it — fail-closed, never a write on stalled I/O.
     fn abort_superseded_install(
         &self,
         installed: AttemptDisposition,
         record_dir: Option<PathBuf>,
     ) -> AttemptDisposition {
-        let _guard = record_store_lock();
-        self.abort_superseded_install_locked(installed, record_dir)
+        match try_record_store_lock_for(record_dir.as_deref(), TAKEOVER_LOCK_BOUND) {
+            Some(_guard) => self.abort_superseded_install_locked(installed, record_dir),
+            None => {
+                let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                st.last_record_error = Some(
+                    "repair append skipped: record store guard unavailable within the takeover bound; durable latest may lag the installed disposition"
+                        .to_string(),
+                );
+                st.terminal_installing = false;
+                self.changed.notify_all();
+                installed
+            }
+        }
     }
 
     /// The locked repair-append (FR5 P1.3): the caller holds
@@ -6205,19 +6714,21 @@ impl OwnedAttempt {
                 AttemptDisposition::Uncertain { .. } => AttemptPhase::UncertainCleanup,
                 _ => AttemptPhase::Reconciled,
             };
-            // FR5 P1.3: the replacement is a new authority claim,
-            // so it is stamped one generation above the highest
-            // already in the store — never the same generation as
-            // the record it replaces. A same-generation
-            // replacement would be a conflicting terminal tie,
-            // and the restart fails closed on those.
-            let replacement_generation = {
-                let _store_guard = record_store_lock();
-                self.claim_terminal_generation_locked(&record_dir)
-            };
+            // FR6 P1.1: the generation claim and the append are one
+            // atomic step under a single store guard — the FR5
+            // split (claim under one acquisition, append under
+            // another) let a concurrent writer allocate the same
+            // generation between them. The replacement is stamped
+            // one generation above the highest already in the
+            // store — never the same generation as the record it
+            // replaces. A same-generation replacement would be a
+            // conflicting terminal tie, and the restart fails
+            // closed on those.
+            let _store_guard = record_store_lock_for(Some(dir));
+            let replacement_generation = self.claim_terminal_generation_locked(&record_dir);
             let record = AttemptRecord::from_disposition(&self.identity, phase, &replacement)
                 .with_generation(replacement_generation);
-            match append_attempt_record(dir, &record) {
+            match append_attempt_record_locked(dir, &record) {
                 Ok(path) => record_path = Some(path),
                 Err(e) => {
                     eprintln!("owned_process: cannot write reconciled attempt record: {e}");
@@ -8576,7 +9087,7 @@ mod tests {
         // The operator writes the reconciled successor record
         // (one generation above the current maximum, so it is
         // the durable latest).
-        append_reconciled_record(&dir, &id, "op: reconciled, proof row-9")
+        append_reconciled_record(&dir, &id, &ReconciliationEvidence::verified("op: reconciled, proof row-9"))
             .expect("append reconciled record");
         // A different reference does not verify.
         assert!(registry
@@ -8588,7 +9099,7 @@ mod tests {
         // A successor bound to another attempt does not release
         // this one.
         let other = AttemptIdentity::new("proj-test", "step-test", "att-other", "tok-other");
-        append_reconciled_record(&dir, &other, "op: reconciled, proof row-9")
+        append_reconciled_record(&dir, &other, &ReconciliationEvidence::verified("op: reconciled, proof row-9"))
             .expect("append other reconciled record");
         let other_successor = registry
             .verify_reconciliation_successor(&other, "op: reconciled, proof row-9")
@@ -8631,7 +9142,7 @@ mod tests {
         // A missing key releases nothing (with a successor bound
         // to that missing key).
         let missing = AttemptIdentity::new("proj-test", "step-nope", "att-test-001", "tok-test-001");
-        append_reconciled_record(&dir, &missing, "op: reconciled, proof row-9")
+        append_reconciled_record(&dir, &missing, &ReconciliationEvidence::verified("op: reconciled, proof row-9"))
             .expect("append missing reconciled record");
         let missing_successor = registry
             .verify_reconciliation_successor(&missing, "op: reconciled, proof row-9")
@@ -8686,7 +9197,7 @@ mod tests {
         // Authorized release frees exactly the key it names: the
         // operator writes the reconciled successor record,
         // verifies it, and releases with the bound proof.
-        append_reconciled_record(&dir, &id_a, "op: reconciled, proof row-1")
+        append_reconciled_record(&dir, &id_a, &ReconciliationEvidence::verified("op: reconciled, proof row-1"))
             .expect("append reconciled record");
         let successor = registry
             .verify_reconciliation_successor(&id_a, "op: reconciled, proof row-1")
@@ -9353,14 +9864,14 @@ mod tests {
         let (restored, warnings) = registry.restore_blocked(&dir);
         assert!(warnings.is_empty());
         assert_eq!(restored, 1);
-        append_reconciled_record(&dir, &id, "op: first reconciliation")
+        append_reconciled_record(&dir, &id, &ReconciliationEvidence::verified("op: first reconciliation"))
             .expect("append first reconciled record");
         let successor = registry
             .verify_reconciliation_successor(&id, "op: first reconciliation")
             .expect("verify first successor");
         // A newer record supersedes the verified successor: the
         // release must refuse it until it is re-verified.
-        append_reconciled_record(&dir, &id, "op: second reconciliation")
+        append_reconciled_record(&dir, &id, &ReconciliationEvidence::verified("op: second reconciliation"))
             .expect("append second reconciled record");
         assert!(registry
             .release_blocked("proj-test", "step-test", "att-test-001", &successor)
@@ -9809,7 +10320,7 @@ mod tests {
         // uncertain T1 record, so the key restores blocked as T1.
         append_attempt_record(
             &dir,
-            &AttemptRecord::reconciled(&id_t2, "op: reconciled, proof row-9"),
+            &AttemptRecord::reconciled(&id_t2, &ReconciliationEvidence::verified("op: reconciled, proof row-9")),
         )
         .unwrap();
         append_attempt_record(
@@ -9854,6 +10365,11 @@ mod tests {
             recorded_unix_secs: reconciled_secs,
             generation: reconciled_generation,
             record_digest: reconciled_digest,
+            // FR6 P1.1: the successor binds the record's exact
+            // typed evidence (the T2 record was written with
+            // verified evidence); the proof itself is valid, only
+            // the token is wrong for the blocked T1 attempt.
+            evidence: ReconciliationEvidence::verified("op: reconciled, proof row-9"),
         };
         assert!(registry
             .release_blocked("proj-test", "step-test", "att-test-001", &successor_t2)
@@ -9897,7 +10413,7 @@ mod tests {
         // identity — the trap a caller-selected directory sets.
         append_attempt_record(
             &dir_b,
-            &AttemptRecord::reconciled(&id, "op: reconciled, proof row-9"),
+            &AttemptRecord::reconciled(&id, &ReconciliationEvidence::verified("op: reconciled, proof row-9")),
         )
         .unwrap();
         let (records_b, _) = load_attempt_records(&dir_b);
@@ -9923,6 +10439,11 @@ mod tests {
             recorded_unix_secs: reconciled_secs,
             generation: reconciled_generation,
             record_digest: reconciled_digest,
+            // FR6 P1.1: the successor binds the record's exact
+            // typed evidence (the store-B record was written with
+            // verified evidence); the proof itself is valid, only
+            // the store is wrong.
+            evidence: ReconciliationEvidence::verified("op: reconciled, proof row-9"),
         };
         assert!(registry
             .release_blocked("proj-test", "step-test", "att-test-001", &successor_b)
@@ -10647,7 +11168,7 @@ mod tests {
             ),
         )
         .unwrap();
-        append_reconciled_record(&dir_b, &id, "op: reconciled, proof row-9")
+        append_reconciled_record(&dir_b, &id, &ReconciliationEvidence::verified("op: reconciled, proof row-9"))
             .expect("append reconciled record in store B");
         let registry = AttemptRegistry::new();
         let (restored, warnings) = registry.restore_blocked(&dir_a);
@@ -10689,7 +11210,7 @@ mod tests {
             st.terminal_installing = false;
             st.finalizing = true;
         }
-        append_reconciled_record(&dir, &id, "op: reconciled, proof row-9")
+        append_reconciled_record(&dir, &id, &ReconciliationEvidence::verified("op: reconciled, proof row-9"))
             .expect("append reconciled record");
         let successor = registry
             .verify_reconciliation_successor(&id, "op: reconciled, proof row-9")
@@ -10812,7 +11333,7 @@ mod tests {
             st.disposition = Some(clean.clone());
             st.phase = AttemptPhase::Reconciled;
         }
-        let returned = attempt.install_uncertain_takeover("test repair");
+        let returned = takeover_blocking(&attempt, "test repair");
         assert!(
             matches!(returned, AttemptDisposition::Succeeded { .. }),
             "the takeover must return the installed clean disposition, got {returned:?}"
@@ -10860,7 +11381,7 @@ mod tests {
             st.disposition = Some(clean.clone());
             st.phase = AttemptPhase::Reconciled;
         }
-        let returned = attempt.install_uncertain_takeover("test failed repair");
+        let returned = takeover_blocking(&attempt, "test failed repair");
         assert!(
             matches!(returned, AttemptDisposition::Succeeded { .. }),
             "the takeover must return the installed clean disposition, got {returned:?}"
@@ -10923,15 +11444,27 @@ mod tests {
         }
     }
 
-    /// The durable disposition name for an in-memory disposition,
-    /// so a test can compare in-memory and durable authority.
-    fn disposition_name(disp: &AttemptDisposition) -> &'static str {
-        match disp {
-            AttemptDisposition::Succeeded { .. } => "succeeded",
-            AttemptDisposition::Failed { .. } => "failed",
-            AttemptDisposition::Cancelled { .. } => "cancelled",
-            AttemptDisposition::Uncertain { .. } => "uncertain",
-        }
+    /// Claim the takeover while holding the store guard (test-only):
+    /// acquires the guard BLOCKING (waits out any stalled append),
+    /// then runs the locked claim. For direct-takeover tests that
+    /// need the claim to land (not the bounded Pending return):
+    /// the bounded public takeover can starve under the parallel
+    /// suite when the lock is hot, because its 250 ms window keeps
+    /// expiring inside another test's stall while the gaps between
+    /// stalls are only milliseconds. The claim behavior itself is
+    /// identical — this only changes the acquisition, which the
+    /// FR6 Pending tests cover separately.
+    fn takeover_blocking(attempt: &OwnedAttempt, reason: &str) -> AttemptDisposition {
+        let record_dir = {
+            attempt
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_dir
+                .clone()
+        };
+        let _guard = record_store_lock_for(record_dir.as_deref());
+        attempt.install_uncertain_takeover_locked(reason)
     }
 
     /// A blocked attempt in a fresh registry bound to `dir`:
@@ -11207,7 +11740,7 @@ mod tests {
         let id = test_identity();
         let (registry, _attempt) = blocked_attempt_in_store(&dir);
         // The first reconciled record, generation 0, second 1000000.
-        let mut first = AttemptRecord::reconciled(&id, "op: reconciled, proof row-9");
+        let mut first = AttemptRecord::reconciled(&id, &ReconciliationEvidence::verified("op: reconciled, proof row-9"));
         first.recorded_unix_secs = 1_000_000;
         first.generation = 0;
         append_attempt_record(&dir, &first).unwrap();
@@ -11216,7 +11749,7 @@ mod tests {
             .expect("verify first successor");
         // The replacement: same reference, same second, higher
         // generation (a re-reconciliation).
-        let mut second = AttemptRecord::reconciled(&id, "op: reconciled, proof row-9");
+        let mut second = AttemptRecord::reconciled(&id, &ReconciliationEvidence::verified("op: reconciled, proof row-9"));
         second.recorded_unix_secs = 1_000_000;
         second.generation = 1;
         append_attempt_record(&dir, &second).unwrap();
@@ -11255,7 +11788,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let id = test_identity();
         let (registry, _attempt) = blocked_attempt_in_store(&dir);
-        append_reconciled_record(&dir, &id, "op: reconciled, proof row-9")
+        append_reconciled_record(&dir, &id, &ReconciliationEvidence::verified("op: reconciled, proof row-9"))
             .expect("append reconciled record");
         let successor = registry
             .verify_reconciliation_successor(&id, "op: reconciled, proof row-9")
@@ -11267,7 +11800,7 @@ mod tests {
         let dir2 = dir.clone();
         let id2 = id.clone();
         let appender = std::thread::spawn(move || {
-            append_reconciled_record(&dir2, &id2, "op: reconciled, proof row-9")
+            append_reconciled_record(&dir2, &id2, &ReconciliationEvidence::verified("op: reconciled, proof row-9"))
         });
         guard.wait_entered();
         let released = registry.release_blocked(
@@ -11314,7 +11847,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let id = test_identity();
         let (registry, _attempt) = blocked_attempt_in_store(&dir);
-        append_reconciled_record(&dir, &id, "op: reconciled, proof row-9")
+        append_reconciled_record(&dir, &id, &ReconciliationEvidence::verified("op: reconciled, proof row-9"))
             .expect("append reconciled record");
         let successor = registry
             .verify_reconciliation_successor(&id, "op: reconciled, proof row-9")
@@ -11325,7 +11858,7 @@ mod tests {
                 .expect("release before the newer append"),
             true
         );
-        append_reconciled_record(&dir, &id, "op: reconciled, proof row-9")
+        append_reconciled_record(&dir, &id, &ReconciliationEvidence::verified("op: reconciled, proof row-9"))
             .expect("append the newer record after the release");
         assert!(
             !registry.is_blocked("proj-test", "step-test"),
@@ -11355,7 +11888,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let id = test_identity();
         let (registry, _attempt) = blocked_attempt_in_store(&dir);
-        append_reconciled_record(&dir, &id, "op: reconciled, proof row-9")
+        append_reconciled_record(&dir, &id, &ReconciliationEvidence::verified("op: reconciled, proof row-9"))
             .expect("append reconciled record");
         let (records, _) = load_attempt_records(&dir);
         let secs = records
@@ -11378,6 +11911,10 @@ mod tests {
             recorded_unix_secs: secs,
             generation: u64::MAX,
             record_digest: "0000000000000000".to_string(),
+            // FR6 P1.1: the forged successor carries the record's
+            // verified evidence (the binding failure here is the
+            // wrong generation + wrong digest, not the evidence).
+            evidence: ReconciliationEvidence::verified("op: reconciled, proof row-9"),
         };
         assert!(
             registry
@@ -11454,87 +11991,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // FR5 P1.3 — a takeover claim racing a clean commit fences
-    // the installer: the installer's final append is stalled by
-    // the delay seam, the takeover claims while it is stalled
-    // and its own append is made to fail, and the installer then
-    // finishes. In-memory and durable authority must agree —
-    // the old code leaves the in-memory disposition Uncertain
-    // while the durable latest is the clean record (a restart
-    // would treat it as clean and retry under a live child).
-    #[test]
-    fn fr5_takeover_claim_before_clean_fences_installer() {
-        let dir = std::env::temp_dir().join("owned_process_fr5_fence_test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let id = test_identity();
-        // A prelaunch record: the attempt spawned in a previous
-        // life, so a restart has evidence to block on.
-        append_attempt_record(&dir, &AttemptRecord::prelaunch(&id).with_generation(0))
-            .unwrap();
-        let attempt = OwnedAttempt::reserve(id.clone(), Deadlines::for_tests());
-        attempt.set_record_dir(dir.clone());
-        // The installer thread: its final append is stalled by
-        // the delay seam.
-        let guard = AppendFaultGuard::set(&dir, 500, false);
-        let attempt2 = Arc::clone(&attempt);
-        let installer = std::thread::spawn(move || {
-            attempt2.set_terminal(AttemptDisposition::Succeeded {
-                exit_code: 0,
-                result_frame: String::new(),
-                publication_proof: "test:clean".to_string(),
-                late_commit: false,
-            })
-        });
-        // Wait until the installer's append is inside its delay:
-        // the pre-append checks have passed and the clean record
-        // is about to be written.
-        guard.wait_entered();
-        // Now the takeover claims while the installer's append is
-        // stalled — and its own append is made to FAIL, so no
-        // durable uncertain record exists.
-        guard.set_fault(0, true);
-        let takeover = attempt.install_uncertain_takeover("test fence: waiter timed out");
-        // Let the installer finish, then drop the fault.
-        let installed = installer.join().expect("installer joins");
-        drop(guard);
-        // In-memory and durable authority must agree, whichever
-        // side serialized first.
-        let in_memory = attempt
-            .disposition()
-            .expect("a disposition must be installed");
-        assert_eq!(
-            installed, in_memory,
-            "the installer's return must be the installed disposition"
-        );
-        assert_eq!(
-            takeover, in_memory,
-            "the takeover's return must be the installed disposition"
-        );
-        let (records, warnings) = load_attempt_records(&dir);
-        assert!(warnings.is_empty(), "no warnings: {warnings:?}");
-        let latest = records
-            .iter()
-            .max_by_key(|r| r.generation)
-            .expect("records exist");
-        assert_eq!(
-            latest.disposition,
-            disposition_name(&in_memory),
-            "in-memory {in_memory:?} and durable latest {latest:?} must agree"
-        );
-        // Restart: the restored state must agree with the
-        // in-memory disposition too.
-        let fresh = AttemptRegistry::new();
-        let (restored, warnings) = fresh.restore_blocked(&dir);
-        assert!(warnings.is_empty(), "no warnings: {warnings:?}");
-        let blocked = fresh.is_blocked("proj-test", "step-test");
-        assert_eq!(
-            blocked,
-            matches!(in_memory, AttemptDisposition::Uncertain { .. }),
-            "a restart must agree with the installed disposition (restored {restored}, blocked {blocked})"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 
     // FR5 P1.3 — a takeover defers to a durable clean
     // disposition: when the clean record is already installed,
@@ -11559,7 +12015,7 @@ mod tests {
             matches!(returned, AttemptDisposition::Succeeded { .. }),
             "the clean install must return Succeeded: {returned:?}"
         );
-        let takeover = attempt.install_uncertain_takeover("test deferral");
+        let takeover = takeover_blocking(&attempt, "test deferral");
         assert!(
             matches!(takeover, AttemptDisposition::Succeeded { .. }),
             "a takeover must defer to the installed clean disposition: {takeover:?}"
@@ -11595,7 +12051,7 @@ mod tests {
         let attempt = OwnedAttempt::reserve(id.clone(), Deadlines::for_tests());
         attempt.set_record_dir(dir.clone());
         let guard = AppendFaultGuard::set(&dir, 0, true);
-        let takeover = attempt.install_uncertain_takeover("test failed takeover write");
+        let takeover = takeover_blocking(&attempt, "test failed takeover write");
         assert!(
             matches!(takeover, AttemptDisposition::Uncertain { .. }),
             "a failed takeover must still publish uncertainty: {takeover:?}"
@@ -11727,6 +12183,779 @@ mod tests {
         let (restored, warnings) = registry.restore_blocked(&dir);
         assert!(warnings.is_empty(), "no warnings: {warnings:?}");
         assert_eq!(restored, 0, "a clean record restores nothing");
+        assert!(!registry.is_blocked("proj-test", "step-test"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ------------------------------------------------------------------
+    // FR6 red-before tests (written against the PRE-fix API; they fail
+    // for the intended defects on the unfixed head)
+    // ------------------------------------------------------------------
+
+    /// A spawned, settled attempt ready for terminal cleanup: phase
+    /// Terminating, no live process handle in state (finalize took
+    /// it), record dir + cache root configured.
+    fn fr6_terminal_ready_attempt(record_dir: &Path, cache_root: &Path) -> Arc<OwnedAttempt> {
+        let attempt = OwnedAttempt::reserve(test_identity(), Deadlines::for_tests());
+        attempt.set_record_dir(record_dir.to_path_buf());
+        attempt.set_cache_root(cache_root.to_path_buf());
+        {
+            let mut st = attempt.inner.lock().unwrap_or_else(|e| e.into_inner());
+            st.spawned = true;
+            st.phase = AttemptPhase::Terminating;
+        }
+        attempt
+    }
+
+    /// The step dir for the test identity under a cache root, with a
+    /// staging file for this attempt. Returns the staging path.
+    fn fr6_staging_file(cache_root: &Path) -> PathBuf {
+        let step_dir = cache_root.join("proj-test").join("step-test");
+        std::fs::create_dir_all(&step_dir).unwrap();
+        let staging = step_dir.join("att-test-001.partial");
+        std::fs::write(&staging, b"partial").unwrap();
+        staging
+    }
+
+    // FR6 P1.1 — the record digest must be SHA-256 (64 hex chars),
+    // not FNV-1a (16 hex chars).
+    #[test]
+    fn fr6_record_digest_is_sha256() {
+        let record = AttemptRecord::from_disposition(
+            &test_identity(),
+            AttemptPhase::Reconciled,
+            &AttemptDisposition::Succeeded {
+                exit_code: 0,
+                result_frame: String::new(),
+                publication_proof: "registry:row-1".to_string(),
+                late_commit: false,
+            },
+        );
+        let digest = record_digest(&record);
+        assert_eq!(
+            digest.len(),
+            64,
+            "a SHA-256 hex digest is 64 chars, got {digest:?}"
+        );
+        let expected = {
+            use sha2::Digest;
+            let json = serde_json::to_string(&record).unwrap();
+            sha2::Sha256::digest(json.as_bytes())
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
+        assert_eq!(digest, expected, "the digest must be the SHA-256 of the canonical record");
+    }
+
+    // FR6 P1.1 — a reconciled record carrying only unproved evidence
+    // (an arbitrary reference string, no typed verified proof) must
+    // not verify. Written directly: the operator helper refuses
+    // unproved evidence at write time, so a record like this can
+    // only reach the store from an older writer or a direct write —
+    // and the verifier must still refuse it.
+    #[test]
+    fn fr6_unproved_reference_is_rejected_at_verify() {
+        let dir = std::env::temp_dir().join("owned_process_fr6_unproved_ref_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = test_identity();
+        let (_registry, _attempt) = blocked_attempt_in_store(&dir);
+        append_attempt_record(
+            &dir,
+            &AttemptRecord::reconciled(
+                &id,
+                &ReconciliationEvidence::unproved("op: arbitrary reference, nothing verified"),
+            ),
+        )
+        .unwrap();
+        let registry = restored_registry_for_store(&dir);
+        assert!(
+            registry
+                .verify_reconciliation_successor(&id, "op: arbitrary reference, nothing verified")
+                .is_err(),
+            "a successor for a record with no typed verified evidence must be refused"
+        );
+        // And the operator helper refuses to WRITE unproved evidence.
+        assert!(
+            append_reconciled_record(
+                &dir,
+                &id,
+                &ReconciliationEvidence::unproved("op: another unproved reference"),
+            )
+            .is_err(),
+            "the operator helper must refuse unproved evidence at write time"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // FR6 P1.1 — same refusal when the record carries no evidence
+    // at all (e.g. written before FR6, or stripped): an arbitrary
+    // reference is not proof of tree/reader/publication/cleanup
+    // reconciliation.
+    #[test]
+    fn fr6_reconciled_record_without_evidence_is_rejected_at_verify() {
+        let dir = std::env::temp_dir().join("owned_process_fr6_no_evidence_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = test_identity();
+        let (_registry, _attempt) = blocked_attempt_in_store(&dir);
+        let mut record = AttemptRecord::reconciled(
+            &id,
+            &ReconciliationEvidence::verified("op: verified but stripped"),
+        );
+        record.reconciliation_evidence = None;
+        append_attempt_record(&dir, &record).unwrap();
+        let registry = restored_registry_for_store(&dir);
+        assert!(
+            registry
+                .verify_reconciliation_successor(&id, "op: verified but stripped")
+                .is_err(),
+            "a reconciled record with no typed verified evidence must not verify"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // FR6 P1.2 — a cleanup failure must leave [cleanup_pending,
+    // uncertain], never a clean record: the cleanup runs BEFORE the
+    // commit, and a failed cleanup converts the disposition.
+    #[test]
+    fn fr6_cleanup_failure_before_commit_leaves_pending_then_uncertain() {
+        let dir = std::env::temp_dir().join("owned_process_fr6_cleanfail_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache_file = std::env::temp_dir().join("owned_process_fr6_cleanfail_file");
+        std::fs::write(&cache_file, b"not a directory").unwrap();
+        let attempt = fr6_terminal_ready_attempt(&dir, &cache_file);
+        let returned = attempt.set_terminal(AttemptDisposition::Succeeded {
+            exit_code: 0,
+            result_frame: String::new(),
+            publication_proof: "test:clean".to_string(),
+            late_commit: false,
+        });
+        assert!(
+            matches!(returned, AttemptDisposition::Uncertain { .. }),
+            "a cleanup failure must be Uncertain, never clean: {returned:?}"
+        );
+        assert_eq!(attempt.phase(), AttemptPhase::UncertainCleanup);
+        let (records, warnings) = load_attempt_records(&dir);
+        assert!(warnings.is_empty(), "no warnings: {warnings:?}");
+        let dispositions: Vec<&str> = records.iter().map(|r| r.disposition.as_str()).collect();
+        assert_eq!(
+            dispositions,
+            ["cleanup_pending", "uncertain"],
+            "the durable sequence must never claim clean before verified cleanup: {dispositions:?}"
+        );
+        // Restart: the pending/uncertain records block the key.
+        let fresh = AttemptRegistry::new();
+        let (restored, warnings) = fresh.restore_blocked(&dir);
+        assert!(warnings.is_empty(), "no warnings: {warnings:?}");
+        assert_eq!(restored, 1, "the blocked attempt must restore");
+        assert!(fresh.is_blocked("proj-test", "step-test"));
+        let _ = std::fs::remove_file(&cache_file);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // FR6 P1.2 — the cleanup runs BEFORE the commit, not after it:
+    // the pending append is stalled by the delay seam, the fault is
+    // flipped to fail for the commit append, and the staging file
+    // must already be gone when the commit fails.
+    #[test]
+    fn fr6_clean_terminal_cleans_before_commit() {
+        let dir = std::env::temp_dir().join("owned_process_fr6_clean_before_commit_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache_root = std::env::temp_dir().join("owned_process_fr6_clean_before_cache");
+        let _ = std::fs::remove_dir_all(&cache_root);
+        let staging = fr6_staging_file(&cache_root);
+        let attempt = fr6_terminal_ready_attempt(&dir, &cache_root);
+        let guard = AppendFaultGuard::set(&dir, 2000, false);
+        let attempt2 = Arc::clone(&attempt);
+        let installer = std::thread::spawn(move || {
+            attempt2.set_terminal(AttemptDisposition::Succeeded {
+                exit_code: 0,
+                result_frame: String::new(),
+                publication_proof: "test:clean".to_string(),
+                late_commit: false,
+            })
+        });
+        // The pending append is inside its delay: flip the fault so
+        // the COMMIT append fails. (The pending append already read
+        // its fault copy, so it still lands.)
+        guard.wait_entered();
+        guard.set_fault(0, true);
+        let returned = installer.join().expect("installer joins");
+        drop(guard);
+        assert!(
+            matches!(returned, AttemptDisposition::Uncertain { .. }),
+            "the failed commit must be Uncertain: {returned:?}"
+        );
+        assert!(
+            !staging.exists(),
+            "the cleanup must have run BEFORE the failed commit (staging still present)"
+        );
+        let (records, warnings) = load_attempt_records(&dir);
+        assert!(warnings.is_empty(), "no warnings: {warnings:?}");
+        let dispositions: Vec<&str> = records.iter().map(|r| r.disposition.as_str()).collect();
+        assert_eq!(
+            dispositions,
+            ["cleanup_pending"],
+            "only the pending record may be durable after a failed commit: {dispositions:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&cache_root);
+    }
+
+    // FR6 P1.2 — a cleanup that returns Ok with failed entries is
+    // NOT verified cleanup: the disposition must be Uncertain.
+    #[test]
+    fn fr6_cleanup_with_failed_entries_is_not_verified() {
+        let dir = std::env::temp_dir().join("owned_process_fr6_clean_failed_entries_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache_root =
+            std::env::temp_dir().join("owned_process_fr6_clean_failed_entries_cache");
+        let _ = std::fs::remove_dir_all(&cache_root);
+        // The staging entry is a DIRECTORY, so remove_file fails
+        // and the cleanup reports it in `failed`.
+        let step_dir = cache_root.join("proj-test").join("step-test");
+        std::fs::create_dir_all(step_dir.join("att-test-001.partial")).unwrap();
+        let attempt = fr6_terminal_ready_attempt(&dir, &cache_root);
+        let returned = attempt.set_terminal(AttemptDisposition::Succeeded {
+            exit_code: 0,
+            result_frame: String::new(),
+            publication_proof: "test:clean".to_string(),
+            late_commit: false,
+        });
+        assert!(
+            matches!(returned, AttemptDisposition::Uncertain { .. }),
+            "a cleanup with failed entries must be Uncertain, never clean: {returned:?}"
+        );
+        let (records, warnings) = load_attempt_records(&dir);
+        assert!(warnings.is_empty(), "no warnings: {warnings:?}");
+        let dispositions: Vec<&str> = records.iter().map(|r| r.disposition.as_str()).collect();
+        assert_eq!(
+            dispositions,
+            ["cleanup_pending", "uncertain"],
+            "no clean record may follow an unverified cleanup: {dispositions:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&cache_root);
+    }
+
+    // FR6 P1.2 — crash after the cleanup-pending record, before the
+    // commit: the key stays blocked on restart. (Guard: the loader
+    // already treats cleanup_pending as unresolved.)
+    #[test]
+    fn fr6_crash_after_cleanup_pending_blocks_restart() {
+        let dir = std::env::temp_dir().join("owned_process_fr6_crash_pending_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = test_identity();
+        append_attempt_record(&dir, &AttemptRecord::prelaunch(&id).with_generation(0)).unwrap();
+        append_attempt_record(
+            &dir,
+            &AttemptRecord::cleanup_pending(&id).with_generation(0),
+        )
+        .unwrap();
+        let fresh = AttemptRegistry::new();
+        let (restored, warnings) = fresh.restore_blocked(&dir);
+        assert!(warnings.is_empty(), "no warnings: {warnings:?}");
+        assert_eq!(restored, 1, "the pending attempt must block its key");
+        assert!(fresh.is_blocked("proj-test", "step-test"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // FR6 P1.2 — while a terminal install is in flight, removal and
+    // retry are both refused; after the install + removal, retry works.
+    #[test]
+    fn fr6_concurrent_removal_retry_during_terminal_install() {
+        let dir = std::env::temp_dir().join("owned_process_fr6_concurrent_remove_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache_root = std::env::temp_dir().join("owned_process_fr6_concurrent_remove_cache");
+        let _ = std::fs::remove_dir_all(&cache_root);
+        let staging = fr6_staging_file(&cache_root);
+        let registry = std::sync::Arc::new(restored_registry_for_store(&dir));
+        let id = test_identity();
+        let attempt = OwnedAttempt::reserve(id.clone(), Deadlines::for_tests());
+        attempt.set_record_dir(dir.clone());
+        attempt.set_cache_root(cache_root.clone());
+        registry
+            .reserve(Arc::clone(&attempt) as Arc<dyn AttemptControl>)
+            .expect("reserve");
+        {
+            let mut st = attempt.inner.lock().unwrap_or_else(|e| e.into_inner());
+            st.spawned = true;
+            st.phase = AttemptPhase::Terminating;
+        }
+        append_reconciled_record(
+            &dir,
+            &id,
+            &ReconciliationEvidence::verified("op: reconciled, proof row-9"),
+        )
+        .expect("append reconciled record");
+        let successor = registry
+            .verify_reconciliation_successor(&id, "op: reconciled, proof row-9")
+            .expect("verify successor");
+        // Stall the installer's pending append: the install is in
+        // flight, holding the store lock.
+        let guard = AppendFaultGuard::set(&dir, 2000, false);
+        let attempt2 = Arc::clone(&attempt);
+        let installer = std::thread::spawn(move || {
+            attempt2.set_terminal(AttemptDisposition::Succeeded {
+                exit_code: 0,
+                result_frame: String::new(),
+                publication_proof: "test:clean".to_string(),
+                late_commit: false,
+            })
+        });
+        guard.wait_entered();
+        // Retry is refused while the key is owned.
+        let retry = OwnedAttempt::reserve(id.clone(), Deadlines::for_tests());
+        assert!(
+            registry
+                .reserve(Arc::clone(&retry) as Arc<dyn AttemptControl>)
+                .is_err(),
+            "a retry must be refused while the install is in flight"
+        );
+        // Removal is refused: the successor is stale once the clean
+        // commit lands (the release blocks on the store lock first,
+        // then re-reads and fails).
+        let (tx, rx) = std::sync::mpsc::channel();
+        let registry2 = Arc::clone(&registry);
+        std::thread::spawn(move || {
+            let released = registry2.release_blocked(
+                "proj-test",
+                "step-test",
+                "att-test-001",
+                &successor,
+            );
+            let _ = tx.send(released);
+        });
+        drop(guard);
+        let installed = installer.join().expect("installer joins");
+        assert!(
+            matches!(installed, AttemptDisposition::Succeeded { .. }),
+            "the install must complete clean: {installed:?}"
+        );
+        assert!(!staging.exists(), "the verified cleanup must remove staging");
+        let released = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the release thread must answer");
+        assert!(
+            released.is_err(),
+            "a release racing the clean commit must fail: {released:?}"
+        );
+        // After removal of the terminal attempt, the key is free.
+        assert!(
+            registry.remove_if_terminal("proj-test", "step-test", "att-test-001"),
+            "the terminal attempt must be removable"
+        );
+        let retry2 = OwnedAttempt::reserve(id.clone(), Deadlines::for_tests());
+        registry
+            .reserve(Arc::clone(&retry2) as Arc<dyn AttemptControl>)
+            .expect("retry works after removal");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&cache_root);
+    }
+
+    // FR6 P1.3 — a timeout waiter must return within its bound when
+    // the store lock is stalled, never wait on the same I/O. The
+    // takeover returns Pending with zero mutation: the worker
+    // retains authority.
+    #[test]
+    fn fr6_takeover_returns_pending_within_bound_when_store_lock_stalled() {
+        let dir = std::env::temp_dir().join("owned_process_fr6_stalled_lock_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = test_identity();
+        let attempt = OwnedAttempt::reserve(id.clone(), Deadlines::for_tests());
+        attempt.set_record_dir(dir.clone());
+        // A holder thread owns the store lock for 1500ms.
+        let holder = std::thread::spawn(move || {
+            let _guard = record_store_lock();
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let attempt2 = Arc::clone(&attempt);
+        std::thread::spawn(move || {
+            let d = attempt2.install_uncertain_takeover("test bounded takeover");
+            let _ = tx.send(d);
+        });
+        let returned = rx
+            .recv_timeout(std::time::Duration::from_millis(1000))
+            .expect("the takeover must return within its bound while the store lock is stalled");
+        assert!(
+            matches!(returned, AttemptDisposition::Pending),
+            "the takeover must return Pending, not block or claim: {returned:?}"
+        );
+        holder.join().expect("holder joins");
+        // Zero mutation: a Pending takeover writes nothing.
+        let (records, warnings) = load_attempt_records(&dir);
+        assert!(warnings.is_empty(), "no warnings: {warnings:?}");
+        assert!(
+            records.is_empty(),
+            "a Pending takeover must write no record: {records:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // FR6 P1.3 — REPLACES fr5_takeover_claim_before_clean_fences_installer
+    // (that test pinned the old waiter behavior: the takeover waits on
+    // the store lock and fences synchronously; the verdict rules the
+    // waiter must NOT wait on the same I/O). The takeover returns
+    // Pending within its bound while the installer's append is
+    // stalled, and the installer completes clean afterwards — the
+    // worker retains authority, so the late clean stands.
+    #[test]
+    fn fr6_timeout_response_within_bound_when_append_stalled() {
+        let dir = std::env::temp_dir().join("owned_process_fr6_timeout_append_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = test_identity();
+        let attempt = OwnedAttempt::reserve(id.clone(), Deadlines::for_tests());
+        attempt.set_record_dir(dir.clone());
+        let guard = AppendFaultGuard::set(&dir, 2000, false);
+        let attempt2 = Arc::clone(&attempt);
+        let installer = std::thread::spawn(move || {
+            attempt2.set_terminal(AttemptDisposition::Succeeded {
+                exit_code: 0,
+                result_frame: String::new(),
+                publication_proof: "test:clean".to_string(),
+                late_commit: false,
+            })
+        });
+        guard.wait_entered();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let attempt3 = Arc::clone(&attempt);
+        std::thread::spawn(move || {
+            let d = attempt3.install_uncertain_takeover("test fence: waiter timed out");
+            let _ = tx.send(d);
+        });
+        let takeover = rx
+            .recv_timeout(std::time::Duration::from_millis(1000))
+            .expect("the takeover must return within its bound while the commit append is stalled");
+        assert!(
+            matches!(takeover, AttemptDisposition::Pending),
+            "the takeover must return Pending, not block or claim: {takeover:?}"
+        );
+        drop(guard);
+        let installed = installer.join().expect("installer joins");
+        assert!(
+            matches!(installed, AttemptDisposition::Succeeded { .. }),
+            "the installer must complete clean after the stall clears: {installed:?}"
+        );
+        let (records, warnings) = load_attempt_records(&dir);
+        assert!(warnings.is_empty(), "no warnings: {warnings:?}");
+        let latest = records
+            .iter()
+            .max_by_key(|r| r.generation)
+            .expect("records exist");
+        assert_eq!(
+            latest.disposition, "succeeded",
+            "the durable latest must be the clean record: {records:?}"
+        );
+        // Restart: the clean record unblocks the key.
+        let fresh = AttemptRegistry::new();
+        let (restored, warnings) = fresh.restore_blocked(&dir);
+        assert!(warnings.is_empty(), "no warnings: {warnings:?}");
+        assert_eq!(restored, 0, "a clean record restores nothing");
+        assert!(!fresh.is_blocked("proj-test", "step-test"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // FR6 P1.3 — after a bounded timeout, a restart still sees the
+    // attempt as pending (blocked), not clean; the late clean
+    // completion unblocks it. The pending proof is read from the
+    // durable file bytes directly while the commit append is
+    // stalled: a store load would block on the store lock until
+    // the stalled append finishes (which is correct — a restart
+    // must never read a half-written store), so the test reads
+    // the bytes a restart would read once the lock is free.
+    #[test]
+    fn fr6_restart_pending_after_timeout() {
+        let dir = std::env::temp_dir().join("owned_process_fr6_restart_pending_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache_root = std::env::temp_dir().join("owned_process_fr6_restart_pending_cache");
+        let _ = std::fs::remove_dir_all(&cache_root);
+        let staging = fr6_staging_file(&cache_root);
+        let attempt = fr6_terminal_ready_attempt(&dir, &cache_root);
+        let guard = AppendFaultGuard::set(&dir, 2000, false);
+        let attempt2 = Arc::clone(&attempt);
+        let installer = std::thread::spawn(move || {
+            attempt2.set_terminal(AttemptDisposition::Succeeded {
+                exit_code: 0,
+                result_frame: String::new(),
+                publication_proof: "test:clean".to_string(),
+                late_commit: false,
+            })
+        });
+        guard.wait_entered();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let attempt3 = Arc::clone(&attempt);
+        std::thread::spawn(move || {
+            let d = attempt3.install_uncertain_takeover("test restart pending");
+            let _ = tx.send(d);
+        });
+        let takeover = rx
+            .recv_timeout(std::time::Duration::from_millis(1000))
+            .expect("the takeover must return within its bound while the commit is stalled");
+        assert!(
+            matches!(takeover, AttemptDisposition::Pending),
+            "the takeover must return Pending, not block or claim: {takeover:?}"
+        );
+        // The durable bytes a restart reads still say pending:
+        // the cleanup_pending record landed, the clean record has
+        // not. Poll the file directly (a store load would block on
+        // the stalled append's lock).
+        let record_file = dir.join("att-test-001.jsonl");
+        let start = std::time::Instant::now();
+        let last_disposition = loop {
+            if let Ok(text) = std::fs::read_to_string(&record_file) {
+                if let Some(last) = text.lines().filter(|l| !l.trim().is_empty()).last() {
+                    if last.contains("\"disposition\":\"cleanup_pending\"") {
+                        break "cleanup_pending";
+                    }
+                    if last.contains("\"disposition\":\"succeeded\"") {
+                        break "succeeded";
+                    }
+                }
+            }
+            if start.elapsed() > std::time::Duration::from_secs(5) {
+                break "timeout";
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert_eq!(
+            last_disposition, "cleanup_pending",
+            "after the timeout the durable store must still say pending, not clean"
+        );
+        drop(guard);
+        let installed = installer.join().expect("installer joins");
+        assert!(
+            matches!(installed, AttemptDisposition::Succeeded { .. }),
+            "the late clean completion must stand: {installed:?}"
+        );
+        assert!(!staging.exists(), "the verified cleanup must remove staging");
+        // A fresh restart after the late clean sees a resolved key.
+        let fresh2 = AttemptRegistry::new();
+        let (restored, warnings) = fresh2.restore_blocked(&dir);
+        assert!(warnings.is_empty(), "no warnings: {warnings:?}");
+        assert_eq!(restored, 0, "the late clean record unblocks the key");
+        assert!(!fresh2.is_blocked("proj-test", "step-test"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&cache_root);
+    }
+
+    // FR6 P1.1 — concurrent reconciliation generation allocation is
+    // serialized: N threads appending reconciled records with distinct
+    // references must land distinct generations, with no loader
+    // warnings. (Stress: the race window on the old code is the
+    // load-then-append gap; repeated rounds make it likely.)
+    #[test]
+    fn fr6_concurrent_reconciliation_generation_allocation_is_serialized() {
+        for round in 0..5 {
+            let dir = std::env::temp_dir()
+                .join(format!("owned_process_fr6_gen_alloc_test_{round}"));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let id = test_identity();
+            let mut handles = Vec::new();
+            for i in 0..8 {
+                let dir2 = dir.clone();
+                let id2 = id.clone();
+                handles.push(std::thread::spawn(move || {
+                    let reference = format!("op: reconciled round {round} writer {i}");
+                    append_reconciled_record(
+                        &dir2,
+                        &id2,
+                        &ReconciliationEvidence::verified(&reference),
+                    )
+                }));
+            }
+            for h in handles {
+                h.join().expect("appender joins").expect("append succeeds");
+            }
+            let (records, warnings) = load_attempt_records(&dir);
+            assert!(
+                warnings.is_empty(),
+                "round {round}: no loader warnings (same-generation conflict?): {warnings:?} {records:?}"
+            );
+            let mut generations: Vec<u64> = records.iter().map(|r| r.generation).collect();
+            generations.sort_unstable();
+            generations.dedup();
+            assert_eq!(
+                generations.len(),
+                8,
+                "round {round}: all 8 concurrent reconciliations must land distinct generations: {records:?}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    // FR6 P1.3 — a failed sync cannot certify: the commit append
+    // writes the clean bytes, the sync is reported failed, and
+    // the locked append truncates them back off, so no clean
+    // record is readable afterwards. The attempt is Uncertain and
+    // the key stays blocked on the cleanup-pending record.
+    #[test]
+    fn fr6_failed_sync_cannot_certify() {
+        let dir = std::env::temp_dir().join("owned_process_fr6_fail_sync_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache_root = std::env::temp_dir().join("owned_process_fr6_fail_sync_cache");
+        let _ = std::fs::remove_dir_all(&cache_root);
+        let staging = fr6_staging_file(&cache_root);
+        let attempt = fr6_terminal_ready_attempt(&dir, &cache_root);
+        // Stall both appends (1000ms each) so the fault can be
+        // flipped to fail_sync while the COMMIT append is stalled
+        // — after the pending record has landed.
+        let guard = AppendFaultGuard::set(&dir, 1000, false);
+        let attempt2 = Arc::clone(&attempt);
+        let installer = std::thread::spawn(move || {
+            attempt2.set_terminal(AttemptDisposition::Succeeded {
+                exit_code: 0,
+                result_frame: String::new(),
+                publication_proof: "test:clean".to_string(),
+                late_commit: false,
+            })
+        });
+        // Wait until the COMMIT append is inside its delay (the
+        // second delay entry: the pending record has landed and
+        // the cleanup has run).
+        let start = std::time::Instant::now();
+        loop {
+            if test_append_fault_entered_count(&dir) >= 2 {
+                break;
+            }
+            if start.elapsed() > std::time::Duration::from_secs(10) {
+                panic!("timed out waiting for the commit append to enter its delay");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // The commit append already read its delay; flip only the
+        // sync fault, so its write lands and its sync fails.
+        test_append_fault_set_sync(&dir, true);
+        let returned = installer.join().expect("installer joins");
+        test_append_fault_set_sync(&dir, false);
+        drop(guard);
+        assert!(
+            matches!(returned, AttemptDisposition::Uncertain { .. }),
+            "a failed sync must be Uncertain, never clean: {returned:?}"
+        );
+        assert!(!staging.exists(), "the verified cleanup ran before the commit");
+        // The unproven clean bytes must not survive: no
+        // "succeeded" line may be readable in the file.
+        let text = std::fs::read_to_string(dir.join("att-test-001.jsonl"))
+            .expect("record file must exist");
+        assert!(
+            !text.contains("\"disposition\":\"succeeded\""),
+            "a failed sync must leave no readable clean record: {text}"
+        );
+        let (records, warnings) = load_attempt_records(&dir);
+        assert!(warnings.is_empty(), "no warnings: {warnings:?}");
+        let dispositions: Vec<&str> = records.iter().map(|r| r.disposition.as_str()).collect();
+        assert_eq!(
+            dispositions,
+            ["cleanup_pending"],
+            "only the pending record may be durable after a failed sync: {dispositions:?}"
+        );
+        // Restart: the pending record blocks the key.
+        let fresh = AttemptRegistry::new();
+        let (restored, warnings) = fresh.restore_blocked(&dir);
+        assert!(warnings.is_empty(), "no warnings: {warnings:?}");
+        assert_eq!(restored, 1, "the pending attempt must block its key");
+        assert!(fresh.is_blocked("proj-test", "step-test"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&cache_root);
+    }
+
+    // FR6 P1.1 — the interprocess file lock actually excludes: a
+    // second open of the same store's lock file cannot take the
+    // exclusive lock while the guard holds it (the fs2 primitive
+    // the compound guard relies on for cross-process exclusion),
+    // and can once the guard drops.
+    #[test]
+    fn fr6_store_file_lock_excludes() {
+        use fs2::FileExt;
+        let dir = std::env::temp_dir().join("owned_process_fr6_file_lock_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let guard = record_store_lock_for(Some(&dir));
+        let file2 = open_store_lock_file(&dir).expect("open lock file");
+        assert!(
+            file2.try_lock_exclusive().is_err(),
+            "the second lock attempt must fail while the guard holds the file lock"
+        );
+        drop(guard);
+        assert!(
+            file2.try_lock_exclusive().is_ok(),
+            "the lock must be acquirable after the guard drops"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // FR6 P1.1 — a hand-built successor with the right generation
+    // and digest but the WRONG evidence must not release: the
+    // release re-verifies the stored evidence exactly, so a
+    // successor bound to a different reconciliation cannot free
+    // the key.
+    #[test]
+    fn fr6_release_wrong_evidence_is_refused() {
+        let dir = std::env::temp_dir().join("owned_process_fr6_wrong_evidence_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = test_identity();
+        let (registry, _attempt) = blocked_attempt_in_store(&dir);
+        append_reconciled_record(
+            &dir,
+            &id,
+            &ReconciliationEvidence::verified("op: reconciled, proof row-9"),
+        )
+        .unwrap();
+        let (records, warnings) = load_attempt_records(&dir);
+        assert!(warnings.is_empty(), "no warnings: {warnings:?}");
+        let record = records
+            .iter()
+            .find(|r| r.disposition == "reconciled")
+            .expect("a reconciled record exists");
+        // Correct generation, digest, second, and reference —
+        // but evidence for a different reconciliation.
+        let forged = ReconciliationSuccessor {
+            project_id: "proj-test".to_string(),
+            step_id: "step-test".to_string(),
+            attempt_id: "att-test-001".to_string(),
+            request_token: id.request_token.clone(),
+            reference: "op: reconciled, proof row-9".to_string(),
+            record_path: dir.join("att-test-001.jsonl"),
+            recorded_unix_secs: record.recorded_unix_secs,
+            generation: record.generation,
+            record_digest: record_digest(record),
+            evidence: ReconciliationEvidence::verified("op: a different reconciliation"),
+        };
+        assert!(
+            registry
+                .release_blocked("proj-test", "step-test", "att-test-001", &forged)
+                .is_err(),
+            "a successor with the wrong evidence must not release"
+        );
+        assert!(
+            registry.is_blocked("proj-test", "step-test"),
+            "the key must stay blocked after a refused wrong-evidence release"
+        );
+        // A fresh verify against the latest releases it.
+        let successor = registry
+            .verify_reconciliation_successor(&id, "op: reconciled, proof row-9")
+            .expect("verify successor");
+        assert!(
+            registry
+                .release_blocked("proj-test", "step-test", "att-test-001", &successor)
+                .expect("release succeeds"),
+            "a successor with the exact evidence must release"
+        );
         assert!(!registry.is_blocked("proj-test", "step-test"));
         let _ = std::fs::remove_dir_all(&dir);
     }

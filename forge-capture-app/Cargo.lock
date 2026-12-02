@@ -946,6 +946,7 @@ name = "forge-capture-app"
 version = "0.3.2"
 dependencies = [
  "forge-capture-core",
+ "fs2",
  "serde",
  "serde_json",
  "sha2",
