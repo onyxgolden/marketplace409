@@ -14,7 +14,7 @@
 use forge_capture_app::owned_process::{
     cleanup_attempt_dir, current_process_thread_count, load_attempt_records, AttemptControl,
     AttemptDisposition, AttemptIdentity, AttemptPhase, AttemptRegistry, CancelRequest, Deadlines,
-    ExpectedOutput, LaunchFaults, LaunchSpec, OwnedAttempt, OwnedProcess,
+    ExpectedOutput, LaunchFaults, LaunchSpec, NoRegistryProof, OwnedAttempt, OwnedProcess,
     PublicationReconciler, ReconcileOutcome, ReserveError,
 };
 use std::ffi::OsString;
@@ -130,7 +130,7 @@ fn w01_happy_path_result_ok_reconciled() {
     let expected_file = temp_file("w01");
     std::fs::write(&expected_file, b"bytes").unwrap();
     let attempt = launch("w01", "sleep", &["100"], fast_deadlines());
-    let disp = attempt.finalize(&FileExistsReconciler, Some(&expected_for(&expected_file)));
+    let disp = attempt.finalize(Arc::new(FileExistsReconciler), Some(&expected_for(&expected_file)));
     assert!(
         matches!(disp, AttemptDisposition::Succeeded { exit_code: 0, .. }),
         "W01: expected Succeeded(0), got {disp:?}"
@@ -167,7 +167,7 @@ fn w02_cancel_kills_grandchild_tree() {
         "W02: grandchild never started"
     );
     assert_eq!(attempt.request_cancel(), CancelRequest::Accepted);
-    let disp = attempt.finalize(&NoopReconciler, None);
+    let disp = attempt.finalize(Arc::new(NoopReconciler), None);
     assert!(
         matches!(disp, AttemptDisposition::Cancelled { .. }),
         "W02: expected Cancelled, got {disp:?}"
@@ -184,7 +184,7 @@ fn w03_cancel_before_result_is_cancelled() {
     let attempt = launch("w03", "never-exit", &[], fast_deadlines());
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(attempt.request_cancel(), CancelRequest::Accepted);
-    let disp = attempt.finalize(&NoopReconciler, None);
+    let disp = attempt.finalize(Arc::new(NoopReconciler), None);
     assert!(
         matches!(disp, AttemptDisposition::Cancelled { .. }),
         "W03: expected Cancelled, got {disp:?}"
@@ -207,7 +207,7 @@ fn w04_direct_exit_with_lingering_descendant() {
         &[&hb.to_string_lossy()],
         fast_deadlines(),
     );
-    let disp = attempt.finalize(&FileExistsReconciler, Some(&expected_for(&expected_file)));
+    let disp = attempt.finalize(Arc::new(FileExistsReconciler), Some(&expected_for(&expected_file)));
     assert!(
         matches!(disp, AttemptDisposition::Succeeded { exit_code: 0, .. }),
         "W04: expected Succeeded(0), got {disp:?}"
@@ -232,7 +232,7 @@ fn w05_attempt_deadline_kills_and_fails() {
         &[&hb.to_string_lossy(), "60000"],
         deadlines,
     );
-    let disp = attempt.finalize(&NoopReconciler, None);
+    let disp = attempt.finalize(Arc::new(NoopReconciler), None);
     assert!(
         matches!(disp, AttemptDisposition::Failed { .. }),
         "W05: expected Failed, got {disp:?}"
@@ -266,7 +266,7 @@ fn w06_late_publish_confirmed_after_cancel() {
     }
     assert!(out.exists(), "W06: helper never published");
     assert_eq!(attempt.request_cancel(), CancelRequest::Accepted);
-    let disp = attempt.finalize(&FileExistsReconciler, Some(&expected_for(&out)));
+    let disp = attempt.finalize(Arc::new(FileExistsReconciler), Some(&expected_for(&out)));
     assert!(
         matches!(disp, AttemptDisposition::Succeeded { .. }),
         "W06: expected Succeeded(late), got {disp:?}"
@@ -303,7 +303,7 @@ fn w07_frame_validation() {
         ),
     ] {
         let attempt = launch(tag, mode, &args, fast_deadlines());
-        let disp = attempt.finalize(&NoopReconciler, None);
+        let disp = attempt.finalize(Arc::new(NoopReconciler), None);
         assert!(
             matches!(disp, AttemptDisposition::Failed { .. }),
             "W07/{mode}: expected Failed, got {disp:?}"
@@ -341,7 +341,7 @@ fn w08_stdin_null_and_env_pass_through() {
     // FR1: an "ok" frame with no expected output is no longer a
     // success (nothing to reconcile), so the probe file itself is
     // the expected output here.
-    let disp = attempt.finalize(&FileExistsReconciler, Some(&expected_for(&probe)));
+    let disp = attempt.finalize(Arc::new(FileExistsReconciler), Some(&expected_for(&probe)));
     assert!(
         matches!(disp, AttemptDisposition::Succeeded { exit_code: 0, .. }),
         "W08: expected Succeeded, got {disp:?}"
@@ -374,7 +374,7 @@ fn w09_uncertain_is_blocking_not_a_pass() {
     // The attempt is not reconciled: a second finalize owns the
     // real terminal transition.
     assert_ne!(attempt.phase(), AttemptPhase::Reconciled);
-    let disp = attempt.finalize(&NoopReconciler, None);
+    let disp = attempt.finalize(Arc::new(NoopReconciler), None);
     assert!(
         matches!(disp, AttemptDisposition::Cancelled { .. }),
         "W09: finalize after the shutdown race must still Cancel, got {disp:?}"
@@ -457,7 +457,7 @@ fn w10_no_handle_or_thread_leak_over_cycles() {
     std::fs::write(&expected_file, b"bytes").unwrap();
     for i in 0..20 {
         let attempt = launch(&format!("w10-{i}"), "sleep", &["10"], fast_deadlines());
-        let disp = attempt.finalize(&FileExistsReconciler, Some(&expected_for(&expected_file)));
+        let disp = attempt.finalize(Arc::new(FileExistsReconciler), Some(&expected_for(&expected_file)));
         assert!(
             matches!(disp, AttemptDisposition::Succeeded { exit_code: 0, .. }),
             "W10: cycle must succeed, got {disp:?}"
@@ -486,14 +486,19 @@ fn w10_no_handle_or_thread_leak_over_cycles() {
 fn registry_shutdown_all_cancels_live_attempts() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let registry = AttemptRegistry::new();
-    let a1 = launch("reg1", "never-exit", &[], fast_deadlines());
-    let a2 = launch("reg2", "never-exit", &[], fast_deadlines());
+    // Reserve-before-spawn: the registry owns the key before any
+    // child exists, so a shutdown can never meet an already-running
+    // attempt it did not reserve.
+    let a1 = OwnedAttempt::reserve(identity("reg1"), fast_deadlines());
     registry
         .reserve(Arc::clone(&a1) as Arc<dyn AttemptControl>)
         .expect("reserve a1");
+    a1.spawn(spec_for(a1.identity(), "never-exit", &[]));
+    let a2 = OwnedAttempt::reserve(identity("reg2"), fast_deadlines());
     registry
         .reserve(Arc::clone(&a2) as Arc<dyn AttemptControl>)
         .expect("reserve a2");
+    a2.spawn(spec_for(a2.identity(), "never-exit", &[]));
     assert_eq!(registry.len(), 2);
     // The synthesis worker thread owns finalize; the registry's
     // shutdown only cancels and waits for the worker's terminal
@@ -501,11 +506,11 @@ fn registry_shutdown_all_cancels_live_attempts() {
     // finalize loop to observe it.
     let h1 = {
         let a = Arc::clone(&a1);
-        std::thread::spawn(move || a.finalize(&NoopReconciler, None))
+        std::thread::spawn(move || a.finalize(Arc::new(NoopReconciler), None))
     };
     let h2 = {
         let a = Arc::clone(&a2);
-        std::thread::spawn(move || a.finalize(&NoopReconciler, None))
+        std::thread::spawn(move || a.finalize(Arc::new(NoopReconciler), None))
     };
     let outcomes = registry.request_shutdown_all(Duration::from_secs(10));
     let d1 = h1.join().expect("finalize thread 1");
@@ -596,7 +601,7 @@ fn fr1_concurrent_launch_does_not_inherit_sibling_pipe_ends() {
     let child2 = launch("fr1iso2", "never-exit", &[], fast_deadlines());
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(child1.request_cancel(), CancelRequest::Accepted);
-    let disp = child1.finalize(&NoopReconciler, None);
+    let disp = child1.finalize(Arc::new(NoopReconciler), None);
     assert!(
         matches!(disp, AttemptDisposition::Cancelled { .. }),
         "child 1 must Cancel, got {disp:?}"
@@ -617,7 +622,7 @@ fn fr1_concurrent_launch_does_not_inherit_sibling_pipe_ends() {
     // Cleanup: child 2 dies too (it held child 1's pipe open while
     // it lived, if the launcher leaked).
     assert_eq!(child2.request_cancel(), CancelRequest::Accepted);
-    let disp2 = child2.finalize(&NoopReconciler, None);
+    let disp2 = child2.finalize(Arc::new(NoopReconciler), None);
     assert!(
         matches!(disp2, AttemptDisposition::Cancelled { .. }),
         "child 2 must Cancel, got {disp2:?}"
@@ -640,7 +645,7 @@ fn fr1_failed_frame_with_committed_proof_is_late_success() {
     let expected_file = temp_file("fr1-late");
     std::fs::write(&expected_file, b"bytes").unwrap();
     let attempt = launch("fr1late", "fail-result", &["synthetic failure"], fast_deadlines());
-    let disp = attempt.finalize(&FileExistsReconciler, Some(&expected_for(&expected_file)));
+    let disp = attempt.finalize(Arc::new(FileExistsReconciler), Some(&expected_for(&expected_file)));
     assert!(
         matches!(disp, AttemptDisposition::Succeeded { .. }),
         "failed frame + committed proof must Succeed (late), got {disp:?}"
@@ -658,7 +663,7 @@ fn fr1_missing_file_unresolved_intent_is_uncertain() {
     let attempt = launch("fr1miss", "never-exit", &[], fast_deadlines());
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(attempt.request_cancel(), CancelRequest::Accepted);
-    let disp = attempt.finalize(&UncertainReconciler, Some(&expected_for(&missing)));
+    let disp = attempt.finalize(Arc::new(UncertainReconciler), Some(&expected_for(&missing)));
     assert!(
         matches!(disp, AttemptDisposition::Uncertain { .. }),
         "missing file + unresolved intent must be Uncertain, got {disp:?}"
@@ -676,7 +681,7 @@ fn fr1_missing_file_denied_is_cancelled() {
     let attempt = launch("fr1miss2", "never-exit", &[], fast_deadlines());
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(attempt.request_cancel(), CancelRequest::Accepted);
-    let disp = attempt.finalize(&DeniedReconciler, Some(&expected_for(&missing)));
+    let disp = attempt.finalize(Arc::new(DeniedReconciler), Some(&expected_for(&missing)));
     assert!(
         matches!(disp, AttemptDisposition::Cancelled { .. }),
         "missing file + verified-absence denial must Cancel, got {disp:?}"
@@ -689,7 +694,7 @@ fn fr1_missing_file_denied_is_cancelled() {
 fn fr1_ok_frame_without_expected_is_failed() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let attempt = launch("fr1noexp", "sleep", &["100"], fast_deadlines());
-    let disp = attempt.finalize(&NoopReconciler, None);
+    let disp = attempt.finalize(Arc::new(NoopReconciler), None);
     assert!(
         matches!(disp, AttemptDisposition::Failed { .. }),
         "ok frame with no expected output must Fail, got {disp:?}"
@@ -710,7 +715,7 @@ fn fr1_huge_stdout_result_past_cap_succeeds() {
     let expected_file = temp_file("fr1huge");
     std::fs::write(&expected_file, b"bytes").unwrap();
     let attempt = launch("fr1huge", "huge-stdout", &[], fast_deadlines());
-    let disp = attempt.finalize(&FileExistsReconciler, Some(&expected_for(&expected_file)));
+    let disp = attempt.finalize(Arc::new(FileExistsReconciler), Some(&expected_for(&expected_file)));
     assert!(
         matches!(disp, AttemptDisposition::Succeeded { exit_code: 0, .. }),
         "RESULT past the log cap must Succeed, got {disp:?}"
@@ -725,7 +730,7 @@ fn fr1_huge_stdout_result_past_cap_succeeds() {
 fn fr1_many_result_frames_overflow_is_uncertain() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let attempt = launch("fr1many", "many-results", &[], fast_deadlines());
-    let disp = attempt.finalize(&NoopReconciler, None);
+    let disp = attempt.finalize(Arc::new(NoopReconciler), None);
     assert!(
         matches!(disp, AttemptDisposition::Uncertain { .. }),
         "sentinel overflow must be Uncertain, got {disp:?}"
@@ -739,7 +744,7 @@ fn fr1_many_result_frames_overflow_is_uncertain() {
 fn fr1_oversized_result_line_is_uncertain() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let attempt = launch("fr1over", "oversized-result", &[], fast_deadlines());
-    let disp = attempt.finalize(&NoopReconciler, None);
+    let disp = attempt.finalize(Arc::new(NoopReconciler), None);
     assert!(
         matches!(disp, AttemptDisposition::Uncertain { .. }),
         "oversized RESULT line must be Uncertain, got {disp:?}"
@@ -753,7 +758,7 @@ fn fr1_oversized_result_line_is_uncertain() {
 fn fr1_truncated_result_after_cap_is_uncertain() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let attempt = launch("fr1trunc", "truncated-result-after-cap", &[], fast_deadlines());
-    let disp = attempt.finalize(&NoopReconciler, None);
+    let disp = attempt.finalize(Arc::new(NoopReconciler), None);
     assert!(
         matches!(disp, AttemptDisposition::Uncertain { .. }),
         "truncated RESULT after the cap must be Uncertain, got {disp:?}"
@@ -930,7 +935,7 @@ fn fr1_reserve_before_spawn_duplicate_spawns_no_child() {
     );
     // Cleanup: the first attempt dies; the duplicate stays Reserved.
     assert_eq!(first.request_cancel(), CancelRequest::Accepted);
-    let disp = first.finalize(&NoopReconciler, None);
+    let disp = first.finalize(Arc::new(NoopReconciler), None);
     assert!(
         matches!(disp, AttemptDisposition::Cancelled { .. }),
         "first must Cancel, got {disp:?}"
@@ -978,7 +983,7 @@ fn fr1_completion_cancel_barrier_is_stale_after_success() {
     let expected_file = temp_file("fr1-barrier");
     std::fs::write(&expected_file, b"bytes").unwrap();
     let attempt = launch("fr1bar", "sleep", &["100"], fast_deadlines());
-    let disp = attempt.finalize(&FileExistsReconciler, Some(&expected_for(&expected_file)));
+    let disp = attempt.finalize(Arc::new(FileExistsReconciler), Some(&expected_for(&expected_file)));
     assert!(
         matches!(disp, AttemptDisposition::Succeeded { .. }),
         "must Succeed, got {disp:?}"
@@ -1020,10 +1025,9 @@ fn fr1_delayed_second_finalize_returns_same_disposition() {
     let attempt = launch("fr1conc", "never-exit", &[], fast_deadlines());
     assert_eq!(attempt.request_cancel(), CancelRequest::Accepted);
     let other = Arc::clone(&attempt);
-    let r1 = NoopReconciler;
-    let handle = std::thread::spawn(move || other.finalize(&r1, None));
+    let handle = std::thread::spawn(move || other.finalize(Arc::new(NoopReconciler), None));
     let started = Instant::now();
-    let disp2 = attempt.finalize(&NoopReconciler, None);
+    let disp2 = attempt.finalize(Arc::new(NoopReconciler), None);
     let waited = started.elapsed();
     let disp1 = handle.join().expect("finalize thread");
     assert!(
@@ -1143,7 +1147,7 @@ fn fr1_late_commit_provenance_is_separate() {
     let expected_file = temp_file("fr1-prov-ok");
     std::fs::write(&expected_file, b"bytes").unwrap();
     let attempt = launch("fr1prov1", "sleep", &["100"], fast_deadlines());
-    let disp = attempt.finalize(&FileExistsReconciler, Some(&expected_for(&expected_file)));
+    let disp = attempt.finalize(Arc::new(FileExistsReconciler), Some(&expected_for(&expected_file)));
     assert!(disp.is_success(), "normal success expected, got {disp:?}");
     assert!(
         !disp.is_late_commit(),
@@ -1158,7 +1162,7 @@ fn fr1_late_commit_provenance_is_separate() {
         &["synthetic failure"],
         fast_deadlines(),
     );
-    let disp2 = attempt2.finalize(&FileExistsReconciler, Some(&expected_for(&expected_file2)));
+    let disp2 = attempt2.finalize(Arc::new(FileExistsReconciler), Some(&expected_for(&expected_file2)));
     assert!(
         disp2.is_success(),
         "a late commit must Succeed, got {disp2:?}"
@@ -1172,7 +1176,7 @@ fn fr1_late_commit_provenance_is_separate() {
     let expected_file3 = temp_file("fr1-prov-nz");
     std::fs::write(&expected_file3, b"bytes").unwrap();
     let attempt3 = launch("fr1prov3", "nonzero-ok", &[], fast_deadlines());
-    let disp3 = attempt3.finalize(&FileExistsReconciler, Some(&expected_for(&expected_file3)));
+    let disp3 = attempt3.finalize(Arc::new(FileExistsReconciler), Some(&expected_for(&expected_file3)));
     assert!(
         disp3.is_success(),
         "a nonzero-ok late commit must Succeed, got {disp3:?}"
@@ -1196,7 +1200,10 @@ fn fr1_reconcile_overrun_downgrades_to_uncertain() {
     std::fs::write(&expected_file, b"bytes").unwrap();
     let attempt = launch("fr1over", "sleep", &["100"], fast_deadlines());
     let started = Instant::now();
-    let disp = attempt.finalize(&SlowReconciler, Some(&expected_for(&expected_file)));
+    let disp = attempt.finalize(
+        Arc::new(SlowReconciler),
+        Some(&expected_for(&expected_file)),
+    );
     assert!(
         matches!(disp, AttemptDisposition::Uncertain { .. }),
         "a confirmation after the reconcile budget must downgrade to Uncertain, got {disp:?}"
@@ -1232,16 +1239,21 @@ fn fr1_record_and_cleanup_wired_into_terminal_path() {
     attempt.set_record_dir(record_dir.clone());
     attempt.set_cache_root(cache_root.clone());
     attempt.spawn(spec_for(&id, "sleep", &["100"]));
-    let disp = attempt.finalize(&FileExistsReconciler, Some(&expected_for(&expected_file)));
+    let disp = attempt.finalize(Arc::new(FileExistsReconciler), Some(&expected_for(&expected_file)));
     assert!(disp.is_success(), "must Succeed, got {disp:?}");
     let record_path = attempt.last_record_path().expect("record path recorded");
     assert!(record_path.exists(), "record file must exist: {record_path:?}");
     let (records, warnings) = load_attempt_records(&record_dir);
     assert!(warnings.is_empty(), "no warnings: {warnings:?}");
-    assert_eq!(records.len(), 1);
-    assert_eq!(records[0].disposition, "succeeded");
-    assert_eq!(records[0].attempt_id, id.attempt_id);
-    assert!(!records[0].late_commit);
+    assert_eq!(
+        records.len(),
+        2,
+        "prelaunch 'reserved' plus terminal 'succeeded': {records:?}"
+    );
+    assert_eq!(records[0].disposition, "reserved");
+    assert_eq!(records[1].disposition, "succeeded");
+    assert_eq!(records[1].attempt_id, id.attempt_id);
+    assert!(!records[1].late_commit);
     let cleanup = attempt.last_cleanup().expect("cleanup must have run");
     assert!(
         cleanup.removed.contains(&staging),
@@ -1273,12 +1285,534 @@ fn fr1_restart_uncertain_record_survives() {
     assert_eq!(attempt.phase(), AttemptPhase::UncertainCleanup);
     let (records, warnings) = load_attempt_records(&record_dir);
     assert!(warnings.is_empty(), "no warnings: {warnings:?}");
-    assert_eq!(records.len(), 1);
-    assert_eq!(records[0].disposition, "uncertain");
-    assert_eq!(records[0].attempt_id, id.attempt_id);
+    assert_eq!(
+        records.len(),
+        2,
+        "prelaunch 'reserved' plus terminal 'uncertain': {records:?}"
+    );
+    assert_eq!(records[0].disposition, "reserved");
+    assert_eq!(records[1].disposition, "uncertain");
+    assert_eq!(records[1].attempt_id, id.attempt_id);
     assert!(
         attempt.last_cleanup().is_none(),
         "uncertain must not clean up evidence"
+    );
+    let _ = std::fs::remove_dir_all(&record_dir);
+}
+
+// ---------------------------------------------------------------------------
+// FR2 tests (verdict drop 91743bfc, PR #874 NEEDS CHANGES at 0e24e25).
+// Phase 1: behavior changes testable through the existing public API
+// (these compile against the unfixed head, so they are the red-before
+// evidence on real Windows). Phase 2 (new APIs: spawn_with /
+// launch_with, release_blocked / restore_blocked, record-store
+// poison, launch_delay_ms fault) is added with the implementation.
+// ---------------------------------------------------------------------------
+
+/// A reconciler that never answers within the test's patience: it
+/// sleeps 30s and only then confirms. A bounded reconciler must stop
+/// waiting at the reconcile budget, not at the reconciler.
+struct BlockedReconciler;
+impl PublicationReconciler for BlockedReconciler {
+    fn reconcile(
+        &self,
+        _attempt: &AttemptIdentity,
+        _expected: &ExpectedOutput,
+    ) -> ReconcileOutcome {
+        std::thread::sleep(Duration::from_secs(30));
+        ReconcileOutcome::Confirmed {
+            publication_proof: "test:blocked-confirm".to_string(),
+        }
+    }
+}
+
+/// A reconciler that denies only after a long sleep: the denial
+/// arrives after the reconcile budget, so the outcome must be
+/// Uncertain, never the late denial's Failed.
+struct SlowDeniedReconciler;
+impl PublicationReconciler for SlowDeniedReconciler {
+    fn reconcile(
+        &self,
+        _attempt: &AttemptIdentity,
+        _expected: &ExpectedOutput,
+    ) -> ReconcileOutcome {
+        std::thread::sleep(Duration::from_secs(11));
+        ReconcileOutcome::Denied {
+            reason: "test:slow-denial".to_string(),
+        }
+    }
+}
+
+// FR2 P1.2 — an uncertain attempt stays blocked: normal terminal
+// cleanup must not remove it, and a duplicate reservation for the
+// same key is rejected as blocked.
+#[test]
+fn fr2_uncertain_blocks_retry_after_remove_attempt() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let registry = AttemptRegistry::new();
+    let attempt = OwnedAttempt::reserve(identity("fr2unc"), fast_deadlines());
+    registry
+        .reserve(Arc::clone(&attempt) as Arc<dyn AttemptControl>)
+        .expect("reserve");
+    attempt.spawn(spec_for(attempt.identity(), "never-exit", &[]));
+    assert_eq!(attempt.phase(), AttemptPhase::Running);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(attempt.request_cancel(), CancelRequest::Accepted);
+    let missing = temp_file("fr2-unc");
+    let disp = attempt.finalize(Arc::new(UncertainReconciler), Some(&expected_for(&missing)));
+    assert!(
+        matches!(disp, AttemptDisposition::Uncertain { .. }),
+        "unresolved intent must be Uncertain, got {disp:?}"
+    );
+    let attempt_id = attempt.identity().attempt_id.clone();
+    assert!(
+        !registry.remove_if_terminal("proj-w-battery", "step-fr2unc", &attempt_id),
+        "uncertain cleanup must not be removable by normal terminal cleanup"
+    );
+    assert!(
+        registry.is_blocked("proj-w-battery", "step-fr2unc"),
+        "uncertain attempt must still block its key"
+    );
+    let dup = OwnedAttempt::reserve(
+        AttemptIdentity::new(
+            "proj-w-battery",
+            "step-fr2unc",
+            unique("att-fr2unc2"),
+            "tok-fr2unc2",
+        ),
+        fast_deadlines(),
+    );
+    assert!(
+        matches!(
+            registry.reserve(dup),
+            Err(ReserveError::BlockedUncertain { .. })
+        ),
+        "a duplicate reservation for an uncertain key must be blocked"
+    );
+}
+
+// FR2 P1.1/P1.2 — a shutdown that times out installs durable
+// blocking uncertainty (record + phase), never a bare value that
+// leaves the registry free to retry the key.
+#[test]
+fn fr2_shutdown_timeout_is_durable_uncertain() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let record_dir =
+        std::env::temp_dir().join(format!("owned-process-fr2-shutdown-{}", unique("shutdown")));
+    let attempt = OwnedAttempt::reserve(identity("fr2shutdown"), fast_deadlines());
+    attempt.set_record_dir(record_dir.clone());
+    attempt.spawn(spec_for(attempt.identity(), "never-exit", &[]));
+    assert_eq!(attempt.phase(), AttemptPhase::Running);
+    // No finalize worker runs: the shutdown's bounded wait expires
+    // with the tree unproved.
+    let disp = attempt.shutdown(Duration::from_secs(1));
+    assert!(
+        matches!(disp, AttemptDisposition::Uncertain { .. }),
+        "shutdown timeout must be Uncertain, got {disp:?}"
+    );
+    assert_eq!(
+        attempt.phase(),
+        AttemptPhase::UncertainCleanup,
+        "shutdown timeout must install blocking uncertainty, not a bare value"
+    );
+    let (records, warnings) = load_attempt_records(&record_dir);
+    assert!(warnings.is_empty(), "no warnings: {warnings:?}");
+    assert!(
+        records.iter().any(|r| r.disposition == "uncertain"),
+        "shutdown timeout must write a durable uncertain record: {records:?}"
+    );
+    let _ = std::fs::remove_dir_all(&record_dir);
+}
+
+// FR2 P1.3 — a RESULT frame whose identity does not match the
+// expected output is a failure, even when the reconciler confirms
+// the file exists: the frame is never bound to the claim on a
+// filename alone.
+#[test]
+fn fr2_wrong_frame_identity_is_failed() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let expected_file = temp_file("fr2-frame");
+    std::fs::write(&expected_file, b"bytes").unwrap();
+    let path_str = expected_file.to_string_lossy().to_string();
+    let attempt = launch(
+        "fr2frame",
+        "result-identity",
+        &[&path_str, "sha-aaa", "tyler", "ok"],
+        fast_deadlines(),
+    );
+    let mut expected = expected_for(&expected_file);
+    expected.sha256 = "sha-bbb".to_string();
+    let disp = attempt.finalize(Arc::new(FileExistsReconciler), Some(&expected));
+    assert!(
+        matches!(disp, AttemptDisposition::Failed { .. }),
+        "a frame claiming a different sha must Fail, got {disp:?}"
+    );
+    if let AttemptDisposition::Failed { reason } = &disp {
+        assert!(
+            reason.contains("identity"),
+            "the failure must name the identity mismatch: {reason}"
+        );
+    }
+    let _ = std::fs::remove_file(&expected_file);
+}
+
+// FR2 P1.3 — a finalize that starts late must not get fresh
+// terminal budgets: the child exits at ~25s of a 30s dispatch
+// deadline, so the 11s reconciler must be cut off by the ~5s that
+// remain, and the whole finalize must land near the deadline.
+#[test]
+fn fr2_delayed_finalize_uses_remaining_budget() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let expected_file = temp_file("fr2-delayed");
+    std::fs::write(&expected_file, b"bytes").unwrap();
+    let started = Instant::now();
+    let attempt = launch("fr2delayed", "sleep", &["25000"], fast_deadlines());
+    let disp = attempt.finalize(
+        Arc::new(SlowReconciler),
+        Some(&expected_for(&expected_file)),
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(disp, AttemptDisposition::Uncertain { .. }),
+        "delayed finalize must be Uncertain, got {disp:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(33),
+        "delayed finalize must use the remaining dispatch budget, took {elapsed:?}"
+    );
+    let _ = std::fs::remove_file(&expected_file);
+}
+
+// FR2 P1.2 — a cleanup failure is Uncertain, never the clean
+// disposition it could not prove: the staging evidence stays.
+#[test]
+fn fr2_cleanup_failure_is_uncertain() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let cache_file = temp_file("fr2-cache-file");
+    std::fs::write(&cache_file, b"not a directory").unwrap();
+    let attempt = OwnedAttempt::reserve(identity("fr2cleanup"), fast_deadlines());
+    attempt.set_cache_root(cache_file.clone());
+    attempt.spawn(spec_for(attempt.identity(), "sleep", &["100"]));
+    let disp = attempt.finalize(Arc::new(NoopReconciler), None);
+    assert!(
+        matches!(disp, AttemptDisposition::Uncertain { .. }),
+        "a cleanup failure must be Uncertain, got {disp:?}"
+    );
+    assert_eq!(attempt.phase(), AttemptPhase::UncertainCleanup);
+    assert!(
+        attempt.last_cleanup().is_some(),
+        "the failed cleanup must be recorded"
+    );
+    let _ = std::fs::remove_file(&cache_file);
+}
+
+// FR2 P1.3 — a reconciler that blocks past the budget must be cut
+// off: the finalize returns Uncertain within the reconcile budget,
+// not after the reconciler's 30s sleep.
+#[test]
+fn fr2_blocked_reconciler_is_bounded() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let expected_file = temp_file("fr2-blocked");
+    std::fs::write(&expected_file, b"bytes").unwrap();
+    let started = Instant::now();
+    let attempt = launch("fr2blocked", "sleep", &["100"], fast_deadlines());
+    let disp = attempt.finalize(
+        Arc::new(BlockedReconciler),
+        Some(&expected_for(&expected_file)),
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(disp, AttemptDisposition::Uncertain { .. }),
+        "a blocked reconciler must resolve to Uncertain, got {disp:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(20),
+        "a blocked reconciler must be bounded, took {elapsed:?}"
+    );
+    let _ = std::fs::remove_file(&expected_file);
+}
+
+// FR2 P1.3 — a denial that arrives after the reconcile budget is
+// not a Failed: the outcome is Uncertain, because the denial was
+// never established within the budget.
+#[test]
+fn fr2_slow_denied_is_uncertain_not_denied() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let expected_file = temp_file("fr2-slowdenied");
+    std::fs::write(&expected_file, b"bytes").unwrap();
+    let attempt = launch("fr2slowdenied", "sleep", &["100"], fast_deadlines());
+    let disp = attempt.finalize(
+        Arc::new(SlowDeniedReconciler),
+        Some(&expected_for(&expected_file)),
+    );
+    assert!(
+        matches!(disp, AttemptDisposition::Uncertain { .. }),
+        "a denial after the reconcile budget must be Uncertain, got {disp:?}"
+    );
+    let _ = std::fs::remove_file(&expected_file);
+}
+
+// ---------------------------------------------------------------------------
+// FR2 phase 2 (new APIs: spawn_with / launch_with, restore_blocked,
+// launch_delay_ms fault).
+// ---------------------------------------------------------------------------
+
+// FR2 P1.1 — the launch/finalize ownership barrier: a finalize that
+// races a launch must wait for the install, never certify a vacuous
+// tree-zero proof while the child is running but not yet installed.
+// The launch delay holds the child resumed-but-uninstalled for 3s;
+// a finalize called during that window must return only after the
+// install (and the verified kill), with the heartbeat stopped.
+#[test]
+fn fr2_launch_finalize_race_no_vacuous_cancel() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let hb = temp_file("fr2-race-hb");
+    let hb_str = hb.to_string_lossy().to_string();
+    let attempt = OwnedAttempt::reserve(identity("fr2race"), fast_deadlines());
+    let spec = spec_for(attempt.identity(), "sleep-heartbeat", &[&hb_str, "60000"]).with_faults(
+        LaunchFaults {
+            launch_delay_ms: 3000,
+            ..Default::default()
+        },
+    );
+    let worker = {
+        let a = Arc::clone(&attempt);
+        std::thread::spawn(move || a.spawn_with(spec, Arc::new(NoRegistryProof), None))
+    };
+    // Wait until the spawn has entered the launch (phase
+    // Launching), then give it time to reach the post-resume delay
+    // — the finalize below must land while the child is running
+    // but not yet installed.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while attempt.phase() != AttemptPhase::Launching && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        attempt.phase(),
+        AttemptPhase::Launching,
+        "the spawn must be in flight"
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(attempt.request_cancel(), CancelRequest::Accepted);
+    let started = Instant::now();
+    let disp = attempt.finalize(Arc::new(NoopReconciler), None);
+    let elapsed = started.elapsed();
+    worker.join().expect("spawn thread");
+    assert!(
+        matches!(disp, AttemptDisposition::Cancelled { .. }),
+        "the raced finalize must Cancel, got {disp:?}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(1500),
+        "finalize must wait for the install, not certify a vacuous proof: took {elapsed:?}"
+    );
+    assert_heartbeat_stopped(&hb);
+}
+
+// FR2 P1.1 — a cancel recorded before spawn prevents the child from
+// ever running: pre-resume barrier (the child is never created).
+#[test]
+fn fr2_cancel_before_spawn_never_runs_child() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let hb = temp_file("fr2-prespawn-hb");
+    let hb_str = hb.to_string_lossy().to_string();
+    let attempt = OwnedAttempt::reserve(identity("fr2prespawn"), fast_deadlines());
+    assert_eq!(attempt.request_cancel(), CancelRequest::Accepted);
+    attempt.spawn(spec_for(
+        attempt.identity(),
+        "sleep-heartbeat",
+        &[&hb_str, "60000"],
+    ));
+    assert!(
+        matches!(
+            attempt.disposition(),
+            Some(AttemptDisposition::Cancelled { .. })
+        ),
+        "a cancel before spawn must Cancel: {:?}",
+        attempt.disposition()
+    );
+    assert_eq!(attempt.phase(), AttemptPhase::Reconciled);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        read_heartbeat(&hb).is_none(),
+        "a cancel before spawn must never run the child"
+    );
+}
+
+// FR2 P1.3 — a synthesis attempt finalized without its expected
+// output holds Uncertain: no disposition that was never reconciled
+// is returned.
+#[test]
+fn fr2_finalize_without_expected_on_synthesis_is_uncertain() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let expected_file = temp_file("fr2-noexp");
+    std::fs::write(&expected_file, b"bytes").unwrap();
+    let expected = expected_for(&expected_file);
+    let id = identity("fr2noexp");
+    let attempt = OwnedAttempt::launch_with(
+        id.clone(),
+        spec_for(&id, "sleep", &["100"]),
+        fast_deadlines(),
+        Arc::new(FileExistsReconciler),
+        Some(&expected),
+    );
+    let disp = attempt.finalize(Arc::new(NoopReconciler), None);
+    assert!(
+        matches!(disp, AttemptDisposition::Uncertain { .. }),
+        "a synthesis attempt finalized without its expected output must hold Uncertain, got {disp:?}"
+    );
+    let _ = std::fs::remove_file(&expected_file);
+}
+
+// FR2 P1.3 — a launch failure with an expected output is reconciled
+// at spawn: unresolved intent holds Uncertain, a denial keeps the
+// Failed.
+#[test]
+fn fr2_launch_failure_with_unresolved_intent_is_uncertain() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let expected_file = temp_file("fr2-launchfail");
+    std::fs::write(&expected_file, b"bytes").unwrap();
+    let expected = expected_for(&expected_file);
+    let id = identity("fr2launchfail");
+    let attempt = OwnedAttempt::launch_with(
+        id.clone(),
+        spec_for(&id, "sleep", &["100"]).with_faults(LaunchFaults {
+            fail_spawn: true,
+            ..Default::default()
+        }),
+        fast_deadlines(),
+        Arc::new(UncertainReconciler),
+        Some(&expected),
+    );
+    assert!(
+        matches!(
+            attempt.disposition(),
+            Some(AttemptDisposition::Uncertain { .. })
+        ),
+        "a launch failure with unresolved intent must be Uncertain: {:?}",
+        attempt.disposition()
+    );
+
+    let id = identity("fr2launchfail2");
+    let attempt = OwnedAttempt::launch_with(
+        id.clone(),
+        spec_for(&id, "sleep", &["100"]).with_faults(LaunchFaults {
+            fail_spawn: true,
+            ..Default::default()
+        }),
+        fast_deadlines(),
+        Arc::new(DeniedReconciler),
+        Some(&expected),
+    );
+    assert!(
+        matches!(
+            attempt.disposition(),
+            Some(AttemptDisposition::Failed { .. })
+        ),
+        "a launch failure with a denial keeps the Failed: {:?}",
+        attempt.disposition()
+    );
+    let _ = std::fs::remove_file(&expected_file);
+}
+
+// FR2 P1.3 — a prelaunch cancel with an expected output is
+// reconciled at spawn: unresolved intent holds Uncertain, a denial
+// keeps the Cancelled.
+#[test]
+fn fr2_prelaunch_cancel_with_expected_reconciles() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let expected_file = temp_file("fr2-precan");
+    std::fs::write(&expected_file, b"bytes").unwrap();
+    let expected = expected_for(&expected_file);
+    let attempt = OwnedAttempt::reserve(identity("fr2precan"), fast_deadlines());
+    assert_eq!(attempt.request_cancel(), CancelRequest::Accepted);
+    attempt.spawn_with(
+        spec_for(attempt.identity(), "sleep", &["100"]),
+        Arc::new(UncertainReconciler),
+        Some(&expected),
+    );
+    assert!(
+        matches!(
+            attempt.disposition(),
+            Some(AttemptDisposition::Uncertain { .. })
+        ),
+        "a prelaunch cancel with unresolved intent must be Uncertain: {:?}",
+        attempt.disposition()
+    );
+
+    let attempt = OwnedAttempt::reserve(identity("fr2precan2"), fast_deadlines());
+    assert_eq!(attempt.request_cancel(), CancelRequest::Accepted);
+    attempt.spawn_with(
+        spec_for(attempt.identity(), "sleep", &["100"]),
+        Arc::new(DeniedReconciler),
+        Some(&expected),
+    );
+    assert!(
+        matches!(
+            attempt.disposition(),
+            Some(AttemptDisposition::Cancelled { .. })
+        ),
+        "a prelaunch cancel with a denial keeps the Cancelled: {:?}",
+        attempt.disposition()
+    );
+    let _ = std::fs::remove_file(&expected_file);
+}
+
+// FR2 P1.2 — crash before terminal: the child is dropped without a
+// finalize, and the restart loader blocks the key from the
+// prelaunch record alone — no retry until an authorized release.
+#[test]
+fn fr2_crash_before_terminal_blocks_on_restart() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let record_dir =
+        std::env::temp_dir().join(format!("owned-process-fr2-crash-{}", unique("crash")));
+    let hb = temp_file("fr2-crash-hb");
+    let hb_str = hb.to_string_lossy().to_string();
+    let registry = AttemptRegistry::new();
+    let attempt = OwnedAttempt::reserve(identity("fr2crash"), fast_deadlines());
+    attempt.set_record_dir(record_dir.clone());
+    registry
+        .reserve(Arc::clone(&attempt) as Arc<dyn AttemptControl>)
+        .expect("reserve");
+    attempt.spawn(spec_for(
+        attempt.identity(),
+        "sleep-heartbeat",
+        &[&hb_str, "60000"],
+    ));
+    assert_eq!(attempt.phase(), AttemptPhase::Running);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while read_heartbeat(&hb).is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(read_heartbeat(&hb).is_some(), "child never started");
+    // Crash: drop the registry first (releasing its Arc), then the
+    // attempt, without any finalize. The Drop backstop kills the
+    // tree; the prelaunch record is the only durable evidence.
+    drop(registry);
+    drop(attempt);
+    assert_heartbeat_stopped(&hb);
+    // Restart: a fresh registry loads the store and blocks the key.
+    let registry = AttemptRegistry::new();
+    let (restored, warnings) = registry.restore_blocked(&record_dir);
+    assert!(warnings.is_empty(), "no warnings: {warnings:?}");
+    assert_eq!(restored, 1, "the crashed attempt must block its key");
+    assert!(registry.is_blocked("proj-w-battery", "step-fr2crash"));
+    assert!(registry.record_store_unavailable().is_none());
+    let dup = OwnedAttempt::reserve(
+        AttemptIdentity::new(
+            "proj-w-battery",
+            "step-fr2crash",
+            unique("att-fr2crash2"),
+            "tok-fr2crash2",
+        ),
+        fast_deadlines(),
+    );
+    assert!(
+        matches!(
+            registry.reserve(dup),
+            Err(ReserveError::BlockedUncertain { .. })
+        ),
+        "a retry after a crash must be blocked until reconciled"
     );
     let _ = std::fs::remove_dir_all(&record_dir);
 }
