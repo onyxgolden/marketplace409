@@ -2912,6 +2912,24 @@ struct TestAppendFault {
     /// The bytes are on disk but unproven; the locked append
     /// must truncate them back off (FR6 P1.3).
     fail_sync: bool,
+    /// Fail ONLY the commit sync (the second sync_all) in the
+    /// append (FR8 P1): the frame sync succeeds, the commit
+    /// line is written, then its sync fails — a complete
+    /// frame+commit can remain readable. The loader's recovery
+    /// certification must decide it, never the append's
+    /// rollback.
+    fail_second_sync: bool,
+    /// Report the loader's recovery file sync as failed (FR8
+    /// P1): a structurally complete pair must not certify when
+    /// its durability cannot be re-proven on recovery.
+    fail_recovery_sync: bool,
+    /// Report the loader's recovery directory sync as failed
+    /// (FR8 P1).
+    fail_recovery_dir_sync: bool,
+    /// Report the loader's exact readback as mismatched (FR8
+    /// P1): the bytes re-read on recovery differ from the first
+    /// read.
+    fail_recovery_readback: bool,
     /// Write only a prefix of the line, then report the write as
     /// failed (FR7 P1.3): the torn bytes must be rolled back or
     /// the store marked uncertain — never left as a readable
@@ -2949,6 +2967,10 @@ fn test_append_fault_set(dir: &std::path::Path, delay_ms: u64, fail: bool) {
             delay_ms,
             fail,
             fail_sync: false,
+            fail_second_sync: false,
+            fail_recovery_sync: false,
+            fail_recovery_dir_sync: false,
+            fail_recovery_readback: false,
             partial_write: false,
             fail_truncate: false,
             fail_dir_sync: false,
@@ -3002,6 +3024,52 @@ fn test_append_fault_set_dir_sync(dir: &std::path::Path, fail_dir_sync: bool) {
         .unwrap_or_else(|e| e.into_inner());
     let entry = faults.entry(dir.to_path_buf()).or_default();
     entry.fail_dir_sync = fail_dir_sync;
+}
+
+/// Set only the fail_second_sync fault for a store (FR8 P1): only
+/// the commit sync (the second sync_all) in the append is
+/// reported failed; the frame sync succeeds.
+#[cfg(test)]
+fn test_append_fault_set_second_sync(dir: &std::path::Path, fail_second_sync: bool) {
+    let mut faults = TEST_RECORD_APPEND_FAULTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let entry = faults.entry(dir.to_path_buf()).or_default();
+    entry.fail_second_sync = fail_second_sync;
+}
+
+/// Set only the fail_recovery_sync fault for a store (FR8 P1):
+/// the loader's recovery file sync is reported failed, so a
+/// structurally complete pair must not certify.
+#[cfg(test)]
+fn test_append_fault_set_recovery_sync(dir: &std::path::Path, fail_recovery_sync: bool) {
+    let mut faults = TEST_RECORD_APPEND_FAULTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let entry = faults.entry(dir.to_path_buf()).or_default();
+    entry.fail_recovery_sync = fail_recovery_sync;
+}
+
+/// Set only the fail_recovery_dir_sync fault for a store (FR8
+/// P1): the loader's recovery directory sync is reported failed.
+#[cfg(test)]
+fn test_append_fault_set_recovery_dir_sync(dir: &std::path::Path, fail_recovery_dir_sync: bool) {
+    let mut faults = TEST_RECORD_APPEND_FAULTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let entry = faults.entry(dir.to_path_buf()).or_default();
+    entry.fail_recovery_dir_sync = fail_recovery_dir_sync;
+}
+
+/// Set only the fail_recovery_readback fault for a store (FR8
+/// P1): the loader's exact readback is reported mismatched.
+#[cfg(test)]
+fn test_append_fault_set_recovery_readback(dir: &std::path::Path, fail_recovery_readback: bool) {
+    let mut faults = TEST_RECORD_APPEND_FAULTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let entry = faults.entry(dir.to_path_buf()).or_default();
+    entry.fail_recovery_readback = fail_recovery_readback;
 }
 
 /// Test-only fault injection for the record-store lock file (FR7
@@ -3342,6 +3410,7 @@ const TAKEOVER_LOCK_BOUND: Duration = Duration::from_millis(250);
 /// line (the pre-FR7 format) is not a frame and is skipped with
 /// an `uncertain:` warning: no legacy fallback.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct FramedRecord {
     v: u32,
     sha256: String,
@@ -3358,6 +3427,7 @@ struct FramedRecord {
 /// crash/restart: no process-local state is needed to keep an
 /// unproven write uncertain.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct FramedCommit {
     v: u32,
     commit: String,
@@ -3696,6 +3766,12 @@ fn append_attempt_record_locked(
     // a torn frame line failing its digest), so the loader warns
     // and skips them. No destructive truncation of prior history
     // on unknown length: the prior length was established above.
+    // FR8 P1: rollback is best-effort — a `set_len` can fail,
+    // so it can never be made infallible, and its outcome never
+    // certifies anything. The loader's recovery certification is
+    // the authority for any complete pair a failed rollback
+    // leaves behind: the pair certifies only under the compound
+    // guard, never because the rollback did or did not run.
     let rollback = |file: &mut std::fs::File| -> bool {
         #[cfg(test)]
         let truncate_failed = {
@@ -3756,13 +3832,25 @@ fn append_attempt_record_locked(
     // silent success.
     // Test-only: the `fail_sync` fault reports the sync as failed
     // after the write (both syncs — a persistent sync failure
-    // fails every sync).
+    // fails every sync). The `fail_second_sync` fault (FR8 P1)
+    // fails only the commit sync below, so the frame sync
+    // succeeds and a complete frame+commit can remain readable.
     #[cfg(test)]
     let fail_sync = {
         let faults = TEST_RECORD_APPEND_FAULTS
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         faults.get(record_dir).map(|f| f.fail_sync).unwrap_or(false)
+    };
+    #[cfg(test)]
+    let fail_second_sync = {
+        let faults = TEST_RECORD_APPEND_FAULTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        faults
+            .get(record_dir)
+            .map(|f| f.fail_second_sync)
+            .unwrap_or(false)
     };
     let sync_result = file.sync_all();
     #[cfg(test)]
@@ -3786,7 +3874,7 @@ fn append_attempt_record_locked(
     }
     let sync_result = file.sync_all();
     #[cfg(test)]
-    let sync_result = if fail_sync {
+    let sync_result = if fail_sync || fail_second_sync {
         Err(std::io::Error::new(
             std::io::ErrorKind::Other,
             "test-injected record sync failure",
@@ -3973,49 +4061,151 @@ fn load_attempt_records_locked(record_dir: &Path) -> (Vec<AttemptRecord>, Vec<St
         // (torn write, corrupt bytes, legacy bare record JSON) is
         // skipped with an `uncertain:` warning — no legacy
         // fallback.
-        let mut frames: Vec<(usize, FramedRecord)> = Vec::new();
-        let mut commits: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for (n, line) in text.lines().enumerate() {
-            let line = line.trim();
+        //
+        // FR8 P1 — ordered adjacent one-to-one frame/commit
+        // pairs. A commit line certifies ONLY the immediately
+        // preceding frame with the same digest: a commit before
+        // its frame, an orphan commit, a duplicate commit line,
+        // and a commit that does not match the pending frame are
+        // all rejected, and a later frame may never borrow an old
+        // commit. Two byte-identical adjacent pairs are still two
+        // valid pairs (FR5 agreeing-duplicates rule — a
+        // repair-append duplicating the installed disposition
+        // names the same outcome twice); only the extra commit
+        // line, not the repeated pair, is a duplicate. A final
+        // line without its newline terminator is a torn /
+        // interrupted append and is never certified, even when it
+        // parses. Every rejection warns naming the file, so the
+        // history is ambiguous for that attempt and every
+        // authority path HOLDs.
+        let mut certified: Vec<(usize, FramedRecord)> = Vec::new();
+        let mut pending: Option<(usize, FramedRecord)> = None;
+        let unterminated_final = !text.is_empty() && !text.ends_with('\n');
+        let line_count = text.lines().count();
+        for (n, raw_line) in text.lines().enumerate() {
+            let line_no = n + 1;
+            if line_no == line_count && unterminated_final {
+                // The final line never got its newline: the
+                // append was interrupted before the line closed.
+                // The bytes may parse, but they were never
+                // closed — never certify them.
+                if let Some((pn, _)) = pending.take() {
+                    warnings.push(format!(
+                        "uncertain write {}:{}: record has no commit line; skipped",
+                        path.display(),
+                        pn + 1
+                    ));
+                }
+                warnings.push(format!(
+                    "uncertain record {}:{}: final line has no newline terminator; skipped",
+                    path.display(),
+                    line_no
+                ));
+                continue;
+            }
+            let line = raw_line.trim();
             if line.is_empty() {
                 continue;
             }
+            // A commit line certifies only the pending frame with
+            // the same digest. Anything else is an orphan: a
+            // commit before its frame, a commit with no frame at
+            // all, a duplicate commit line, or a commit for a
+            // different digest.
             if let Ok(commit) = serde_json::from_str::<FramedCommit>(line) {
                 if commit.v == 1 {
-                    commits.insert(commit.commit);
+                    match pending.take() {
+                        Some((pn, frame)) if frame.sha256 == commit.commit => {
+                            certified.push((pn, frame));
+                        }
+                        Some((pn, _frame)) => {
+                            warnings.push(format!(
+                                "uncertain write {}:{}: record has no commit line; skipped",
+                                path.display(),
+                                pn + 1
+                            ));
+                            warnings.push(format!(
+                                "orphan commit {}:{}: commit line has no preceding frame with a matching digest; skipped",
+                                path.display(),
+                                line_no
+                            ));
+                        }
+                        None => {
+                            warnings.push(format!(
+                                "orphan commit {}:{}: commit line has no preceding frame with a matching digest; skipped",
+                                path.display(),
+                                line_no
+                            ));
+                        }
+                    }
                     continue;
                 }
+                // A commit line with a bad version is not a frame
+                // either: fall through to the frame parse, which
+                // warns it as an unknown record shape.
             }
             match serde_json::from_str::<FramedRecord>(line) {
                 Ok(frame) => {
                     if frame.v != 1 || frame.sha256 != record_digest(&frame.record) {
+                        if let Some((pn, _)) = pending.take() {
+                            warnings.push(format!(
+                                "uncertain write {}:{}: record has no commit line; skipped",
+                                path.display(),
+                                pn + 1
+                            ));
+                        }
                         warnings.push(format!(
                             "uncertain record {}:{}: bad frame version or checksum; skipped",
                             path.display(),
-                            n + 1
+                            line_no
                         ));
                         continue;
                     }
-                    frames.push((n, frame));
+                    // A new frame displaces the pending one: the
+                    // pending frame has no commit line of its own.
+                    if let Some((pn, _)) = pending.take() {
+                        warnings.push(format!(
+                            "uncertain write {}:{}: record has no commit line; skipped",
+                            path.display(),
+                            pn + 1
+                        ));
+                    }
+                    pending = Some((n, frame));
                 }
                 Err(_) => {
+                    if let Some((pn, _)) = pending.take() {
+                        warnings.push(format!(
+                            "uncertain write {}:{}: record has no commit line; skipped",
+                            path.display(),
+                            pn + 1
+                        ));
+                    }
                     warnings.push(format!(
                         "uncertain record {}:{}: malformed line; skipped",
                         path.display(),
-                        n + 1
+                        line_no
                     ));
                 }
             }
         }
-        for (n, frame) in frames {
-            if !commits.contains(&frame.sha256) {
-                warnings.push(format!(
-                    "uncertain write {}:{}: record has no commit line; skipped",
-                    path.display(),
-                    n + 1
-                ));
-                continue;
-            }
+        if let Some((pn, _)) = pending.take() {
+            warnings.push(format!(
+                "uncertain write {}:{}: record has no commit line; skipped",
+                path.display(),
+                pn + 1
+            ));
+        }
+        // Identity check, then recovery certification (FR8 P1):
+        // a structurally valid pair is treated as durable ONLY
+        // after the compound guard re-proves it — the file is
+        // re-synced, the directory is re-synced, and an exact
+        // readback matches the bytes first read. Any failure
+        // HOLDs the whole file's pairs: nothing from the file is
+        // certified, and the warning names the file so every
+        // authority path refuses. The loader never mutates the
+        // store as authority — no rollback, no truncation.
+        let mut file_records: Vec<AttemptRecord> = Vec::new();
+        for (n, frame) in certified {
             let r = frame.record;
             if !valid_id_component(&r.attempt_id) || r.attempt_id != stem {
                 warnings.push(format!(
@@ -4027,7 +4217,18 @@ fn load_attempt_records_locked(record_dir: &Path) -> (Vec<AttemptRecord>, Vec<St
                 ));
                 continue;
             }
-            records.push(r);
+            file_records.push(r);
+        }
+        if !file_records.is_empty() {
+            match certify_recovered_file(record_dir, &path, &text) {
+                Ok(()) => records.extend(file_records),
+                Err(e) => {
+                    warnings.push(format!(
+                        "uncertain recovery {}: {e}; no record from this file is certified",
+                        path.display()
+                    ));
+                }
+            }
         }
     }
     // FR5 P1.3: fail closed on conflicting same-generation
@@ -4059,6 +4260,111 @@ fn load_attempt_records_locked(record_dir: &Path) -> (Vec<AttemptRecord>, Vec<St
         }
     }
     (records, warnings)
+}
+
+/// Recovery certification under the compound guard (FR8 P1): a
+/// structurally valid frame/commit pair is treated as durable
+/// ONLY after (1) the file is re-synced, (2) the record
+/// directory is re-synced, and (3) an exact readback of the
+/// whole file matches the bytes first read. Any failure HOLDs:
+/// the caller loads nothing from the file and warns naming it.
+/// A successful fsync IS the durability proof — the bytes were
+/// on stable storage at that moment — so a complete pair that
+/// passes the guard is a recovered committed outcome, explicitly
+/// distinct from the pending/uncertain caller response of an
+/// append that returned `Err` because it could not prove
+/// durability at append time. The loader never mutates the store
+/// here: no rollback, no truncation — a failed guard leaves the
+/// bytes in place and the outcome uncertain, never clean and
+/// never silently dropped. The directory sync is required, not
+/// best-effort: the file's creation and size must survive a
+/// crash, not just its contents (on Windows the directory handle
+/// is opened with `FILE_FLAG_BACKUP_SEMANTICS` and flushed; its
+/// runtime proof is owed on real Windows).
+fn certify_recovered_file(
+    record_dir: &Path,
+    path: &Path,
+    first_read: &str,
+) -> Result<(), String> {
+    // (1) Re-sync the file. A read-only open is enough: fsync
+    // on Linux flushes the page cache to stable storage.
+    let file = std::fs::File::open(path)
+        .map_err(|e| format!("cannot open record file for recovery sync: {e}"))?;
+    let sync_result = file.sync_all();
+    #[cfg(test)]
+    let sync_result = {
+        let fail_recovery_sync = {
+            let faults = TEST_RECORD_APPEND_FAULTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            faults
+                .get(record_dir)
+                .map(|f| f.fail_recovery_sync)
+                .unwrap_or(false)
+        };
+        if fail_recovery_sync {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "test-injected recovery sync failure",
+            ))
+        } else {
+            sync_result
+        }
+    };
+    sync_result.map_err(|e| format!("recovery file sync failed: {e}"))?;
+    // (2) Re-sync the directory (required, not best-effort).
+    let dir_result = sync_record_dir(record_dir);
+    #[cfg(test)]
+    let dir_result = {
+        let fail_recovery_dir_sync = {
+            let faults = TEST_RECORD_APPEND_FAULTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            faults
+                .get(record_dir)
+                .map(|f| f.fail_recovery_dir_sync)
+                .unwrap_or(false)
+        };
+        if fail_recovery_dir_sync {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "test-injected recovery directory sync failure",
+            ))
+        } else {
+            dir_result
+        }
+    };
+    dir_result.map_err(|e| format!("recovery directory sync failed: {e}"))?;
+    // (3) Exact readback: the bytes re-read now must equal the
+    // bytes first read. A mismatch means the first read was torn
+    // or the file changed under the lock — either way the pair
+    // is not proven.
+    let second_read = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot re-read record file for recovery: {e}"))?;
+    #[cfg(test)]
+    let second_read = {
+        let fail_recovery_readback = {
+            let faults = TEST_RECORD_APPEND_FAULTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            faults
+                .get(record_dir)
+                .map(|f| f.fail_recovery_readback)
+                .unwrap_or(false)
+        };
+        if fail_recovery_readback {
+            // Simulate a torn second read: the bytes differ from
+            // the first read.
+            format!("{second_read} ")
+        } else {
+            second_read
+        }
+    };
+    if second_read != first_read {
+        return Err("recovery readback mismatch: the bytes re-read differ from the first read"
+            .to_string());
+    }
+    Ok(())
 }
 
 /// True when the loader warnings make one attempt's history
@@ -14476,6 +14782,614 @@ mod tests {
         let _guard =
             record_store_lock_for(Some(&dir)).expect("the lock must acquire after the child exits");
         let _ = std::fs::remove_file(&ready);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ------------------------------------------------------------------
+    // FR8 red-before tests (verdict drop e84d5deea, PR #874 NEEDS
+    // CHANGES at 1fb87ee7). Tests-first: the seams (fail_second_sync,
+    // fail_recovery_*) exist on the unfixed head, so these compile
+    // there and fail for the intended defects; the implementation
+    // makes them pass. Guards are marked as such.
+    // ------------------------------------------------------------------
+
+    /// Serialize one framed pair for `record` (frame line +
+    /// commit line, each newline-terminated), as the append
+    /// writes them.
+    fn fr8_pair_text(record: &AttemptRecord) -> String {
+        let digest = record_digest(record);
+        let frame = serde_json::to_string(&FramedRecord {
+            v: 1,
+            sha256: digest.clone(),
+            record: record.clone(),
+        })
+        .expect("frame serializes");
+        let commit = serde_json::to_string(&FramedCommit {
+            v: 1,
+            commit: digest,
+        })
+        .expect("commit serializes");
+        format!("{frame}\n{commit}\n")
+    }
+
+    /// Just the frame line for `record` (no commit line).
+    fn fr8_frame_text(record: &AttemptRecord) -> String {
+        let digest = record_digest(record);
+        let frame = serde_json::to_string(&FramedRecord {
+            v: 1,
+            sha256: digest,
+            record: record.clone(),
+        })
+        .expect("frame serializes");
+        format!("{frame}\n")
+    }
+
+    /// Just the commit line for `record` (no frame line).
+    fn fr8_commit_text(record: &AttemptRecord) -> String {
+        let commit = serde_json::to_string(&FramedCommit {
+            v: 1,
+            commit: record_digest(record),
+        })
+        .expect("commit serializes");
+        format!("{commit}\n")
+    }
+
+    // FR8 P1 — a second-sync-only failure must fail the append:
+    // the frame sync succeeds, the commit line is written, then
+    // its sync fails. The existing fail_sync seam fails the FIRST
+    // sync and never exercises this. (FR7: no seam for the second
+    // sync at all, so the append succeeds.)
+    #[test]
+    fn fr8_second_sync_failure_is_caller_uncertain_but_recoverable() {
+        let dir = std::env::temp_dir().join("owned_process_fr8_second_sync_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        test_append_fault_set_second_sync(&dir, true);
+        test_append_fault_set_truncate(&dir, true);
+        assert!(
+            append_attempt_record(&dir, &fr7_clean_record()).is_err(),
+            "a failed commit sync must fail the append"
+        );
+        // The complete pair stays readable (the rollback failed).
+        let text = std::fs::read_to_string(dir.join("att-test-001.jsonl"))
+            .expect("record file must exist");
+        assert!(
+            text.contains("\"disposition\":\"succeeded\""),
+            "with a failed truncation the complete pair stays in the file: {text}"
+        );
+        // The caller's response is pending/uncertain — the append
+        // could not prove durability — but the pair is complete,
+        // so a later load recovers it as a committed outcome once
+        // the compound guard passes. The two are explicitly
+        // distinct: the Err above is not a claim the record is
+        // absent, and the recovery below is not a claim the
+        // append succeeded.
+        let (records, warnings) = load_attempt_records(&dir);
+        assert!(
+            warnings.is_empty(),
+            "a complete pair that passes the guard recovers with no warning: {warnings:?}"
+        );
+        assert_eq!(
+            records.len(),
+            1,
+            "a complete pair that passes the compound guard recovers as committed: {records:?}"
+        );
+        assert_eq!(records[0].disposition, "succeeded");
+        test_append_fault_set_second_sync(&dir, false);
+        test_append_fault_set_truncate(&dir, false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // FR8 P1 — a persistent recovery file-sync failure HOLDs: a
+    // structurally complete pair must not certify when its
+    // durability cannot be re-proven on recovery. (FR7: the
+    // loader has no recovery sync and certifies by digest
+    // membership alone.)
+    #[test]
+    fn fr8_persistent_recovery_sync_failure_holds() {
+        let dir = std::env::temp_dir().join("owned_process_fr8_recovery_sync_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("att-test-001.jsonl"),
+            fr8_pair_text(&fr7_clean_record()),
+        )
+        .unwrap();
+        test_append_fault_set_recovery_sync(&dir, true);
+        let (records, warnings) = load_attempt_records(&dir);
+        assert!(
+            records.is_empty(),
+            "a pair whose recovery sync fails must not certify: {records:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("uncertain") && w.contains("att-test-001.jsonl")),
+            "the load must warn that recovery failed: {warnings:?}"
+        );
+        test_append_fault_set_recovery_sync(&dir, false);
+        let (records, warnings) = load_attempt_records(&dir);
+        assert_eq!(
+            records.len(),
+            1,
+            "clearing the fault recovers the pair: {records:?}"
+        );
+        assert!(
+            warnings.is_empty(),
+            "a recovered pair warns nothing: {warnings:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // FR8 P1 — a persistent recovery directory-sync failure
+    // HOLDs, same as the file sync. (FR7: no recovery sync at
+    // all.)
+    #[test]
+    fn fr8_persistent_recovery_dir_sync_failure_holds() {
+        let dir = std::env::temp_dir().join("owned_process_fr8_recovery_dir_sync_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("att-test-001.jsonl"),
+            fr8_pair_text(&fr7_clean_record()),
+        )
+        .unwrap();
+        test_append_fault_set_recovery_dir_sync(&dir, true);
+        let (records, warnings) = load_attempt_records(&dir);
+        assert!(
+            records.is_empty(),
+            "a pair whose recovery directory sync fails must not certify: {records:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("uncertain") && w.contains("att-test-001.jsonl")),
+            "the load must warn that recovery failed: {warnings:?}"
+        );
+        test_append_fault_set_recovery_dir_sync(&dir, false);
+        let (records, warnings) = load_attempt_records(&dir);
+        assert_eq!(
+            records.len(),
+            1,
+            "clearing the fault recovers the pair: {records:?}"
+        );
+        assert!(
+            warnings.is_empty(),
+            "a recovered pair warns nothing: {warnings:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // FR8 P1 — a failed exact readback on recovery HOLDs: the
+    // bytes re-read differ from the first read, so the pair is
+    // not proven durable. (FR7: no readback on recovery.)
+    #[test]
+    fn fr8_recovery_readback_failure_holds() {
+        let dir = std::env::temp_dir().join("owned_process_fr8_recovery_readback_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("att-test-001.jsonl"),
+            fr8_pair_text(&fr7_clean_record()),
+        )
+        .unwrap();
+        test_append_fault_set_recovery_readback(&dir, true);
+        let (records, warnings) = load_attempt_records(&dir);
+        assert!(
+            records.is_empty(),
+            "a pair whose recovery readback fails must not certify: {records:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("uncertain") && w.contains("att-test-001.jsonl")),
+            "the load must warn that recovery failed: {warnings:?}"
+        );
+        test_append_fault_set_recovery_readback(&dir, false);
+        let (records, warnings) = load_attempt_records(&dir);
+        assert_eq!(
+            records.len(),
+            1,
+            "clearing the fault recovers the pair: {records:?}"
+        );
+        assert!(
+            warnings.is_empty(),
+            "a recovered pair warns nothing: {warnings:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // FR8 P1 — directory sync failure with a failed rollback:
+    // the append fails, the complete pair stays readable, and
+    // the loader HOLDs while its own recovery directory sync
+    // also fails — then recovers once the recovery sync passes.
+    // (FR7: the guarded load does not exist, so the pair
+    // certifies immediately.)
+    #[test]
+    fn fr8_dir_sync_failure_with_failed_rollback_holds_until_recovery() {
+        let dir = std::env::temp_dir().join("owned_process_fr8_dir_sync_rollback_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        test_append_fault_set_dir_sync(&dir, true);
+        test_append_fault_set_truncate(&dir, true);
+        assert!(
+            append_attempt_record(&dir, &fr7_clean_record()).is_err(),
+            "a failed directory sync must fail the append"
+        );
+        let text = std::fs::read_to_string(dir.join("att-test-001.jsonl"))
+            .expect("record file must exist");
+        assert!(
+            text.contains("\"disposition\":\"succeeded\""),
+            "with a failed truncation the complete pair stays in the file: {text}"
+        );
+        test_append_fault_set_recovery_dir_sync(&dir, true);
+        let (records, warnings) = load_attempt_records(&dir);
+        assert!(
+            records.is_empty(),
+            "the pair must not certify while recovery directory sync fails: {records:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("uncertain") && w.contains("att-test-001.jsonl")),
+            "the load must warn that recovery failed: {warnings:?}"
+        );
+        test_append_fault_set_recovery_dir_sync(&dir, false);
+        let (records, warnings) = load_attempt_records(&dir);
+        assert_eq!(
+            records.len(),
+            1,
+            "the pair recovers once the guard passes: {records:?}"
+        );
+        assert!(
+            warnings.is_empty(),
+            "a recovered pair warns nothing: {warnings:?}"
+        );
+        test_append_fault_set_dir_sync(&dir, false);
+        test_append_fault_set_truncate(&dir, false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // FR8 P1 — crash before rollback: the commit line was
+    // written, then the process died before any rollback. The
+    // pair recovers ONLY under the compound guard — never by
+    // digest membership alone. (FR7: the unguarded loader
+    // certifies it immediately.)
+    #[test]
+    fn fr8_crash_before_rollback_recovers_only_under_guard() {
+        let dir = std::env::temp_dir().join("owned_process_fr8_crash_rollback_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // The bytes as a crash would leave them: a complete
+        // pair, written directly, no append call.
+        std::fs::write(
+            dir.join("att-test-001.jsonl"),
+            fr8_pair_text(&fr7_clean_record()),
+        )
+        .unwrap();
+        test_append_fault_set_recovery_sync(&dir, true);
+        let (records, warnings) = load_attempt_records(&dir);
+        assert!(
+            records.is_empty(),
+            "a crash-leftover pair must not certify while its recovery sync fails: {records:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("uncertain") && w.contains("att-test-001.jsonl")),
+            "the load must warn that recovery failed: {warnings:?}"
+        );
+        test_append_fault_set_recovery_sync(&dir, false);
+        let (records, warnings) = load_attempt_records(&dir);
+        assert_eq!(
+            records.len(),
+            1,
+            "a complete pair recovers once its durability is re-proven: {records:?}"
+        );
+        assert!(
+            warnings.is_empty(),
+            "a recovered pair warns nothing: {warnings:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // FR8 P1 — a commit before its frame is rejected: the commit
+    // is an orphan, the frame has no commit, nothing certifies.
+    // (FR7: the HashSet matches the digest anywhere, so the
+    // frame certifies.)
+    #[test]
+    fn fr8_commit_before_frame_is_rejected() {
+        let dir = std::env::temp_dir().join("owned_process_fr8_commit_first_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let record = fr7_clean_record();
+        let text = format!(
+            "{}{}",
+            fr8_commit_text(&record),
+            fr8_frame_text(&record)
+        );
+        std::fs::write(dir.join("att-test-001.jsonl"), text).unwrap();
+        let (records, warnings) = load_attempt_records(&dir);
+        assert!(
+            records.is_empty(),
+            "a commit before its frame must certify nothing: {records:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("orphan")),
+            "an orphan commit must warn: {warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("no commit")),
+            "the frame without its commit must warn: {warnings:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // FR8 P1 — an orphan commit (no frame at all) is rejected
+    // with a warning, not silently collected. (FR7: the digest
+    // is inserted into the set with no warning.)
+    #[test]
+    fn fr8_orphan_commit_is_rejected() {
+        let dir = std::env::temp_dir().join("owned_process_fr8_orphan_commit_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("att-test-001.jsonl"),
+            fr8_commit_text(&fr7_clean_record()),
+        )
+        .unwrap();
+        let (records, warnings) = load_attempt_records(&dir);
+        assert!(
+            records.is_empty(),
+            "an orphan commit certifies nothing: {records:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("orphan")),
+            "an orphan commit must warn: {warnings:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // FR8 P1 — a duplicate commit line (a second commit with no
+    // pending frame) is rejected with a warning; the first pair
+    // still certifies. (FR7: the HashSet dedupes silently, no
+    // warning.)
+    #[test]
+    fn fr8_duplicate_commit_line_is_rejected() {
+        let dir = std::env::temp_dir().join("owned_process_fr8_dup_commit_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let record = fr7_clean_record();
+        let text = format!(
+            "{}{}{}",
+            fr8_frame_text(&record),
+            fr8_commit_text(&record),
+            fr8_commit_text(&record)
+        );
+        std::fs::write(dir.join("att-test-001.jsonl"), text).unwrap();
+        let (records, warnings) = load_attempt_records(&dir);
+        assert_eq!(
+            records.len(),
+            1,
+            "the first pair still certifies: {records:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("orphan")),
+            "the extra commit line must warn: {warnings:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // FR8 P1 — one old commit must not certify a later identical
+    // uncommitted frame: the second frame has no commit of its
+    // own, so only the first pair certifies. (FR7: the HashSet
+    // matches the digest anywhere, so BOTH frames certify.)
+    #[test]
+    fn fr8_old_commit_cannot_certify_later_identical_frame() {
+        let dir = std::env::temp_dir().join("owned_process_fr8_old_commit_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let record = fr7_clean_record();
+        let text = format!(
+            "{}{}{}",
+            fr8_frame_text(&record),
+            fr8_commit_text(&record),
+            fr8_frame_text(&record)
+        );
+        std::fs::write(dir.join("att-test-001.jsonl"), text).unwrap();
+        let (records, warnings) = load_attempt_records(&dir);
+        assert_eq!(
+            records.len(),
+            1,
+            "only the pair with its own commit certifies: {records:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("no commit")),
+            "the later frame without its own commit must warn: {warnings:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // FR8 P1 — a final JSON line without its newline terminator
+    // is a torn/interrupted append and is never certified, even
+    // when it parses. (FR7: `text.lines()` yields it and the
+    // commit certifies.)
+    #[test]
+    fn fr8_final_line_without_newline_is_torn() {
+        let dir = std::env::temp_dir().join("owned_process_fr8_no_newline_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut text = fr8_pair_text(&fr7_clean_record());
+        text.pop();
+        assert!(!text.ends_with('\n'), "the test must drop the final newline");
+        std::fs::write(dir.join("att-test-001.jsonl"), text).unwrap();
+        let (records, warnings) = load_attempt_records(&dir);
+        assert!(
+            records.is_empty(),
+            "a commit line without its newline terminator is torn, never certified: {records:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("no newline")),
+            "the torn line must warn: {warnings:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // FR8 P1 — recovery warnings HOLD every authority path:
+    // verify and release refuse while the recovery sync fails,
+    // and the key stays blocked. (FR7: verify succeeds, because
+    // the loader certifies without a guard.)
+    #[test]
+    fn fr8_recovery_warnings_hold_authority_paths() {
+        let dir = std::env::temp_dir().join("owned_process_fr8_recovery_holds_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = test_identity();
+        let (registry, _attempt) = blocked_attempt_in_store(&dir);
+        append_reconciled_record(
+            &dir,
+            &id,
+            &ReconciliationEvidence::verified("op: reconciled, proof row-9"),
+        )
+        .expect("place the reconciled record while recovery works");
+        let successor = registry
+            .verify_reconciliation_successor(&id, "op: reconciled, proof row-9")
+            .expect("verify while recovery works");
+        test_append_fault_set_recovery_sync(&dir, true);
+        assert!(
+            registry
+                .verify_reconciliation_successor(&id, "op: reconciled, proof row-9")
+                .is_err(),
+            "verify must refuse when recovery cannot re-prove durability"
+        );
+        assert!(
+            registry
+                .release_blocked("proj-test", "step-test", "att-test-001", &successor)
+                .is_err(),
+            "release must refuse when recovery cannot re-prove durability"
+        );
+        assert!(
+            registry.is_blocked("proj-test", "step-test"),
+            "the key must stay blocked after a refused release"
+        );
+        test_append_fault_set_recovery_sync(&dir, false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // FR8 guard — two different pairs load with zero warnings,
+    // and a trailing interrupted frame warns once and adds no
+    // record. (Passes on the old head as designed.)
+    #[test]
+    fn fr8_valid_multiple_pairs_and_interrupted_append() {
+        let dir = std::env::temp_dir().join("owned_process_fr8_multi_pair_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rec1 = fr7_clean_record();
+        let rec2 = AttemptRecord::from_disposition(
+            &test_identity(),
+            AttemptPhase::UncertainCleanup,
+            &AttemptDisposition::Uncertain {
+                reason: "tree unproved".to_string(),
+                proof_reference: "attempt:att-test-001".to_string(),
+            },
+        )
+        .with_generation(1);
+        append_attempt_record(&dir, &rec1).unwrap();
+        append_attempt_record(&dir, &rec2).unwrap();
+        let (records, warnings) = load_attempt_records(&dir);
+        assert_eq!(records.len(), 2, "both valid pairs load: {records:?}");
+        assert!(
+            warnings.is_empty(),
+            "no warnings for valid pairs: {warnings:?}"
+        );
+        // An interrupted append after them: a frame with no commit.
+        let mut text =
+            std::fs::read_to_string(dir.join("att-test-001.jsonl")).unwrap();
+        text.push_str(&fr8_frame_text(&fr7_clean_record()));
+        std::fs::write(dir.join("att-test-001.jsonl"), text).unwrap();
+        let (records, warnings) = load_attempt_records(&dir);
+        assert_eq!(
+            records.len(),
+            2,
+            "the interrupted frame adds no record: {records:?}"
+        );
+        assert_eq!(
+            warnings.len(),
+            1,
+            "one no-commit warning for the interrupted frame: {warnings:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // FR8 guard — successful recovery and exact retry: a
+    // complete pair recovers, and retrying the exact same append
+    // lands a second agreeing pair — the outcome is unchanged
+    // and no warning appears (FR5 agreeing-duplicates rule).
+    // (Passes on the old head as designed.)
+    #[test]
+    fn fr8_successful_recovery_and_exact_retry() {
+        let dir = std::env::temp_dir().join("owned_process_fr8_exact_retry_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let record = fr7_clean_record();
+        append_attempt_record(&dir, &record).expect("append the record");
+        let (records, warnings) = load_attempt_records(&dir);
+        assert_eq!(records.len(), 1, "the pair recovers: {records:?}");
+        assert!(
+            warnings.is_empty(),
+            "a recovered pair warns nothing: {warnings:?}"
+        );
+        append_attempt_record(&dir, &record).expect("exact retry appends");
+        let (records, warnings) = load_attempt_records(&dir);
+        assert!(
+            warnings.is_empty(),
+            "an exact retry must not warn: {warnings:?}"
+        );
+        assert!(
+            records.iter().all(|r| r.disposition == "succeeded"),
+            "the outcome is unchanged after an exact retry: {records:?}"
+        );
+        assert_eq!(
+            records.len(),
+            2,
+            "two agreeing pairs after an exact retry: {records:?}"
+        );
+        let registry = AttemptRegistry::new();
+        let (restored, warnings) = registry.restore_blocked(&dir);
+        assert!(
+            warnings.is_empty(),
+            "an exact retry must not poison a restart: {warnings:?}"
+        );
+        assert_eq!(restored, 0, "a clean record restores nothing");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // FR8 guard — an unknown record shape warns and is skipped,
+    // while the valid pair beside it still certifies. (Passes on
+    // the old head as designed: the old code already rejects bad
+    // versions and malformed lines.)
+    #[test]
+    fn fr8_unknown_record_shape_is_rejected() {
+        let dir = std::env::temp_dir().join("owned_process_fr8_unknown_shape_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let record = fr7_clean_record();
+        let mut text = fr8_pair_text(&record);
+        let bad_version = fr8_frame_text(&record).replacen("\"v\":1", "\"v\":2", 1);
+        text.push_str(&bad_version);
+        text.push_str("{not json\n");
+        std::fs::write(dir.join("att-test-001.jsonl"), text).unwrap();
+        let (records, warnings) = load_attempt_records(&dir);
+        assert_eq!(
+            records.len(),
+            1,
+            "the valid pair still certifies: {records:?}"
+        );
+        assert_eq!(
+            warnings.len(),
+            2,
+            "one bad-version warning and one malformed warning: {warnings:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

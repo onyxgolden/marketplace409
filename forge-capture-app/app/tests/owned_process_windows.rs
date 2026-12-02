@@ -12,10 +12,11 @@
 #![cfg(windows)]
 
 use forge_capture_app::owned_process::{
-    cleanup_attempt_dir, current_process_thread_count, load_attempt_records, AttemptControl,
-    AttemptDisposition, AttemptIdentity, AttemptPhase, AttemptRegistry, CancelRequest, Deadlines,
-    ExpectedOutput, LaunchFaults, LaunchPermit, LaunchSpec, OwnedAttempt, OwnedProcess,
-    PublicationReconciler, ReconcileOutcome, ReserveError, SpawnRefusal,
+    append_attempt_record, cleanup_attempt_dir, current_process_thread_count, load_attempt_records,
+    AttemptControl, AttemptDisposition, AttemptIdentity, AttemptPhase, AttemptRecord,
+    AttemptRegistry, CancelRequest, Deadlines, ExpectedOutput, LaunchFaults, LaunchPermit,
+    LaunchSpec, OwnedAttempt, OwnedProcess, PublicationReconciler, ReconcileOutcome, ReserveError,
+    SpawnRefusal,
 };
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -2424,5 +2425,88 @@ fn fr5_wrong_permit_against_running_control_refuses_without_mutation() {
         "A's running child must end Cancelled on cancel, got {disp:?}"
     );
     let _ = std::fs::remove_file(&expected_file);
+    let _ = std::fs::remove_dir_all(&record_dir);
+}
+
+// FR8 P1 — recovery certification on real Windows: append a
+// record, then load it through the public API. The load runs the
+// compound guard on a real Windows directory — the file sync and
+// the directory-handle flush (FILE_FLAG_BACKUP_SEMANTICS) — so a
+// green run here is the runtime proof that a durable pair
+// recovers on Windows. Owed runtime proof: this test only runs
+// on real Windows, never in the Linux VM.
+#[test]
+fn fr8_recovery_certification_loads_durable_pair_on_windows() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let record_dir = std::env::temp_dir().join(format!(
+        "owned-process-fr8-recovery-cert-{}",
+        unique("recovery-cert")
+    ));
+    let _ = std::fs::remove_dir_all(&record_dir);
+    std::fs::create_dir_all(&record_dir).unwrap();
+    let id = identity("fr8recoverycert");
+    let record = AttemptRecord::from_disposition(
+        &id,
+        AttemptPhase::Reconciled,
+        &AttemptDisposition::Succeeded {
+            exit_code: 0,
+            result_frame: String::new(),
+            publication_proof: "test:clean".to_string(),
+            late_commit: false,
+        },
+    );
+    append_attempt_record(&record_dir, &record).expect("append the record");
+    let (records, warnings) = load_attempt_records(&record_dir);
+    assert_eq!(
+        records.len(),
+        1,
+        "a durable pair must recover on real Windows: {records:?}"
+    );
+    assert_eq!(records[0].disposition, "succeeded");
+    assert!(
+        warnings.is_empty(),
+        "a recovered pair warns nothing on real Windows: {warnings:?}"
+    );
+    let _ = std::fs::remove_dir_all(&record_dir);
+}
+
+// FR8 P1 — a frame without its commit never certifies on real
+// Windows either: append a record, then truncate the commit line
+// off by hand (a crash mid-append), and the frame must not load.
+// Owed runtime proof: this test only runs on real Windows.
+#[test]
+fn fr8_frame_without_commit_never_certifies_on_windows() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let record_dir = std::env::temp_dir().join(format!(
+        "owned-process-fr8-frame-only-{}",
+        unique("frame-only")
+    ));
+    let _ = std::fs::remove_dir_all(&record_dir);
+    std::fs::create_dir_all(&record_dir).unwrap();
+    let id = identity("fr8frameonly");
+    let record = AttemptRecord::from_disposition(
+        &id,
+        AttemptPhase::Reconciled,
+        &AttemptDisposition::Succeeded {
+            exit_code: 0,
+            result_frame: String::new(),
+            publication_proof: "test:clean".to_string(),
+            late_commit: false,
+        },
+    );
+    let path = append_attempt_record(&record_dir, &record).expect("append the record");
+    // Truncate the commit line off: keep only the first line.
+    let text = std::fs::read_to_string(&path).expect("read the record file");
+    let first_line_end = text.find('\n').expect("the frame line ends with a newline") + 1;
+    std::fs::write(&path, &text[..first_line_end]).expect("truncate the commit line off");
+    let (records, warnings) = load_attempt_records(&record_dir);
+    assert!(
+        records.is_empty(),
+        "a frame without its commit must never load on real Windows: {records:?}"
+    );
+    assert!(
+        warnings.iter().any(|w| w.contains("no commit")),
+        "the frame without its commit must warn: {warnings:?}"
+    );
     let _ = std::fs::remove_dir_all(&record_dir);
 }
