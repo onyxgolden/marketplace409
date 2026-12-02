@@ -12,9 +12,10 @@
 #![cfg(windows)]
 
 use forge_capture_app::owned_process::{
-    current_process_thread_count, AttemptControl, AttemptDisposition, AttemptIdentity,
-    AttemptPhase, AttemptRegistry, CancelRequest, Deadlines, ExpectedOutput, LaunchFaults,
-    LaunchSpec, OwnedAttempt, OwnedProcess, PublicationReconciler, ReconcileOutcome,
+    cleanup_attempt_dir, current_process_thread_count, load_attempt_records, AttemptControl,
+    AttemptDisposition, AttemptIdentity, AttemptPhase, AttemptRegistry, CancelRequest, Deadlines,
+    ExpectedOutput, LaunchFaults, LaunchSpec, OwnedAttempt, OwnedProcess,
+    PublicationReconciler, ReconcileOutcome, ReserveError,
 };
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -337,7 +338,10 @@ fn w08_stdin_null_and_env_pass_through() {
         Some(OsString::from("bar-value")),
     );
     let attempt = OwnedAttempt::launch(id, spec, fast_deadlines());
-    let disp = attempt.finalize(&NoopReconciler, None);
+    // FR1: an "ok" frame with no expected output is no longer a
+    // success (nothing to reconcile), so the probe file itself is
+    // the expected output here.
+    let disp = attempt.finalize(&FileExistsReconciler, Some(&expected_for(&probe)));
     assert!(
         matches!(disp, AttemptDisposition::Succeeded { exit_code: 0, .. }),
         "W08: expected Succeeded, got {disp:?}"
@@ -447,9 +451,13 @@ fn w10_no_handle_or_thread_leak_over_cycles() {
     let handles_before =
         OwnedProcess::current_process_handle_count().expect("W10: handle count readable");
     let threads_before = current_process_thread_count().expect("W10: thread count readable");
+    // FR1: an "ok" frame with no expected output is no longer a
+    // success, so every cycle reconciles one shared expected file.
+    let expected_file = temp_file("w10");
+    std::fs::write(&expected_file, b"bytes").unwrap();
     for i in 0..20 {
         let attempt = launch(&format!("w10-{i}"), "sleep", &["10"], fast_deadlines());
-        let disp = attempt.finalize(&NoopReconciler, None);
+        let disp = attempt.finalize(&FileExistsReconciler, Some(&expected_for(&expected_file)));
         assert!(
             matches!(disp, AttemptDisposition::Succeeded { exit_code: 0, .. }),
             "W10: cycle must succeed, got {disp:?}"
@@ -469,6 +477,7 @@ fn w10_no_handle_or_thread_leak_over_cycles() {
         handles_after <= handles_before + 5,
         "W10: handle count grew {handles_before} -> {handles_after}"
     );
+    let _ = std::fs::remove_file(&expected_file);
 }
 
 // Registry: request_shutdown_all cancels every live attempt and
@@ -522,4 +531,754 @@ fn registry_shutdown_all_cancels_live_attempts() {
     );
     assert_eq!(a1.phase(), AttemptPhase::Reconciled);
     assert_eq!(a2.phase(), AttemptPhase::Reconciled);
+}
+
+// ---------------------------------------------------------------------------
+// FR1 tests (verdict drop ed85d8728, PR #874 NEEDS CHANGES at 234402ca).
+// Phase 1: behavior changes testable through the existing public API
+// (these compile against the unfixed head, so they are the red-before
+// evidence on real Windows). Phase 2 (new APIs: reserve/spawn,
+// record/cache setters, fault flags) is added with the implementation.
+// ---------------------------------------------------------------------------
+
+/// The registry cannot read the claim (or has no entry): the output
+/// must be treated as uncertain, never as a success — and never
+/// deleted on this evidence alone.
+struct UncertainReconciler;
+impl PublicationReconciler for UncertainReconciler {
+    fn reconcile(
+        &self,
+        _attempt: &AttemptIdentity,
+        _expected: &ExpectedOutput,
+    ) -> ReconcileOutcome {
+        ReconcileOutcome::Uncertain {
+            reason: "test: unresolved intent".to_string(),
+        }
+    }
+}
+
+/// The registry positively verifies the claim is not committed.
+struct DeniedReconciler;
+impl PublicationReconciler for DeniedReconciler {
+    fn reconcile(
+        &self,
+        _attempt: &AttemptIdentity,
+        _expected: &ExpectedOutput,
+    ) -> ReconcileOutcome {
+        ReconcileOutcome::Denied {
+            reason: "test: verified absent".to_string(),
+        }
+    }
+}
+
+// FR1 P1.1 — concurrent launches must not inherit each other's pipe
+// write ends: child 2 is launched while child 1 is alive, so a
+// leaking launcher hands child 2 child 1's stdout write end and
+// child 1's pipe never reaches EOF. The discriminating assertion is
+// the thread count after child 1's finalize: a leaked reader stays
+// blocked on the pipe (child 2 still holds the write end).
+#[test]
+fn fr1_concurrent_launch_does_not_inherit_sibling_pipe_ends() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let threads_before = current_process_thread_count().expect("thread count readable");
+    let hb = temp_file("fr1-iso-hb");
+    let child1 = launch(
+        "fr1iso1",
+        "sleep-heartbeat",
+        &[&hb.to_string_lossy(), "60000"],
+        fast_deadlines(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while read_heartbeat(&hb).is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(read_heartbeat(&hb).is_some(), "child 1 never started");
+    let child2 = launch("fr1iso2", "never-exit", &[], fast_deadlines());
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(child1.request_cancel(), CancelRequest::Accepted);
+    let disp = child1.finalize(&NoopReconciler, None);
+    assert!(
+        matches!(disp, AttemptDisposition::Cancelled { .. }),
+        "child 1 must Cancel, got {disp:?}"
+    );
+    // The readers must have joined before finalize returned.
+    // Child 2 is still running, so its two reader threads are
+    // legitimately alive: the count after child 1's finalize is
+    // the baseline plus child 2's readers. A leaked child-1 reader
+    // (blocked on the pipe because child 2 inherited the write end)
+    // would show as baseline + 4 instead.
+    std::thread::sleep(Duration::from_millis(200));
+    let threads_after = current_process_thread_count().expect("thread count readable");
+    assert_eq!(
+        threads_after,
+        threads_before + 2,
+        "reader threads leaked after child 1 finalize: {threads_before} -> {threads_after}"
+    );
+    // Cleanup: child 2 dies too (it held child 1's pipe open while
+    // it lived, if the launcher leaked).
+    assert_eq!(child2.request_cancel(), CancelRequest::Accepted);
+    let disp2 = child2.finalize(&NoopReconciler, None);
+    assert!(
+        matches!(disp2, AttemptDisposition::Cancelled { .. }),
+        "child 2 must Cancel, got {disp2:?}"
+    );
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        current_process_thread_count().expect("thread count readable"),
+        threads_before,
+        "thread count did not return to baseline after cleanup"
+    );
+    let _ = std::fs::remove_file(&hb);
+}
+
+// FR1 P1.4 — a failed RESULT frame with a durably committed output
+// is a late success (the registry decides, independent of the frame
+// status), never a bare Failed without reconciling.
+#[test]
+fn fr1_failed_frame_with_committed_proof_is_late_success() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let expected_file = temp_file("fr1-late");
+    std::fs::write(&expected_file, b"bytes").unwrap();
+    let attempt = launch("fr1late", "fail-result", &["synthetic failure"], fast_deadlines());
+    let disp = attempt.finalize(&FileExistsReconciler, Some(&expected_for(&expected_file)));
+    assert!(
+        matches!(disp, AttemptDisposition::Succeeded { .. }),
+        "failed frame + committed proof must Succeed (late), got {disp:?}"
+    );
+    let _ = std::fs::remove_file(&expected_file);
+}
+
+// FR1 P1.4 — the expected file is missing and the registry cannot
+// resolve the intent: Uncertain, never Cancelled on missing bytes.
+#[test]
+fn fr1_missing_file_unresolved_intent_is_uncertain() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let missing = temp_file("fr1-missing");
+    assert!(!missing.exists());
+    let attempt = launch("fr1miss", "never-exit", &[], fast_deadlines());
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(attempt.request_cancel(), CancelRequest::Accepted);
+    let disp = attempt.finalize(&UncertainReconciler, Some(&expected_for(&missing)));
+    assert!(
+        matches!(disp, AttemptDisposition::Uncertain { .. }),
+        "missing file + unresolved intent must be Uncertain, got {disp:?}"
+    );
+}
+
+// FR1 P1.4 — the same missing file, but the registry positively
+// verifies absence: the cancel stands (Denied distinguishes verified
+// absence from denial with unresolved state).
+#[test]
+fn fr1_missing_file_denied_is_cancelled() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let missing = temp_file("fr1-missing2");
+    assert!(!missing.exists());
+    let attempt = launch("fr1miss2", "never-exit", &[], fast_deadlines());
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(attempt.request_cancel(), CancelRequest::Accepted);
+    let disp = attempt.finalize(&DeniedReconciler, Some(&expected_for(&missing)));
+    assert!(
+        matches!(disp, AttemptDisposition::Cancelled { .. }),
+        "missing file + verified-absence denial must Cancel, got {disp:?}"
+    );
+}
+
+// FR1 P1.4 — an "ok" frame with no expected output is not a
+// success: there is no exact expected identity to reconcile.
+#[test]
+fn fr1_ok_frame_without_expected_is_failed() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let attempt = launch("fr1noexp", "sleep", &["100"], fast_deadlines());
+    let disp = attempt.finalize(&NoopReconciler, None);
+    assert!(
+        matches!(disp, AttemptDisposition::Failed { .. }),
+        "ok frame with no expected output must Fail, got {disp:?}"
+    );
+    if let AttemptDisposition::Failed { reason } = &disp {
+        assert!(
+            reason.contains("no expected output"),
+            "failure must name the missing expected output: {reason}"
+        );
+    }
+}
+
+// FR1 P1.3 — logs past the 1 MiB cap, RESULT frame at the end: the
+// sentinel is retained past the cap and the attempt succeeds.
+#[test]
+fn fr1_huge_stdout_result_past_cap_succeeds() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let expected_file = temp_file("fr1huge");
+    std::fs::write(&expected_file, b"bytes").unwrap();
+    let attempt = launch("fr1huge", "huge-stdout", &[], fast_deadlines());
+    let disp = attempt.finalize(&FileExistsReconciler, Some(&expected_for(&expected_file)));
+    assert!(
+        matches!(disp, AttemptDisposition::Succeeded { exit_code: 0, .. }),
+        "RESULT past the log cap must Succeed, got {disp:?}"
+    );
+    let _ = std::fs::remove_file(&expected_file);
+}
+
+// FR1 P1.3 — 20 RESULT frames overflow the 16-line sentinel
+// channel: the capture is unproved (Uncertain), never a bare
+// Duplicate failure that hides the overflow.
+#[test]
+fn fr1_many_result_frames_overflow_is_uncertain() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let attempt = launch("fr1many", "many-results", &[], fast_deadlines());
+    let disp = attempt.finalize(&NoopReconciler, None);
+    assert!(
+        matches!(disp, AttemptDisposition::Uncertain { .. }),
+        "sentinel overflow must be Uncertain, got {disp:?}"
+    );
+}
+
+// FR1 P1.3 — one RESULT line past the 64 KiB sentinel buffer: the
+// drain must flag it oversized, never split it into a false line
+// start and accept it.
+#[test]
+fn fr1_oversized_result_line_is_uncertain() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let attempt = launch("fr1over", "oversized-result", &[], fast_deadlines());
+    let disp = attempt.finalize(&NoopReconciler, None);
+    assert!(
+        matches!(disp, AttemptDisposition::Uncertain { .. }),
+        "oversized RESULT line must be Uncertain, got {disp:?}"
+    );
+}
+
+// FR1 P1.3 — logs past the cap, then an unterminated RESULT line:
+// the truncated sentinel must be flagged, never silently dropped
+// with the capped logs.
+#[test]
+fn fr1_truncated_result_after_cap_is_uncertain() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let attempt = launch("fr1trunc", "truncated-result-after-cap", &[], fast_deadlines());
+    let disp = attempt.finalize(&NoopReconciler, None);
+    assert!(
+        matches!(disp, AttemptDisposition::Uncertain { .. }),
+        "truncated RESULT after the cap must be Uncertain, got {disp:?}"
+    );
+}
+
+fn mklink_junction(link: &PathBuf, target: &PathBuf) {
+    let status = std::process::Command::new("cmd")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            &link.to_string_lossy(),
+            &target.to_string_lossy(),
+        ])
+        .status()
+        .expect("run mklink /J");
+    assert!(
+        status.success(),
+        "mklink /J must succeed on this machine (no privilege skip): {link:?} -> {target:?}"
+    );
+}
+
+// FR1 P1.4 — a step dir that is a junction to another project's
+// step dir inside the same root must be refused: root containment
+// alone does not prove canonical project/step identity.
+#[test]
+fn fr1_cleanup_alias_junction_is_refused() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = std::env::temp_dir().join(format!("owned-process-fr1-alias-{}", unique("root")));
+    let real_step = root.join("proj-real").join("step-real");
+    std::fs::create_dir_all(&real_step).expect("create real step dir");
+    std::fs::write(real_step.join("att-test-001.partial"), b"x").expect("write aliased file");
+    let alias_step = root.join("proj-test").join("step-test");
+    std::fs::create_dir_all(alias_step.parent().unwrap()).expect("create alias parent");
+    mklink_junction(&alias_step, &real_step);
+    let out = cleanup_attempt_dir(&root, "proj-test", "step-test", "att-test-001");
+    assert!(
+        out.is_err(),
+        "junction alias to another project must be refused, got {out:?}"
+    );
+    assert!(
+        real_step.join("att-test-001.partial").exists(),
+        "aliased file must be untouched"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+// FR1 P1.4 — exact attempt-private inventory: only
+// `<attempt_id>.partial|.tmp|.stage` are removed; lookalikes with
+// a broader prefix are preserved.
+#[test]
+fn fr1_cleanup_exact_inventory_preserves_lookalikes() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = std::env::temp_dir().join(format!("owned-process-fr1-exact-{}", unique("root")));
+    let step = root.join("proj-test").join("step-test");
+    std::fs::create_dir_all(&step).expect("create step dir");
+    std::fs::write(step.join("att-test-001.partial"), b"x").unwrap();
+    std::fs::write(step.join("att-test-001.partial2"), b"x").unwrap();
+    std::fs::write(step.join("att-test-001.tmp.bak"), b"x").unwrap();
+    std::fs::write(step.join("att-test-001.wav"), b"take").unwrap();
+    let out = cleanup_attempt_dir(&root, "proj-test", "step-test", "att-test-001")
+        .expect("cleanup");
+    assert_eq!(out.removed.len(), 1, "only the exact staging file: {out:?}");
+    assert!(!step.join("att-test-001.partial").exists());
+    assert!(step.join("att-test-001.partial2").exists(), ".partial2 is not staging");
+    assert!(step.join("att-test-001.tmp.bak").exists(), ".tmp.bak is not staging");
+    assert!(step.join("att-test-001.wav").exists(), "take is preserved");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+// FR1 P1.4 — a staging entry that is a reparse point (junction)
+// is refused, never deleted: deleting the link would still be
+// deleting something the attempt does not own outright.
+#[test]
+fn fr1_cleanup_symlink_entry_is_not_deleted() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = std::env::temp_dir().join(format!("owned-process-fr1-link-{}", unique("root")));
+    let step = root.join("proj-test").join("step-test");
+    std::fs::create_dir_all(&step).expect("create step dir");
+    let target_dir = root.join("elsewhere");
+    std::fs::create_dir_all(&target_dir).expect("create target dir");
+    std::fs::write(target_dir.join("keep.bin"), b"keep").expect("write target file");
+    mklink_junction(&step.join("att-test-001.partial"), &target_dir);
+    let out = cleanup_attempt_dir(&root, "proj-test", "step-test", "att-test-001")
+        .expect("cleanup");
+    assert!(out.removed.is_empty(), "reparse entry must not be removed: {out:?}");
+    assert_eq!(out.failed.len(), 1, "reparse entry must fail explicitly: {out:?}");
+    assert!(
+        target_dir.join("keep.bin").exists(),
+        "reparse target must be untouched"
+    );
+    assert!(
+        step.join("att-test-001.partial").exists(),
+        "reparse entry itself must be untouched"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+// FR1 P1.4 — a step path that is a file, not a directory: the
+// read failure is an explicit error, never a silent success.
+#[test]
+fn fr1_cleanup_read_dir_failure_is_explicit() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = std::env::temp_dir().join(format!("owned-process-fr1-rd-{}", unique("root")));
+    let step_file = root.join("proj-test").join("step-test");
+    std::fs::create_dir_all(step_file.parent().unwrap()).expect("create parent");
+    std::fs::write(&step_file, b"not a dir").expect("write step file");
+    let out = cleanup_attempt_dir(&root, "proj-test", "step-test", "att-test-001");
+    assert!(out.is_err(), "step path as a file must error, got {out:?}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+// ---- FR1 phase 2 (new APIs: reserve/spawn, fault flags,
+// record/cache setters, late-commit provenance) ----------------------
+// These tests use only APIs added with the FR1 implementation; they
+// are appended after the phase-1 red-before run, so they carry no
+// red-before evidence of their own — the phase-1 tests above do.
+
+/// Build the LaunchSpec for `<attempt_id> <mode> [args...]` from an
+/// explicit identity (needed when the test must know the attempt id
+/// before spawning, e.g. to pre-create its staging file).
+fn spec_for(id: &AttemptIdentity, mode: &str, args: &[&str]) -> LaunchSpec {
+    let mut full: Vec<OsString> = vec![OsString::from(&id.attempt_id), OsString::from(mode)];
+    full.extend(args.iter().map(OsString::from));
+    LaunchSpec::new(helper_path(), full)
+}
+
+/// A reconciler that confirms only after a long sleep — used to
+/// prove a late confirmation is downgraded to Uncertain.
+struct SlowReconciler;
+impl PublicationReconciler for SlowReconciler {
+    fn reconcile(
+        &self,
+        _attempt: &AttemptIdentity,
+        _expected: &ExpectedOutput,
+    ) -> ReconcileOutcome {
+        std::thread::sleep(Duration::from_secs(11));
+        ReconcileOutcome::Confirmed {
+            publication_proof: "test:slow-confirm".to_string(),
+        }
+    }
+}
+
+// FR1 P1.2 — reservation precedes spawn: a duplicate key is
+// rejected at reservation and never runs a child.
+#[test]
+fn fr1_reserve_before_spawn_duplicate_spawns_no_child() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let registry = AttemptRegistry::new();
+    let first = OwnedAttempt::reserve(identity("fr1dup1"), fast_deadlines());
+    registry
+        .reserve(Arc::clone(&first) as Arc<dyn AttemptControl>)
+        .expect("first reserve");
+    first.spawn(spec_for(first.identity(), "never-exit", &[]));
+    assert_eq!(first.phase(), AttemptPhase::Running);
+    let second = OwnedAttempt::reserve(
+        AttemptIdentity::new(
+            "proj-w-battery",
+            "step-fr1dup1",
+            unique("att-fr1dup2"),
+            "tok-fr1dup2",
+        ),
+        fast_deadlines(),
+    );
+    assert!(matches!(
+        registry.reserve(Arc::clone(&second) as Arc<dyn AttemptControl>),
+        Err(ReserveError::AlreadyRunning { .. })
+    ));
+    assert_eq!(second.phase(), AttemptPhase::Reserved);
+    assert!(
+        second.disposition().is_none(),
+        "a rejected duplicate never spawned"
+    );
+    // Cleanup: the first attempt dies; the duplicate stays Reserved.
+    assert_eq!(first.request_cancel(), CancelRequest::Accepted);
+    let disp = first.finalize(&NoopReconciler, None);
+    assert!(
+        matches!(disp, AttemptDisposition::Cancelled { .. }),
+        "first must Cancel, got {disp:?}"
+    );
+    assert_eq!(second.phase(), AttemptPhase::Reserved);
+}
+
+// FR1 P1.2 — a cancel recorded between reservation and spawn
+// prevents the child from ever running user code (the heartbeat
+// file is the proof: it is only written by a running child).
+#[test]
+fn fr1_prelaunch_cancel_never_runs_child() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let hb = temp_file("fr1-prelaunch-hb");
+    let attempt = OwnedAttempt::reserve(identity("fr1pre"), fast_deadlines());
+    assert_eq!(attempt.request_cancel(), CancelRequest::Accepted);
+    attempt.spawn(spec_for(
+        attempt.identity(),
+        "sleep-heartbeat",
+        &[&hb.to_string_lossy(), "60000"],
+    ));
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        !hb.exists(),
+        "a prelaunch-cancelled child must never run (no heartbeat)"
+    );
+    assert!(
+        matches!(
+            attempt.disposition(),
+            Some(AttemptDisposition::Cancelled { .. })
+        ),
+        "prelaunch cancel must Cancel, got {:?}",
+        attempt.disposition()
+    );
+    assert_eq!(attempt.phase(), AttemptPhase::Reconciled);
+    let _ = std::fs::remove_file(&hb);
+}
+
+// FR1 P1.2 — the completion/cancel barrier: once finalize has
+// chosen success, a cancel is stale — never a false Confirmed for
+// an already-succeeded attempt.
+#[test]
+fn fr1_completion_cancel_barrier_is_stale_after_success() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let expected_file = temp_file("fr1-barrier");
+    std::fs::write(&expected_file, b"bytes").unwrap();
+    let attempt = launch("fr1bar", "sleep", &["100"], fast_deadlines());
+    let disp = attempt.finalize(&FileExistsReconciler, Some(&expected_for(&expected_file)));
+    assert!(
+        matches!(disp, AttemptDisposition::Succeeded { .. }),
+        "must Succeed, got {disp:?}"
+    );
+    assert_eq!(attempt.request_cancel(), CancelRequest::Stale);
+    let _ = std::fs::remove_file(&expected_file);
+}
+
+// FR1 P1.2 — shutdown closes the registry: a reserved attempt
+// cancels on shutdown, and no new reservation may escape it.
+#[test]
+fn fr1_shutdown_closes_registry_for_new_reservations() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let registry = AttemptRegistry::new();
+    let first = OwnedAttempt::reserve(identity("fr1shut"), fast_deadlines());
+    registry
+        .reserve(Arc::clone(&first) as Arc<dyn AttemptControl>)
+        .expect("reserve");
+    let out = registry.request_shutdown_all(Duration::from_secs(5));
+    assert_eq!(out.len(), 1);
+    assert!(
+        matches!(out[0].1, AttemptDisposition::Cancelled { .. }),
+        "a reserved attempt cancels on shutdown, got {:?}",
+        out[0].1
+    );
+    let second = OwnedAttempt::reserve(identity("fr1shut2"), fast_deadlines());
+    assert!(matches!(
+        registry.reserve(Arc::clone(&second) as Arc<dyn AttemptControl>),
+        Err(ReserveError::ShutdownInProgress)
+    ));
+}
+
+// FR1 P1.2 — a concurrent finalize waits (bounded by the dispatch
+// budget) and returns the same disposition as the first — it never
+// races the terminal transition.
+#[test]
+fn fr1_delayed_second_finalize_returns_same_disposition() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let attempt = launch("fr1conc", "never-exit", &[], fast_deadlines());
+    assert_eq!(attempt.request_cancel(), CancelRequest::Accepted);
+    let other = Arc::clone(&attempt);
+    let r1 = NoopReconciler;
+    let handle = std::thread::spawn(move || other.finalize(&r1, None));
+    let started = Instant::now();
+    let disp2 = attempt.finalize(&NoopReconciler, None);
+    let waited = started.elapsed();
+    let disp1 = handle.join().expect("finalize thread");
+    assert!(
+        matches!(disp1, AttemptDisposition::Cancelled { .. }),
+        "first must Cancel, got {disp1:?}"
+    );
+    assert_eq!(
+        format!("{disp2:?}"),
+        format!("{disp1:?}"),
+        "a concurrent finalize must return the same disposition"
+    );
+    assert!(
+        waited < Duration::from_secs(25),
+        "the second finalize must be bounded, waited {waited:?}"
+    );
+}
+
+// FR1 P1.1 — fault injection after each allocation step: every
+// step's failure is a clean Failed (no tree ever ran), never an
+// uncontained child.
+#[test]
+fn fr1_fault_injection_after_each_allocation() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for (tag, fault) in [
+        (
+            "fr1f1",
+            LaunchFaults {
+                fail_pipe2: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "fr1f2",
+            LaunchFaults {
+                fail_handle_info: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "fr1f3",
+            LaunchFaults {
+                fail_stdin: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "fr1f4",
+            LaunchFaults {
+                fail_spawn: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "fr1f5",
+            LaunchFaults {
+                fail_reader: true,
+                ..Default::default()
+            },
+        ),
+    ] {
+        let id = identity(tag);
+        let spec = spec_for(&id, "sleep", &["100"]).with_faults(fault);
+        let attempt = OwnedAttempt::launch(id, spec, fast_deadlines());
+        assert_eq!(
+            attempt.phase(),
+            AttemptPhase::Reconciled,
+            "{tag}: a failed launch must reconcile, not go uncertain"
+        );
+        assert!(
+            matches!(
+                attempt.disposition(),
+                Some(AttemptDisposition::Failed { .. })
+            ),
+            "{tag}: expected Failed, got {:?}",
+            attempt.disposition()
+        );
+    }
+}
+
+// FR1 P1.1 — when the kill itself fails, the launch failure is
+// UncertainCleanup (blocking), never a claimed Failed. NOTE: the
+// suspended child is left exactly as found by the injected fault —
+// one stray suspended helper process per run, never resumed, which
+// is the fail-closed price of an unverifiable kill.
+#[test]
+fn fr1_kill_failure_is_uncertain_cleanup() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let id = identity("fr1kill");
+    let spec = spec_for(&id, "sleep", &["100"]).with_faults(LaunchFaults {
+        fail_assign: true,
+        fail_kill: true,
+        ..Default::default()
+    });
+    let attempt = OwnedAttempt::launch(id, spec, fast_deadlines());
+    assert_eq!(
+        attempt.phase(),
+        AttemptPhase::UncertainCleanup,
+        "an unverified kill must block, got {:?}",
+        attempt.phase()
+    );
+    assert!(
+        matches!(
+            attempt.disposition(),
+            Some(AttemptDisposition::Uncertain { .. })
+        ),
+        "expected Uncertain, got {:?}",
+        attempt.disposition()
+    );
+}
+
+// FR1 P1.4 — late-commit provenance is separate from normal
+// success: a normal success is not a late commit, and a
+// reconciled failure-path success is.
+#[test]
+fn fr1_late_commit_provenance_is_separate() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let expected_file = temp_file("fr1-prov-ok");
+    std::fs::write(&expected_file, b"bytes").unwrap();
+    let attempt = launch("fr1prov1", "sleep", &["100"], fast_deadlines());
+    let disp = attempt.finalize(&FileExistsReconciler, Some(&expected_for(&expected_file)));
+    assert!(disp.is_success(), "normal success expected, got {disp:?}");
+    assert!(
+        !disp.is_late_commit(),
+        "a normal success is not a late commit: {disp:?}"
+    );
+    // Failed frame + committed proof: a late success.
+    let expected_file2 = temp_file("fr1-prov-late");
+    std::fs::write(&expected_file2, b"bytes").unwrap();
+    let attempt2 = launch(
+        "fr1prov2",
+        "fail-result",
+        &["synthetic failure"],
+        fast_deadlines(),
+    );
+    let disp2 = attempt2.finalize(&FileExistsReconciler, Some(&expected_for(&expected_file2)));
+    assert!(
+        disp2.is_success(),
+        "a late commit must Succeed, got {disp2:?}"
+    );
+    assert!(
+        disp2.is_late_commit(),
+        "a reconciled failure-path success is a late commit: {disp2:?}"
+    );
+    // Nonzero exit + ok frame + committed proof: also a late
+    // success, never a normal one.
+    let expected_file3 = temp_file("fr1-prov-nz");
+    std::fs::write(&expected_file3, b"bytes").unwrap();
+    let attempt3 = launch("fr1prov3", "nonzero-ok", &[], fast_deadlines());
+    let disp3 = attempt3.finalize(&FileExistsReconciler, Some(&expected_for(&expected_file3)));
+    assert!(
+        disp3.is_success(),
+        "a nonzero-ok late commit must Succeed, got {disp3:?}"
+    );
+    assert!(
+        disp3.is_late_commit(),
+        "a nonzero exit success is a late commit: {disp3:?}"
+    );
+    let _ = std::fs::remove_file(&expected_file);
+    let _ = std::fs::remove_file(&expected_file2);
+    let _ = std::fs::remove_file(&expected_file3);
+}
+
+// FR1 P1.2 — a confirmation that arrives after the reconcile
+// budget is downgraded to Uncertain, never trusted for the
+// dispatch.
+#[test]
+fn fr1_reconcile_overrun_downgrades_to_uncertain() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let expected_file = temp_file("fr1-overrun");
+    std::fs::write(&expected_file, b"bytes").unwrap();
+    let attempt = launch("fr1over", "sleep", &["100"], fast_deadlines());
+    let started = Instant::now();
+    let disp = attempt.finalize(&SlowReconciler, Some(&expected_for(&expected_file)));
+    assert!(
+        matches!(disp, AttemptDisposition::Uncertain { .. }),
+        "a confirmation after the reconcile budget must downgrade to Uncertain, got {disp:?}"
+    );
+    assert!(
+        started.elapsed() >= Duration::from_secs(10),
+        "the reconciler must actually have run long"
+    );
+    let _ = std::fs::remove_file(&expected_file);
+}
+
+// FR1 P1.4 — the record and the cleanup are wired into the actual
+// terminal path: finalize writes the record and removes the exact
+// staging file, and both are observable afterwards.
+#[test]
+fn fr1_record_and_cleanup_wired_into_terminal_path() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let id = identity("fr1wire");
+    let record_dir =
+        std::env::temp_dir().join(format!("owned-process-fr1-rec-{}", unique("rec")));
+    let cache_root =
+        std::env::temp_dir().join(format!("owned-process-fr1-cache-{}", unique("cache")));
+    let step_dir = cache_root.join(&id.project_id).join(&id.step_id);
+    std::fs::create_dir_all(&step_dir).expect("create step dir");
+    let staging = step_dir.join(format!("{}.partial", id.attempt_id));
+    std::fs::write(&staging, b"partial").expect("write staging");
+    // Cleanup reports canonical (`\\?\`-prefixed) paths, so compare
+    // against the canonical form of the staging file.
+    let staging = std::fs::canonicalize(&staging).expect("canonicalize staging");
+    let expected_file = temp_file("fr1-wire-exp");
+    std::fs::write(&expected_file, b"bytes").unwrap();
+    let attempt = OwnedAttempt::reserve(id.clone(), fast_deadlines());
+    attempt.set_record_dir(record_dir.clone());
+    attempt.set_cache_root(cache_root.clone());
+    attempt.spawn(spec_for(&id, "sleep", &["100"]));
+    let disp = attempt.finalize(&FileExistsReconciler, Some(&expected_for(&expected_file)));
+    assert!(disp.is_success(), "must Succeed, got {disp:?}");
+    let record_path = attempt.last_record_path().expect("record path recorded");
+    assert!(record_path.exists(), "record file must exist: {record_path:?}");
+    let (records, warnings) = load_attempt_records(&record_dir);
+    assert!(warnings.is_empty(), "no warnings: {warnings:?}");
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].disposition, "succeeded");
+    assert_eq!(records[0].attempt_id, id.attempt_id);
+    assert!(!records[0].late_commit);
+    let cleanup = attempt.last_cleanup().expect("cleanup must have run");
+    assert!(
+        cleanup.removed.contains(&staging),
+        "the staging file must be removed: {cleanup:?}"
+    );
+    assert!(!staging.exists(), "the staging file must be gone");
+    assert!(attempt.last_record_error().is_none());
+    let _ = std::fs::remove_file(&expected_file);
+    let _ = std::fs::remove_dir_all(&record_dir);
+    let _ = std::fs::remove_dir_all(&cache_root);
+}
+
+// FR1 P1.2 — an Uncertain disposition is recorded durably, so a
+// restart can load it and must not retry the key; and Uncertain
+// preserves its evidence (no cleanup runs).
+#[test]
+fn fr1_restart_uncertain_record_survives() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let id = identity("fr1rest");
+    let record_dir =
+        std::env::temp_dir().join(format!("owned-process-fr1-rest-{}", unique("rest")));
+    let attempt = OwnedAttempt::reserve(id.clone(), fast_deadlines());
+    attempt.set_record_dir(record_dir.clone());
+    attempt.spawn(spec_for(&id, "sleep", &["100"]).with_faults(LaunchFaults {
+        fail_assign: true,
+        fail_kill: true,
+        ..Default::default()
+    }));
+    assert_eq!(attempt.phase(), AttemptPhase::UncertainCleanup);
+    let (records, warnings) = load_attempt_records(&record_dir);
+    assert!(warnings.is_empty(), "no warnings: {warnings:?}");
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].disposition, "uncertain");
+    assert_eq!(records[0].attempt_id, id.attempt_id);
+    assert!(
+        attempt.last_cleanup().is_none(),
+        "uncertain must not clean up evidence"
+    );
+    let _ = std::fs::remove_dir_all(&record_dir);
 }

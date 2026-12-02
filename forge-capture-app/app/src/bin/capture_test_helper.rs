@@ -25,6 +25,12 @@
 //!   never-exit                      sleep forever (harness must terminate)
 //!   heartbeat <file> <ms>           write timestamps to <file> until killed
 //!   probe <outfile>                 write stdin/env observations, RESULT ok, exit 0
+//!   many-results                    print 20 RESULT ok frames, exit 0 (sentinel overflow)
+//!   oversized-result                print one RESULT line >64 KiB, exit 0
+//!   truncated-result-after-cap      print >1 MiB logs, then an unterminated RESULT line
+//!   nonzero-ok                      print RESULT ok, exit 3
+//!   result-identity <path> <sha> <presenter> [status]
+//!                                   print RESULT ok with identity fields, exit 0
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -180,6 +186,50 @@ fn main() {
             let content = format!("stdin_read={stdin_read}\nenv_HELPER_PROBE_FOO={env_foo}\n");
             let _ = std::fs::write(&outfile, content);
             result_ok(&attempt_id);
+        }
+        "many-results" => {
+            // More RESULT lines than the retained sentinel channel
+            // holds (16): the drain must flag sentinel overflow.
+            for _ in 0..20 {
+                result_ok(&attempt_id);
+            }
+        }
+        "oversized-result" => {
+            // One RESULT line far past the 64 KiB sentinel buffer:
+            // the drain must flag it oversized, never silently
+            // split it into a false line start.
+            let pad = "x".repeat(70_000);
+            println!(
+                "RESULT::{attempt_id}::{{\"status\":\"ok\",\"job_id\":\"helper-job\",\"pad\":\"{pad}\"}}"
+            );
+            let _ = std::io::stdout().flush();
+        }
+        "truncated-result-after-cap" => {
+            // Flood past the 1 MiB general log cap, then emit an
+            // unterminated RESULT line: the drain must flag the
+            // truncated sentinel instead of silently dropping it.
+            for i in 0..30_000 {
+                println!("helper log line {i} padding padding padding padding");
+            }
+            let _ = std::io::stdout().flush();
+            print!("RESULT::{attempt_id}::{{\"status\":\"ok\",\"job_id\":\"helper-job\"}}");
+            let _ = std::io::stdout().flush();
+        }
+        "nonzero-ok" => {
+            result_ok(&attempt_id);
+            exit(3);
+        }
+        "result-identity" => {
+            // RESULT ok carrying the identity fields the reconciler
+            // binds: output_path / sha256 / presenter_id / kind.
+            let path = rest.first().cloned().unwrap_or_default();
+            let sha = rest.get(1).cloned().unwrap_or_default();
+            let presenter = rest.get(2).cloned().unwrap_or_default();
+            let status = rest.get(3).cloned().unwrap_or_else(|| "ok".to_string());
+            println!(
+                "RESULT::{attempt_id}::{{\"status\":\"{status}\",\"job_id\":\"helper-job\",\"output_path\":\"{path}\",\"sha256\":\"{sha}\",\"presenter_id\":\"{presenter}\",\"kind\":\"pptx_step\"}}"
+            );
+            let _ = std::io::stdout().flush();
         }
         other => {
             eprintln!("helper: unknown mode {other}");

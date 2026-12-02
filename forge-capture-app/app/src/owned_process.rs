@@ -22,13 +22,22 @@
 //!   uncontained: the suspended child is terminated and reaped, handles
 //!   are closed, and the launch returns an error.
 //! * The job handle is never inherited by the child. Only the required
-//!   standard-stream pipe ends are inheritable, and the parent copies
-//!   are closed promptly.
+//!   standard-stream pipe ends are inheritable, and they are passed
+//!   through an explicit `STARTUPINFOEX` handle list (never a plain
+//!   `STARTUPINFOW` with `bInheritHandles=true`, which would hand
+//!   the child every inheritable handle in the parent — including a
+//!   concurrent launch's pipe ends). The parent copies are closed
+//!   promptly. Pipe handles are RAII from the moment they exist, so
+//!   no failure path can leak one.
 //! * Termination is proved with OS-backed evidence, not a PID list or a
 //!   bare `TerminateJobObject` return: the job handle is waited on until
 //!   signaled (empty) **and** `JobObjectBasicAccountingInformation`
 //!   reports zero active processes. PIDs are never reopened to kill
-//!   after a restart (PID reuse).
+//!   after a restart (PID reuse). A suspended child that must be
+//!   killed before it ever runs is terminated only by verified
+//!   kill: `TerminateProcess` success **and** a signaled wait
+//!   **and** an exit code other than `STILL_ACTIVE` — an unverified
+//!   kill is reported as uncertainty, never as proof.
 //!
 //! ## State machine
 //!
@@ -44,17 +53,29 @@
 //!   reconciled (proved dead) or an operator records an explicit
 //!   authorized successor. A conservative HOLD is always acceptable;
 //!   a false success never is.
+//! * Reservation and launch are split: `reserve` takes registry
+//!   ownership of the key before any child exists, and `spawn`
+//!   creates the child. A duplicate key is rejected at reservation
+//!   and can never run a child first; a cancel recorded between
+//!   reservation and resume prevents the child from ever running
+//!   user code (pre-resume cancel). The dispatch deadline runs
+//!   from reservation, not from finalize.
 //! * Cancellation carries the exact `(project_id, step_id, attempt_id)`.
-//!   A stale cancel (wrong attempt, already finished) is a no-op and
-//!   never touches another attempt. Cancel is reported as
+//!   A stale cancel (wrong attempt, already finished, or already
+//!   decided by a finalize) is a no-op and never touches another
+//!   attempt. A cancel for an already-`Succeeded` or `Failed`
+//!   attempt is `Stale`, not `Confirmed` — only a `Cancelled`
+//!   attempt confirms a cancel. Cancel is reported as
 //!   accepted/requested vs confirmed-terminal — never a bare boolean
 //!   kill-success masquerading as a completed cancellation.
 //! * The map mutex is held only to decide a transition, transfer
 //!   ownership, or signal. It is never held across kill/wait, reader
 //!   joins, or model work.
 //! * Completion and cancel/timeout linearize at terminal observation:
-//!   the slot is removed inside the same lock acquisition that made
-//!   the observation.
+//!   the decision and the ownership transfer happen in the same lock
+//!   acquisition that made the observation (see
+//!   `completion_decided`), and the attempt is `Terminating` from
+//!   that moment — never `Running` with no process.
 //! * A direct child exit with live descendants is **not** complete:
 //!   bounded drain/grace, then terminate the owned tree and confirm
 //!   zero. Normal success also requires tree cleanup.
@@ -63,17 +84,24 @@
 //!
 //! * One monotonic attempt deadline (default 180 s, the synthesis
 //!   policy) plus documented sub-budgets for launch, termination,
-//!   drain and reader join. Tests use injectable shortened budgets;
-//!   they never change the production timeout.
+//!   drain and reader join. The deadline runs from reservation.
+//!   Tests use injectable shortened budgets; they never change the
+//!   production timeout.
 //! * Both streams are drained by dedicated reader threads with
 //!   independent caps. Exactly one complete expected `RESULT::` frame
 //!   is accepted; foreign, duplicate, truncated or malformed frames
 //!   are rejected even when they cross the general log cap — the
 //!   sentinel is retained in a separate bounded channel, never
-//!   silently discarded with the logs.
-//! * Readers are joined with a bounded wait after tree exit. A reader
-//!   that cannot be stopped within the bound leaves the attempt
-//!   `Uncertain`, never a clean success.
+//!   silently discarded with the logs. A read error, an oversized
+//!   sentinel line, a truncated sentinel, or a sentinel overflow
+//!   each leave the capture unproved (`Uncertain`), independent of
+//!   the log cap — and an oversized line is never split into a
+//!   false line start.
+//! * Readers are joined with a bounded wait after tree exit, on
+//!   every terminal path (direct exit, cancel, and timeout alike),
+//!   sharing one deadline across both streams. A reader that cannot
+//!   be stopped within the bound leaves the attempt `Uncertain`,
+//!   never a clean success.
 //!
 //! ## Publication / consent
 //!
@@ -84,16 +112,38 @@
 //! lands, [`NoRegistryProof`] (which always answers `Uncertain`) is
 //! the only implementation in this crate; a caller that cannot prove
 //! publication through the registry must report `Uncertain`, never
-//! success from file bytes alone.
+//! success from file bytes alone. Normal success additionally
+//! requires a valid frame and a zero exit code with an exact
+//! expected output; anything else goes through reconciliation, and
+//! a confirmed durable commit on a failure path is a separate
+//! `Succeeded` with `late_commit` provenance — never a normal
+//! success, never a bare `Failed` without reconciling. `Denied`
+//! means the registry positively verified absence; anything
+//! unresolved is `Uncertain`.
+//!
+//! ## Durable record and cleanup
+//!
+//! `set_terminal` writes the attempt record (via
+//! [`append_attempt_record`]) and, for non-uncertain dispositions,
+//! runs [`cleanup_attempt_dir`] — the cleanup helper and the record
+//! are wired into the actual terminal path, not just exposed as
+//! APIs. [`load_attempt_records`] reads the records back after a
+//! restart, so an `Uncertain` disposition survives one. Cleanup
+//! removes exactly the attempt-private staging files
+//! (`<attempt_id>.{partial,tmp,stage}`), validates the canonical
+//! project/step identity before any path join, rejects aliases and
+//! reparse points, and verifies every deletion.
 //!
 //! ## Shutdown
 //!
-//! [`AttemptRegistry::request_shutdown_all`] cancels every live attempt
-//! within a bounded total budget. If the owner process itself exits
-//! without finalizing, the Job Object's `KILL_ON_JOB_CLOSE` kills the
-//! tree as a crash backstop — but that is **not** proof of completion:
-//! [`OwnedProcess`]'s `Drop` never claims cleanup, it only terminates
-//! the job and records the uncertainty.
+//! [`AttemptRegistry::request_shutdown_all`] closes the registry
+//! first (no new reservation may escape), cancels every live
+//! attempt, then waits each on the shared remaining budget. If the
+//! owner process itself exits without finalizing, the Job Object's
+//! `KILL_ON_JOB_CLOSE` kills the tree as a crash backstop — but that
+//! is **not** proof of completion: [`OwnedProcess`]'s `Drop` never
+//! claims cleanup, it only terminates the job and records the
+//! uncertainty.
 //!
 //! ## Platform behavior
 //!
@@ -265,10 +315,16 @@ pub enum AttemptDisposition {
     /// exactly one expected RESULT frame, durable publication
     /// confirmed by the registry. `publication_proof` is the opaque
     /// registry proof reference (never a raw path or hash alone).
+    /// `late_commit` is true only when the publication was confirmed
+    /// through reconciliation on a path that did not prove it
+    /// normally (cancel, timeout, nonzero exit, invalid frame):
+    /// the output is a confirmed late commit, with the same
+    /// registry proof — never a normal success.
     Succeeded {
         exit_code: i32,
         result_frame: String,
         publication_proof: String,
+        late_commit: bool,
     },
     /// The attempt failed (spawn/launch/exit/frame/protocol) with the
     /// tree proved zero, or no tree ever existed. `reason` is bounded
@@ -294,6 +350,19 @@ pub enum AttemptDisposition {
 impl AttemptDisposition {
     pub fn is_success(&self) -> bool {
         matches!(self, AttemptDisposition::Succeeded { .. })
+    }
+
+    /// True only when the success is a confirmed late commit (the
+    /// publication was proved through reconciliation on a path that
+    /// did not prove it normally). A normal success is false.
+    pub fn is_late_commit(&self) -> bool {
+        matches!(
+            self,
+            AttemptDisposition::Succeeded {
+                late_commit: true,
+                ..
+            }
+        )
     }
 
     pub fn is_uncertain(&self) -> bool {
@@ -326,6 +395,9 @@ pub enum OwnedProcessError {
     ResumeFailed(String),
     /// The child could not be spawned at all.
     SpawnFailed(String),
+    /// Cancel arrived before the suspended child was resumed, so the
+    /// child never ran user code. The launch is refused, not failed.
+    Cancelled(String),
     /// Termination could not be proved within the budget (tree not
     /// zero, query failed, wait timed out). The attempt is uncertain;
     /// ownership is retained, never released.
@@ -346,6 +418,7 @@ impl std::fmt::Display for OwnedProcessError {
             | OwnedProcessError::AssignmentFailed(m)
             | OwnedProcessError::ResumeFailed(m)
             | OwnedProcessError::SpawnFailed(m)
+            | OwnedProcessError::Cancelled(m)
             | OwnedProcessError::TerminateFailed(m)
             | OwnedProcessError::Timeout(m)
             | OwnedProcessError::Io(m) => f.write_str(m),
@@ -380,7 +453,12 @@ pub enum ReconcileOutcome {
     /// `publication_proof` is the registry's opaque proof reference.
     Confirmed { publication_proof: String },
     /// The registry positively denies the claim (revoked, superseded,
-    /// never recorded).
+    /// never recorded) — i.e. it has VERIFIED the absence of a
+    /// committed entry. Anything the registry could not verify comes
+    /// back `Uncertain`, never `Denied`: a `Denied` with unresolved
+    /// state would let a cancel stand on unproved absence. This
+    /// distinction is the contract: `Denied` = verified absence,
+    /// `Uncertain` = could not resolve.
     Denied { reason: String },
     /// The registry could not be read, is malformed, or has no entry
     /// for the claim. The output must be treated as uncertain, never
@@ -644,6 +722,9 @@ pub enum ReserveError {
         step_id: String,
         proof_reference: String,
     },
+    /// The registry is closing down (app shutdown in progress).
+    /// No new reservation may escape the shutdown.
+    ShutdownInProgress,
 }
 
 /// Registry of live synthesis attempts, keyed by
@@ -651,9 +732,24 @@ pub enum ReserveError {
 /// A second concurrent request for the same key is rejected outright,
 /// never silently superseding the first and losing track of its child.
 /// An attempt in `UncertainCleanup` blocks the key until reconciled.
+///
+/// The reserve-before-launch sequence is: [`OwnedAttempt::reserve`]
+/// creates the attempt (no child), `reserve` takes registry
+/// ownership of the key, then [`OwnedAttempt::spawn`] creates the
+/// child. A duplicate key is rejected at reservation, so it can
+/// never run a child first; a cancel recorded between reservation
+/// and spawn prevents the child from ever running.
 #[derive(Default)]
 pub struct AttemptRegistry {
-    inner: Mutex<HashMap<(String, String), Arc<dyn AttemptControl>>>,
+    inner: Mutex<RegistryInner>,
+}
+
+#[derive(Default)]
+struct RegistryInner {
+    map: HashMap<(String, String), Arc<dyn AttemptControl>>,
+    /// True once [`AttemptRegistry::request_shutdown_all`] has
+    /// started. No new reservation may escape the shutdown.
+    closing: bool,
 }
 
 impl AttemptRegistry {
@@ -662,15 +758,22 @@ impl AttemptRegistry {
     }
 
     /// Reserve a key for a new attempt. Fails when the key is already
-    /// owned (running or uncertain). The registry never replaces an
-    /// existing attempt.
+    /// owned (running or uncertain), and fails when the registry is
+    /// closing down. The registry never replaces an existing
+    /// attempt. Reserve BEFORE spawning (see the
+    /// reserve-before-launch sequence on [`AttemptRegistry`]): the
+    /// attempt passed here must not have spawned yet, so a rejected
+    /// reservation can never have a child behind it.
     pub fn reserve(
         &self,
         control: Arc<dyn AttemptControl>,
     ) -> Result<(), ReserveError> {
         let key = control.identity().key();
         let mut guard = self.inner.lock().unwrap();
-        if let Some(existing) = guard.get(&key) {
+        if guard.closing {
+            return Err(ReserveError::ShutdownInProgress);
+        }
+        if let Some(existing) = guard.map.get(&key) {
             if existing.phase().blocks_retry() {
                 return Err(ReserveError::BlockedUncertain {
                     project_id: key.0.clone(),
@@ -686,7 +789,7 @@ impl AttemptRegistry {
                 step_id: key.1,
             });
         }
-        guard.insert(key, control);
+        guard.map.insert(key, control);
         Ok(())
     }
 
@@ -703,7 +806,7 @@ impl AttemptRegistry {
         let key = (project_id.to_string(), step_id.to_string());
         let control = {
             let guard = self.inner.lock().unwrap();
-            match guard.get(&key) {
+            match guard.map.get(&key) {
                 Some(c) if c.identity().attempt_id == attempt_id => c.clone(),
                 _ => return CancelRequest::Stale,
             }
@@ -722,9 +825,9 @@ impl AttemptRegistry {
     ) -> bool {
         let key = (project_id.to_string(), step_id.to_string());
         let mut guard = self.inner.lock().unwrap();
-        match guard.get(&key) {
+        match guard.map.get(&key) {
             Some(c) if c.identity().attempt_id == attempt_id && c.phase().is_terminal() => {
-                guard.remove(&key);
+                guard.map.remove(&key);
                 true
             }
             _ => false,
@@ -737,6 +840,7 @@ impl AttemptRegistry {
         let key = (project_id.to_string(), step_id.to_string());
         let guard = self.inner.lock().unwrap();
         guard
+            .map
             .get(&key)
             .map(|c| c.phase().blocks_retry())
             .unwrap_or(false)
@@ -744,7 +848,7 @@ impl AttemptRegistry {
 
     /// Number of attempts currently registered (live or uncertain).
     pub fn len(&self) -> usize {
-        self.inner.lock().unwrap().len()
+        self.inner.lock().unwrap().map.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -752,26 +856,43 @@ impl AttemptRegistry {
     }
 
     /// App shutdown: orderly-cancel every live attempt within a
-    /// bounded total budget, then report each disposition. The budget
-    /// is shared across attempts (earliest-registered first); any
-    /// attempt still unproved when the budget expires is reported
-    /// `Uncertain` and stays registered (blocked for retry) — it is
-    /// never silently dropped. The Job Object kill-on-close backstop
-    /// still applies if the owner process exits afterwards, but that
-    /// is not proof of completion and is never reported as such.
+    /// bounded total budget, then report each disposition. The
+    /// registry closes FIRST (no new reservation may escape the
+    /// shutdown), then every attempt is signalled cancel, and only
+    /// then is each waited on — against the shared remaining
+    /// budget, not sequential per-attempt slices. Any attempt still
+    /// unproved when the budget expires is reported `Uncertain` and
+    /// stays registered (blocked for retry) — it is never silently
+    /// dropped. The Job Object kill-on-close backstop still applies
+    /// if the owner process exits afterwards, but that is not proof
+    /// of completion and is never reported as such.
     pub fn request_shutdown_all(&self, total_budget: Duration) -> Vec<(AttemptIdentity, AttemptDisposition)> {
         let controls: Vec<Arc<dyn AttemptControl>> = {
-            let guard = self.inner.lock().unwrap();
-            guard.values().cloned().collect()
+            let mut guard = self.inner.lock().unwrap();
+            // Close the gate before snapshotting: a reservation
+            // racing the shutdown must fail, never escape it.
+            guard.closing = true;
+            guard.map.values().cloned().collect()
         };
         if controls.is_empty() {
             return Vec::new();
         }
-        let per_attempt = total_budget / (controls.len() as u32).max(1);
+        // Signal ALL first: every attempt starts terminating
+        // before any of them is waited on.
+        for control in &controls {
+            control.request_cancel();
+        }
+        let deadline = Instant::now() + total_budget;
         let mut out = Vec::with_capacity(controls.len());
         for control in controls {
             let identity = control.identity().clone();
-            let disposition = control.shutdown(per_attempt);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            // `shutdown` (not a bare wait): a reserved-never-spawned
+            // attempt cancels immediately inside `shutdown` instead
+            // of waiting out the budget with nothing to wait for.
+            // The cancel was already recorded above, so this only
+            // waits — the all-cancel-first ordering is preserved.
+            let disposition = control.shutdown(remaining);
             out.push((identity, disposition));
         }
         out
@@ -781,6 +902,32 @@ impl AttemptRegistry {
 // ---------------------------------------------------------------------------
 // Attempt-private cleanup (platform-independent)
 // ---------------------------------------------------------------------------
+
+/// Compare two canonical paths component-wise. On Windows the
+/// comparison is case-insensitive (the filesystem preserves case,
+/// so the on-disk spelling may differ from the caller's); elsewhere
+/// it is exact.
+fn same_canonical_path(a: &Path, b: &Path) -> bool {
+    let mut ac = a.components();
+    let mut bc = b.components();
+    loop {
+        match (ac.next(), bc.next()) {
+            (None, None) => return true,
+            (Some(x), Some(y)) => {
+                let xs = x.as_os_str().to_string_lossy();
+                let ys = y.as_os_str().to_string_lossy();
+                #[cfg(windows)]
+                let eq = xs.eq_ignore_ascii_case(&ys);
+                #[cfg(not(windows))]
+                let eq = xs == ys;
+                if !eq {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
 
 /// Outcome of cleaning one attempt's private staging area.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -795,31 +942,31 @@ pub struct CleanupOutcome {
 }
 
 /// Delete only attempt-private staging files for one attempt:
-/// `<cache_root>/<project_id>/<step_id>/<attempt_id>.{partial,tmp,stage}*`.
+/// `<cache_root>/<project_id>/<step_id>/<attempt_id>.{partial,tmp,stage}`.
 /// Never deletes a successful take (`<attempt_id>.wav`), another
-/// attempt's files, or anything outside the canonical cache root
-/// (reparse-point defense: the resolved step dir must stay under the
-/// resolved root). Cleanup failure is an explicit recoverable state
-/// (`failed` entries), never a silent success. Call only after the
-/// process tree is confirmed dead and the registry has dispositioned
-/// the attempt.
+/// attempt's files, or anything outside the canonical cache root.
+/// Cleanup failure is an explicit recoverable state (`failed`
+/// entries), never a silent success. Call only after the process
+/// tree is confirmed dead and the registry has dispositioned the
+/// attempt.
+///
+/// Identity is validated **before** any path join, and the resolved
+/// step directory must be **exactly**
+/// `<canonical_root>/<project_id>/<step_id>` (component-wise): a
+/// junction or symlink anywhere in the path that redirects to another
+/// project is refused, not followed. Entries that are reparse points
+/// or symlinks are never removed; read errors while listing are
+/// explicit failures, never silently skipped; every deletion is
+/// verified by re-checking existence afterwards.
 pub fn cleanup_attempt_dir(
     cache_root: &Path,
     project_id: &str,
     step_id: &str,
     attempt_id: &str,
 ) -> Result<CleanupOutcome, String> {
-    let canonical_root = std::fs::canonicalize(cache_root)
-        .map_err(|e| format!("cannot resolve cache root: {e}"))?;
-    let step_dir = canonical_root.join(project_id).join(step_id);
-    let canonical_step = std::fs::canonicalize(&step_dir)
-        .map_err(|e| format!("cannot resolve step dir: {e}"))?;
-    if !canonical_step.starts_with(&canonical_root) {
-        return Err("step dir escapes the cache root (reparse point?)".to_string());
-    }
-    // Components are caller-validated ids in production (the synthesis
-    // layer validates them); reject path separators here as defense
-    // in depth so a bad id can never escape the step dir.
+    // Validate the ids BEFORE any path join, so a bad id can never
+    // escape the step dir (defense in depth — the synthesis layer
+    // validates them first, but this helper must not trust that).
     for (kind, v) in [
         ("project_id", project_id),
         ("step_id", step_id),
@@ -834,6 +981,24 @@ pub fn cleanup_attempt_dir(
             return Err(format!("{kind} {v:?} is not a single path component"));
         }
     }
+    let canonical_root = std::fs::canonicalize(cache_root)
+        .map_err(|e| format!("cannot resolve cache root: {e}"))?;
+    // Exact canonical identity: the resolved step dir must be
+    // precisely root/project/step. A junction that redirects the
+    // step (or project) dir to another project resolves elsewhere
+    // and is refused here — a `starts_with(root)` check alone
+    // would still allow an in-root alias to another project.
+    // Components are compared case-insensitively on Windows (the
+    // filesystem is case-preserving there, so the on-disk case
+    // may differ from the caller's).
+    let expected_step = canonical_root.join(project_id).join(step_id);
+    let canonical_step = std::fs::canonicalize(&expected_step)
+        .map_err(|e| format!("cannot resolve step dir: {e}"))?;
+    if !same_canonical_path(&canonical_step, &expected_step) {
+        return Err(format!(
+            "step dir {canonical_step:?} is not the canonical identity {expected_step:?} (alias/reparse point?)"
+        ));
+    }
     let mut outcome = CleanupOutcome {
         removed: Vec::new(),
         preserved: Vec::new(),
@@ -844,33 +1009,67 @@ pub fn cleanup_attempt_dir(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(outcome),
         Err(e) => return Err(format!("cannot list step dir: {e}")),
     };
-    // Only the exact attempt's staging suffixes are private to this
-    // attempt. The final `<attempt_id>.wav` is a successful take and
-    // is always preserved; anything else is another attempt's file.
-    const STAGING_EXTS: &[&str] = &["partial", "tmp", "stage"];
-    for entry in entries.flatten() {
+    // Only the exact attempt's staging files are private to this
+    // attempt: exactly `<attempt_id>.partial`, `<attempt_id>.tmp`
+    // or `<attempt_id>.stage`. Lookalikes (`<attempt_id>.partial2`,
+    // `<attempt_id>.tmp.bak`) are NOT attempt-private and are
+    // preserved; the final `<attempt_id>.wav` is a successful take
+    // and is always preserved; anything else is another attempt's
+    // file.
+    let staging_names: Vec<String> = ["partial", "tmp", "stage"]
+        .iter()
+        .map(|ext| format!("{attempt_id}.{ext}"))
+        .collect();
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            // A listing error is explicit, never silently skipped:
+            // the directory could not be fully inventoried, so the
+            // cleanup cannot claim completeness.
+            Err(e) => {
+                outcome.failed.push((
+                    canonical_step.clone(),
+                    format!("cannot list step dir entry: {e}"),
+                ));
+                continue;
+            }
+        };
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
-        let Some(stem) = name.split('.').next() else {
-            outcome.preserved.push(path);
-            continue;
-        };
-        if stem != attempt_id {
+        if !staging_names.iter().any(|n| n == &name) {
             outcome.preserved.push(path);
             continue;
         }
-        let ext = name.rsplit('.').next().unwrap_or("");
-        let is_staging = STAGING_EXTS.contains(&ext)
-            || name
-                .strip_prefix(&format!("{attempt_id}."))
-                .map(|rest| STAGING_EXTS.iter().any(|e| rest.starts_with(e)))
-                .unwrap_or(false);
-        if !is_staging {
-            outcome.preserved.push(path);
-            continue;
+        // A reparse point or symlink entry is never removed, even
+        // when its name matches the exact inventory: it may point
+        // outside the step dir. Refuse explicitly.
+        match entry.file_type() {
+            Ok(ft) if ft.is_symlink() => {
+                outcome.failed.push((
+                    path,
+                    "reparse point / symlink entry is never removed".to_string(),
+                ));
+                continue;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                outcome.failed.push((path, format!("cannot stat entry: {e}")));
+                continue;
+            }
         }
         match std::fs::remove_file(&path) {
-            Ok(()) => outcome.removed.push(path),
+            Ok(()) => {
+                // Verified deletion: the path must actually be
+                // gone afterwards, not merely reported removed.
+                if path.exists() || std::fs::symlink_metadata(&path).is_ok() {
+                    outcome.failed.push((
+                        path,
+                        "file still exists after remove_file".to_string(),
+                    ));
+                } else {
+                    outcome.removed.push(path);
+                }
+            }
             Err(e) => outcome.failed.push((path, e.to_string())),
         }
     }
@@ -895,6 +1094,11 @@ pub struct AttemptRecord {
     pub disposition: String,
     pub reason: String,
     pub publication_proof: Option<String>,
+    /// True when the success was a confirmed late commit (see
+    /// [`AttemptDisposition::Succeeded::late_commit`]). Defaults
+    /// to false for records written before this field existed.
+    #[serde(default)]
+    pub late_commit: bool,
     pub recorded_unix_secs: u64,
 }
 
@@ -904,16 +1108,21 @@ impl AttemptRecord {
         phase: AttemptPhase,
         disposition: &AttemptDisposition,
     ) -> Self {
-        let (disposition_name, reason, publication_proof) = match disposition {
+        let (disposition_name, reason, publication_proof, late_commit) = match disposition {
             AttemptDisposition::Succeeded {
-                publication_proof, ..
+                publication_proof,
+                late_commit,
+                ..
             } => (
                 "succeeded",
                 String::new(),
                 Some(publication_proof.clone()),
+                *late_commit,
             ),
-            AttemptDisposition::Failed { reason } => ("failed", truncate_reason(reason), None),
-            AttemptDisposition::Cancelled { .. } => ("cancelled", String::new(), None),
+            AttemptDisposition::Failed { reason } => {
+                ("failed", truncate_reason(reason), None, false)
+            }
+            AttemptDisposition::Cancelled { .. } => ("cancelled", String::new(), None, false),
             AttemptDisposition::Uncertain {
                 reason,
                 proof_reference,
@@ -921,6 +1130,7 @@ impl AttemptRecord {
                 "uncertain",
                 truncate_reason(reason),
                 Some(proof_reference.clone()),
+                false,
             ),
         };
         let recorded_unix_secs = std::time::SystemTime::now()
@@ -936,6 +1146,7 @@ impl AttemptRecord {
             disposition: disposition_name.to_string(),
             reason,
             publication_proof,
+            late_commit,
             recorded_unix_secs,
         }
     }
@@ -971,6 +1182,59 @@ pub fn append_attempt_record(record_dir: &Path, record: &AttemptRecord) -> Resul
     Ok(path)
 }
 
+/// Load every attempt record from `<record_dir>/*.jsonl` (the
+/// restart side of [`append_attempt_record`]). Records are returned
+/// in file order; a malformed line is skipped with its file named in
+/// the returned warnings — a corrupt line must not hide the
+/// uncertain dispositions the restart needs to see. Returns
+/// `(records, warnings)`.
+pub fn load_attempt_records(record_dir: &Path) -> (Vec<AttemptRecord>, Vec<String>) {
+    let mut records = Vec::new();
+    let mut warnings = Vec::new();
+    let entries = match std::fs::read_dir(record_dir) {
+        Ok(e) => e,
+        Err(_) => return (records, warnings),
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().map(|x| x == "jsonl").unwrap_or(false))
+        .collect();
+    paths.sort();
+    for path in paths {
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) => {
+                warnings.push(format!("cannot read {}: {e}", path.display()));
+                continue;
+            }
+        };
+        for (n, line) in text.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            match serde_json::from_str::<AttemptRecord>(line) {
+                Ok(r) => records.push(r),
+                Err(e) => warnings.push(format!(
+                    "malformed record {}:{}: {e}",
+                    path.display(),
+                    n + 1
+                )),
+            }
+        }
+    }
+    (records, warnings)
+}
+
+/// Sub-budget for one reconcile call. The frozen
+/// [`PublicationReconciler`] trait carries no deadline, so a hung
+/// reconciler cannot be interrupted — that is a registry defect,
+/// documented here. What this bound does cover: a reconcile that
+/// returns `Confirmed` after taking longer than the budget is
+/// downgraded to `Uncertain` (the confirmation arrived too late to
+/// trust for this dispatch). The call itself is timed, never killed.
+pub const RECONCILE_BUDGET: Duration = Duration::from_secs(10);
+
 // ---------------------------------------------------------------------------
 // Launch spec — the typed command factory (production IPC never passes
 // an arbitrary executable/args; the synthesis layer builds this from
@@ -1004,13 +1268,23 @@ pub struct LaunchSpec {
 /// Test-only fault injection at the real owner boundary (W01/W05).
 /// Each flag forces one failure at the exact step named; the launch
 /// must then terminate/reap the suspended child (if any) and return
-/// an error — never an uncontained running child.
+/// an error — never an uncontained running child. The `fail_pipe2`,
+/// `fail_handle_info`, `fail_stdin`, `fail_spawn`, `fail_reader` and
+/// `fail_kill` flags cover the allocation steps the first round left
+/// un-injected (second pipe, handle flags, NUL stdin, spawn, reader
+/// startup, and the kill itself).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LaunchFaults {
     pub fail_pipe: bool,
+    pub fail_pipe2: bool,
+    pub fail_handle_info: bool,
+    pub fail_stdin: bool,
     pub fail_job_create: bool,
     pub fail_assign: bool,
     pub fail_resume: bool,
+    pub fail_spawn: bool,
+    pub fail_reader: bool,
+    pub fail_kill: bool,
 }
 
 impl LaunchFaults {
@@ -1019,7 +1293,16 @@ impl LaunchFaults {
     }
 
     pub fn any(&self) -> bool {
-        self.fail_pipe || self.fail_job_create || self.fail_assign || self.fail_resume
+        self.fail_pipe
+            || self.fail_pipe2
+            || self.fail_handle_info
+            || self.fail_stdin
+            || self.fail_job_create
+            || self.fail_assign
+            || self.fail_resume
+            || self.fail_spawn
+            || self.fail_reader
+            || self.fail_kill
     }
 }
 
@@ -1069,6 +1352,21 @@ pub struct DrainOutcome {
     pub sentinel_overflow: bool,
     /// True when general log bytes were dropped past the cap.
     pub log_truncated: bool,
+    /// A read error from the pipe (never a clean EOF). The capture
+    /// is unproved when this is set: the caller must report
+    /// `Uncertain`, never extract a frame from a partial stream.
+    pub read_error: Option<String>,
+    /// True when a `RESULT::` line (or its prefix) exceeded the
+    /// retained-sentinel bound. An oversized frame is rejected
+    /// outright — it is never split into a false line start, and
+    /// never silently dropped as ordinary log.
+    pub sentinel_oversized: bool,
+    /// True when the stream ended with an unterminated `RESULT::`
+    /// line (a truncated sentinel). The frame extractor would also
+    /// reject it, but the flag survives even when the capped log
+    /// already dropped the bytes — so a truncated frame is rejected
+    /// independent of the log cap.
+    pub sentinel_truncated: bool,
 }
 
 /// Join a reader thread with a bounded wait. Returns `Ok(outcome)` on
@@ -1095,8 +1393,13 @@ pub fn join_bounded<T: Send + 'static>(
 /// Drain one pipe to EOF with independent caps. `is_stdout` selects
 /// the sentinel-retention behavior; stderr is drained as plain
 /// bounded log. A single line longer than
-/// [`MAX_RETAINED_SENTINEL_BYTES`] can never be a valid RESULT frame
-/// and is flushed to the capped log as truncated.
+/// [`MAX_RETAINED_SENTINEL_BYTES`] can never be a valid RESULT frame:
+/// it is counted, flagged (`sentinel_oversized` when it carries the
+/// sentinel prefix), and discarded as one line — the bytes past the
+/// bound belong to the same line and are never re-interpreted as a
+/// new line start, so no foreign/duplicate frame can be created or
+/// lost by the split. A read error is recorded (`read_error`), never
+/// treated as a clean EOF.
 pub fn drain_stream<R: std::io::Read + Send + 'static>(
     mut reader: R,
     is_stdout: bool,
@@ -1107,6 +1410,13 @@ pub fn drain_stream<R: std::io::Read + Send + 'static>(
 fn drain_stream_impl<R: std::io::Read>(reader: &mut R, is_stdout: bool) -> DrainOutcome {
     let mut out = DrainOutcome::default();
     let mut line_acc: Vec<u8> = Vec::new();
+    // Once a line passes the sentinel bound it can never be a
+    // valid RESULT frame, but its bytes are still ordinary log:
+    // they are flushed to the capped log progressively (bounded by
+    // the log cap), and the line is tracked until its `\n` so the
+    // bytes are never re-interpreted as a new line start. Only
+    // whether the line carried the sentinel prefix is remembered.
+    let mut oversized_sentinel: Option<bool> = None;
     let mut buf = [0u8; 8192];
     let mut sentinel_lines = 0usize;
     loop {
@@ -1114,13 +1424,35 @@ fn drain_stream_impl<R: std::io::Read>(reader: &mut R, is_stdout: bool) -> Drain
             Ok(0) => break, // EOF: all writers closed.
             Ok(n) => {
                 for &b in &buf[..n] {
+                    if let Some(is_sentinel) = oversized_sentinel {
+                        // Tail of an oversized line: its bytes are
+                        // log bytes of the SAME line, not a new
+                        // line. Only the `\n` ends it.
+                        if b == b'\n' {
+                            push_capped(&mut out, b"\n");
+                            if is_stdout && is_sentinel {
+                                out.sentinel_oversized = true;
+                            }
+                            oversized_sentinel = None;
+                        } else {
+                            push_capped(&mut out, &[b]);
+                        }
+                        continue;
+                    }
                     line_acc.push(b);
                     if b != b'\n' {
                         if line_acc.len() > MAX_RETAINED_SENTINEL_BYTES {
-                            // Oversized line: flush as truncated log,
-                            // never a sentinel candidate.
-                            push_capped(&mut out, &line_acc);
-                            line_acc.clear();
+                            // Oversized line: it can never be a
+                            // sentinel candidate. Remember whether
+                            // it carried the prefix, flush what was
+                            // accumulated to the capped log as the
+                            // start of this same line, and keep
+                            // consuming its tail above.
+                            oversized_sentinel = Some(
+                                line_acc.starts_with(RESULT_PREFIX.as_bytes()),
+                            );
+                            let acc = std::mem::take(&mut line_acc);
+                            push_capped(&mut out, &acc);
                         }
                         continue;
                     }
@@ -1141,16 +1473,34 @@ fn drain_stream_impl<R: std::io::Read>(reader: &mut R, is_stdout: bool) -> Drain
                     }
                 }
             }
-            Err(_) => break, // Read error: treat as EOF; the caller
-                              // reconciles through the frame check.
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                // Read error: NOT an EOF. Record it so the caller
+                // reports Uncertain instead of extracting a frame
+                // from a partial stream.
+                out.read_error = Some(e.to_string());
+                break;
+            }
         }
     }
     // A trailing unterminated remainder is truncated evidence: keep
     // it in the capped log (never a sentinel) so the frame extractor
     // sees it and rejects it as truncated rather than silently
-    // dropping it.
-    if !line_acc.is_empty() {
-        push_capped(&mut out, &line_acc);
+    // dropping it. The flag survives even when the capped log has
+    // already dropped the bytes.
+    if let Some(is_sentinel) = oversized_sentinel {
+        // The stream ended mid-way through an oversized line: a
+        // truncated sentinel candidate, never a complete frame.
+        if is_stdout && is_sentinel {
+            out.sentinel_truncated = true;
+        }
+    } else if !line_acc.is_empty() {
+        if is_stdout && line_acc.starts_with(RESULT_PREFIX.as_bytes()) {
+            out.sentinel_truncated = true;
+        }
+        // Clone the bytes into the capped log for the extractor.
+        let remainder = line_acc.clone();
+        push_capped(&mut out, &remainder);
     }
     out
 }
@@ -1203,7 +1553,7 @@ mod windows_impl {
     use std::sync::atomic::{AtomicBool, Ordering};
     use windows::Win32::Foundation::{
         CloseHandle, GetLastError, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT,
-        WAIT_OBJECT_0, GENERIC_READ,
+        STILL_ACTIVE, WAIT_OBJECT_0, GENERIC_READ,
     };
     use windows::Win32::Security::SECURITY_ATTRIBUTES;
     use windows::Win32::Storage::FileSystem::{
@@ -1221,6 +1571,9 @@ mod windows_impl {
         CreateProcessW, GetCurrentProcess, GetExitCodeProcess, GetProcessHandleCount, ResumeThread,
         TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED,
         CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOW,
+        DeleteProcThreadAttributeList, InitializeProcThreadAttributeList,
+        UpdateProcThreadAttribute, EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST,
+        PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTUPINFOEXW,
     };
     use windows::core::{PCWSTR, PWSTR};
 
@@ -1238,6 +1591,15 @@ mod windows_impl {
 
         pub fn raw(&self) -> HANDLE {
             self.0
+        }
+
+        /// Transfer ownership of the raw handle out of the RAII
+        /// wrapper (the caller becomes responsible for closing it).
+        /// Used only to hand a read end to a reader thread's `File`.
+        pub fn into_raw(self) -> HANDLE {
+            let h = self.0;
+            std::mem::forget(self);
+            h
         }
     }
 
@@ -1420,13 +1782,55 @@ mod windows_impl {
         })
     }
 
-    /// Terminate a suspended child that never ran user code, reap it,
-    /// and close its handles. Best effort; errors are ignored because
-    /// the launch is already failing.
-    fn kill_suspended(pi: &PROCESS_INFORMATION) {
+    /// Terminate a suspended child that never ran user code and
+    /// PROVE it is dead: `TerminateProcess` must succeed, the
+    /// process handle must signal within the budget, and the exit
+    /// code must no longer be `STILL_ACTIVE`. Returns the exit code
+    /// on verified death. A failed or unverified kill is NEVER
+    /// reported as proof: the caller must set `no_tree_proved:
+    /// false` and the attempt goes to `UncertainCleanup`. Handles
+    /// are not closed here (the caller owns them). When `fail_kill`
+    /// is set the termination is simulated as refused — the child
+    /// is left exactly as found and the error reports that.
+    fn kill_suspended(
+        pi: &PROCESS_INFORMATION,
+        budget: Duration,
+        fail_kill: bool,
+    ) -> Result<i32, String> {
+        if fail_kill {
+            return Err(
+                "injected fault: TerminateProcess refused for suspended child".to_string(),
+            );
+        }
         unsafe {
-            let _ = TerminateProcess(pi.hProcess, 1);
-            let _ = WaitForSingleObject(pi.hProcess, 5000);
+            TerminateProcess(pi.hProcess, 1)
+                .map_err(|_| last_error("TerminateProcess(suspended child)"))?;
+            let ms = budget.as_millis().min(u32::MAX as u128) as u32;
+            if WaitForSingleObject(pi.hProcess, ms) != WAIT_OBJECT_0 {
+                return Err(format!(
+                    "suspended child did not signal within {budget:?} after TerminateProcess"
+                ));
+            }
+            let mut code = 0u32;
+            GetExitCodeProcess(pi.hProcess, &mut code)
+                .map_err(|_| last_error("GetExitCodeProcess(suspended child)"))?;
+            if code == STILL_ACTIVE.0 as u32 {
+                return Err(
+                    "suspended child still reports STILL_ACTIVE after the wait signaled"
+                        .to_string(),
+                );
+            }
+            Ok(code as i32)
+        }
+    }
+
+    /// Close a suspended child's process/thread handles (ownership
+    /// cleanup after a launch failure; closing a handle never kills
+    /// the process, so this is only correct after `kill_suspended`
+    /// has verified the death — or after the attempt has been
+    /// recorded `UncertainCleanup` when it could not).
+    fn close_suspended(pi: &PROCESS_INFORMATION) {
+        unsafe {
             let _ = CloseHandle(pi.hProcess);
             let _ = CloseHandle(pi.hThread);
         }
@@ -1462,9 +1866,24 @@ mod windows_impl {
         /// start the readers, then resume. Any failure terminates and
         /// reaps the suspended child and returns an error — the child
         /// never runs uncontained.
+        ///
+        /// The child inherits **exactly** the three standard-stream
+        /// handles through a `STARTUPINFOEX` attribute list — never
+        /// every inheritable handle in the parent (a plain
+        /// `STARTUPINFOW` with `bInheritHandles=true` would hand a
+        /// concurrent launch's pipe write ends, or any unrelated
+        /// inheritable handle, to this child and break EOF). The job
+        /// handle is never inherited. `pre_resume_cancelled` is
+        /// consulted immediately before the resume: when it reports
+        /// a cancel, the suspended child is terminated (verified)
+        /// and the launch is refused as `Cancelled` — the child
+        /// never runs user code. `launch_deadline` bounds the whole
+        /// spawn phase; expiring it aborts the launch the same way.
         pub fn launch(
             identity: AttemptIdentity,
             spec: &LaunchSpec,
+            pre_resume_cancelled: &dyn Fn() -> bool,
+            launch_deadline: Instant,
         ) -> Result<Self, LaunchFailure> {
             spec.validate().map_err(|e| LaunchFailure {
                 error: e,
@@ -1481,7 +1900,9 @@ mod windows_impl {
             }
 
             // Pipes first: inheritable write ends for the child,
-            // non-inheritable read ends for the parent.
+            // non-inheritable read ends for the parent. Every raw
+            // handle is wrapped in RAII the moment it exists, so
+            // no failure path below can leak one.
             let mut sa = SECURITY_ATTRIBUTES {
                 nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
                 lpSecurityDescriptor: std::ptr::null_mut(),
@@ -1496,8 +1917,29 @@ mod windows_impl {
                         no_tree_proved: true,
                     }
                 })?;
-                (r, w)
+                (
+                    OwnedHandle::from_raw(r).ok_or(LaunchFailure {
+                        error: OwnedProcessError::PipeFailed(
+                            "CreatePipe(stdout) returned null".to_string(),
+                        ),
+                        no_tree_proved: true,
+                    })?,
+                    OwnedHandle::from_raw(w).ok_or(LaunchFailure {
+                        error: OwnedProcessError::PipeFailed(
+                            "CreatePipe(stdout) returned null".to_string(),
+                        ),
+                        no_tree_proved: true,
+                    })?,
+                )
             };
+            if spec.faults.fail_pipe2 {
+                return Err(LaunchFailure {
+                    error: OwnedProcessError::PipeFailed(
+                        "injected fault: second pipe creation refused".to_string(),
+                    ),
+                    no_tree_proved: true,
+                });
+            }
             let (stderr_read, stderr_write) = {
                 let mut r = HANDLE::default();
                 let mut w = HANDLE::default();
@@ -1507,14 +1949,30 @@ mod windows_impl {
                         no_tree_proved: true,
                     }
                 })?;
-                (r, w)
+                (
+                    OwnedHandle::from_raw(r).ok_or(LaunchFailure {
+                        error: OwnedProcessError::PipeFailed(
+                            "CreatePipe(stderr) returned null".to_string(),
+                        ),
+                        no_tree_proved: true,
+                    })?,
+                    OwnedHandle::from_raw(w).ok_or(LaunchFailure {
+                        error: OwnedProcessError::PipeFailed(
+                            "CreatePipe(stderr) returned null".to_string(),
+                        ),
+                        no_tree_proved: true,
+                    })?,
+                )
             };
             // Parent read ends must not be inherited by the child:
             // the child (and its descendants) must hold only the
             // write ends, so EOF is observable when the tree dies.
-            for read in [stdout_read, stderr_read] {
+            // (Belt and braces with the explicit handle list below:
+            // the list is the authority, this keeps the read ends
+            // non-inheritable even if the list were ever bypassed.)
+            for read in [&stdout_read, &stderr_read] {
                 unsafe {
-                    SetHandleInformation(read, HANDLE_FLAG_INHERIT.0, Default::default())
+                    SetHandleInformation(read.raw(), HANDLE_FLAG_INHERIT.0, Default::default())
                 }
                 .map_err(|_| LaunchFailure {
                     error: OwnedProcessError::PipeFailed(last_error(
@@ -1523,14 +1981,16 @@ mod windows_impl {
                     no_tree_proved: true,
                 })?;
             }
+            if spec.faults.fail_handle_info {
+                return Err(LaunchFailure {
+                    error: OwnedProcessError::PipeFailed(
+                        "injected fault: read-end handle flags refused".to_string(),
+                    ),
+                    no_tree_proved: true,
+                });
+            }
 
             if spec.faults.fail_job_create {
-                unsafe {
-                    let _ = CloseHandle(stdout_read);
-                    let _ = CloseHandle(stdout_write);
-                    let _ = CloseHandle(stderr_read);
-                    let _ = CloseHandle(stderr_write);
-                }
                 return Err(LaunchFailure {
                     error: OwnedProcessError::JobFailed(
                         "injected fault: job creation refused".to_string(),
@@ -1538,17 +1998,11 @@ mod windows_impl {
                     no_tree_proved: true,
                 });
             }
-            let job = JobObject::create().map_err(|e| {
-                unsafe {
-                    let _ = CloseHandle(stdout_read);
-                    let _ = CloseHandle(stdout_write);
-                    let _ = CloseHandle(stderr_read);
-                    let _ = CloseHandle(stderr_write);
-                }
-                LaunchFailure {
-                    error: e,
-                    no_tree_proved: true,
-                }
+            // Pipe handles are RAII from here on: every early
+            // return below drops them, so no failure path leaks.
+            let job = JobObject::create().map_err(|e| LaunchFailure {
+                error: e,
+                no_tree_proved: true,
             })?;
 
             // Build the command line (mutable: CreateProcessW may
@@ -1561,22 +2015,19 @@ mod windows_impl {
             // stdin (reads return EOF at once); the parent's stdin
             // otherwise. Opened before spawn; the parent's copy is
             // closed right after it.
+            if spec.faults.fail_stdin {
+                return Err(LaunchFailure {
+                    error: OwnedProcessError::SpawnFailed(
+                        "injected fault: NUL stdin open refused".to_string(),
+                    ),
+                    no_tree_proved: true,
+                });
+            }
             let stdin_nul = if spec.stdin_null {
-                match open_nul_stdin() {
-                    Ok(h) => Some(h),
-                    Err(e) => {
-                        unsafe {
-                            let _ = CloseHandle(stdout_read);
-                            let _ = CloseHandle(stdout_write);
-                            let _ = CloseHandle(stderr_read);
-                            let _ = CloseHandle(stderr_write);
-                        }
-                        return Err(LaunchFailure {
-                            error: e,
-                            no_tree_proved: true,
-                        });
-                    }
-                }
+                Some(open_nul_stdin().map_err(|e| LaunchFailure {
+                    error: e,
+                    no_tree_proved: true,
+                })?)
             } else {
                 None
             };
@@ -1584,54 +2035,139 @@ mod windows_impl {
                 Some(h) => h.raw(),
                 None => unsafe { GetStdHandle(STD_INPUT_HANDLE) }.unwrap_or_default(),
             };
-            let mut si = STARTUPINFOW {
-                cb: std::mem::size_of::<STARTUPINFOW>() as u32,
-                dwFlags: STARTF_USESTDHANDLES,
-                hStdInput: stdin_handle,
-                hStdOutput: stdout_write,
-                hStdError: stderr_write,
-                ..Default::default()
+            // Explicit handle list: the child inherits exactly these
+            // three stdio handles — stdin (NUL), stdout write end,
+            // stderr write end — and nothing else. No job handle,
+            // no other launcher's pipe ends, no unrelated
+            // inheritable handle in this process. `bInheritHandles`
+            // must still be TRUE for the list to apply; with the
+            // list present it is a whitelist, not a broadcast.
+            let inherit: [HANDLE; 3] = [stdin_handle, stdout_write.raw(), stderr_write.raw()];
+            let mut attr_size = 0usize;
+            let _ = unsafe {
+                InitializeProcThreadAttributeList(None, 1, Some(0), &mut attr_size)
+            };
+            let mut attr_buf = vec![0u8; attr_size];
+            let attr_list =
+                LPPROC_THREAD_ATTRIBUTE_LIST(attr_buf.as_mut_ptr() as *mut core::ffi::c_void);
+            let attr_init = unsafe {
+                InitializeProcThreadAttributeList(
+                    Some(LPPROC_THREAD_ATTRIBUTE_LIST(
+                        attr_buf.as_mut_ptr() as *mut core::ffi::c_void
+                    )),
+                    1,
+                    Some(0),
+                    &mut attr_size,
+                )
+            };
+            if let Err(e) = attr_init {
+                let _ = e;
+                return Err(LaunchFailure {
+                    error: OwnedProcessError::SpawnFailed(last_error(
+                        "InitializeProcThreadAttributeList",
+                    )),
+                    no_tree_proved: true,
+                });
+            }
+            if spec.faults.fail_handle_info {
+                unsafe { DeleteProcThreadAttributeList(attr_list) };
+                return Err(LaunchFailure {
+                    error: OwnedProcessError::PipeFailed(
+                        "injected fault: attribute-list handle update refused".to_string(),
+                    ),
+                    no_tree_proved: true,
+                });
+            }
+            let attr_update = unsafe {
+                UpdateProcThreadAttribute(
+                    LPPROC_THREAD_ATTRIBUTE_LIST(
+                        attr_buf.as_mut_ptr() as *mut core::ffi::c_void
+                    ),
+                    0,
+                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                    Some(inherit.as_ptr() as *const core::ffi::c_void),
+                    inherit.len() * std::mem::size_of::<HANDLE>(),
+                    None,
+                    None,
+                )
+            };
+            if let Err(e) = attr_update {
+                let _ = e;
+                unsafe { DeleteProcThreadAttributeList(attr_list) };
+                return Err(LaunchFailure {
+                    error: OwnedProcessError::SpawnFailed(last_error(
+                        "UpdateProcThreadAttribute(HANDLE_LIST)",
+                    )),
+                    no_tree_proved: true,
+                });
+            }
+            let mut si_ex = STARTUPINFOEXW {
+                StartupInfo: STARTUPINFOW {
+                    cb: std::mem::size_of::<STARTUPINFOEXW>() as u32,
+                    dwFlags: STARTF_USESTDHANDLES,
+                    hStdInput: stdin_handle,
+                    hStdOutput: stdout_write.raw(),
+                    hStdError: stderr_write.raw(),
+                    ..Default::default()
+                },
+                lpAttributeList: attr_list,
             };
             let current_dir_wide = spec
                 .current_dir
                 .as_ref()
                 .map(|d| wide_null_terminated(d.as_os_str()));
             let mut pi = PROCESS_INFORMATION::default();
-            let spawn = unsafe {
-                CreateProcessW(
-                    PCWSTR::from_raw(program_wide.as_ptr()),
-                    Some(PWSTR::from_raw(command_line.as_mut_ptr())),
-                    None,
-                    None,
-                    true.into(),
-                    CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
-                    match &env_block {
-                        Some(b) => Some(b.as_ptr() as *const _),
-                        None => None,
-                    },
-                    match &current_dir_wide {
-                        Some(d) => PCWSTR::from_raw(d.as_ptr()),
-                        None => PCWSTR::null(),
-                    },
-                    &mut si,
-                    &mut pi,
-                )
+            if Instant::now() >= launch_deadline {
+                unsafe { DeleteProcThreadAttributeList(attr_list) };
+                return Err(LaunchFailure {
+                    error: OwnedProcessError::Timeout(
+                        "launch budget exceeded before spawn".to_string(),
+                    ),
+                    no_tree_proved: true,
+                });
+            }
+            let spawn = if spec.faults.fail_spawn {
+                Err(())
+            } else {
+                unsafe {
+                    CreateProcessW(
+                        PCWSTR::from_raw(program_wide.as_ptr()),
+                        Some(PWSTR::from_raw(command_line.as_mut_ptr())),
+                        None,
+                        None,
+                        true.into(),
+                        EXTENDED_STARTUPINFO_PRESENT
+                            | CREATE_SUSPENDED
+                            | CREATE_NO_WINDOW
+                            | CREATE_UNICODE_ENVIRONMENT,
+                        match &env_block {
+                            Some(b) => Some(b.as_ptr() as *const _),
+                            None => None,
+                        },
+                        match &current_dir_wide {
+                            Some(d) => PCWSTR::from_raw(d.as_ptr()),
+                            None => PCWSTR::null(),
+                        },
+                        &mut si_ex as *mut STARTUPINFOEXW as *mut STARTUPINFOW,
+                        &mut pi,
+                    )
+                    .map(|_| ())
+                    .map_err(|_| ())
+                }
             };
+            // The attribute list is freed once the spawn call has
+            // returned, success or failure; the buffer itself drops
+            // with the scope.
+            unsafe { DeleteProcThreadAttributeList(attr_list) };
             // The parent's copies of the write ends (and the NUL
             // stdin handle) are closed immediately after spawn — the
             // child holds its own inherited copies, and only then can
-            // EOF be observed when the tree dies.
-            unsafe {
-                let _ = CloseHandle(stdout_write);
-                let _ = CloseHandle(stderr_write);
-            }
+            // EOF be observed when the tree dies. RAII drops them.
+            drop(stdout_write);
+            drop(stderr_write);
             drop(stdin_nul);
             if let Err(e) = spawn {
                 let _ = e;
-                unsafe {
-                    let _ = CloseHandle(stdout_read);
-                    let _ = CloseHandle(stderr_read);
-                }
                 return Err(LaunchFailure {
                     error: OwnedProcessError::SpawnFailed(last_error("CreateProcessW")),
                     no_tree_proved: true,
@@ -1642,63 +2178,133 @@ mod windows_impl {
             // code and cannot have spawned descendants yet. Assign
             // it to the job BEFORE resuming — this ordering is the
             // whole containment contract.
+            // Bounded wait for the suspended-child kill below: the
+            // child never ran, so this is a local operation — but
+            // the RESULT is honored, unlike the old best-effort
+            // kill. An unverified kill is reported as such.
+            const KILL_BUDGET: Duration = Duration::from_secs(5);
             if spec.faults.fail_assign {
-                kill_suspended(&pi);
-                unsafe {
-                    let _ = CloseHandle(stdout_read);
-                    let _ = CloseHandle(stderr_read);
-                }
+                let killed = kill_suspended(&pi, KILL_BUDGET, spec.faults.fail_kill);
+                close_suspended(&pi);
                 return Err(LaunchFailure {
                     error: OwnedProcessError::AssignmentFailed(
                         "injected fault: AssignProcessToJobObject refused".to_string(),
                     ),
-                    no_tree_proved: true,
+                    no_tree_proved: killed.is_ok(),
                 });
             }
             if let Err(e) = unsafe { AssignProcessToJobObject(job.raw(), pi.hProcess) } {
                 let _ = e;
-                kill_suspended(&pi);
-                unsafe {
-                    let _ = CloseHandle(stdout_read);
-                    let _ = CloseHandle(stderr_read);
-                }
+                let killed = kill_suspended(&pi, KILL_BUDGET, spec.faults.fail_kill);
+                close_suspended(&pi);
                 return Err(LaunchFailure {
                     error: OwnedProcessError::AssignmentFailed(last_error(
                         "AssignProcessToJobObject (incompatible enclosing/nested job?)",
                     )),
-                    // The suspended child was terminated and reaped
-                    // above; the job is empty. This is still a
-                    // failure, but no live tree remains.
-                    no_tree_proved: true,
+                    // `no_tree_proved` comes from the verified kill,
+                    // never from the attempt: an unverified kill
+                    // leaves the attempt UncertainCleanup.
+                    no_tree_proved: killed.is_ok(),
                 });
             }
 
             // Start the readers BEFORE resuming, so no output can
             // block on a full pipe or be lost before draining starts.
+            // Reader startup is fallible (`Builder::spawn`): a
+            // failure terminates the suspended child (verified) and
+            // fails the launch — never a resumed child with no
+            // reader draining its pipe.
             let stdout_reader = {
-                let file = unsafe { std::fs::File::from_raw_handle(stdout_read.0 as _) };
-                Some(std::thread::spawn(move || drain_stream(file, true)))
+                let file = unsafe { std::fs::File::from_raw_handle(stdout_read.into_raw().0) };
+                if spec.faults.fail_reader {
+                    drop(file);
+                    let killed = kill_suspended(&pi, KILL_BUDGET, spec.faults.fail_kill);
+                    close_suspended(&pi);
+                    return Err(LaunchFailure {
+                        error: OwnedProcessError::Io(
+                            "injected fault: stdout reader startup refused".to_string(),
+                        ),
+                        no_tree_proved: killed.is_ok(),
+                    });
+                }
+                match std::thread::Builder::new()
+                    .name("owned-stdout-reader".to_string())
+                    .spawn(move || drain_stream(file, true))
+                {
+                    Ok(h) => Some(h),
+                    Err(e) => {
+                        let killed = kill_suspended(&pi, KILL_BUDGET, spec.faults.fail_kill);
+                        close_suspended(&pi);
+                        return Err(LaunchFailure {
+                            error: OwnedProcessError::Io(format!(
+                                "stdout reader spawn failed: {e}"
+                            )),
+                            no_tree_proved: killed.is_ok(),
+                        });
+                    }
+                }
             };
             let stderr_reader = {
-                let file = unsafe { std::fs::File::from_raw_handle(stderr_read.0 as _) };
-                Some(std::thread::spawn(move || drain_stream(file, false)))
+                let file = unsafe { std::fs::File::from_raw_handle(stderr_read.into_raw().0) };
+                match std::thread::Builder::new()
+                    .name("owned-stderr-reader".to_string())
+                    .spawn(move || drain_stream(file, false))
+                {
+                    Ok(h) => Some(h),
+                    Err(e) => {
+                        let killed = kill_suspended(&pi, KILL_BUDGET, spec.faults.fail_kill);
+                        close_suspended(&pi);
+                        return Err(LaunchFailure {
+                            error: OwnedProcessError::Io(format!(
+                                "stderr reader spawn failed: {e}"
+                            )),
+                            no_tree_proved: killed.is_ok(),
+                        });
+                    }
+                }
             };
 
+            // Pre-resume cancel: a cancel that arrived while the
+            // child was being created must prevent user code from
+            // ever running. The child is terminated (verified) and
+            // the launch is refused as Cancelled.
+            if pre_resume_cancelled() {
+                let killed = kill_suspended(&pi, KILL_BUDGET, spec.faults.fail_kill);
+                close_suspended(&pi);
+                return Err(LaunchFailure {
+                    error: OwnedProcessError::Cancelled(
+                        "cancel requested before resume; child never ran".to_string(),
+                    ),
+                    no_tree_proved: killed.is_ok(),
+                });
+            }
+            if Instant::now() >= launch_deadline {
+                let killed = kill_suspended(&pi, KILL_BUDGET, spec.faults.fail_kill);
+                close_suspended(&pi);
+                return Err(LaunchFailure {
+                    error: OwnedProcessError::Timeout(
+                        "launch budget exceeded before resume".to_string(),
+                    ),
+                    no_tree_proved: killed.is_ok(),
+                });
+            }
             if spec.faults.fail_resume {
-                kill_suspended(&pi);
+                let killed = kill_suspended(&pi, KILL_BUDGET, spec.faults.fail_kill);
+                close_suspended(&pi);
                 return Err(LaunchFailure {
                     error: OwnedProcessError::ResumeFailed(
                         "injected fault: ResumeThread refused".to_string(),
                     ),
-                    no_tree_proved: true,
+                    no_tree_proved: killed.is_ok(),
                 });
             }
             let prev_suspend = unsafe { ResumeThread(pi.hThread) };
             if prev_suspend == u32::MAX {
-                kill_suspended(&pi);
+                let killed = kill_suspended(&pi, KILL_BUDGET, spec.faults.fail_kill);
+                close_suspended(&pi);
                 return Err(LaunchFailure {
                     error: OwnedProcessError::ResumeFailed(last_error("ResumeThread")),
-                    no_tree_proved: true,
+                    no_tree_proved: killed.is_ok(),
                 });
             }
             // The main-thread handle was only needed to resume it;
@@ -1757,6 +2363,33 @@ mod windows_impl {
             self.job.active_processes()
         }
 
+        /// Wait until the job is signaled (empty) within the budget
+        /// and confirm zero active processes through the accounting
+        /// query. Returns the OS-backed proof. Used on the
+        /// direct-exit path: a direct child exit with live
+        /// descendants is not complete until the tree is proved
+        /// empty (or terminated). The signal is actually waited on
+        /// — never constructed from an active-count snapshot alone.
+        pub fn wait_tree_empty(&self, budget: Duration) -> Result<TreeZeroProof, OwnedProcessError> {
+            let start = Instant::now();
+            if !self.job.wait_empty(budget) {
+                return Err(OwnedProcessError::Timeout(format!(
+                    "job did not empty within {budget:?}"
+                )));
+            }
+            let active = self.job.active_processes()?;
+            if active != 0 {
+                return Err(OwnedProcessError::TerminateFailed(format!(
+                    "job signaled empty but accounting still reports {active} active processes"
+                )));
+            }
+            Ok(TreeZeroProof {
+                active_processes: 0,
+                job_signaled: true,
+                waited_ms: start.elapsed().as_millis() as u64,
+            })
+        }
+
         /// Initiate termination of the whole tree. Returns
         /// immediately; use [`OwnedProcess::terminate_and_reap`] to
         /// prove the tree is dead.
@@ -1767,7 +2400,12 @@ mod windows_impl {
         /// Terminate the whole tree and prove it is empty: wait for
         /// the job handle to signal **and** confirm zero active
         /// processes through the accounting query, then reap the
-        /// direct child and collect its exit code.
+        /// direct child and collect its exit code. Every wait is
+        /// bounded by the shared `budget` (no fixed extra waits):
+        /// the direct-child wait uses only the budget remaining
+        /// after the job emptied, and its result is honored — a
+        /// child that does not signal, or still reports
+        /// `STILL_ACTIVE`, is an error, never a presumed reap.
         pub fn terminate_and_reap(
             &mut self,
             budget: Duration,
@@ -1790,11 +2428,27 @@ mod windows_impl {
                     "job signaled empty but accounting still reports {active} active processes"
                 )));
             }
-            // Reap the direct child.
-            let _ = unsafe { WaitForSingleObject(self.process.raw(), 5000) };
+            // Reap the direct child within the REMAINING budget.
+            let remaining = budget.saturating_sub(start.elapsed());
+            let ms = remaining.as_millis().min(u32::MAX as u128) as u32;
+            if unsafe { WaitForSingleObject(self.process.raw(), ms) } != WAIT_OBJECT_0 {
+                return Err(OwnedProcessError::TerminateFailed(format!(
+                    "direct child did not exit within the remaining {remaining:?} after the job emptied"
+                )));
+            }
             let mut code = 0u32;
             if unsafe { GetExitCodeProcess(self.process.raw(), &mut code) }.is_ok() {
+                if code == STILL_ACTIVE.0 as u32 {
+                    return Err(OwnedProcessError::TerminateFailed(
+                        "direct child still reports STILL_ACTIVE after the wait signaled"
+                            .to_string(),
+                    ));
+                }
                 self.exit_code = Some(code as i32);
+            } else {
+                return Err(OwnedProcessError::TerminateFailed(last_error(
+                    "GetExitCodeProcess after reap",
+                )));
             }
             Ok(TreeZeroProof {
                 active_processes: 0,
@@ -1803,19 +2457,31 @@ mod windows_impl {
             })
         }
 
-        /// Join both reader threads within the budget. On timeout the
-        /// readers are detached (they finish when their pipes close)
-        /// and the caller must treat the capture as unproved.
+        /// Join both reader threads within one shared `budget`. The
+        /// deadline is shared across both streams (not the full
+        /// budget twice): stdout gets the remaining time, then
+        /// stderr gets what is left. On timeout the readers are
+        /// detached (they finish when their pipes close) and the
+        /// caller must treat the capture as unproved.
         pub fn join_readers(
             &mut self,
             budget: Duration,
         ) -> Result<(DrainOutcome, DrainOutcome), OwnedProcessError> {
+            let deadline = Instant::now() + budget;
             let stdout = match self.stdout_reader.take() {
-                Some(h) => join_bounded(h, budget).map_err(OwnedProcessError::Io)?,
+                Some(h) => join_bounded(
+                    h,
+                    deadline.saturating_duration_since(Instant::now()),
+                )
+                .map_err(OwnedProcessError::Io)?,
                 None => DrainOutcome::default(),
             };
             let stderr = match self.stderr_reader.take() {
-                Some(h) => join_bounded(h, budget).map_err(OwnedProcessError::Io)?,
+                Some(h) => join_bounded(
+                    h,
+                    deadline.saturating_duration_since(Instant::now()),
+                )
+                .map_err(OwnedProcessError::Io)?,
                 None => DrainOutcome::default(),
             };
             Ok((stdout, stderr))
@@ -1913,6 +2579,8 @@ pub mod windows_impl {
         pub fn launch(
             _identity: AttemptIdentity,
             _spec: &LaunchSpec,
+            _pre_resume_cancelled: &dyn Fn() -> bool,
+            _launch_deadline: Instant,
         ) -> Result<Self, LaunchFailure> {
             Err(LaunchFailure {
                 error: OwnedProcessError::UnsupportedPlatform(
@@ -1940,6 +2608,12 @@ pub mod windows_impl {
         }
 
         pub fn active_processes(&self) -> Result<u32, OwnedProcessError> {
+            Err(OwnedProcessError::UnsupportedPlatform(
+                "no job exists on this platform".to_string(),
+            ))
+        }
+
+        pub fn wait_tree_empty(&self, _budget: Duration) -> Result<TreeZeroProof, OwnedProcessError> {
             Err(OwnedProcessError::UnsupportedPlatform(
                 "no job exists on this platform".to_string(),
             ))
@@ -2003,7 +2677,28 @@ struct AttemptState {
     /// a second concurrent `finalize` waits on the condvar instead
     /// of racing it.
     finalizing: bool,
+    /// True once a `finalize` has observed the terminal outcome
+    /// and taken ownership of the process (decision + ownership
+    /// linearized under one lock). A cancel arriving after this
+    /// point is stale: the outcome is already chosen.
+    completion_decided: bool,
+    /// True once a child was actually spawned (a process existed).
+    /// Cleanup only runs for attempts that spawned.
+    spawned: bool,
     disposition: Option<AttemptDisposition>,
+    /// Durable record location (set by the integration layer).
+    /// `set_terminal` writes the attempt record here.
+    record_dir: Option<PathBuf>,
+    /// Attempt-private staging root (set by the integration layer).
+    /// `set_terminal` runs [`cleanup_attempt_dir`] here for
+    /// non-uncertain dispositions.
+    cache_root: Option<PathBuf>,
+    /// Last cleanup outcome, for inspection.
+    last_cleanup: Option<CleanupOutcome>,
+    /// Last record file written, for inspection.
+    last_record_path: Option<PathBuf>,
+    /// Last record/cleanup failure, for inspection.
+    last_record_error: Option<String>,
 }
 
 /// One attempt: the state machine that owns a single
@@ -2012,61 +2707,114 @@ struct AttemptState {
 /// every path through it ends in either `Reconciled` (tree-zero
 /// proved, disposition recorded) or `UncertainCleanup` (the tree
 /// could not be proved dead — a blocking state, never a pass).
+///
+/// Reservation and launch are split: [`OwnedAttempt::reserve`]
+/// takes registry ownership of the key **before** any child exists,
+/// and [`OwnedAttempt::spawn`] creates the child. A duplicate key is
+/// rejected at reservation, so it can never run a child first; a
+/// cancel recorded between reservation and resume prevents the child
+/// from ever running user code. [`OwnedAttempt::launch`] is the
+/// reserve+spawn convenience for callers that do both at once.
+///
+/// The dispatch deadline starts at reservation (`reserved_at`), not
+/// at finalize: the launch, the run, and the terminal work all draw
+/// from the same monotonic budget.
 pub struct OwnedAttempt {
     identity: AttemptIdentity,
     deadlines: Deadlines,
+    /// Monotonic clock start: the reservation instant. All budgets
+    /// (launch, attempt, reconcile, shutdown) are measured from
+    /// here, never from finalize.
+    reserved_at: Instant,
     inner: Mutex<AttemptState>,
     changed: Condvar,
 }
 
 impl OwnedAttempt {
-    /// Launch the attempt. This never fails to return the attempt:
-    /// a launch failure is recorded on the attempt itself as a
-    /// terminal `Failed` disposition (or `UncertainCleanup` when the
-    /// failure could not prove the absence of a live tree), and the
-    /// caller reads it from [`OwnedAttempt::disposition`].
-    pub fn launch(
-        identity: AttemptIdentity,
-        spec: LaunchSpec,
-        deadlines: Deadlines,
-    ) -> Arc<Self> {
+    /// Reserve the attempt: create it in `Reserved` phase with the
+    /// dispatch clock running, but spawn nothing. The caller
+    /// registers the attempt with the [`AttemptRegistry`] and then
+    /// calls [`OwnedAttempt::spawn`]. A blank identity is rejected
+    /// here, before any child can exist.
+    pub fn reserve(identity: AttemptIdentity, deadlines: Deadlines) -> Arc<Self> {
         let attempt = Arc::new(Self {
             identity: identity.clone(),
             deadlines,
+            reserved_at: Instant::now(),
             inner: Mutex::new(AttemptState {
                 phase: AttemptPhase::Reserved,
                 process: None,
                 cancel_requested: false,
                 finalizing: false,
+                completion_decided: false,
+                spawned: false,
                 disposition: None,
+                record_dir: None,
+                cache_root: None,
+                last_cleanup: None,
+                last_record_path: None,
+                last_record_error: None,
             }),
             changed: Condvar::new(),
         });
+        if identity.project_id.is_empty()
+            || identity.step_id.is_empty()
+            || identity.attempt_id.is_empty()
         {
-            let mut st = attempt.inner.lock().unwrap_or_else(|e| e.into_inner());
+            attempt.set_terminal(AttemptDisposition::Failed {
+                reason: "invalid attempt identity (blank project/step/attempt id)".to_string(),
+            });
+        }
+        attempt
+    }
+
+    /// Spawn the reserved child. No-op when the attempt is not in
+    /// `Reserved` phase (already spawned, or already terminal). A
+    /// cancel recorded before this call — or arriving while the
+    /// child is created suspended — prevents the child from ever
+    /// running user code: the attempt becomes `Cancelled` with no
+    /// tree, never `Running`. A launch failure is recorded on the
+    /// attempt itself as a terminal `Failed` disposition (or
+    /// `UncertainCleanup` when the failure could not prove the
+    /// absence of a live tree); read it from
+    /// [`OwnedAttempt::disposition`].
+    pub fn spawn(&self, spec: LaunchSpec) {
+        let launch_deadline = self.reserved_at + self.deadlines.launch;
+        {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if st.phase != AttemptPhase::Reserved {
+                return;
+            }
+            if st.cancel_requested {
+                // Cancel arrived between reservation and spawn:
+                // no child ever exists, so the vacuous zero proof
+                // is the honest evidence.
+                let disp = AttemptDisposition::Cancelled {
+                    proof: TreeZeroProof {
+                        active_processes: 0,
+                        job_signaled: true,
+                        waited_ms: 0,
+                    },
+                };
+                drop(st);
+                self.set_terminal(disp);
+                return;
+            }
             st.phase = AttemptPhase::Launching;
         }
-        // Defensive identity check: the synthesis layer validates
-        // ids, but a blank id must never reach the state machine.
-        if attempt.identity.project_id.is_empty()
-            || attempt.identity.step_id.is_empty()
-            || attempt.identity.attempt_id.is_empty()
-        {
-            {
-                let mut st = attempt.inner.lock().unwrap_or_else(|e| e.into_inner());
-                st.phase = AttemptPhase::Reconciled;
-                st.disposition = Some(AttemptDisposition::Failed {
-                    reason: "invalid attempt identity (blank project/step/attempt id)"
-                        .to_string(),
-                });
-            }
-            attempt.changed.notify_all();
-            return attempt;
-        }
-        match OwnedProcess::launch(identity, &spec) {
+        // The pre-resume predicate reads the cancel flag live, so a
+        // cancel that lands while the child is created suspended
+        // still prevents the resume.
+        match OwnedProcess::launch(
+            self.identity.clone(),
+            &spec,
+            &|| self.cancel_requested(),
+            launch_deadline,
+        ) {
             Ok(proc) => {
-                let mut st = attempt.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 st.process = Some(proc);
+                st.spawned = true;
                 if st.cancel_requested {
                     // Cancel arrived while the child was being
                     // created: initiate termination immediately.
@@ -2077,25 +2825,62 @@ impl OwnedAttempt {
                 } else {
                     st.phase = AttemptPhase::Running;
                 }
-                attempt.changed.notify_all();
+                self.changed.notify_all();
             }
             Err(failure) => {
-                let mut st = attempt.inner.lock().unwrap_or_else(|e| e.into_inner());
-                if failure.no_tree_proved {
-                    st.phase = AttemptPhase::Reconciled;
-                    st.disposition = Some(AttemptDisposition::Failed {
+                let disp = match failure.error {
+                    OwnedProcessError::Cancelled(ref reason) => {
+                        // The child never ran user code; the
+                        // vacuous zero proof is honest here only
+                        // when the kill was verified — which the
+                        // `Cancelled` error itself guarantees (it
+                        // is only produced after the pre-resume
+                        // kill path).
+                        let _ = reason;
+                        if failure.no_tree_proved {
+                            AttemptDisposition::Cancelled {
+                                proof: TreeZeroProof {
+                                    active_processes: 0,
+                                    job_signaled: true,
+                                    waited_ms: 0,
+                                },
+                            }
+                        } else {
+                            AttemptDisposition::Uncertain {
+                                reason: failure.error.to_string(),
+                                proof_reference: format!(
+                                    "attempt:{}",
+                                    self.identity.attempt_id
+                                ),
+                            }
+                        }
+                    }
+                    _ if failure.no_tree_proved => AttemptDisposition::Failed {
                         reason: failure.error.to_string(),
-                    });
-                } else {
-                    st.phase = AttemptPhase::UncertainCleanup;
-                    st.disposition = Some(AttemptDisposition::Uncertain {
+                    },
+                    _ => AttemptDisposition::Uncertain {
                         reason: failure.error.to_string(),
-                        proof_reference: format!("attempt:{}", attempt.identity.attempt_id),
-                    });
-                }
-                attempt.changed.notify_all();
+                        proof_reference: format!("attempt:{}", self.identity.attempt_id),
+                    },
+                };
+                self.set_terminal(disp);
             }
         }
+    }
+
+    /// Launch the attempt (reserve + spawn). This never fails to
+    /// return the attempt: a launch failure is recorded on the
+    /// attempt itself as a terminal `Failed` disposition (or
+    /// `UncertainCleanup` when the failure could not prove the
+    /// absence of a live tree), and the caller reads it from
+    /// [`OwnedAttempt::disposition`].
+    pub fn launch(
+        identity: AttemptIdentity,
+        spec: LaunchSpec,
+        deadlines: Deadlines,
+    ) -> Arc<Self> {
+        let attempt = Self::reserve(identity, deadlines);
+        attempt.spawn(spec);
         attempt
     }
 
@@ -2132,23 +2917,130 @@ impl OwnedAttempt {
         }
     }
 
-    fn set_terminal(&self, disp: AttemptDisposition) -> AttemptDisposition {
+    /// Set the durable record directory. The integration layer
+    /// calls this before spawning; `set_terminal` then writes the
+    /// attempt record here, so an `Uncertain` disposition survives
+    /// a restart (see [`load_attempt_records`]).
+    pub fn set_record_dir(&self, dir: PathBuf) {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        st.disposition = Some(disp.clone());
-        st.phase = match &disp {
+        st.record_dir = Some(dir);
+    }
+
+    /// Set the attempt-private staging root. The integration layer
+    /// calls this before spawning; `set_terminal` then runs
+    /// [`cleanup_attempt_dir`] here for non-uncertain dispositions.
+    pub fn set_cache_root(&self, dir: PathBuf) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.cache_root = Some(dir);
+    }
+
+    /// Last cleanup outcome produced by `set_terminal`, if any.
+    pub fn last_cleanup(&self) -> Option<CleanupOutcome> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_cleanup
+            .clone()
+    }
+
+    /// Last attempt-record file written by `set_terminal`, if any.
+    pub fn last_record_path(&self) -> Option<PathBuf> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_record_path
+            .clone()
+    }
+
+    /// Last record/cleanup failure from `set_terminal`, if any.
+    /// A failure here never changes the disposition — it is
+    /// recorded for inspection and reported on stderr.
+    pub fn last_record_error(&self) -> Option<String> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_record_error
+            .clone()
+    }
+
+    fn set_terminal(&self, disp: AttemptDisposition) -> AttemptDisposition {
+        let phase = match &disp {
             AttemptDisposition::Uncertain { .. } => AttemptPhase::UncertainCleanup,
             _ => AttemptPhase::Reconciled,
         };
-        st.finalizing = false;
-        self.changed.notify_all();
+        // Decide the record and cleanup under the same lock that
+        // publishes the terminal state, then do the file work
+        // after releasing it (never hold the state lock across
+        // disk I/O).
+        let (record_dir, cache_root, spawned, identity) = {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            st.disposition = Some(disp.clone());
+            st.phase = phase;
+            st.finalizing = false;
+            st.completion_decided = true;
+            self.changed.notify_all();
+            (
+                st.record_dir.clone(),
+                st.cache_root.clone(),
+                st.spawned,
+                self.identity.clone(),
+            )
+        };
+        // Durable record first: an Uncertain disposition must
+        // survive a restart, so the record is written for every
+        // terminal disposition, including Uncertain. A write
+        // failure is reported, never fatal to the disposition.
+        if let Some(dir) = record_dir {
+            let record = AttemptRecord::from_disposition(&identity, phase, &disp);
+            match append_attempt_record(&dir, &record) {
+                Ok(path) => {
+                    let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    st.last_record_path = Some(path);
+                    st.last_record_error = None;
+                }
+                Err(e) => {
+                    eprintln!("owned_process: cannot write attempt record: {e}");
+                    let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    st.last_record_error = Some(e);
+                }
+            }
+        }
+        // Cleanup only for attempts that actually spawned, and
+        // never for Uncertain: the staging files are evidence
+        // while the tree is unproved. A cleanup failure is
+        // recorded, never fatal to the disposition.
+        if spawned && !matches!(disp, AttemptDisposition::Uncertain { .. }) {
+            if let Some(root) = cache_root {
+                match cleanup_attempt_dir(
+                    &root,
+                    &identity.project_id,
+                    &identity.step_id,
+                    &identity.attempt_id,
+                ) {
+                    Ok(outcome) => {
+                        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        st.last_cleanup = Some(outcome);
+                    }
+                    Err(e) => {
+                        eprintln!("owned_process: cleanup failed: {e}");
+                        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        st.last_record_error = Some(e);
+                    }
+                }
+            }
+        }
         disp
     }
 
     /// Blocking worker path: wait for the direct child to exit, a
     /// cancel, or the attempt deadline, then drive the attempt to a
     /// terminal disposition. Always returns a disposition; a second
-    /// concurrent `finalize` waits for the first and returns the
-    /// same disposition.
+    /// concurrent `finalize` waits for the first — bounded by the
+    /// remaining dispatch budget, never unbounded — and returns the
+    /// same disposition (or `Uncertain` when that wait expires).
+    /// The dispatch deadline runs from reservation, not from this
+    /// call: the launch, the run, and the terminal work all draw
+    /// from the same monotonic budget.
     pub fn finalize(
         &self,
         reconciler: &dyn PublicationReconciler,
@@ -2161,43 +3053,91 @@ impl OwnedAttempt {
                 return d.clone();
             }
             if st.finalizing {
-                while st.disposition.is_none() {
-                    st = self.changed.wait(st).unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if let Some(d) = &st.disposition {
+                        return d.clone();
+                    }
+                    let remaining = (self.reserved_at + self.deadlines.attempt)
+                        .saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return self.uncertain(
+                            "concurrent finalize did not complete within the dispatch deadline",
+                        );
+                    }
+                    let (next, timeout) = self
+                        .changed
+                        .wait_timeout(st, remaining)
+                        .unwrap_or_else(|e| e.into_inner());
+                    st = next;
+                    if timeout.timed_out() {
+                        if let Some(d) = &st.disposition {
+                            return d.clone();
+                        }
+                        return self.uncertain(
+                            "concurrent finalize did not complete within the dispatch deadline",
+                        );
+                    }
                 }
-                return st
-                    .disposition
-                    .clone()
-                    .expect("disposition set by notifier");
             }
             st.finalizing = true;
         }
 
-        let started = Instant::now();
-        let outcome = loop {
-            let (cancel_requested, exit_code) = {
-                let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                (
-                    st.cancel_requested,
-                    st.process.as_ref().and_then(|p| p.try_wait_exit()),
-                )
-            };
-            if cancel_requested {
-                break FinalizeOutcome::Cancelled;
+        // The dispatch deadline: reservation + attempt budget. The
+        // launch already consumed part of it; finalize does not get
+        // a fresh clock.
+        let deadline = self.reserved_at + self.deadlines.attempt;
+        let (outcome, process) = loop {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(d) = &st.disposition {
+                // Already terminal (e.g. the launch failed while
+                // this finalize was polling). The path that set it
+                // already ran the record/cleanup wiring; return it
+                // without touching it again.
+                let d = d.clone();
+                st.finalizing = false;
+                self.changed.notify_all();
+                return d;
             }
-            if let Some(code) = exit_code {
-                break FinalizeOutcome::DirectExit(code);
+            if st.phase == AttemptPhase::Reserved {
+                // Never spawned: no child can exist. Terminal now;
+                // a later `spawn` call sees a non-Reserved phase
+                // and no-ops, so no child can run after this.
+                drop(st);
+                return self.set_terminal(AttemptDisposition::Failed {
+                    reason: "attempt was reserved but never spawned".to_string(),
+                });
             }
-            if started.elapsed() >= self.deadlines.attempt {
-                break FinalizeOutcome::TimedOut;
+            let cancel = st.cancel_requested;
+            let exit = st.process.as_ref().and_then(|p| p.try_wait_exit());
+            let timed_out = Instant::now() >= deadline;
+            if cancel || exit.is_some() || timed_out {
+                let outcome = if cancel {
+                    FinalizeOutcome::Cancelled
+                } else if let Some(code) = exit {
+                    FinalizeOutcome::DirectExit(code)
+                } else {
+                    FinalizeOutcome::TimedOut
+                };
+                // Linearize: the decision and the ownership
+                // transfer happen in this one critical section.
+                // From here the attempt is Terminating with no
+                // process left in the state — never Running with
+                // no process, and no cancel can interleave between
+                // the observation and the take.
+                let process = st.process.take();
+                st.phase = AttemptPhase::Terminating;
+                st.completion_decided = true;
+                break (outcome, process);
             }
+            drop(st);
             std::thread::sleep(Duration::from_millis(50));
         };
 
-        let disp = self.finish(outcome, reconciler, expected);
+        let disp = self.finish(outcome, reconciler, expected, process);
         self.set_terminal(disp)
     }
 
-    /// Take the process out of the state and do the blocking
+    /// Take the (already transferred) process and do the blocking
     /// terminal work without holding the state lock. The process
     /// is marked finalized only when the returned disposition is
     /// not `Uncertain` — in the uncertain case the `Drop` backstop
@@ -2208,18 +3148,8 @@ impl OwnedAttempt {
         outcome: FinalizeOutcome,
         reconciler: &dyn PublicationReconciler,
         expected: Option<&ExpectedOutput>,
+        mut process: Option<OwnedProcess>,
     ) -> AttemptDisposition {
-        let mut process = {
-            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let p = st.process.take();
-            if matches!(
-                outcome,
-                FinalizeOutcome::Cancelled | FinalizeOutcome::TimedOut
-            ) {
-                st.phase = AttemptPhase::Terminating;
-            }
-            p
-        };
         let disp = self.finish_with_process(outcome, reconciler, expected, process.as_mut());
         if !matches!(disp, AttemptDisposition::Uncertain { .. }) {
             if let Some(proc) = process.as_ref() {
@@ -2245,14 +3175,35 @@ impl OwnedAttempt {
                 };
                 match process {
                     Some(proc) => match proc.terminate_and_reap(self.deadlines.terminate) {
-                        Ok(proof) => self.late_publish_or(
-                            outcome,
-                            reconciler,
-                            expected,
-                            reason,
-                            proof,
-                            proc.exit_code(),
-                        ),
+                        Ok(proof) => {
+                            // Readers join on this path too: a
+                            // cancel/timeout must not report a clean
+                            // terminal result with a reader still
+                            // blocked on the pipe.
+                            match proc.join_readers(self.deadlines.reader_join) {
+                                Ok((stdout, stderr)) => {
+                                    if let Some(e) = &stdout.read_error {
+                                        return self.uncertain(&format!(
+                                            "stdout read error: {e}"
+                                        ));
+                                    }
+                                    if let Some(e) = &stderr.read_error {
+                                        return self.uncertain(&format!(
+                                            "stderr read error: {e}"
+                                        ));
+                                    }
+                                    self.late_publish_or(
+                                        outcome,
+                                        reconciler,
+                                        expected,
+                                        reason,
+                                        proof,
+                                        proc.exit_code(),
+                                    )
+                                }
+                                Err(e) => self.uncertain(&e.to_string()),
+                            }
+                        }
                         Err(e) => self.uncertain(&e.to_string()),
                     },
                     None => {
@@ -2278,37 +3229,52 @@ impl OwnedAttempt {
                     }
                 };
                 // Descendants may still live after the direct child
-                // exits. Give them a bounded grace to finish, then
-                // terminate the tree if any remain.
-                let grace_start = Instant::now();
-                let tree_proof = loop {
-                    match proc.active_processes() {
-                        Ok(0) => {
-                            break TreeZeroProof {
-                                active_processes: 0,
-                                job_signaled: true,
-                                waited_ms: grace_start.elapsed().as_millis() as u64,
-                            }
+                // exits. Wait for the job to actually signal empty
+                // (real OS proof, not an active-count snapshot)
+                // within the drain grace; if any remain, terminate
+                // the tree and prove it dead.
+                let tree_proof = match proc.wait_tree_empty(self.deadlines.drain) {
+                    Ok(proof) => proof,
+                    Err(_) => match proc.terminate_and_reap(self.deadlines.terminate) {
+                        Ok(proof) => proof,
+                        Err(e) => {
+                            return self.uncertain(&format!(
+                                "descendant(s) remained; reap failed: {e}"
+                            ))
                         }
-                        Ok(_) if grace_start.elapsed() < self.deadlines.drain => {
-                            std::thread::sleep(Duration::from_millis(25));
-                            continue;
-                        }
-                        Ok(n) => match proc.terminate_and_reap(self.deadlines.terminate) {
-                            Ok(proof) => break proof,
-                            Err(e) => {
-                                return self.uncertain(&format!(
-                                    "{n} descendant(s) remained; reap failed: {e}"
-                                ))
-                            }
-                        },
-                        Err(e) => return self.uncertain(&e.to_string()),
-                    }
+                    },
                 };
-                let (stdout, _stderr) = match proc.join_readers(self.deadlines.reader_join) {
+                // Readers join on every terminal path. A read error,
+                // an overflow, or a truncated sentinel leaves the
+                // capture unproved — Uncertain, never a frame
+                // extracted from a partial stream. The log cap
+                // alone (`log_truncated`) is not a failure: the
+                // sentinel is retained separately past the cap.
+                let (stdout, stderr) = match proc.join_readers(self.deadlines.reader_join) {
                     Ok(v) => v,
                     Err(e) => return self.uncertain(&e.to_string()),
                 };
+                if let Some(e) = &stdout.read_error {
+                    return self.uncertain(&format!("stdout read error: {e}"));
+                }
+                if let Some(e) = &stderr.read_error {
+                    return self.uncertain(&format!("stderr read error: {e}"));
+                }
+                if stdout.sentinel_overflow {
+                    return self.uncertain(
+                        "too many RESULT frames retained (sentinel overflow); exactly-one unprovable",
+                    );
+                }
+                if stdout.sentinel_oversized {
+                    return self.uncertain(
+                        "oversized RESULT line (sentinel oversized); frame rejected",
+                    );
+                }
+                if stdout.sentinel_truncated {
+                    return self.uncertain(
+                        "truncated RESULT line at end of stream (sentinel truncated)",
+                    );
+                }
                 // The frozen extractor takes the concatenation of
                 // the capped log and the separately retained
                 // sentinel buffer.
@@ -2317,17 +3283,31 @@ impl OwnedAttempt {
                 let frame = match extract_result_frame(&bytes, &self.identity.attempt_id) {
                     Ok(f) => f,
                     Err(e) => {
-                        return AttemptDisposition::Failed {
-                            reason: format!("exit {code}; no valid RESULT frame: {e}"),
-                        }
+                        // No valid frame — but a durable commit may
+                        // still exist. Reconcile before failing.
+                        return self.reconcile_late_or(
+                            reconciler,
+                            expected,
+                            code,
+                            None,
+                            AttemptDisposition::Failed {
+                                reason: format!("exit {code}; no valid RESULT frame: {e}"),
+                            },
+                        );
                     }
                 };
                 let parsed: serde_json::Value = match serde_json::from_str(&frame) {
                     Ok(v) => v,
                     Err(e) => {
-                        return AttemptDisposition::Failed {
-                            reason: format!("RESULT frame is not valid JSON: {e}"),
-                        }
+                        return self.reconcile_late_or(
+                            reconciler,
+                            expected,
+                            code,
+                            Some(frame),
+                            AttemptDisposition::Failed {
+                                reason: format!("RESULT frame is not valid JSON: {e}"),
+                            },
+                        );
                     }
                 };
                 let status = parsed
@@ -2335,61 +3315,164 @@ impl OwnedAttempt {
                     .and_then(|s| s.as_str())
                     .unwrap_or("");
                 match status {
-                    "ok" => match expected {
-                        Some(exp) => match reconciler.reconcile(&self.identity, exp) {
-                            ReconcileOutcome::Confirmed { publication_proof } => {
-                                AttemptDisposition::Succeeded {
-                                    exit_code: code,
-                                    result_frame: frame,
-                                    publication_proof,
+                    "ok" => {
+                        if code != 0 {
+                            // An "ok" frame with a nonzero exit is
+                            // not a normal success — but the output
+                            // may still have committed durably.
+                            return self.reconcile_late_or(
+                                reconciler,
+                                expected,
+                                code,
+                                Some(frame),
+                                AttemptDisposition::Failed {
+                                    reason: format!(
+                                        "exit {code} is nonzero despite an ok RESULT frame"
+                                    ),
+                                },
+                            );
+                        }
+                        match expected {
+                            Some(exp) => match self.reconcile_bounded(reconciler, exp) {
+                                ReconcileOutcome::Confirmed { publication_proof } => {
+                                    AttemptDisposition::Succeeded {
+                                        exit_code: code,
+                                        result_frame: frame,
+                                        publication_proof,
+                                        late_commit: false,
+                                    }
+                                }
+                                ReconcileOutcome::Denied { reason } => {
+                                    AttemptDisposition::Failed { reason }
+                                }
+                                ReconcileOutcome::Uncertain { reason } => {
+                                    self.uncertain(&reason)
+                                }
+                                ReconcileOutcome::Orphan { reason } => {
+                                    self.uncertain(&reason)
+                                }
+                            },
+                            None => {
+                                // No expected output was claimed, so
+                                // there is no exact identity to
+                                // reconcile: an "ok" frame alone is
+                                // not a success.
+                                AttemptDisposition::Failed {
+                                    reason: "no expected output was provided to reconcile the ok RESULT frame against"
+                                        .to_string(),
                                 }
                             }
-                            ReconcileOutcome::Denied { reason } => {
-                                AttemptDisposition::Failed { reason }
-                            }
-                            ReconcileOutcome::Uncertain { reason } => {
-                                self.uncertain(&reason)
-                            }
-                            ReconcileOutcome::Orphan { reason } => self.uncertain(&reason),
-                        },
-                        None => {
-                            // No publication was claimed, so there
-                            // is nothing to reconcile: the frame
-                            // plus the zero exit code is the
-                            // evidence. The synthesis layer always
-                            // passes an expected output; this path
-                            // exists only for generic use.
-                            AttemptDisposition::Succeeded {
-                                exit_code: code,
-                                result_frame: frame,
-                                publication_proof: String::new(),
-                            }
                         }
-                    },
+                    }
                     "failed" => {
                         let reason = parsed
                             .get("reason")
                             .and_then(|r| r.as_str())
                             .unwrap_or("sidecar reported failure");
-                        AttemptDisposition::Failed {
-                            reason: format!("exit {code}: {reason}"),
-                        }
+                        self.reconcile_late_or(
+                            reconciler,
+                            expected,
+                            code,
+                            Some(frame),
+                            AttemptDisposition::Failed {
+                                reason: format!("exit {code}: {reason}"),
+                            },
+                        )
                     }
                     "cancelled" => {
                         if self.cancel_requested() {
-                            AttemptDisposition::Cancelled { proof: tree_proof }
+                            self.reconcile_late_or(
+                                reconciler,
+                                expected,
+                                code,
+                                Some(frame),
+                                AttemptDisposition::Cancelled { proof: tree_proof },
+                            )
                         } else {
-                            AttemptDisposition::Failed {
-                                reason: "sidecar reported cancelled without a cancel request"
-                                    .to_string(),
-                            }
+                            self.reconcile_late_or(
+                                reconciler,
+                                expected,
+                                code,
+                                Some(frame),
+                                AttemptDisposition::Failed {
+                                    reason: "sidecar reported cancelled without a cancel request"
+                                        .to_string(),
+                                },
+                            )
                         }
                     }
-                    other => AttemptDisposition::Failed {
-                        reason: format!("RESULT frame has unknown status {other:?} (exit {code})"),
-                    },
+                    other => self.reconcile_late_or(
+                        reconciler,
+                        expected,
+                        code,
+                        Some(frame),
+                        AttemptDisposition::Failed {
+                            reason: format!(
+                                "RESULT frame has unknown status {other:?} (exit {code})"
+                            ),
+                        },
+                    ),
                 }
             }
+        }
+    }
+
+    /// Time one reconcile call. A `Confirmed` that arrives after
+    /// [`RECONCILE_BUDGET`] is downgraded to `Uncertain` — the
+    /// confirmation is too late to trust for this dispatch. (The
+    /// frozen trait carries no deadline, so a hung reconciler
+    /// cannot be interrupted; that is a registry defect,
+    /// documented at [`RECONCILE_BUDGET`].)
+    fn reconcile_bounded(
+        &self,
+        reconciler: &dyn PublicationReconciler,
+        expected: &ExpectedOutput,
+    ) -> ReconcileOutcome {
+        let start = Instant::now();
+        let outcome = reconciler.reconcile(&self.identity, expected);
+        if matches!(outcome, ReconcileOutcome::Confirmed { .. })
+            && start.elapsed() > RECONCILE_BUDGET
+        {
+            return ReconcileOutcome::Uncertain {
+                reason: format!(
+                    "registry confirmed publication only after {:?} (budget {:?}); confirmation not trusted for this dispatch",
+                    start.elapsed(),
+                    RECONCILE_BUDGET
+                ),
+            };
+        }
+        outcome
+    }
+
+    /// Failure-path reconciliation: when the normal path did not
+    /// prove success (invalid frame, failed status, nonzero exit),
+    /// ask the registry whether the expected output committed
+    /// durably anyway. A confirmation is a late success (with
+    /// `late_commit` provenance); a denial keeps the normal
+    /// disposition; anything unresolved is `Uncertain`. With no
+    /// expected output there is nothing to reconcile, so the normal
+    /// disposition stands.
+    fn reconcile_late_or(
+        &self,
+        reconciler: &dyn PublicationReconciler,
+        expected: Option<&ExpectedOutput>,
+        code: i32,
+        frame: Option<String>,
+        normal: AttemptDisposition,
+    ) -> AttemptDisposition {
+        let Some(exp) = expected else {
+            return normal;
+        };
+        match self.reconcile_bounded(reconciler, exp) {
+            ReconcileOutcome::Confirmed { publication_proof } => AttemptDisposition::Succeeded {
+                exit_code: code,
+                result_frame: frame.unwrap_or_default(),
+                publication_proof,
+                late_commit: true,
+            },
+            ReconcileOutcome::Denied { .. } => normal,
+            ReconcileOutcome::Uncertain { reason } => self.uncertain(&reason),
+            ReconcileOutcome::Orphan { reason } => self.uncertain(&reason),
         }
     }
 
@@ -2398,7 +3481,11 @@ impl OwnedAttempt {
     /// expected output was published before the kill. The typed
     /// reconciler decides — never a raw file check, never a stale
     /// row. A late publication confirmed by the registry is a
-    /// `Succeeded`, never a `Cancelled`.
+    /// `Succeeded` (with `late_commit` provenance), never a
+    /// `Cancelled`. The reconciler is ALWAYS consulted when an
+    /// expected output exists: an absent or inaccessible path
+    /// proves nothing about intent or partial publication, so the
+    /// old `output_path.exists()` gate is gone.
     fn late_publish_or(
         &self,
         outcome: FinalizeOutcome,
@@ -2409,7 +3496,7 @@ impl OwnedAttempt {
         exit_code: Option<i32>,
     ) -> AttemptDisposition {
         match expected {
-            Some(exp) if exp.output_path.exists() => match reconciler.reconcile(&self.identity, exp) {
+            Some(exp) => match self.reconcile_bounded(reconciler, exp) {
                 ReconcileOutcome::Confirmed { publication_proof } => {
                     AttemptDisposition::Succeeded {
                         // No RESULT frame: the child was killed
@@ -2418,6 +3505,7 @@ impl OwnedAttempt {
                         exit_code: exit_code.unwrap_or(-1),
                         result_frame: String::new(),
                         publication_proof,
+                        late_commit: true,
                     }
                 }
                 ReconcileOutcome::Denied { reason: deny } => match outcome {
@@ -2429,13 +3517,13 @@ impl OwnedAttempt {
                 ReconcileOutcome::Uncertain { reason: r } => self.uncertain(&r),
                 ReconcileOutcome::Orphan { reason: r } => self.uncertain(&r),
             },
-            _ => match outcome {
+            None => match outcome {
                 FinalizeOutcome::Cancelled => AttemptDisposition::Cancelled { proof },
                 FinalizeOutcome::TimedOut => AttemptDisposition::Failed {
-                    reason: format!("{reason}; no publication found for the expected output"),
+                    reason: format!("{reason}; no publication was claimed for the expected output"),
                 },
                 FinalizeOutcome::DirectExit(_) => AttemptDisposition::Failed {
-                    reason: "no process; no publication found".to_string(),
+                    reason: "no process; no publication was claimed".to_string(),
                 },
             },
         }
@@ -2453,22 +3541,32 @@ impl AttemptControl for OwnedAttempt {
 
     fn request_cancel(&self) -> CancelRequest {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        // Already terminal: the cancel's meaning depends on what
+        // the attempt became. A `Cancelled` attempt confirms the
+        // cancel (the tree is proved dead). An `Uncertain` attempt
+        // still accepts it (termination may still be in progress).
+        // A `Succeeded` or `Failed` attempt is finished: the cancel
+        // is stale — it never touched the attempt, so it must not
+        // be reported as confirmed.
+        if let Some(d) = &st.disposition {
+            return match d {
+                AttemptDisposition::Cancelled { .. } => CancelRequest::Confirmed,
+                AttemptDisposition::Uncertain { .. } => {
+                    st.cancel_requested = true;
+                    CancelRequest::Accepted
+                }
+                _ => CancelRequest::Stale,
+            };
+        }
+        // A finalize has already chosen the terminal outcome and
+        // owns the transition: the cancel is too late to affect
+        // it, so it is stale rather than falsely accepted.
+        if st.completion_decided {
+            return CancelRequest::Stale;
+        }
+        st.cancel_requested = true;
         match st.phase {
-            AttemptPhase::Reconciled => CancelRequest::Confirmed,
-            AttemptPhase::UncertainCleanup => {
-                st.cancel_requested = true;
-                CancelRequest::Accepted
-            }
-            AttemptPhase::Terminating => {
-                st.cancel_requested = true;
-                CancelRequest::Accepted
-            }
-            AttemptPhase::Reserved | AttemptPhase::Launching => {
-                st.cancel_requested = true;
-                CancelRequest::Accepted
-            }
             AttemptPhase::Running => {
-                st.cancel_requested = true;
                 if let Some(proc) = st.process.as_ref() {
                     // Initiate termination now; the finalize loop
                     // owns the blocking reap. An initiate error is
@@ -2476,6 +3574,14 @@ impl AttemptControl for OwnedAttempt {
                     let _ = proc.terminate_initiate();
                 }
                 st.phase = AttemptPhase::Terminating;
+                self.changed.notify_all();
+                CancelRequest::Accepted
+            }
+            // Reserved / Launching / Terminating: the flag is
+            // recorded; the spawn's pre-spawn check and the
+            // pre-resume predicate (or the finalize loop) observe
+            // it. Nothing further to do under this lock.
+            _ => {
                 self.changed.notify_all();
                 CancelRequest::Accepted
             }
@@ -2506,6 +3612,17 @@ impl AttemptControl for OwnedAttempt {
 
     fn shutdown(&self, budget: Duration) -> AttemptDisposition {
         self.request_cancel();
+        // A reserved-never-spawned attempt cancels immediately:
+        // no child exists, so there is nothing to wait for.
+        if self.phase() == AttemptPhase::Reserved {
+            return self.set_terminal(AttemptDisposition::Cancelled {
+                proof: TreeZeroProof {
+                    active_processes: 0,
+                    job_signaled: true,
+                    waited_ms: 0,
+                },
+            });
+        }
         match self.wait_terminal(budget) {
             Some(d) => d,
             None => self.uncertain(&format!(
@@ -2754,6 +3871,7 @@ mod tests {
             exit_code: 0,
             result_frame: "{\"status\":\"ok\"}".to_string(),
             publication_proof: "registry:row-1".to_string(),
+            late_commit: false,
         };
         let record = AttemptRecord::from_disposition(
             &test_identity(),
@@ -2762,6 +3880,7 @@ mod tests {
         );
         assert_eq!(record.disposition, "succeeded");
         assert_eq!(record.publication_proof.as_deref(), Some("registry:row-1"));
+        assert!(!record.late_commit, "a normal success is not a late commit");
         let json = serde_json::to_string(&record).expect("serialize record");
         let back: AttemptRecord = serde_json::from_str(&json).expect("deserialize record");
         assert_eq!(back.attempt_id, record.attempt_id);
@@ -2788,6 +3907,84 @@ mod tests {
         assert!(step.join("att-test-001.wav").exists());
         assert!(step.join("att-other.tmp").exists());
         assert_eq!(out.preserved.len(), 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // FR1 P1.4 (phase 1): exact attempt-private inventory — only
+    // `<attempt_id>.partial|.tmp|.stage` are removed; broader
+    // prefixes are preserved, not deleted.
+    #[test]
+    fn fr1_cleanup_exact_inventory_preserves_lookalikes() {
+        let root = std::env::temp_dir().join("owned_process_fr1_exact_test");
+        let _ = std::fs::remove_dir_all(&root);
+        let step = root.join("proj-test").join("step-test");
+        std::fs::create_dir_all(&step).expect("create step dir");
+        std::fs::write(step.join("att-test-001.partial"), b"x").unwrap();
+        std::fs::write(step.join("att-test-001.partial2"), b"x").unwrap();
+        std::fs::write(step.join("att-test-001.tmp.bak"), b"x").unwrap();
+        std::fs::write(step.join("att-test-001.wav"), b"take").unwrap();
+        let out = cleanup_attempt_dir(&root, "proj-test", "step-test", "att-test-001")
+            .expect("cleanup");
+        assert_eq!(out.removed.len(), 1, "only the exact staging file: {out:?}");
+        assert!(!step.join("att-test-001.partial").exists());
+        assert!(step.join("att-test-001.partial2").exists(), ".partial2 is not staging");
+        assert!(step.join("att-test-001.tmp.bak").exists(), ".tmp.bak is not staging");
+        assert!(step.join("att-test-001.wav").exists(), "take is preserved");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // FR1 P1.4 (phase 1): a step dir that is a symlink to another
+    // project's step dir inside the same root must be refused —
+    // root containment alone does not prove canonical identity.
+    // Unix-only here (no privilege needed for symlinks); the
+    // Windows junction case is covered by the W-battery.
+    #[test]
+    #[cfg(unix)]
+    fn fr1_cleanup_symlink_step_dir_is_refused() {
+        let root = std::env::temp_dir().join("owned_process_fr1_alias_test");
+        // A previous run may have left the dir behind (its own
+        // assertion failed before the end-of-test cleanup).
+        let _ = std::fs::remove_dir_all(&root);
+        let real_step = root.join("proj-real").join("step-real");
+        std::fs::create_dir_all(&real_step).expect("create real step dir");
+        std::fs::write(real_step.join("att-test-001.partial"), b"x").expect("write file");
+        let alias_step = root.join("proj-test").join("step-test");
+        std::fs::create_dir_all(alias_step.parent().unwrap()).expect("create alias parent");
+        std::os::unix::fs::symlink(&real_step, &alias_step).expect("create symlink");
+        let out = cleanup_attempt_dir(&root, "proj-test", "step-test", "att-test-001");
+        assert!(
+            out.is_err(),
+            "symlink alias to another project must be refused, got {out:?}"
+        );
+        assert!(
+            real_step.join("att-test-001.partial").exists(),
+            "aliased file must be untouched"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // FR1 P1.4 (phase 1): a staging entry that is a symlink is
+    // refused, never deleted.
+    #[test]
+    #[cfg(unix)]
+    fn fr1_cleanup_symlink_entry_is_not_deleted() {
+        let root = std::env::temp_dir().join("owned_process_fr1_link_test");
+        let _ = std::fs::remove_dir_all(&root);
+        let step = root.join("proj-test").join("step-test");
+        std::fs::create_dir_all(&step).expect("create step dir");
+        let target = root.join("elsewhere.bin");
+        std::fs::write(&target, b"target").expect("write target");
+        std::os::unix::fs::symlink(&target, &step.join("att-test-001.partial"))
+            .expect("create symlink");
+        let out = cleanup_attempt_dir(&root, "proj-test", "step-test", "att-test-001")
+            .expect("cleanup");
+        assert!(out.removed.is_empty(), "symlink entry must not be removed: {out:?}");
+        assert_eq!(out.failed.len(), 1, "symlink entry must fail explicitly: {out:?}");
+        assert!(target.exists(), "symlink target must be untouched");
+        assert!(
+            step.join("att-test-001.partial").exists(),
+            "symlink entry itself must be untouched"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2911,5 +4108,306 @@ mod tests {
         assert!(out
             .iter()
             .all(|(_, d)| matches!(d, AttemptDisposition::Failed { .. })));
+    }
+
+    // ---- FR1 phase 2 (new APIs) -------------------------------------------
+
+    /// A reader that yields its bytes and then fails: the drain must
+    /// record the error, never treat it as a clean EOF.
+    struct FailAfter {
+        data: std::io::Cursor<Vec<u8>>,
+        failed: bool,
+    }
+
+    impl std::io::Read for FailAfter {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.failed {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "test read failure",
+                ));
+            }
+            let n = self.data.read(buf)?;
+            if n == 0 {
+                self.failed = true;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "test read failure",
+                ));
+            }
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn drain_stream_records_read_error() {
+        let reader = FailAfter {
+            data: std::io::Cursor::new(b"partial line\n".to_vec()),
+            failed: false,
+        };
+        let outcome = drain_stream(reader, true);
+        assert!(
+            outcome.read_error.is_some(),
+            "a read failure must be recorded, not treated as EOF: {outcome:?}"
+        );
+        assert!(outcome.read_error.unwrap().contains("test read failure"));
+    }
+
+    #[test]
+    fn drain_stream_flags_oversized_sentinel_line() {
+        // One RESULT line with a ~70KB payload: oversized, never a
+        // valid frame — and never split into a false line start.
+        let mut data = b"RESULT::att-test-001::{\"status\":\"ok\",\"pad\":\"".to_vec();
+        data.extend(std::iter::repeat(b'x').take(70 * 1024));
+        data.extend_from_slice(b"\"}\n");
+        data.extend_from_slice(b"RESULT::att-test-001::{\"status\":\"ok\"}\n");
+        let outcome = drain_stream(std::io::Cursor::new(data), true);
+        assert!(outcome.sentinel_oversized, "oversized RESULT line: {outcome:?}");
+        // The oversized line itself is never retained as a sentinel
+        // candidate — only the valid frame after it is.
+        assert_eq!(
+            outcome.retained_sentinel,
+            b"RESULT::att-test-001::{\"status\":\"ok\"}\n".to_vec(),
+            "only the valid frame is retained: {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn drain_stream_flags_truncated_sentinel() {
+        let data = b"some log\nRESULT::att-test-001::{\"status\":\"ok\"}";
+        let outcome = drain_stream(std::io::Cursor::new(data.to_vec()), true);
+        assert!(
+            outcome.sentinel_truncated,
+            "unterminated RESULT line: {outcome:?}"
+        );
+        assert!(outcome.retained_sentinel.is_empty());
+    }
+
+    #[test]
+    fn drain_stream_oversized_log_line_keeps_log_cap() {
+        // One 1MB+ log line with no newline: it is not a sentinel,
+        // so it fills the capped log progressively (old behavior
+        // preserved) without creating a false line start.
+        let data = vec![b'y'; MAX_CAPTURED_STREAM_BYTES + 4096];
+        let outcome = drain_stream(std::io::Cursor::new(data), true);
+        assert_eq!(outcome.capped_log.len(), MAX_CAPTURED_STREAM_BYTES);
+        assert!(outcome.log_truncated);
+        assert!(!outcome.sentinel_oversized, "a log line is not a sentinel");
+        assert!(!outcome.sentinel_truncated, "a log line is not a sentinel");
+    }
+
+    #[test]
+    fn reserve_then_spawn_split() {
+        // Reserve alone spawns nothing and starts the clock.
+        let attempt = OwnedAttempt::reserve(test_identity(), Deadlines::for_tests());
+        assert_eq!(attempt.phase(), AttemptPhase::Reserved);
+        assert!(attempt.disposition().is_none());
+        attempt.spawn(LaunchSpec::new(PathBuf::from("/abs/helper.exe"), vec![]));
+        // On this platform the launch is refused (no Windows job);
+        // the attempt is terminal Failed, and a second spawn is a
+        // no-op that changes nothing.
+        assert_eq!(attempt.phase(), AttemptPhase::Reconciled);
+        assert!(matches!(
+            attempt.disposition(),
+            Some(AttemptDisposition::Failed { .. })
+        ));
+        attempt.spawn(LaunchSpec::new(PathBuf::from("/abs/helper.exe"), vec![]));
+        assert!(matches!(
+            attempt.disposition(),
+            Some(AttemptDisposition::Failed { .. })
+        ));
+    }
+
+    #[test]
+    fn prelaunch_cancel_never_spawns() {
+        let attempt = OwnedAttempt::reserve(test_identity(), Deadlines::for_tests());
+        assert_eq!(attempt.request_cancel(), CancelRequest::Accepted);
+        attempt.spawn(LaunchSpec::new(PathBuf::from("/abs/helper.exe"), vec![]));
+        // No child ever existed: Cancelled with the vacuous proof,
+        // never a launch failure.
+        assert!(matches!(
+            attempt.disposition(),
+            Some(AttemptDisposition::Cancelled { .. })
+        ));
+        assert_eq!(attempt.phase(), AttemptPhase::Reconciled);
+    }
+
+    #[test]
+    fn cancel_after_failed_launch_is_stale() {
+        // A finished attempt (here: launch refused on this
+        // platform) takes no cancel: Stale, never Confirmed.
+        let attempt = OwnedAttempt::launch(
+            test_identity(),
+            LaunchSpec::new(PathBuf::from("/abs/helper.exe"), vec![]),
+            Deadlines::for_tests(),
+        );
+        assert!(matches!(
+            attempt.disposition(),
+            Some(AttemptDisposition::Failed { .. })
+        ));
+        assert_eq!(attempt.request_cancel(), CancelRequest::Stale);
+    }
+
+    #[test]
+    fn registry_closing_gate_rejects_new_reservations() {
+        let registry = AttemptRegistry::new();
+        let control = FakeControl::new(test_identity(), AttemptPhase::Running);
+        registry.reserve(control).expect("first reserve");
+        // Shutdown closes the gate even with a live attempt.
+        let _ = registry.request_shutdown_all(Duration::from_secs(5));
+        let dup = FakeControl::new(
+            AttemptIdentity::new("p", "s9", "a9", "t9"),
+            AttemptPhase::Running,
+        );
+        assert!(matches!(
+            registry.reserve(dup),
+            Err(ReserveError::ShutdownInProgress)
+        ));
+    }
+
+    /// A fake control that records the order of cancel vs wait
+    /// calls, to prove shutdown signals all before waiting any.
+    struct OrderFake {
+        identity: AttemptIdentity,
+        log: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl AttemptControl for OrderFake {
+        fn identity(&self) -> &AttemptIdentity {
+            &self.identity
+        }
+
+        fn phase(&self) -> AttemptPhase {
+            AttemptPhase::Running
+        }
+
+        fn request_cancel(&self) -> CancelRequest {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("cancel:{}", self.identity.attempt_id));
+            CancelRequest::Accepted
+        }
+
+        fn wait_terminal(&self, _budget: Duration) -> Option<AttemptDisposition> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("wait:{}", self.identity.attempt_id));
+            Some(AttemptDisposition::Failed {
+                reason: "fake".to_string(),
+            })
+        }
+
+        fn shutdown(&self, _budget: Duration) -> AttemptDisposition {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("shutdown:{}", self.identity.attempt_id));
+            AttemptDisposition::Failed {
+                reason: "fake".to_string(),
+            }
+        }
+    }
+
+    #[test]
+    fn registry_shutdown_cancels_all_before_waiting() {
+        let registry = AttemptRegistry::new();
+        let log = Arc::new(Mutex::new(Vec::<String>::new()));
+        for (step, att) in [("s1", "a1"), ("s2", "a2"), ("s3", "a3")] {
+            let fake = Arc::new(OrderFake {
+                identity: AttemptIdentity::new("p", step, att, "t"),
+                log: Arc::clone(&log),
+            });
+            registry.reserve(fake).unwrap();
+        }
+        let out = registry.request_shutdown_all(Duration::from_secs(5));
+        assert_eq!(out.len(), 3);
+        let events = log.lock().unwrap().clone();
+        // Every cancel precedes every shutdown/wait: no sequential
+        // cancel+wait per attempt.
+        let first_wait = events
+            .iter()
+            .position(|e| e.starts_with("shutdown:") || e.starts_with("wait:"))
+            .unwrap();
+        assert!(
+            events[..first_wait].iter().all(|e| e.starts_with("cancel:")),
+            "all cancels must precede all shutdowns: {events:?}"
+        );
+        assert_eq!(events.iter().filter(|e| e.starts_with("cancel:")).count(), 3);
+    }
+
+    #[test]
+    fn set_terminal_writes_record_and_reports_cleanup() {
+        // A launch refused on this platform still writes its
+        // record through the terminal path (the wiring, not just
+        // the helper). No child spawned, so no cleanup runs.
+        let dir = std::env::temp_dir().join("owned_process_fr1_records_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let attempt = OwnedAttempt::reserve(test_identity(), Deadlines::for_tests());
+        attempt.set_record_dir(dir.clone());
+        attempt.set_cache_root(std::env::temp_dir().join("owned_process_fr1_cache_test"));
+        attempt.spawn(LaunchSpec::new(PathBuf::from("/abs/helper.exe"), vec![]));
+        let path = attempt
+            .last_record_path()
+            .expect("record must be written by set_terminal");
+        assert!(path.exists(), "record file must exist: {path:?}");
+        let (records, warnings) = load_attempt_records(&dir);
+        assert!(warnings.is_empty(), "no warnings expected: {warnings:?}");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].disposition, "failed");
+        assert_eq!(records[0].attempt_id, "att-test-001");
+        assert!(
+            attempt.last_cleanup().is_none(),
+            "no child spawned, so no cleanup runs"
+        );
+        assert!(attempt.last_record_error().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_attempt_records_round_trip_and_warnings() {
+        let dir = std::env::temp_dir().join("owned_process_fr1_load_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let late = AttemptDisposition::Succeeded {
+            exit_code: 0,
+            result_frame: "{}".to_string(),
+            publication_proof: "registry:row-9".to_string(),
+            late_commit: true,
+        };
+        let rec1 = AttemptRecord::from_disposition(
+            &test_identity(),
+            AttemptPhase::Reconciled,
+            &late,
+        );
+        append_attempt_record(&dir, &rec1).unwrap();
+        let unc = AttemptDisposition::Uncertain {
+            reason: "tree unproved".to_string(),
+            proof_reference: "attempt:att-test-001".to_string(),
+        };
+        let rec2 = AttemptRecord::from_disposition(
+            &test_identity(),
+            AttemptPhase::UncertainCleanup,
+            &unc,
+        );
+        append_attempt_record(&dir, &rec2).unwrap();
+        // A malformed line in a second file must not hide the rest.
+        std::fs::write(dir.join("att-other.jsonl"), "{not json\n").unwrap();
+        let (records, warnings) = load_attempt_records(&dir);
+        assert_eq!(records.len(), 2, "both valid records load: {records:?}");
+        assert!(records[0].late_commit, "late-commit provenance survives");
+        assert_eq!(records[1].disposition, "uncertain");
+        assert_eq!(warnings.len(), 1, "one malformed line warned: {warnings:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attempt_record_late_commit_defaults_false() {
+        // Records written before the late_commit field existed
+        // still parse, defaulting to a normal success.
+        let json = r#"{"project_id":"p","step_id":"s","attempt_id":"a","request_token":"t","phase":"Reconciled","disposition":"succeeded","reason":"","publication_proof":"x","recorded_unix_secs":0}"#;
+        let back: AttemptRecord = serde_json::from_str(json).expect("old record parses");
+        assert!(!back.late_commit);
     }
 }
