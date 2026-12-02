@@ -98,7 +98,7 @@ const INVESTMENT_SOURCES = new Set([
 // 'repairs_maintenance'), so this pair identifies the echoes exactly.
 const SETUP_ECHO_CATEGORIES = new Set(["real_estate_purchase", "closing_costs"]);
 
-function displayCategory(category) {
+export function displayCategory(category) {
   return String(category || "uncategorized")
     .split("_")
     .filter(Boolean)

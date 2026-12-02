@@ -1,4 +1,8 @@
 import { buildRentalPropertyPerformance } from "./buildRentalPropertyPerformance";
+import {
+  AggregateDateMismatchError,
+  buildPropertyPerformanceFromAggregates,
+} from "./buildRentalSummaryFromAggregates";
 import { rentalReferenceDate } from "./rentalReferenceDate";
 import { isAwaitingDeposit, paymentNetCents } from "./paymentDepositState";
 
@@ -93,6 +97,39 @@ export function buildRentalDashboardSummary(data = {}, report = null, today = re
   const collectedThisMonthCents = payments
     .filter((payment) => payment.status === "succeeded" && monthKey(paymentDate(payment)) === today.slice(0, 7))
     .reduce((sum, payment) => sum + paymentNetCents(payment), 0);
+
+  // Slice 2B aggregate path: when the server shipped the v1 aggregate
+  // instead of raw events, the property model comes from the adapter (the
+  // raw events are never reconstructed). A date mismatch means the
+  // aggregate is stale for this render date — propertyPerformance is
+  // explicitly null (the same unavailable state the oracle returns for a
+  // stale projection), never silently wrong windows and never zeros. Any
+  // other aggregate validation failure throws: a corrupt aggregate is a
+  // real error, not a date rollover.
+  const aggregate = data.financialAggregate ?? null;
+  let propertyPerformance;
+  if (aggregate) {
+    try {
+      propertyPerformance = buildPropertyPerformanceFromAggregates(aggregate, {
+        units,
+        propertyFinancialSetups: data.propertyFinancialSetups || [],
+        today,
+      });
+    } catch (error) {
+      if (error instanceof AggregateDateMismatchError) {
+        propertyPerformance = null;
+      } else {
+        throw error;
+      }
+    }
+  } else {
+    propertyPerformance = buildRentalPropertyPerformance({
+      units,
+      financialEvents: data.financialEvents || [],
+      propertyFinancialSetups: data.propertyFinancialSetups || [],
+      today,
+    });
+  }
 
   const overdueBalanceCents = Number(report?.summary?.overdueBalanceCents || 0);
   // Authoritative open-charge balance: the rent roll's per-charge balanceCents summed
@@ -222,19 +259,20 @@ export function buildRentalDashboardSummary(data = {}, report = null, today = re
     externallyManagedScheduleCount,
     // Raw pass-through (already owner-scoped via RLS) — the Portfolio performance chart derives
     // its own period/year views from this via buildRentalFinancialPerformance, computed
-    // client-side so switching periods never needs a re-fetch.
-    financialEvents: Object.freeze(data.financialEvents || []),
-    // Per-property performance read model (buildRentalPropertyPerformance): one
+    // client-side so switching periods never needs a re-fetch. In aggregate mode
+    // there are no raw events: the field is an explicit empty list (never fake
+    // events) and the validated aggregate rides on financialAggregate for the
+    // chart adapter (buildFinancialPerformanceFromAggregates).
+    financialEvents: Object.freeze(aggregate ? [] : (data.financialEvents || [])),
+    ...(aggregate ? { financialAggregate: Object.freeze(aggregate) } : {}),
+    // Per-property performance read model (buildRentalPropertyPerformance in
+    // legacy mode; the aggregate adapter in aggregate mode): one
     // row per house plus portfolio totals and the Unassigned / unmatched
     // reconciliation bucket. Null when the event projection is stale (rows
     // carry no property_id) — the panel renders an explicit unavailable state
-    // instead of attributing those rows to the wrong bucket.
-    propertyPerformance: buildRentalPropertyPerformance({
-      units,
-      financialEvents: data.financialEvents || [],
-      propertyFinancialSetups: data.propertyFinancialSetups || [],
-      today,
-    }),
+    // instead of attributing those rows to the wrong bucket — or when the
+    // aggregate is stale for this render date.
+    propertyPerformance,
     needsAttention: Object.freeze(needsAttention.slice(0, NEEDS_ATTENTION_LIMIT)),
     vacantUnitDetails: Object.freeze(vacantUnits.slice(0, 6).map((unit) => Object.freeze({
       id: unit.id, label: unit.label || unit.id, photoUrl: unit.photo_url || null,

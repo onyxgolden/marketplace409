@@ -1,5 +1,6 @@
 "use client";
 import { useStaleWhileRevalidate } from "@/hooks/useStaleWhileRevalidate";
+import { rentalReferenceDate } from "@/application/rental/rentalReferenceDate";
 import { getRentalSummaryPayload } from "./rentalSummaryClient";
 
 // Shared SWR key for the rental dashboard payload (/api/rental?surface=summary + /api/rental/reports).
@@ -12,10 +13,25 @@ import { getRentalSummaryPayload } from "./rentalSummaryClient";
 // projection body. An old full-payload disk entry must never satisfy a
 // projection key, so the projection gets its own key.
 //
+// Slice 2B: the `:v3` key versions the aggregate contract — v3 entries hold
+// either the legacy raw projection or the v1 aggregate payload (the consumer
+// selects the path by the payload's own financialAggregate marker, never by
+// the key), and a v2 raw entry can never hydrate as an aggregate because it
+// lives under a different key. The key carries the Chicago reference date:
+// the aggregate is a snapshot for that date, so a new day is a new key and
+// a stale-date entry can never hydrate. Acting-user / effective-owner
+// isolation comes from the SWR identity namespace (SWRIdentityBridge sets
+// the identity from the session; disk entries are namespaced per identity
+// and unreachable after a switch, wiped on sign-out).
+//
 // Reports stay soft in the fetcher: it never throws for an unavailable report.
 // Each consumer keeps its own semantics -- the overview treats an unavailable
 // report as fatal, priorities keeps the other categories working.
-export const RENTAL_DASHBOARD_PAYLOAD_SWR_KEY = "rental:dashboard-summary:v2";
+export function getRentalDashboardPayloadSwrKey(date = rentalReferenceDate()) {
+  return `rental:dashboard-summary:v3:${date}`;
+}
+
+export const RENTAL_DASHBOARD_PAYLOAD_SWR_KEY = getRentalDashboardPayloadSwrKey();
 
 const DASHBOARD_PAYLOAD_TTL_MS = 30000;
 
@@ -32,7 +48,7 @@ function fetchDashboardPayload() {
  */
 export function useRentalDashboardPayload({ disabled = false } = {}) {
   return useStaleWhileRevalidate(
-    disabled ? null : RENTAL_DASHBOARD_PAYLOAD_SWR_KEY,
+    disabled ? null : getRentalDashboardPayloadSwrKey(),
     fetchDashboardPayload,
     { ttlMs: DASHBOARD_PAYLOAD_TTL_MS },
   );
