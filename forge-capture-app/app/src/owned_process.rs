@@ -3435,8 +3435,9 @@ struct FramedCommit {
 
 /// Sync a record directory (FR7 P1.3): the file's creation and
 /// size must survive a crash, not just its contents. Unix: open
-/// the directory and sync it. Windows: open with
-/// `FILE_FLAG_BACKUP_SEMANTICS` (`0x02000000`) and flush. A
+/// the directory and sync it. Windows: open for write with
+/// `FILE_FLAG_BACKUP_SEMANTICS` (`0x02000000`) and flush —
+/// FlushFileBuffers requires a write-capable handle (FR9). A
 /// failure fails the append — directory sync is required, not
 /// best-effort.
 fn sync_record_dir(dir: &Path) -> std::io::Result<()> {
@@ -3447,8 +3448,14 @@ fn sync_record_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
+        // FR9: the handle MUST be opened for write. FlushFileBuffers
+        // requires a write-capable handle — a read-only directory
+        // handle fails with ERROR_ACCESS_DENIED (os error 5) on
+        // real Windows 11 (battery 2026-12-02: both new FR8 W tests
+        // and ~69 owned_process unit tests failed on exactly this).
+        // The handle is only flushed, never written through.
         std::fs::OpenOptions::new()
-            .read(true)
+            .write(true)
             .custom_flags(0x02000000) // FILE_FLAG_BACKUP_SEMANTICS
             .open(dir)?
             .sync_all()
@@ -4286,8 +4293,19 @@ fn certify_recovered_file(
     path: &Path,
     first_read: &str,
 ) -> Result<(), String> {
-    // (1) Re-sync the file. A read-only open is enough: fsync
-    // on Linux flushes the page cache to stable storage.
+    // (1) Re-sync the file. The handle must be opened with write
+    // access on Windows: FlushFileBuffers requires a write-capable
+    // handle and fails with ERROR_ACCESS_DENIED on a read-only one
+    // (confirmed on real Windows 11 hardware, FR9 — the FR8
+    // verdict flagged this read-only open explicitly). On Linux a
+    // read-only open is enough: fsync flushes the page cache to
+    // stable storage.
+    #[cfg(windows)]
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(|e| format!("cannot open record file for recovery sync: {e}"))?;
+    #[cfg(not(windows))]
     let file = std::fs::File::open(path)
         .map_err(|e| format!("cannot open record file for recovery sync: {e}"))?;
     let sync_result = file.sync_all();

@@ -56,6 +56,65 @@ fn launch(tag: &str, mode: &str, args: &[&str], deadlines: Deadlines) -> Arc<Own
     OwnedAttempt::launch(id, LaunchSpec::new(helper_path(), full), deadlines)
 }
 
+/// Attach the identity an expected output claims to a launch
+/// spec (FR9): the FR3 rule requires the child's RESULT frame to
+/// claim every field the expected output claims, so a lifecycle
+/// mode (sleep, probe, ...) must be told the identity to print.
+/// Per-launch env only — the parent process environment is never
+/// touched. Empty expected fields set nothing.
+fn spec_with_identity(
+    program: PathBuf,
+    args: Vec<OsString>,
+    expected: &ExpectedOutput,
+) -> LaunchSpec {
+    let mut spec = LaunchSpec::new(program, args);
+    if !expected.output_path.as_os_str().is_empty() {
+        spec = spec.with_env(
+            OsString::from("HELPER_OUTPUT_PATH"),
+            Some(expected.output_path.clone().into_os_string()),
+        );
+    }
+    if !expected.sha256.is_empty() {
+        spec = spec.with_env(
+            OsString::from("HELPER_SHA256"),
+            Some(OsString::from(&expected.sha256)),
+        );
+    }
+    if !expected.presenter_id.is_empty() {
+        spec = spec.with_env(
+            OsString::from("HELPER_PRESENTER_ID"),
+            Some(OsString::from(&expected.presenter_id)),
+        );
+    }
+    if !expected.kind.is_empty() {
+        spec = spec.with_env(
+            OsString::from("HELPER_KIND"),
+            Some(OsString::from(&expected.kind)),
+        );
+    }
+    spec
+}
+
+/// `launch`, but the child prints the RESULT frame bound to the
+/// given expected output (FR9). Use it wherever a test finalizes
+/// with a constraining expected output and the child exits ok.
+fn launch_expected(
+    tag: &str,
+    mode: &str,
+    args: &[&str],
+    deadlines: Deadlines,
+    expected: &ExpectedOutput,
+) -> Arc<OwnedAttempt> {
+    let id = identity(tag);
+    let mut full: Vec<OsString> = vec![OsString::from(&id.attempt_id), OsString::from(mode)];
+    full.extend(args.iter().map(OsString::from));
+    OwnedAttempt::launch(
+        id,
+        spec_with_identity(helper_path(), full, expected),
+        deadlines,
+    )
+}
+
 fn fast_deadlines() -> Deadlines {
     Deadlines::for_tests()
 }
@@ -178,8 +237,9 @@ fn w01_happy_path_result_ok_reconciled() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let expected_file = temp_file("w01");
     std::fs::write(&expected_file, b"bytes").unwrap();
-    let attempt = launch("w01", "sleep", &["100"], fast_deadlines());
-    let disp = attempt.finalize(Arc::new(FileExistsReconciler), Some(&expected_for(&expected_file)));
+    let expected = expected_for(&expected_file);
+    let attempt = launch_expected("w01", "sleep", &["100"], fast_deadlines(), &expected);
+    let disp = attempt.finalize(Arc::new(FileExistsReconciler), Some(&expected));
     assert!(
         matches!(disp, AttemptDisposition::Succeeded { exit_code: 0, .. }),
         "W01: expected Succeeded(0), got {disp:?}"
@@ -250,13 +310,15 @@ fn w04_direct_exit_with_lingering_descendant() {
     let hb = temp_file("w04-hb");
     let expected_file = temp_file("w04");
     std::fs::write(&expected_file, b"bytes").unwrap();
-    let attempt = launch(
+    let expected = expected_for(&expected_file);
+    let attempt = launch_expected(
         "w04",
         "spawn-detached",
         &[&hb.to_string_lossy()],
         fast_deadlines(),
+        &expected,
     );
-    let disp = attempt.finalize(Arc::new(FileExistsReconciler), Some(&expected_for(&expected_file)));
+    let disp = attempt.finalize(Arc::new(FileExistsReconciler), Some(&expected));
     assert!(
         matches!(disp, AttemptDisposition::Succeeded { exit_code: 0, .. }),
         "W04: expected Succeeded(0), got {disp:?}"
@@ -374,13 +436,15 @@ fn w08_stdin_null_and_env_pass_through() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let probe = temp_file("w08-probe");
     let id = identity("w08");
-    let spec = LaunchSpec::new(
+    let expected = expected_for(&probe);
+    let spec = spec_with_identity(
         helper_path(),
         vec![
             OsString::from(&id.attempt_id),
             OsString::from("probe"),
             OsString::from(&probe),
         ],
+        &expected,
     )
     .with_env(
         OsString::from("HELPER_PROBE_FOO"),
@@ -390,7 +454,7 @@ fn w08_stdin_null_and_env_pass_through() {
     // FR1: an "ok" frame with no expected output is no longer a
     // success (nothing to reconcile), so the probe file itself is
     // the expected output here.
-    let disp = attempt.finalize(Arc::new(FileExistsReconciler), Some(&expected_for(&probe)));
+    let disp = attempt.finalize(Arc::new(FileExistsReconciler), Some(&expected));
     assert!(
         matches!(disp, AttemptDisposition::Succeeded { exit_code: 0, .. }),
         "W08: expected Succeeded, got {disp:?}"
@@ -504,9 +568,16 @@ fn w10_no_handle_or_thread_leak_over_cycles() {
     // success, so every cycle reconciles one shared expected file.
     let expected_file = temp_file("w10");
     std::fs::write(&expected_file, b"bytes").unwrap();
+    let expected = expected_for(&expected_file);
     for i in 0..20 {
-        let attempt = launch(&format!("w10-{i}"), "sleep", &["10"], fast_deadlines());
-        let disp = attempt.finalize(Arc::new(FileExistsReconciler), Some(&expected_for(&expected_file)));
+        let attempt = launch_expected(
+            &format!("w10-{i}"),
+            "sleep",
+            &["10"],
+            fast_deadlines(),
+            &expected,
+        );
+        let disp = attempt.finalize(Arc::new(FileExistsReconciler), Some(&expected));
         assert!(
             matches!(disp, AttemptDisposition::Succeeded { exit_code: 0, .. }),
             "W10: cycle must succeed, got {disp:?}"
@@ -763,8 +834,9 @@ fn fr1_huge_stdout_result_past_cap_succeeds() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let expected_file = temp_file("fr1huge");
     std::fs::write(&expected_file, b"bytes").unwrap();
-    let attempt = launch("fr1huge", "huge-stdout", &[], fast_deadlines());
-    let disp = attempt.finalize(Arc::new(FileExistsReconciler), Some(&expected_for(&expected_file)));
+    let expected = expected_for(&expected_file);
+    let attempt = launch_expected("fr1huge", "huge-stdout", &[], fast_deadlines(), &expected);
+    let disp = attempt.finalize(Arc::new(FileExistsReconciler), Some(&expected));
     assert!(
         matches!(disp, AttemptDisposition::Succeeded { exit_code: 0, .. }),
         "RESULT past the log cap must Succeed, got {disp:?}"
@@ -936,6 +1008,19 @@ fn spec_for(id: &AttemptIdentity, mode: &str, args: &[&str]) -> LaunchSpec {
     LaunchSpec::new(helper_path(), full)
 }
 
+/// `spec_for`, but the child prints the RESULT frame bound to the
+/// given expected output (FR9).
+fn spec_for_expected(
+    id: &AttemptIdentity,
+    mode: &str,
+    args: &[&str],
+    expected: &ExpectedOutput,
+) -> LaunchSpec {
+    let mut full: Vec<OsString> = vec![OsString::from(&id.attempt_id), OsString::from(mode)];
+    full.extend(args.iter().map(OsString::from));
+    spec_with_identity(helper_path(), full, expected)
+}
+
 /// A reconciler that confirms only after a long sleep — used to
 /// prove a late confirmation is downgraded to Uncertain.
 struct SlowReconciler;
@@ -1031,8 +1116,9 @@ fn fr1_completion_cancel_barrier_is_stale_after_success() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let expected_file = temp_file("fr1-barrier");
     std::fs::write(&expected_file, b"bytes").unwrap();
-    let attempt = launch("fr1bar", "sleep", &["100"], fast_deadlines());
-    let disp = attempt.finalize(Arc::new(FileExistsReconciler), Some(&expected_for(&expected_file)));
+    let expected = expected_for(&expected_file);
+    let attempt = launch_expected("fr1bar", "sleep", &["100"], fast_deadlines(), &expected);
+    let disp = attempt.finalize(Arc::new(FileExistsReconciler), Some(&expected));
     assert!(
         matches!(disp, AttemptDisposition::Succeeded { .. }),
         "must Succeed, got {disp:?}"
@@ -1195,8 +1281,9 @@ fn fr1_late_commit_provenance_is_separate() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let expected_file = temp_file("fr1-prov-ok");
     std::fs::write(&expected_file, b"bytes").unwrap();
-    let attempt = launch("fr1prov1", "sleep", &["100"], fast_deadlines());
-    let disp = attempt.finalize(Arc::new(FileExistsReconciler), Some(&expected_for(&expected_file)));
+    let expected = expected_for(&expected_file);
+    let attempt = launch_expected("fr1prov1", "sleep", &["100"], fast_deadlines(), &expected);
+    let disp = attempt.finalize(Arc::new(FileExistsReconciler), Some(&expected));
     assert!(disp.is_success(), "normal success expected, got {disp:?}");
     assert!(
         !disp.is_late_commit(),
@@ -1247,12 +1334,10 @@ fn fr1_reconcile_overrun_downgrades_to_uncertain() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let expected_file = temp_file("fr1-overrun");
     std::fs::write(&expected_file, b"bytes").unwrap();
-    let attempt = launch("fr1over", "sleep", &["100"], fast_deadlines());
+    let expected = expected_for(&expected_file);
+    let attempt = launch_expected("fr1over", "sleep", &["100"], fast_deadlines(), &expected);
     let started = Instant::now();
-    let disp = attempt.finalize(
-        Arc::new(SlowReconciler),
-        Some(&expected_for(&expected_file)),
-    );
+    let disp = attempt.finalize(Arc::new(SlowReconciler), Some(&expected));
     assert!(
         matches!(disp, AttemptDisposition::Uncertain { .. }),
         "a confirmation after the reconcile budget must downgrade to Uncertain, got {disp:?}"
@@ -1284,11 +1369,14 @@ fn fr1_record_and_cleanup_wired_into_terminal_path() {
     let staging = std::fs::canonicalize(&staging).expect("canonicalize staging");
     let expected_file = temp_file("fr1-wire-exp");
     std::fs::write(&expected_file, b"bytes").unwrap();
+    let expected = expected_for(&expected_file);
     let attempt = OwnedAttempt::reserve(id.clone(), fast_deadlines());
     attempt.set_record_dir(record_dir.clone());
     attempt.set_cache_root(cache_root.clone());
-    attempt.spawn(spec_for(&id, "sleep", &["100"])).expect("spawn proceeds");
-    let disp = attempt.finalize(Arc::new(FileExistsReconciler), Some(&expected_for(&expected_file)));
+    attempt
+        .spawn(spec_for_expected(&id, "sleep", &["100"], &expected))
+        .expect("spawn proceeds");
+    let disp = attempt.finalize(Arc::new(FileExistsReconciler), Some(&expected));
     assert!(disp.is_success(), "must Succeed, got {disp:?}");
     let record_path = attempt.last_record_path().expect("record path recorded");
     assert!(record_path.exists(), "record file must exist: {record_path:?}");
@@ -1514,12 +1602,16 @@ fn fr2_delayed_finalize_uses_remaining_budget() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let expected_file = temp_file("fr2-delayed");
     std::fs::write(&expected_file, b"bytes").unwrap();
+    let expected = expected_for(&expected_file);
     let started = Instant::now();
-    let attempt = launch("fr2delayed", "sleep", &["25000"], fast_deadlines());
-    let disp = attempt.finalize(
-        Arc::new(SlowReconciler),
-        Some(&expected_for(&expected_file)),
+    let attempt = launch_expected(
+        "fr2delayed",
+        "sleep",
+        &["25000"],
+        fast_deadlines(),
+        &expected,
     );
+    let disp = attempt.finalize(Arc::new(SlowReconciler), Some(&expected));
     let elapsed = started.elapsed();
     assert!(
         matches!(disp, AttemptDisposition::Uncertain { .. }),
@@ -1563,12 +1655,10 @@ fn fr2_blocked_reconciler_is_bounded() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let expected_file = temp_file("fr2-blocked");
     std::fs::write(&expected_file, b"bytes").unwrap();
+    let expected = expected_for(&expected_file);
     let started = Instant::now();
-    let attempt = launch("fr2blocked", "sleep", &["100"], fast_deadlines());
-    let disp = attempt.finalize(
-        Arc::new(BlockedReconciler),
-        Some(&expected_for(&expected_file)),
-    );
+    let attempt = launch_expected("fr2blocked", "sleep", &["100"], fast_deadlines(), &expected);
+    let disp = attempt.finalize(Arc::new(BlockedReconciler), Some(&expected));
     let elapsed = started.elapsed();
     assert!(
         matches!(disp, AttemptDisposition::Uncertain { .. }),
@@ -1589,11 +1679,15 @@ fn fr2_slow_denied_is_uncertain_not_denied() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let expected_file = temp_file("fr2-slowdenied");
     std::fs::write(&expected_file, b"bytes").unwrap();
-    let attempt = launch("fr2slowdenied", "sleep", &["100"], fast_deadlines());
-    let disp = attempt.finalize(
-        Arc::new(SlowDeniedReconciler),
-        Some(&expected_for(&expected_file)),
+    let expected = expected_for(&expected_file);
+    let attempt = launch_expected(
+        "fr2slowdenied",
+        "sleep",
+        &["100"],
+        fast_deadlines(),
+        &expected,
     );
+    let disp = attempt.finalize(Arc::new(SlowDeniedReconciler), Some(&expected));
     assert!(
         matches!(disp, AttemptDisposition::Uncertain { .. }),
         "a denial after the reconcile budget must be Uncertain, got {disp:?}"
@@ -2129,7 +2223,9 @@ fn fr3_clean_terminal_writes_pending_then_final() {
     let attempt = OwnedAttempt::reserve(id.clone(), fast_deadlines());
     attempt.set_record_dir(record_dir.clone());
     attempt.set_cache_root(cache_root.clone());
-    attempt.spawn(spec_for(&id, "sleep", &["100"])).expect("spawn proceeds");
+    attempt
+        .spawn(spec_for_expected(&id, "sleep", &["100"], &expected))
+        .expect("spawn proceeds");
     let disp = attempt.finalize(Arc::new(FileExistsReconciler), Some(&expected));
     assert!(
         matches!(disp, AttemptDisposition::Succeeded { .. }),
