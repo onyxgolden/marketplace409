@@ -5,7 +5,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import RentalOverviewPanel from "./RentalOverviewPanel";
 import { resetRentalSummaryClient } from "./rentalSummaryClient";
-import { clearSWRCache, seedCacheEntry } from "../../../hooks/swrCache";
+import { clearSWRCache, seedCacheEntry, setCacheIdentity } from "../../../hooks/swrCache";
 import { getRentalDashboardPayloadSwrKey } from "./useRentalDashboardPayload";
 
 const baseData = { units: [{ id: "u1" }], leases: [{ id: "l1", unit_id: "u1", status: "active" }] };
@@ -291,10 +291,14 @@ describe("RentalOverviewPanel structure and empty state", () => {
   });
 
   it("embeds Today's Priorities instead of duplicating its logic", async () => {
+    // FR2 (P1.3): the embedded priorities panel fetches through the
+    // shared client, which validates the acting user against the trusted
+    // actor — sign the test session in as the stub's user first.
+    setCacheIdentity("user_1");
     const rentalBody = { ...baseData, actingUserId: "user_1", canonicalOwnerId: "owner_1" };
     vi.stubGlobal("fetch", async (url) => {
       if (url === "/api/rental?surface=summary") return { ok: true, json: async () => rentalBody };
-      if (url === "/api/rental/reports") return { ok: true, json: async () => ({ report: null }) };
+      if (url === "/api/rental/reports") return { ok: true, json: async () => ({ report: null, actingUserId: "user_1", canonicalOwnerId: "owner_1" }) };
       throw new Error(`unexpected fetch ${url}`);
     });
     mounted = mount(<RentalOverviewPanel initialData={baseData} initialReport={null} onNavigate={() => {}} />);

@@ -72,6 +72,21 @@
 -- serialization (see the guard before the return), so an unsafe total can
 -- never reach the adapter as a rounded JSON number.
 --
+-- Category ordering (FR2 P1.2, route one): every category entry carries
+-- `firstSeen` — the id of the first event (in exact legacy order, the
+-- frozen snapshot's `order by id`) for that (raw slug, category, kind,
+-- period). The JS oracle sorts categories by (cents desc, display label)
+-- with first-seen order for full ties (stable sort over its insertion
+-- order); the adapter reproduces that order from this provenance instead
+-- of inventing its own tie-break. Two categories can never share a
+-- firstSeen (one event has one category), and an alias merge takes the
+-- minimum across the merged raw groups — so the adapter's order equals
+-- the oracle's for both event orders and across alias slugs. The ids are
+-- UUID-formatted text (fixed hyphen positions, hex digits elsewhere), so
+-- the database min() and the adapter's string comparison agree under any
+-- collation; the parity suite proves it on both event orders and both
+-- alias directions.
+--
 -- Null handling (brief section 2): SQL mirrors the JS strict comparisons —
 -- IS DISTINCT FROM where JS uses ===/!== against a possibly-null value, so
 -- a NULL status/is_deleted/business_scope/capitalized is never accidentally
@@ -107,7 +122,7 @@ begin
     raise exception 'rental_summary_financial_aggregates_v1: p_reference_date is required.'
       using errcode = 'invalid_parameter_value';
   end if;
-  if not public.has_workspace_access(p_owner_id) then
+  if public.has_workspace_access(p_owner_id) is not true then
     raise exception 'rental_summary_financial_aggregates_v1: caller is not authorized for this owner.'
       using errcode = 'insufficient_privilege';
   end if;
@@ -124,6 +139,10 @@ begin
   -- comparisons; see the header comment for the null-handling rules.
   classified as (
     select
+      -- FR2 (P1.2): the event id, carried so the per-category CTEs can
+      -- emit firstSeen — the first event id in exact legacy order
+      -- (`order by id`) for each (raw slug, category, kind, period).
+      f.id as id,
       f.event_date,
       -- Half-up rounding of the double product (see the header comment):
       -- floor(v) + 1 exactly when the fractional part is >= 0.5.
@@ -305,10 +324,13 @@ begin
       group_category as category,
       coalesce(sum(cents) filter (where in_month), 0)::bigint as mtd_cents,
       count(*) filter (where in_month)::bigint as mtd_n,
+      min(id) filter (where in_month) as mtd_first_seen,
       coalesce(sum(cents) filter (where in_year), 0)::bigint as ytd_cents,
       count(*) filter (where in_year)::bigint as ytd_n,
+      min(id) filter (where in_year) as ytd_first_seen,
       coalesce(sum(cents) filter (where in_all_time), 0)::bigint as at_cents,
-      count(*) filter (where in_all_time)::bigint as at_n
+      count(*) filter (where in_all_time)::bigint as at_n,
+      min(id) filter (where in_all_time) as at_first_seen
     from disposed
     where disposition = 'eligible' and prop_expense
     group by raw_property_id, group_category
@@ -319,10 +341,13 @@ begin
       group_category as category,
       coalesce(sum(cents) filter (where in_month), 0)::bigint as mtd_cents,
       count(*) filter (where in_month)::bigint as mtd_n,
+      min(id) filter (where in_month) as mtd_first_seen,
       coalesce(sum(cents) filter (where in_year), 0)::bigint as ytd_cents,
       count(*) filter (where in_year)::bigint as ytd_n,
+      min(id) filter (where in_year) as ytd_first_seen,
       coalesce(sum(cents) filter (where in_all_time), 0)::bigint as at_cents,
-      count(*) filter (where in_all_time)::bigint as at_n
+      count(*) filter (where in_all_time)::bigint as at_n,
+      min(id) filter (where in_all_time) as at_first_seen
     from disposed
     where disposition = 'eligible' and prop_capital
     group by raw_property_id, group_category
@@ -333,32 +358,32 @@ begin
   -- of the probe's 240 ms on 11,783 rows).
   prop_cat as (
     select raw_property_id, category, 'expense'::text as kind,
-      mtd_cents, mtd_n, ytd_cents, ytd_n, at_cents, at_n
+      mtd_cents, mtd_n, mtd_first_seen, ytd_cents, ytd_n, ytd_first_seen, at_cents, at_n, at_first_seen
     from prop_exp_cat
     union all
     select raw_property_id, category, 'capital'::text as kind,
-      mtd_cents, mtd_n, ytd_cents, ytd_n, at_cents, at_n
+      mtd_cents, mtd_n, mtd_first_seen, ytd_cents, ytd_n, ytd_first_seen, at_cents, at_n, at_first_seen
     from prop_cap_cat
   ),
   prop_categories as (
     select
       raw_property_id,
-      coalesce(jsonb_agg(jsonb_build_object('category', category, 'cents', mtd_cents)
+      coalesce(jsonb_agg(jsonb_build_object('category', category, 'cents', mtd_cents, 'firstSeen', mtd_first_seen)
         order by mtd_cents desc, category)
         filter (where kind = 'expense' and mtd_n > 0), '[]'::jsonb) as exp_mtd,
-      coalesce(jsonb_agg(jsonb_build_object('category', category, 'cents', ytd_cents)
+      coalesce(jsonb_agg(jsonb_build_object('category', category, 'cents', ytd_cents, 'firstSeen', ytd_first_seen)
         order by ytd_cents desc, category)
         filter (where kind = 'expense' and ytd_n > 0), '[]'::jsonb) as exp_ytd,
-      coalesce(jsonb_agg(jsonb_build_object('category', category, 'cents', at_cents)
+      coalesce(jsonb_agg(jsonb_build_object('category', category, 'cents', at_cents, 'firstSeen', at_first_seen)
         order by at_cents desc, category)
         filter (where kind = 'expense' and at_n > 0), '[]'::jsonb) as exp_at,
-      coalesce(jsonb_agg(jsonb_build_object('category', category, 'cents', mtd_cents)
+      coalesce(jsonb_agg(jsonb_build_object('category', category, 'cents', mtd_cents, 'firstSeen', mtd_first_seen)
         order by mtd_cents desc, category)
         filter (where kind = 'capital' and mtd_n > 0), '[]'::jsonb) as cap_mtd,
-      coalesce(jsonb_agg(jsonb_build_object('category', category, 'cents', ytd_cents)
+      coalesce(jsonb_agg(jsonb_build_object('category', category, 'cents', ytd_cents, 'firstSeen', ytd_first_seen)
         order by ytd_cents desc, category)
         filter (where kind = 'capital' and ytd_n > 0), '[]'::jsonb) as cap_ytd,
-      coalesce(jsonb_agg(jsonb_build_object('category', category, 'cents', at_cents)
+      coalesce(jsonb_agg(jsonb_build_object('category', category, 'cents', at_cents, 'firstSeen', at_first_seen)
         order by at_cents desc, category)
         filter (where kind = 'capital' and at_n > 0), '[]'::jsonb) as cap_at
     from prop_cat

@@ -158,7 +158,15 @@ function requireCategoryList(value, path) {
     if (seen.has(entry.category)) fail(`${path} has duplicate category ${entry.category}`);
     seen.add(entry.category);
     requireCents(entry.cents, `${path}[${entry.category}].cents`);
-    if (Object.keys(entry).some((key) => key !== "category" && key !== "cents")) {
+    // FR2 (P1.2): firstSeen is SQL provenance, not decoration — the id of
+    // the first event (in exact legacy order) for this (raw slug,
+    // category, kind, period). The adapter sorts full ties by it, so a
+    // missing or non-string value is a malformed aggregate, never a
+    // default: there is no correct default ordering to fall back to.
+    if (typeof entry.firstSeen !== "string" || entry.firstSeen.length === 0) {
+      fail(`${path}[${entry.category}].firstSeen must be a non-empty string`);
+    }
+    if (Object.keys(entry).some((key) => key !== "category" && key !== "cents" && key !== "firstSeen")) {
       fail(`${path}[${entry.category}] has unexpected keys`);
     }
   }
@@ -380,17 +388,23 @@ function emptyPropertyAccumulator({ propertyId, unitId, label }) {
 }
 
 function sortedCategories(map) {
-  // FR1 (P1.2): deterministic ordering — cents desc, display label asc,
-  // then raw category asc. The raw-category tie-break makes the order
-  // independent of the input array order: two categories with the same
-  // cents and the same display label (e.g. "repair" vs "Repair") resolve
-  // by raw category, matching the SQL's (cents desc, category asc) order.
-  // The oracle sorts by (cents desc, label) with first-seen event order
-  // for full ties and is NOT changed; the parity suite pins a tie fixture
-  // whose event order agrees with this decision, so the two agree.
+  // FR2 (P1.2): the order reproduces the oracle exactly — cents desc,
+  // display label asc, then firstSeen asc (the id of the first event in
+  // exact legacy order, from the SQL's per-category provenance). The
+  // oracle sorts by (cents desc, label) with first-seen order for full
+  // ties (stable sort over its insertion order, which is snapshot id
+  // order); firstSeen IS that order, as a value. The FR1 raw-category
+  // tie-break is removed: it agreed with the oracle only where the
+  // fixture's ids happened to be raw-ascending, and reversed id order
+  // produced a different list — not zero-tolerance parity. Two
+  // categories can never share a firstSeen (one event has one category),
+  // so the sort is total. firstSeen is used for ordering only and never
+  // appears in the emitted entry: the output shape stays { category,
+  // label, cents }, exactly as the oracle emits it.
   return [...map.entries()]
-    .map(([category, cents]) => Object.freeze({ category, label: displayCategory(category), cents }))
-    .sort((a, b) => b.cents - a.cents || a.label.localeCompare(b.label) || (a.category < b.category ? -1 : a.category > b.category ? 1 : 0));
+    .map(([category, { cents, firstSeen }]) => Object.freeze({ category, label: displayCategory(category), cents, firstSeen }))
+    .sort((a, b) => b.cents - a.cents || a.label.localeCompare(b.label) || (a.firstSeen < b.firstSeen ? -1 : a.firstSeen > b.firstSeen ? 1 : 0))
+    .map(({ category, label, cents }) => Object.freeze({ category, label, cents }));
 }
 
 function freezePeriod(period) {
@@ -416,7 +430,12 @@ function freezeAccumulator(accumulator) {
     monthToDate,
     yearToDate,
     allTime,
-    investmentCents: accumulator.setupCashCents + accumulator.capitalImprovementsCents,
+    // FR2 (P1.1): checked addition — setup cash plus capital improvements
+    // is a derived sum of two individually safe integers, and it can pass
+    // MAX_SAFE_INTEGER (MAX_SAFE_INTEGER + 2 rounds to an unsafe integer
+    // in a double) before the portfolio guard ever sees it. safeAdd fails
+    // closed instead of shipping a rounded investment total.
+    investmentCents: safeAdd(accumulator.setupCashCents, accumulator.capitalImprovementsCents, "investmentCents"),
     setupCashCents: accumulator.setupCashCents,
     capitalImprovementsCents: accumulator.capitalImprovementsCents,
     expenseCategories: Object.freeze({
@@ -533,11 +552,24 @@ export function buildPropertyPerformanceFromAggregates(
     for (const key of PERIOD_KEYS) {
       for (const entry of group.expenseCategories[key]) {
         const map = accumulator.expenseCategories[key];
-        map.set(entry.category, safeAdd(map.get(entry.category) || 0, entry.cents, `expense category ${entry.category}`));
+        // FR2 (P1.2): the merged firstSeen is the minimum across the
+        // merged raw groups (alias slugs merge into one house, so the
+        // first event for a category may live under either slug). A
+        // category's firstSeen is the id of its first event in exact
+        // legacy order; the minimum across groups is the house's first.
+        const prev = map.get(entry.category);
+        map.set(entry.category, {
+          cents: safeAdd(prev?.cents ?? 0, entry.cents, `expense category ${entry.category}`),
+          firstSeen: prev && prev.firstSeen < entry.firstSeen ? prev.firstSeen : entry.firstSeen,
+        });
       }
       for (const entry of group.capitalCategories[key]) {
         const map = accumulator.capitalCategories[key];
-        map.set(entry.category, safeAdd(map.get(entry.category) || 0, entry.cents, `capital category ${entry.category}`));
+        const prev = map.get(entry.category);
+        map.set(entry.category, {
+          cents: safeAdd(prev?.cents ?? 0, entry.cents, `capital category ${entry.category}`),
+          firstSeen: prev && prev.firstSeen < entry.firstSeen ? prev.firstSeen : entry.firstSeen,
+        });
       }
     }
   }

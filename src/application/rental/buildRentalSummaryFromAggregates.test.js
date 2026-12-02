@@ -54,18 +54,18 @@ function validAggregate(overrides = {}) {
         expenseCategories: {
           monthToDate: [],
           yearToDate: [
-            { category: "repairs_maintenance", cents: 45000 },
-            { category: "property_tax", cents: 5000 },
+            { category: "repairs_maintenance", cents: 45000, firstSeen: "evt-cat-01" },
+            { category: "property_tax", cents: 5000, firstSeen: "evt-cat-02" },
           ],
           allTime: [
-            { category: "repairs_maintenance", cents: 65000 },
-            { category: "property_tax", cents: 5000 },
+            { category: "repairs_maintenance", cents: 65000, firstSeen: "evt-cat-01" },
+            { category: "property_tax", cents: 5000, firstSeen: "evt-cat-02" },
           ],
         },
         capitalCategories: {
           monthToDate: [],
-          yearToDate: [{ category: "capital_improvement", cents: 120000 }],
-          allTime: [{ category: "capital_improvement", cents: 120000 }],
+          yearToDate: [{ category: "capital_improvement", cents: 120000, firstSeen: "evt-cat-03" }],
+          allTime: [{ category: "capital_improvement", cents: 120000, firstSeen: "evt-cat-03" }],
         },
       },
       {
@@ -542,16 +542,81 @@ describe("checked accumulation — FR1 P1.1", () => {
       buildPropertyPerformanceFromAggregates(aggregate, { units: units(), propertyFinancialSetups: [], today: REFERENCE_DATE }),
     ).toThrow(AggregateValidationError);
   });
+
+  it("property: investmentCents (setup cash + capital improvements) past MAX_SAFE_INTEGER throws at the house, never a rounded total — FR2 P1.1", () => {
+    // The house setup is MAX_SAFE; its capital improvements are 2.
+    // Without the checked addition the house's investmentCents would
+    // round to 2^53 (9007199254740992) and ship as a successful total.
+    const group = boundaryGroup("1900-w-decker", 1, emptyPeriods());
+    group.capitalImprovementsCents = 2;
+    const aggregate = boundaryAggregate({ groups: [group] });
+    expect(() =>
+      buildPropertyPerformanceFromAggregates(aggregate, {
+        units: units(),
+        propertyFinancialSetups: [{ property_id: "1900-w-decker", down_payment_cents: MAX_SAFE, closing_costs_cents: 0 }],
+        today: REFERENCE_DATE,
+      }),
+    ).toThrow(/investmentCents exceeds/);
+  });
+
+  it("property: investmentCents exactly MAX_SAFE_INTEGER is accepted, exact — FR2 P1.1", () => {
+    const group = boundaryGroup("1900-w-decker", 1, emptyPeriods());
+    const aggregate = boundaryAggregate({ groups: [group] });
+    const result = buildPropertyPerformanceFromAggregates(aggregate, {
+      units: units(),
+      propertyFinancialSetups: [{ property_id: "1900-w-decker", down_payment_cents: MAX_SAFE, closing_costs_cents: 0 }],
+      today: REFERENCE_DATE,
+    });
+    const decker = result.properties.find((row) => row.propertyId === "1900-w-decker");
+    expect(decker.investmentCents).toBe(MAX_SAFE);
+    expect(decker.setupCashCents).toBe(MAX_SAFE);
+  });
+
+  it("property: investmentCents (MAX_SAFE - 2) + 2 is accepted, exact — FR2 P1.1", () => {
+    const group = boundaryGroup("1900-w-decker", 1, emptyPeriods());
+    group.capitalImprovementsCents = 2;
+    const aggregate = boundaryAggregate({ groups: [group] });
+    const result = buildPropertyPerformanceFromAggregates(aggregate, {
+      units: units(),
+      propertyFinancialSetups: [{ property_id: "1900-w-decker", down_payment_cents: MAX_SAFE - 2, closing_costs_cents: 0 }],
+      today: REFERENCE_DATE,
+    });
+    const decker = result.properties.find((row) => row.propertyId === "1900-w-decker");
+    expect(decker.investmentCents).toBe(MAX_SAFE);
+  });
+
+  it("property: a two-house portfolio whose investment totals overflow throws — FR2 P1.1", () => {
+    // Each house is individually safe (setup MAX_SAFE, no capital on
+    // house one; setup 2, no capital on house two) but the portfolio
+    // investment sum is MAX_SAFE + 2 — the portfolio guard must throw
+    // rather than ship a rounded total.
+    const first = boundaryGroup("1900-w-decker", 1, emptyPeriods());
+    const second = boundaryGroup("1218-wagner", 1, emptyPeriods());
+    const aggregate = boundaryAggregate({ groups: [first, second] });
+    expect(() =>
+      buildPropertyPerformanceFromAggregates(aggregate, {
+        units: units(),
+        propertyFinancialSetups: [
+          { property_id: "1900-w-decker", down_payment_cents: MAX_SAFE, closing_costs_cents: 0 },
+          { property_id: "1218-wagner", down_payment_cents: 2, closing_costs_cents: 0 },
+        ],
+        today: REFERENCE_DATE,
+      }),
+    ).toThrow(/investmentCents exceeds/);
+  });
 });
 
-describe("category ordering — FR1 P1.2", () => {
-  it("orders same-cents, same-label categories deterministically by raw category, regardless of input order", () => {
+describe("category ordering — FR2 P1.2 (firstSeen provenance)", () => {
+  it("orders same-cents, same-label categories by firstSeen, regardless of input order or raw category", () => {
     const group = boundaryGroup("1900-w-decker", 1, emptyPeriods());
     // "repair" and "Repair" both display as "Repair"; same cents, so the
-    // tie-break is the raw category ascending ("Repair" < "repair").
+    // tie is broken by firstSeen — the id of the first event in exact
+    // legacy order — never by the raw category and never by the input
+    // array order. Here "repair" was first seen (evt-001 < evt-002), so
+    // it sorts first even though "Repair" < "repair" as raw strings.
     const categories = [
-      { category: "repair", cents: 5000 },
-      { category: "Repair", cents: 5000 },
+      { category: "repair", cents: 5000, firstSeen: "evt-001" },
+      { category: "Repair", cents: 5000, firstSeen: "evt-002" },
     ];
     const withCategories = (list) => {
       const aggregate = boundaryAggregate({ groups: [{ ...group, expenseCategories: { monthToDate: [], yearToDate: list, allTime: list } }] });
@@ -561,12 +626,81 @@ describe("category ordering — FR1 P1.2", () => {
     const forward = withCategories(categories);
     const reversed = withCategories([...categories].reverse());
     const expected = [
-      { category: "Repair", label: "Repair", cents: 5000 },
       { category: "repair", label: "Repair", cents: 5000 },
+      { category: "Repair", label: "Repair", cents: 5000 },
     ];
     const deckerForward = forward.properties.find((row) => row.propertyId === "1900-w-decker");
     const deckerReversed = reversed.properties.find((row) => row.propertyId === "1900-w-decker");
     expect(deckerForward.expenseCategories.yearToDate).toEqual(expected);
     expect(deckerReversed.expenseCategories.yearToDate).toEqual(expected);
+  });
+
+  it("a swapped firstSeen swaps the order: the order follows the first event, not the raw category", () => {
+    const group = boundaryGroup("1900-w-decker", 1, emptyPeriods());
+    // Same pair, opposite provenance: "Repair" was first seen this time.
+    const categories = [
+      { category: "repair", cents: 5000, firstSeen: "evt-002" },
+      { category: "Repair", cents: 5000, firstSeen: "evt-001" },
+    ];
+    const aggregate = boundaryAggregate({ groups: [{ ...group, expenseCategories: { monthToDate: [], yearToDate: categories, allTime: categories } }] });
+    const result = buildPropertyPerformanceFromAggregates(aggregate, { units: units(), propertyFinancialSetups: [], today: REFERENCE_DATE });
+    const decker = result.properties.find((row) => row.propertyId === "1900-w-decker");
+    expect(decker.expenseCategories.yearToDate).toEqual([
+      { category: "Repair", label: "Repair", cents: 5000 },
+      { category: "repair", label: "Repair", cents: 5000 },
+    ]);
+  });
+
+  it("an alias merge orders a same-label tie by the minimum firstSeen across groups", () => {
+    const periods = emptyPeriods();
+    // "repairs__maintenance" under the alias slug was first seen at
+    // evt-001; "repairs_maintenance" under the canonical slug at evt-002.
+    // Both display as "Repairs Maintenance" with the same cents, so the
+    // merged house must list the alias group's category first — the raw
+    // category order would list it first too here, so also prove the
+    // reverse: swap the firstSeen values and the order must swap.
+    const aliasGroup = {
+      ...boundaryGroup("1900-west-decker", 1, periods),
+      expenseCategories: {
+        monthToDate: [],
+        yearToDate: [{ category: "repairs__maintenance", cents: 5000, firstSeen: "evt-001" }],
+        allTime: [{ category: "repairs__maintenance", cents: 5000, firstSeen: "evt-001" }],
+      },
+    };
+    const canonicalGroup = {
+      ...boundaryGroup("1900-w-decker", 1, periods),
+      expenseCategories: {
+        monthToDate: [],
+        yearToDate: [{ category: "repairs_maintenance", cents: 5000, firstSeen: "evt-002" }],
+        allTime: [{ category: "repairs_maintenance", cents: 5000, firstSeen: "evt-002" }],
+      },
+    };
+    const build = (groups) => buildPropertyPerformanceFromAggregates(
+      boundaryAggregate({ groups }),
+      { units: units(), propertyFinancialSetups: [], today: REFERENCE_DATE },
+    ).properties.find((row) => row.propertyId === "1900-w-decker");
+    expect(build([aliasGroup, canonicalGroup]).expenseCategories.yearToDate.map((entry) => entry.category)).toEqual([
+      "repairs__maintenance",
+      "repairs_maintenance",
+    ]);
+    // Reverse the provenance: the canonical group's category was first.
+    const aliasSwapped = { ...aliasGroup, expenseCategories: { monthToDate: [], yearToDate: [{ category: "repairs__maintenance", cents: 5000, firstSeen: "evt-002" }], allTime: [{ category: "repairs__maintenance", cents: 5000, firstSeen: "evt-002" }] } };
+    const canonicalSwapped = { ...canonicalGroup, expenseCategories: { monthToDate: [], yearToDate: [{ category: "repairs_maintenance", cents: 5000, firstSeen: "evt-001" }], allTime: [{ category: "repairs_maintenance", cents: 5000, firstSeen: "evt-001" }] } };
+    expect(build([aliasSwapped, canonicalSwapped]).expenseCategories.yearToDate.map((entry) => entry.category)).toEqual([
+      "repairs_maintenance",
+      "repairs__maintenance",
+    ]);
+  });
+
+  it("rejects a category entry missing firstSeen, with a non-string firstSeen, or with an unexpected key", () => {
+    const group = boundaryGroup("1900-w-decker", 1, emptyPeriods());
+    const buildWith = (list) => () => buildPropertyPerformanceFromAggregates(
+      boundaryAggregate({ groups: [{ ...group, expenseCategories: { monthToDate: [], yearToDate: list, allTime: list } }] }),
+      { units: units(), propertyFinancialSetups: [], today: REFERENCE_DATE },
+    );
+    expect(buildWith([{ category: "repairs_maintenance", cents: 5000 }])).toThrow(/firstSeen/);
+    expect(buildWith([{ category: "repairs_maintenance", cents: 5000, firstSeen: 42 }])).toThrow(/firstSeen/);
+    expect(buildWith([{ category: "repairs_maintenance", cents: 5000, firstSeen: "" }])).toThrow(/firstSeen/);
+    expect(buildWith([{ category: "repairs_maintenance", cents: 5000, firstSeen: "evt-001", extra: 1 }])).toThrow(/unexpected keys/);
   });
 });

@@ -1,47 +1,27 @@
 "use client";
+import { useEffect, useRef, useState } from "react";
 import { useStaleWhileRevalidate } from "@/hooks/useStaleWhileRevalidate";
 import { invalidatePrefix } from "@/hooks/swrCache";
-import { rentalReferenceDate } from "@/application/rental/rentalReferenceDate";
 import { getRentalSummaryPayload, resetRentalSummaryClient } from "./rentalSummaryClient";
 
-// Shared SWR key for the rental dashboard payload (/api/rental?surface=summary + /api/rental/reports).
-// RentalOverviewPanel and the Today's Priorities session both consume it, so a full
-// page reload hydrates both from the localStorage disk cache instantly and they
-// revalidate in the background -- no more "Loading..." flash on the dashboard.
-//
-// Slice 1: the `:v2` suffix versions the key because the cached value changed
-// shape — v1 held the monolithic /api/rental body, v2 holds the Summary
-// projection body. An old full-payload disk entry must never satisfy a
-// projection key, so the projection gets its own key.
-//
-// Slice 2B: the `:v3` key versions the aggregate contract — v3 entries hold
-// either the legacy raw projection or the v1 aggregate payload (the consumer
-// selects the path by the payload's own financialAggregate marker, never by
-// the key), and a v2 raw entry can never hydrate as an aggregate because it
-// lives under a different key. The key carries the Chicago reference date:
-// the aggregate is a snapshot for that date, so a new day is a new key and
-// a stale-date entry can never hydrate. Acting-user / effective-owner
-// isolation comes from the SWR identity namespace (SWRIdentityBridge sets
-// the identity from the session; disk entries are namespaced per identity
-// and unreachable after a switch, wiped on sign-out).
-//
-// FR1 (P1.3): the key is computed from the CURRENT date on every call —
-// there is deliberately no module-level exported constant holding "today's"
-// key. A module-time constant freezes the date at import and goes stale at
-// midnight (the old key would keep hydrating yesterday's snapshot); callers
-// that need the key call getRentalDashboardPayloadSwrKey() at use time.
-// The hook reads under the same helper, so the rendered key and the
-// fetched date always agree.
-export function getRentalDashboardPayloadSwrKey(date = rentalReferenceDate()) {
-  return `rental:dashboard-summary:v3:${date}`;
-}
+// The SWR key lives in ./rentalDashboardPayloadKey (shared with the fetch
+// client, which needs the prefix as its mutation-invalidation channel).
+// Re-exported here so existing importers keep working unchanged.
+import { getRentalDashboardPayloadSwrKey, RENTAL_DASHBOARD_PAYLOAD_SWR_KEY_PREFIX } from "./rentalDashboardPayloadKey";
+
+export { RENTAL_DASHBOARD_PAYLOAD_SWR_KEY_PREFIX, getRentalDashboardPayloadSwrKey };
 
 const DASHBOARD_PAYLOAD_TTL_MS = 30000;
 
-// The key prefix covering every date's dashboard entry. Invalidation is by
-// prefix (not today's key): a mutation must drop yesterday's cached entry
-// too, so a date rollover can never resurrect a pre-mutation snapshot.
-export const RENTAL_DASHBOARD_PAYLOAD_SWR_KEY_PREFIX = "rental:dashboard-summary:v3:";
+// How often a mounted hook re-checks the Chicago reference date. The key
+// is computed on render, so a dashboard left open across midnight would
+// otherwise keep yesterday's key (and yesterday's snapshot) until some
+// unrelated re-render. A 60 s interval is cheap (one pure date call, no
+// network) and notices the rollover within a minute; the fetch itself is
+// deduped, so the tick never causes a duplicate request. FR2 (P1.3):
+// mounted midnight rollover is proven by the lifecycle test, not just by
+// a direct client call.
+const DATE_ROLLOVER_CHECK_MS = 60000;
 
 // Drop every cached dashboard entry (all dates) and the shared in-flight
 // pair, so the next read refetches from the server. Call after any
@@ -64,6 +44,20 @@ export const RENTAL_DASHBOARD_PAYLOAD_SWR_KEY_PREFIX = "rental:dashboard-summary
 //   revalidation bounds staleness, and the rollback path (server returns
 //   legacy after an aggregate) is distinguished by the payload's own
 //   financialAggregate marker, never by the key.
+//
+// Rollback cache behavior — explicit (FR2 P1.3). The server rollback switch
+// (FORGE_RENTAL_SUMMARY_AGGREGATES flipped off) is a server config change:
+// the server does NOT signal it, so a cached aggregate entry is NOT
+// auto-invalidated on rollback. The staleness is bounded: the entry is
+// served until the 30s TTL expires or the next revalidation/refresh, and
+// the refetch then returns the legacy payload under the SAME key — the
+// consumer (buildRentalDashboardSummary) selects the path by the payload's
+// own financialAggregate marker (key presence), never by the key, so a
+// legacy payload after an aggregate payload renders legacy, never a stale
+// aggregate and never zeros. Any confirmed mutation also picks the
+// rollback up immediately (invalidate + refresh refetches authoritative
+// state). The lifecycle test proves the invalidate-then-refresh sequence
+// serves the legacy payload after an aggregate one.
 export function invalidateRentalDashboardPayload() {
   invalidatePrefix(RENTAL_DASHBOARD_PAYLOAD_SWR_KEY_PREFIX);
   resetRentalSummaryClient();
@@ -84,6 +78,27 @@ function fetchDashboardPayload() {
  * overview's initialData path) -- the hook then never fetches.
  */
 export function useRentalDashboardPayload({ disabled = false } = {}) {
+  // Mounted midnight rollover (FR2 P1.3): re-render when the Chicago date
+  // changes so the key recomputes and the fetch effect runs for the new
+  // day. Without this the key is computed on render only, and a hook
+  // mounted across midnight keeps hydrating yesterday's snapshot.
+  const [, setDateTick] = useState(0);
+  const lastDateRef = useRef(null);
+  useEffect(() => {
+    if (disabled) return undefined;
+    // Seed the ref on mount so the first interval tick compares against
+    // the mount date, not null (which would bump once spuriously).
+    if (lastDateRef.current == null) lastDateRef.current = getRentalDashboardPayloadSwrKey();
+    const id = setInterval(() => {
+      const currentKey = getRentalDashboardPayloadSwrKey();
+      if (currentKey !== lastDateRef.current) {
+        lastDateRef.current = currentKey;
+        setDateTick((tick) => tick + 1);
+      }
+    }, DATE_ROLLOVER_CHECK_MS);
+    return () => clearInterval(id);
+  }, [disabled]);
+
   return useStaleWhileRevalidate(
     disabled ? null : getRentalDashboardPayloadSwrKey(),
     fetchDashboardPayload,

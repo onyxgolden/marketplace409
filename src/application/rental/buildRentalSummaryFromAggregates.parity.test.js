@@ -421,6 +421,26 @@ function curatedRows() {
   add(eventRow({ id: "cur-cat-04", ownerId: OWNER_A, propertyId: "curated-category-house", date: "2026-11-10", amount: "20.00", kind: "expense", category: "uncategorized", source: "rentec", affectsNoi: true }));
   add(eventRow({ id: "cur-cat-05", ownerId: OWNER_A, propertyId: "curated-category-house", date: "2026-11-10", amount: "75.00", kind: "expense", category: "property_tax", source: "rentec", affectsNoi: true }));
   add(eventRow({ id: "cur-cat-06", ownerId: OWNER_A, propertyId: "curated-category-house", date: "2026-11-10", amount: "25.00", kind: "expense", category: "property_tax", source: "rentec", affectsNoi: true }));
+  // Reversed-order rows (FR2 P1.2) on a dedicated house, 2026-11-10:
+  // the same same-label tie as above, but the FIRST event (rev-01) is
+  // "repairs_maintenance" and the second (rev-02) is
+  // "repairs__maintenance" — the reverse of the curated-category-house
+  // ids. Under the FR1 raw-category tie-break the order would flip to
+  // "repairs__maintenance" first; under the FR2 firstSeen rule the order
+  // follows the first event, so "repairs_maintenance" stays first. This
+  // fixture exists to prove the order is the oracle's first-seen order,
+  // not the raw category — it must NOT be re-pinned to agree with raw-asc.
+  add(eventRow({ id: "rev-01", ownerId: OWNER_A, propertyId: "curated-category-rev-house", date: "2026-11-10", amount: "50.00", kind: "expense", category: "repairs_maintenance", source: "rentec", affectsNoi: true }));
+  add(eventRow({ id: "rev-02", ownerId: OWNER_A, propertyId: "curated-category-rev-house", date: "2026-11-10", amount: "50.00", kind: "expense", category: "repairs__maintenance", source: "rentec", affectsNoi: true }));
+  // Alias-merge rows (FR2 P1.2) on the real alias pair, 2026-11-10: the
+  // canonical slug's event (alias-01, "repairs_maintenance") comes first
+  // in id order and the alias slug's event (alias-02,
+  // "repairs__maintenance") second. The merged house must order by the
+  // per-category minimum firstSeen across both raw groups — so
+  // "repairs_maintenance" first — which is the reverse of the raw-category
+  // order. Both are eligible operating expenses (diagnostics untouched).
+  add(eventRow({ id: "alias-01", ownerId: OWNER_A, propertyId: "1900-w-decker", date: "2026-11-10", amount: "50.00", kind: "expense", category: "repairs_maintenance", source: "rentec", affectsNoi: true }));
+  add(eventRow({ id: "alias-02", ownerId: OWNER_A, propertyId: "1900-west-decker", date: "2026-11-10", amount: "50.00", kind: "expense", category: "repairs__maintenance", source: "rentec", affectsNoi: true }));
   // Chart-only rows (no property effect): a refund, a deposit, a loan, and
   // a tax expense with NOI false (chart expense, never property tax).
   add(eventRow({ id: "cur-15", ownerId: OWNER_A, propertyId: null, date: "2026-11-20", amount: "-120.00", kind: "expense", category: "rent", source: "forge_rental_payment_adjustment", affectsNoi: false }));
@@ -454,6 +474,7 @@ function buildUnits() {
   units.push({ id: "unit-1900-west-decker", property_id: "1900-west-decker", label: "1900 West Decker", status: "occupied" });
   units.push({ id: "unit-curated-mtd-house", property_id: "curated-mtd-house", label: "Curated MTD House", status: "occupied" });
   units.push({ id: "unit-curated-category-house", property_id: "curated-category-house", label: "Curated Category House", status: "occupied" });
+  units.push({ id: "unit-curated-category-rev-house", property_id: "curated-category-rev-house", label: "Curated Category Rev House", status: "occupied" });
   units.push({ id: "unit-curated-dup-house", property_id: "curated-dup-house", label: "Curated Dup House", status: "occupied" });
   units.push({ id: "unit-curated-round-house", property_id: "curated-round-house", label: "Curated Round House", status: "occupied" });
   units.push({ id: "unit-999-no-events", property_id: "999-no-events", label: "999 No Events", status: "vacant" });
@@ -784,12 +805,15 @@ describe("independent expectations — curated fixture", () => {
     expect(house.yearToDate).toEqual({ incomeCents: 0, operatingExpensesCents: 25000, profitCents: -25000, propertyTaxCents: 10000, capitalImprovementsCents: 0 });
     expect(house.allTime).toEqual(house.yearToDate);
     expect(house.expenseCategories.monthToDate).toEqual([]);
-    // Deterministic order (the FR1 decision): cents desc, display label
-    // asc, raw category asc. The two $50 repairs share a label, so the raw
-    // category breaks the tie ("repairs__maintenance" < "repairs_maintenance"
-    // — "_" sorts before "m"); "Uncategorized" sorts after "Repairs
-    // Maintenance" on the label. The empty category and the literal
-    // "uncategorized" merge into ONE $50 bucket.
+    // Order (the FR2 decision): cents desc, display label asc, then
+    // firstSeen asc — the id of the first event in exact legacy order.
+    // The two $50 repairs share a label, so firstSeen breaks the tie:
+    // cur-cat-01 ("repairs__maintenance") was first seen, so it sorts
+    // first. "Uncategorized" sorts after "Repairs Maintenance" on the
+    // label. The empty category and the literal "uncategorized" merge
+    // into ONE $50 bucket. The reversed house below proves the order
+    // follows the first event, not the raw category: there the ids are
+    // reversed and so is the order.
     const expectedCategories = [
       { category: "property_tax", label: "Property Tax", cents: 10000 },
       { category: "repairs__maintenance", label: "Repairs Maintenance", cents: 5000 },
@@ -802,9 +826,64 @@ describe("independent expectations — curated fixture", () => {
     expect(house.expenseCategories.yearToDate.some((entry) => entry.category === "")).toBe(false);
     // The oracle agrees exactly on this house — including the tie order.
     // (The fixture's ids put "repairs__maintenance" first in the snapshot,
-    // so the oracle's insertion order equals the canonical raw-ascending
-    // order; the adapter's unit tests prove its output is independent of
-    // input order.)
+    // so the oracle's first-seen order is the order the adapter's
+    // firstSeen provenance reproduces; the adapter's unit tests prove its
+    // output is independent of input array order.)
+    expect(oracleHouse.expenseCategories.yearToDate).toEqual(expectedCategories);
+    expect(oracleHouse.expenseCategories.allTime).toEqual(expectedCategories);
+    expect(oracleHouse.yearToDate).toEqual(house.yearToDate);
+  });
+
+  it60("hand-computed reversed category parity (FR2 P1.2): the same tie, reversed ids, reversed order — firstSeen, not raw category", () => {
+    const units = buildUnits();
+    const setups = buildSetups();
+    const fromAggregate = buildPropertyPerformanceFromAggregates(curatedAggregate, { units, propertyFinancialSetups: setups, today: REFERENCE_DATE });
+    const fromOracle = buildRentalPropertyPerformance({ units, financialEvents: curatedSnapshot, propertyFinancialSetups: setups, today: REFERENCE_DATE });
+    const house = fromAggregate.properties.find((row) => row.propertyId === "curated-category-rev-house");
+    const oracleHouse = fromOracle.properties.find((row) => row.propertyId === "curated-category-rev-house");
+    expect(house.eventCount).toBe(2);
+    expect(house.yearToDate).toEqual({ incomeCents: 0, operatingExpensesCents: 10000, profitCents: -10000, propertyTaxCents: 0, capitalImprovementsCents: 0 });
+    expect(house.allTime).toEqual(house.yearToDate);
+    // rev-01 ("repairs_maintenance") was the first event, so it sorts
+    // first — the REVERSE of the curated-category-house order and the
+    // reverse of the raw-category order ("repairs__maintenance" <
+    // "repairs_maintenance"). A raw tie-break would order this house
+    // identically to the other one; firstSeen orders it by its own
+    // first event, which is exactly the oracle's first-seen order.
+    const expectedCategories = [
+      { category: "repairs_maintenance", label: "Repairs Maintenance", cents: 5000 },
+      { category: "repairs__maintenance", label: "Repairs Maintenance", cents: 5000 },
+    ];
+    expect(house.expenseCategories.yearToDate).toEqual(expectedCategories);
+    expect(house.expenseCategories.allTime).toEqual(expectedCategories);
+    expect(oracleHouse.expenseCategories.yearToDate).toEqual(expectedCategories);
+    expect(oracleHouse.expenseCategories.allTime).toEqual(expectedCategories);
+    expect(oracleHouse.yearToDate).toEqual(house.yearToDate);
+  });
+
+  it60("hand-computed alias category parity (FR2 P1.2): an alias merge orders by the minimum firstSeen across raw groups", () => {
+    const units = buildUnits();
+    const setups = buildSetups();
+    const fromAggregate = buildPropertyPerformanceFromAggregates(curatedAggregate, { units, propertyFinancialSetups: setups, today: REFERENCE_DATE });
+    const fromOracle = buildRentalPropertyPerformance({ units, financialEvents: curatedSnapshot, propertyFinancialSetups: setups, today: REFERENCE_DATE });
+    const house = fromAggregate.properties.find((row) => row.propertyId === "1900-w-decker");
+    const oracleHouse = fromOracle.properties.find((row) => row.propertyId === "1900-w-decker");
+    // The small DB has no generated rows, so the merged 1900-w-decker
+    // house holds exactly the two alias rows: alias-01
+    // ("repairs_maintenance", canonical slug) and alias-02
+    // ("repairs__maintenance", alias slug), both $50, 2026-11-10.
+    expect(house.eventCount).toBe(2);
+    expect(house.yearToDate).toEqual({ incomeCents: 0, operatingExpensesCents: 10000, profitCents: -10000, propertyTaxCents: 0, capitalImprovementsCents: 0 });
+    expect(house.allTime).toEqual(house.yearToDate);
+    // alias-01 was first seen, so "repairs_maintenance" sorts first —
+    // again the reverse of the raw-category order. The merged firstSeen
+    // is the minimum across the two raw groups (alias-01 < alias-02).
+    const expectedCategories = [
+      { category: "repairs_maintenance", label: "Repairs Maintenance", cents: 5000 },
+      { category: "repairs__maintenance", label: "Repairs Maintenance", cents: 5000 },
+    ];
+    expect(house.expenseCategories.yearToDate).toEqual(expectedCategories);
+    expect(house.expenseCategories.allTime).toEqual(expectedCategories);
     expect(oracleHouse.expenseCategories.yearToDate).toEqual(expectedCategories);
     expect(oracleHouse.expenseCategories.allTime).toEqual(expectedCategories);
     expect(oracleHouse.yearToDate).toEqual(house.yearToDate);
@@ -1034,11 +1113,57 @@ describe("safe-integer overflow", () => {
 // ---------------------------------------------------------------------------
 
 describe("sql gates — IS NOT TRUE", () => {
-  it60("the migration text uses IS NOT TRUE (never NOT) on both nullable echo predicates", () => {
+  it60("the migration text uses IS NOT TRUE (never NOT) on both nullable echo predicates and the authorization gate", () => {
     const sql = loadMigrationSql(THIS_MIGRATION);
     const matches = sql.match(/\) is not true/g) ?? [];
-    expect(matches.length).toBe(2); // prop_capital + is_excluded_acq
+    expect(matches.length).toBe(3); // prop_capital + is_excluded_acq + the has_workspace_access authorization gate (FR2 P1.1)
     expect(sql).not.toContain("not (f.source_system = 'property_financial_setup'");
+    expect(sql).not.toContain("if not public.has_workspace_access");
+  });
+
+  it60("the authorization gate fails closed when has_workspace_access returns NULL (FR2 P1.1)", async () => {
+    const nullDb = await setupSmallDb([], loadMigrationSql(THIS_MIGRATION));
+    try {
+      // Replace the authority with a NULL-returning stub. CREATE OR
+      // REPLACE preserves the existing ACL (authenticated-only EXECUTE),
+      // so this proves the GATE fails closed on a NULL authority — not
+      // the ACL, and not the role scope (co_owner-only, unchanged).
+      await nullDb.exec(`
+        create or replace function public.has_workspace_access(p_owner_id text)
+        returns boolean language sql stable security definer
+        set search_path = public set row_security = off as $$
+          select null::boolean;
+        $$;
+      `);
+      await expect(callRpc(nullDb, OWNER_A, OWNER_A, REFERENCE_DATE)).rejects.toThrow(/not authorized/);
+    } finally {
+      await nullDb.close();
+    }
+  });
+
+  it60("control: the old IF NOT form would NOT fail closed on a NULL authority (proves the gate test catches the regression)", async () => {
+    const oldFormSql = loadMigrationSql(THIS_MIGRATION).replace(
+      "  if public.has_workspace_access(p_owner_id) is not true then",
+      "  if not public.has_workspace_access(p_owner_id) then",
+    );
+    expect(oldFormSql).not.toBe(loadMigrationSql(THIS_MIGRATION));
+    const controlDb = await setupSmallDb([], oldFormSql);
+    try {
+      await controlDb.exec(`
+        create or replace function public.has_workspace_access(p_owner_id text)
+        returns boolean language sql stable security definer
+        set search_path = public set row_security = off as $$
+          select null::boolean;
+        $$;
+      `);
+      // IF NOT NULL is NULL, so the old gate never raises and the RPC
+      // proceeds (the RLS policy hides the rows, so the aggregate is
+      // empty — but it RETURNS, which is the leak the IS NOT TRUE gate closes).
+      const aggregate = await callRpc(controlDb, OWNER_A, OWNER_A, REFERENCE_DATE);
+      expect(aggregate.referenceDate).toBe(REFERENCE_DATE);
+    } finally {
+      await controlDb.close();
+    }
   });
 
   it60("IS NOT TRUE maps a NULL predicate to a definite boolean where NOT leaves NULL", async () => {

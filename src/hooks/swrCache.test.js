@@ -523,3 +523,139 @@ describe("patchCacheEntry write barrier (PR #863 fix round 1)", () => {
     expect(getCacheEntry("rental:tenants:v2:page:2").error).toBe("");
   });
 });
+
+describe("effective owner and invalidation channels (FR2 P1.3)", () => {
+  it("the disk namespace carries the effective owner once established, and the old format while it is unknown", async () => {
+    const { store } = installLocalStorageStub();
+    const mod = await signedInModule("user-a");
+    // Owner unknown: the entry persists under the old format.
+    await mod.fetchWithDedupe("owner-ns-1", () => Promise.resolve("v"));
+    expect(store.has("forge.swr.v1:user-a:owner-ns-1")).toBe(true);
+    expect(store.has("forge.swr.v1:user-a~owner-1:owner-ns-1")).toBe(false);
+    // Owner established: new entries persist under the owner namespace.
+    mod.setEffectiveOwnerId("owner-1");
+    await mod.fetchWithDedupe("owner-ns-2", () => Promise.resolve("v"));
+    expect(store.has("forge.swr.v1:user-a~owner-1:owner-ns-2")).toBe(true);
+    expect(store.has("forge.swr.v1:user-a:owner-ns-2")).toBe(false);
+    expect(mod.getEffectiveOwnerId()).toBe("owner-1");
+    vi.unstubAllGlobals();
+  });
+
+  it("establishing the owner (null -> owner) does not wipe memory; changing it does", async () => {
+    installLocalStorageStub();
+    const mod = await signedInModule("user-a");
+    await mod.fetchWithDedupe("owner-est-1", () => Promise.resolve("v"));
+    // Establishment: nothing in memory can belong to another owner yet,
+    // so the entry survives and no epoch bump orphans in-flight work.
+    mod.setEffectiveOwnerId("owner-1");
+    expect(mod.getCacheEntry("owner-est-1")?.data).toBe("v");
+    // Change: the old scope's entries are dropped and subscribers notified.
+    let notifications = 0;
+    const unsubscribe = mod.subscribe("owner-est-1", () => { notifications += 1; });
+    mod.setEffectiveOwnerId("owner-2");
+    expect(mod.getCacheEntry("owner-est-1")).toBeUndefined();
+    expect(mod.getEffectiveOwnerId()).toBe("owner-2");
+    expect(notifications).toBeGreaterThan(0);
+    unsubscribe();
+    vi.unstubAllGlobals();
+  });
+
+  it("an owner change orphans an in-flight resolution from the old scope", async () => {
+    installLocalStorageStub();
+    const mod = await signedInModule("user-a");
+    mod.setEffectiveOwnerId("owner-1");
+    let resolveLate;
+    const late = mod.fetchWithDedupe("owner-race-1", () => new Promise((resolve) => { resolveLate = resolve; }));
+    await tick();
+    mod.setEffectiveOwnerId("owner-2");
+    resolveLate("stale-owner-1");
+    await expect(late).resolves.toBe("stale-owner-1");
+    await tick();
+    expect(mod.getCacheEntry("owner-race-1")).toBeUndefined();
+    vi.unstubAllGlobals();
+  });
+
+  it("a cold boot reloads the owner hint and hydrates the owner's entries; a missing hint or a wrong owner hydrates nothing", async () => {
+    const { store } = installLocalStorageStub();
+    const mod = await signedInModule("user-a");
+    mod.setEffectiveOwnerId("owner-1");
+    await mod.fetchWithDedupe("owner-hyd-1", () => Promise.resolve("owner-1-data"));
+    expect(store.has("forge.swr.v1:user-a~owner-1:owner-hyd-1")).toBe(true);
+    // Cold boot as the same actor: the hint reloads the owner, the entry hydrates.
+    const cold = await signedInModule("user-a");
+    expect(cold.getEffectiveOwnerId()).toBe("owner-1");
+    expect(cold.getCacheEntry("owner-hyd-1")?.data).toBe("owner-1-data");
+    // The owner changes (workspace switch): the old owner's entry is unreachable.
+    cold.setEffectiveOwnerId("owner-2");
+    expect(cold.getCacheEntry("owner-hyd-1")).toBeUndefined();
+    const cold2 = await signedInModule("user-a");
+    expect(cold2.getEffectiveOwnerId()).toBe("owner-2");
+    expect(cold2.getCacheEntry("owner-hyd-1")).toBeUndefined();
+    // No hint at all (fresh browser, hint never stored): the owner is
+    // unknown, so the owner-namespaced entry cannot hydrate — a persisted
+    // financial payload is never served before the scope is established.
+    store.delete("forge.swr.scope.v1:user-a");
+    const coldNoHint = await signedInModule("user-a");
+    expect(coldNoHint.getEffectiveOwnerId()).toBeNull();
+    expect(coldNoHint.getCacheEntry("owner-hyd-1")).toBeUndefined();
+    vi.unstubAllGlobals();
+  });
+
+  it("invalidatePrefix removes disk entries under the owner namespace that were never loaded into memory", async () => {
+    const { store } = installLocalStorageStub();
+    const mod = await signedInModule("user-a");
+    mod.setEffectiveOwnerId("owner-1");
+    await mod.fetchWithDedupe("property-expenses:x", () => Promise.resolve(1));
+    await mod.fetchWithDedupe("tenant-ledger:x", () => Promise.resolve(2));
+    expect(store.has("forge.swr.v1:user-a~owner-1:property-expenses:x")).toBe(true);
+    // Fresh session: nothing in memory, everything on disk, owner reloaded from the hint.
+    const mod2 = await signedInModule("user-a");
+    expect(mod2.getEffectiveOwnerId()).toBe("owner-1");
+    mod2.invalidatePrefix("property-expenses:");
+    expect(mod2.getCacheEntry("property-expenses:x")).toBeUndefined();
+    expect(store.has("forge.swr.v1:user-a~owner-1:property-expenses:x")).toBe(false);
+    expect(mod2.getCacheEntry("tenant-ledger:x")?.data).toBe(2);
+    vi.unstubAllGlobals();
+  });
+
+  it("invalidation channels: invalidate, invalidatePrefix, and patchCacheEntry advance the channel; unrelated channels do not move", async () => {
+    const mod = await freshModule();
+    const prefix = "rental-dashboard:";
+    expect(mod.getChannelGeneration(prefix)).toBe(0);
+    // A channel that is never touched stays at 0.
+    expect(mod.getChannelGeneration("other:")).toBe(0);
+    await mod.fetchWithDedupe(`${prefix}k`, () => Promise.resolve("v"));
+    mod.invalidate(`${prefix}k`);
+    expect(mod.getChannelGeneration(prefix)).toBe(1);
+    expect(mod.getChannelGeneration("other:")).toBe(0);
+    await mod.fetchWithDedupe(`${prefix}k`, () => Promise.resolve("v"));
+    mod.invalidatePrefix(prefix);
+    expect(mod.getChannelGeneration(prefix)).toBe(2);
+    expect(mod.getChannelGeneration("other:")).toBe(0);
+    await mod.fetchWithDedupe(`${prefix}k`, () => Promise.resolve("v"));
+    expect(mod.patchCacheEntry(`${prefix}k`, () => "patched")).toBe(true);
+    expect(mod.getChannelGeneration(prefix)).toBe(3);
+    expect(mod.getChannelGeneration("other:")).toBe(0);
+    // A declined patch is not a mutation: the channel does not move.
+    expect(mod.patchCacheEntry(`${prefix}k`, () => undefined)).toBe(false);
+    expect(mod.getChannelGeneration(prefix)).toBe(3);
+  });
+
+  it("an identity change and clearSWRCache reset the channels", async () => {
+    const mod = await signedInModule("user-a");
+    const prefix = "rental-dashboard:";
+    expect(mod.getChannelGeneration(prefix)).toBe(0);
+    await mod.fetchWithDedupe(`${prefix}k`, () => Promise.resolve("v"));
+    mod.invalidatePrefix(prefix);
+    expect(mod.getChannelGeneration(prefix)).toBe(1);
+    mod.setCacheIdentity("user-b");
+    expect(mod.getChannelGeneration(prefix)).toBe(0);
+    await mod.fetchWithDedupe(`${prefix}k`, () => Promise.resolve("v"));
+    mod.invalidatePrefix(prefix);
+    expect(mod.getChannelGeneration(prefix)).toBe(1);
+    mod.clearSWRCache();
+    expect(mod.getChannelGeneration(prefix)).toBe(0);
+    expect(mod.getEffectiveOwnerId()).toBeNull();
+    vi.unstubAllGlobals();
+  });
+});

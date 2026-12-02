@@ -1,9 +1,10 @@
-// Slice 2B — dashboard payload SWR key (v3, date-scoped) — FR1 (P1.3).
+// Slice 2B — dashboard payload SWR key (v4, date-scoped) — FR2 (P1.2/P1.3).
 //
 // Proves the key versions the aggregate contract and isolates dates, and
 // that the midnight rollover cannot resurrect a stale snapshot:
-//   - The key is v3 (never v2 — a v2 raw entry can never hydrate as an
-//     aggregate, and a v3 entry is never read as a v2 entry).
+//   - The key is v4 (never v3 — a v3 entry carries no firstSeen
+//     provenance and would fail closed as a validation error instead of
+//     a fresh fetch; a v4 entry is never read as a v3 entry).
 //   - The key carries the Chicago reference date: a new day is a new key,
 //     so a stale-date entry can never hydrate.
 //   - There is NO module-level constant holding today's key. FR1 removed
@@ -35,13 +36,13 @@ afterEach(() => {
 });
 
 describe("getRentalDashboardPayloadSwrKey", () => {
-  it("is v3 with the Chicago date, and differs across dates", () => {
+  it("is v4 with the Chicago date, and differs across dates", () => {
     const today = rentalReferenceDate();
-    expect(getRentalDashboardPayloadSwrKey()).toBe(`rental:dashboard-summary:v3:${today}`);
-    expect(getRentalDashboardPayloadSwrKey("2026-12-02")).toBe("rental:dashboard-summary:v3:2026-12-02");
-    expect(getRentalDashboardPayloadSwrKey("2026-12-03")).toBe("rental:dashboard-summary:v3:2026-12-03");
+    expect(getRentalDashboardPayloadSwrKey()).toBe(`rental:dashboard-summary:v4:${today}`);
+    expect(getRentalDashboardPayloadSwrKey("2026-12-02")).toBe("rental:dashboard-summary:v4:2026-12-02");
+    expect(getRentalDashboardPayloadSwrKey("2026-12-03")).toBe("rental:dashboard-summary:v4:2026-12-03");
     expect(getRentalDashboardPayloadSwrKey("2026-12-02")).not.toBe(getRentalDashboardPayloadSwrKey("2026-12-03"));
-    expect(getRentalDashboardPayloadSwrKey("2026-12-02")).not.toContain("v2");
+    expect(getRentalDashboardPayloadSwrKey("2026-12-02")).not.toContain("v3");
   });
 
   it("has no module-level constant holding today's key — the key is computed per call", async () => {
@@ -49,7 +50,7 @@ describe("getRentalDashboardPayloadSwrKey", () => {
     expect(mod).not.toHaveProperty("RENTAL_DASHBOARD_PAYLOAD_SWR_KEY");
     // The prefix constant is the only key-shaped export: callers that
     // invalidate use the prefix, never a frozen date.
-    expect(RENTAL_DASHBOARD_PAYLOAD_SWR_KEY_PREFIX).toBe("rental:dashboard-summary:v3:");
+    expect(RENTAL_DASHBOARD_PAYLOAD_SWR_KEY_PREFIX).toBe("rental:dashboard-summary:v4:");
     // Two calls for two dates give two keys — nothing is frozen at import.
     expect(getRentalDashboardPayloadSwrKey("2026-12-02")).not.toBe(getRentalDashboardPayloadSwrKey("2026-12-03"));
   });
