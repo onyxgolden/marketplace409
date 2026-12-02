@@ -14,11 +14,11 @@
 use forge_capture_app::owned_process::{
     cleanup_attempt_dir, current_process_thread_count, load_attempt_records, AttemptControl,
     AttemptDisposition, AttemptIdentity, AttemptPhase, AttemptRegistry, CancelRequest, Deadlines,
-    ExpectedOutput, LaunchFaults, LaunchSpec, NoRegistryProof, OwnedAttempt, OwnedProcess,
+    ExpectedOutput, LaunchFaults, LaunchPermit, LaunchSpec, OwnedAttempt, OwnedProcess,
     PublicationReconciler, ReconcileOutcome, ReserveError,
 };
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -101,6 +101,39 @@ fn expected_for(path: &PathBuf) -> ExpectedOutput {
 
 fn temp_file(tag: &str) -> PathBuf {
     std::env::temp_dir().join(format!("owned-process-{}.bin", unique(tag)))
+}
+
+/// A fresh registry with startup restore already run against a
+/// unique nonexistent temp dir (the fresh-store case): no
+/// warnings, `restore_done` set, so `reserve` may proceed. Every
+/// W test that reserves must use this — a registry that never ran
+/// restore refuses every reservation (FR3 P1.2).
+fn restored_registry() -> AttemptRegistry {
+    let registry = AttemptRegistry::new();
+    let dir = std::env::temp_dir().join(format!("owned-process-fr3-restore-{}", unique("restore")));
+    let (restored, warnings) = registry.restore_blocked(&dir);
+    assert!(warnings.is_empty(), "fresh store must restore cleanly: {warnings:?}");
+    assert_eq!(restored, 0, "fresh store must restore nothing");
+    registry
+}
+
+/// Reserve an attempt in `registry`, configure its durable record
+/// dir, and issue its launch permit: the synthesis spawn flow, for
+/// W tests that need the attempt handle first (the same steps
+/// [`OwnedAttempt::launch_with`] performs). The registry must be
+/// kept alive while the attempt runs (it governs the key).
+fn synthesis_permit(
+    registry: &AttemptRegistry,
+    attempt: &Arc<OwnedAttempt>,
+    record_dir: &Path,
+) -> LaunchPermit {
+    attempt.set_record_dir(record_dir.to_path_buf());
+    registry
+        .reserve(Arc::clone(attempt) as Arc<dyn AttemptControl>)
+        .expect("reserve synthesis attempt");
+    registry
+        .issue_launch_permit(attempt.identity())
+        .expect("issue launch permit")
 }
 
 fn read_heartbeat(path: &PathBuf) -> Option<u128> {
@@ -485,7 +518,7 @@ fn w10_no_handle_or_thread_leak_over_cycles() {
 #[test]
 fn registry_shutdown_all_cancels_live_attempts() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let registry = AttemptRegistry::new();
+    let registry = restored_registry();
     // Reserve-before-spawn: the registry owns the key before any
     // child exists, so a shutdown can never meet an already-running
     // attempt it did not reserve.
@@ -908,7 +941,7 @@ impl PublicationReconciler for SlowReconciler {
 #[test]
 fn fr1_reserve_before_spawn_duplicate_spawns_no_child() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let registry = AttemptRegistry::new();
+    let registry = restored_registry();
     let first = OwnedAttempt::reserve(identity("fr1dup1"), fast_deadlines());
     registry
         .reserve(Arc::clone(&first) as Arc<dyn AttemptControl>)
@@ -997,7 +1030,7 @@ fn fr1_completion_cancel_barrier_is_stale_after_success() {
 #[test]
 fn fr1_shutdown_closes_registry_for_new_reservations() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let registry = AttemptRegistry::new();
+    let registry = restored_registry();
     let first = OwnedAttempt::reserve(identity("fr1shut"), fast_deadlines());
     registry
         .reserve(Arc::clone(&first) as Arc<dyn AttemptControl>)
@@ -1349,7 +1382,7 @@ impl PublicationReconciler for SlowDeniedReconciler {
 #[test]
 fn fr2_uncertain_blocks_retry_after_remove_attempt() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let registry = AttemptRegistry::new();
+    let registry = restored_registry();
     let attempt = OwnedAttempt::reserve(identity("fr2unc"), fast_deadlines());
     registry
         .reserve(Arc::clone(&attempt) as Arc<dyn AttemptControl>)
@@ -1577,7 +1610,7 @@ fn fr2_launch_finalize_race_no_vacuous_cancel() {
     );
     let worker = {
         let a = Arc::clone(&attempt);
-        std::thread::spawn(move || a.spawn_with(spec, Arc::new(NoRegistryProof), None))
+        std::thread::spawn(move || a.spawn(spec))
     };
     // Wait until the spawn has entered the launch (phase
     // Launching), then give it time to reach the post-resume delay
@@ -1649,12 +1682,21 @@ fn fr2_finalize_without_expected_on_synthesis_is_uncertain() {
     std::fs::write(&expected_file, b"bytes").unwrap();
     let expected = expected_for(&expected_file);
     let id = identity("fr2noexp");
+    // A real record dir: without one the synthesis spawn itself
+    // refuses (FR3 P1.1), and the test would pass for the wrong
+    // reason. The child must actually spawn for this to test the
+    // finalize-without-expected rule.
+    let registry = restored_registry();
+    let record_dir =
+        std::env::temp_dir().join(format!("owned-process-fr2-noexp-{}", unique("noexp")));
     let attempt = OwnedAttempt::launch_with(
+        &registry,
         id.clone(),
         spec_for(&id, "sleep", &["100"]),
         fast_deadlines(),
         Arc::new(FileExistsReconciler),
         Some(&expected),
+        Some(record_dir.clone()),
     );
     let disp = attempt.finalize(Arc::new(NoopReconciler), None);
     assert!(
@@ -1662,6 +1704,7 @@ fn fr2_finalize_without_expected_on_synthesis_is_uncertain() {
         "a synthesis attempt finalized without its expected output must hold Uncertain, got {disp:?}"
     );
     let _ = std::fs::remove_file(&expected_file);
+    let _ = std::fs::remove_dir_all(&record_dir);
 }
 
 // FR2 P1.3 — a launch failure with an expected output is reconciled
@@ -1673,8 +1716,14 @@ fn fr2_launch_failure_with_unresolved_intent_is_uncertain() {
     let expected_file = temp_file("fr2-launchfail");
     std::fs::write(&expected_file, b"bytes").unwrap();
     let expected = expected_for(&expected_file);
+    let registry = restored_registry();
+    let record_dir = std::env::temp_dir().join(format!(
+        "owned-process-fr2-launchfail-{}",
+        unique("launchfail")
+    ));
     let id = identity("fr2launchfail");
     let attempt = OwnedAttempt::launch_with(
+        &registry,
         id.clone(),
         spec_for(&id, "sleep", &["100"]).with_faults(LaunchFaults {
             fail_spawn: true,
@@ -1683,6 +1732,7 @@ fn fr2_launch_failure_with_unresolved_intent_is_uncertain() {
         fast_deadlines(),
         Arc::new(UncertainReconciler),
         Some(&expected),
+        Some(record_dir.clone()),
     );
     assert!(
         matches!(
@@ -1695,6 +1745,7 @@ fn fr2_launch_failure_with_unresolved_intent_is_uncertain() {
 
     let id = identity("fr2launchfail2");
     let attempt = OwnedAttempt::launch_with(
+        &registry,
         id.clone(),
         spec_for(&id, "sleep", &["100"]).with_faults(LaunchFaults {
             fail_spawn: true,
@@ -1703,6 +1754,7 @@ fn fr2_launch_failure_with_unresolved_intent_is_uncertain() {
         fast_deadlines(),
         Arc::new(DeniedReconciler),
         Some(&expected),
+        Some(record_dir.clone()),
     );
     assert!(
         matches!(
@@ -1713,6 +1765,7 @@ fn fr2_launch_failure_with_unresolved_intent_is_uncertain() {
         attempt.disposition()
     );
     let _ = std::fs::remove_file(&expected_file);
+    let _ = std::fs::remove_dir_all(&record_dir);
 }
 
 // FR2 P1.3 — a prelaunch cancel with an expected output is
@@ -1724,10 +1777,15 @@ fn fr2_prelaunch_cancel_with_expected_reconciles() {
     let expected_file = temp_file("fr2-precan");
     std::fs::write(&expected_file, b"bytes").unwrap();
     let expected = expected_for(&expected_file);
+    let registry = restored_registry();
+    let record_dir =
+        std::env::temp_dir().join(format!("owned-process-fr2-precan-{}", unique("precan")));
     let attempt = OwnedAttempt::reserve(identity("fr2precan"), fast_deadlines());
     assert_eq!(attempt.request_cancel(), CancelRequest::Accepted);
+    let permit = synthesis_permit(&registry, &attempt, &record_dir);
     attempt.spawn_with(
         spec_for(attempt.identity(), "sleep", &["100"]),
+        permit,
         Arc::new(UncertainReconciler),
         Some(&expected),
     );
@@ -1742,8 +1800,10 @@ fn fr2_prelaunch_cancel_with_expected_reconciles() {
 
     let attempt = OwnedAttempt::reserve(identity("fr2precan2"), fast_deadlines());
     assert_eq!(attempt.request_cancel(), CancelRequest::Accepted);
+    let permit = synthesis_permit(&registry, &attempt, &record_dir);
     attempt.spawn_with(
         spec_for(attempt.identity(), "sleep", &["100"]),
+        permit,
         Arc::new(DeniedReconciler),
         Some(&expected),
     );
@@ -1756,6 +1816,7 @@ fn fr2_prelaunch_cancel_with_expected_reconciles() {
         attempt.disposition()
     );
     let _ = std::fs::remove_file(&expected_file);
+    let _ = std::fs::remove_dir_all(&record_dir);
 }
 
 // FR2 P1.2 — crash before terminal: the child is dropped without a
@@ -1768,7 +1829,7 @@ fn fr2_crash_before_terminal_blocks_on_restart() {
         std::env::temp_dir().join(format!("owned-process-fr2-crash-{}", unique("crash")));
     let hb = temp_file("fr2-crash-hb");
     let hb_str = hb.to_string_lossy().to_string();
-    let registry = AttemptRegistry::new();
+    let registry = restored_registry();
     let attempt = OwnedAttempt::reserve(identity("fr2crash"), fast_deadlines());
     attempt.set_record_dir(record_dir.clone());
     registry
@@ -1815,4 +1876,256 @@ fn fr2_crash_before_terminal_blocks_on_restart() {
         "a retry after a crash must be blocked until reconciled"
     );
     let _ = std::fs::remove_dir_all(&record_dir);
+}
+
+// ---------------------------------------------------------------------------
+// FR3 tests (verdict drop bc5591bd, PR #874 NEEDS CHANGES at 6885fe42).
+// Phase 1: behavior changes testable on real Windows (these are the
+// red-before evidence on the iBUYPOWER; the Norton-disabled window
+// closed ~14:55 CST Dec 1, before they were written, so no Windows
+// run was possible for the red-before record). Phase 2 (permit /
+// proof / poison APIs) is covered by the Linux unit tests; the
+// Windows-only phase-2 tests below exercise the same APIs through
+// a real child.
+// ---------------------------------------------------------------------------
+
+// FR3 P1.1 — a late child never overwrites a terminal phase: the
+// finalize installs Uncertain at the 2s dispatch deadline while
+// the launch is still in its 3s post-resume delay; when the
+// install lands at ~3s it must reap-and-drop the late child, and
+// the phase stays UncertainCleanup with the heartbeat stopped.
+// (Coarse timing: the old code's separate check usually also saw
+// the disposition and reaped, so this test pins the outcome as a
+// regression guard; the deterministic defect is the check/install
+// gap, verified by inspection.)
+#[test]
+fn fr3_late_child_never_overwrites_terminal_phase() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let hb = temp_file("fr3-late-hb");
+    let hb_str = hb.to_string_lossy().to_string();
+    let deadlines = Deadlines {
+        attempt: Duration::from_secs(2),
+        launch: Duration::from_secs(5),
+        terminate: Duration::from_secs(5),
+        drain: Duration::from_secs(5),
+        reader_join: Duration::from_secs(5),
+    };
+    let attempt = OwnedAttempt::reserve(identity("fr3late"), deadlines);
+    let spec = spec_for(attempt.identity(), "sleep-heartbeat", &[&hb_str, "60000"]).with_faults(
+        LaunchFaults {
+            launch_delay_ms: 3000,
+            ..Default::default()
+        },
+    );
+    let worker = {
+        let a = Arc::clone(&attempt);
+        std::thread::spawn(move || a.spawn(spec))
+    };
+    // Wait until the spawn has entered the launch, then finalize:
+    // the finalize must land while the child is running but not
+    // yet installed, and time out at the 2s dispatch deadline.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while attempt.phase() != AttemptPhase::Launching && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        attempt.phase(),
+        AttemptPhase::Launching,
+        "the spawn must be in flight"
+    );
+    let started = Instant::now();
+    let disp = attempt.finalize(Arc::new(NoopReconciler), None);
+    let elapsed = started.elapsed();
+    worker.join().expect("spawn thread");
+    assert!(
+        matches!(disp, AttemptDisposition::Uncertain { .. }),
+        "the timed-out finalize must install Uncertain, got {disp:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "the finalize must return at the dispatch deadline, took {elapsed:?}"
+    );
+    assert_eq!(
+        attempt.phase(),
+        AttemptPhase::UncertainCleanup,
+        "the late install must never overwrite the terminal phase"
+    );
+    assert!(
+        matches!(
+            attempt.disposition(),
+            Some(AttemptDisposition::Uncertain { .. })
+        ),
+        "the terminal disposition must stay Uncertain: {:?}",
+        attempt.disposition()
+    );
+    assert_heartbeat_stopped(&hb);
+}
+
+// FR3 P1.3 — a launch failure with an unproved tree stays
+// Uncertain even when the reconciler would confirm: no late
+// commit may upgrade unproved tree cleanup to a clean success.
+#[test]
+fn fr3_launch_failure_unproved_tree_stays_uncertain() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let expected_file = temp_file("fr3-unproved");
+    std::fs::write(&expected_file, b"bytes").unwrap();
+    let expected = expected_for(&expected_file);
+    let registry = restored_registry();
+    let record_dir = std::env::temp_dir().join(format!(
+        "owned-process-fr3-unproved-{}",
+        unique("unproved")
+    ));
+    let id = identity("fr3unproved");
+    let attempt = OwnedAttempt::launch_with(
+        &registry,
+        id.clone(),
+        spec_for(&id, "sleep", &["100"]).with_faults(LaunchFaults {
+            fail_assign: true,
+            fail_kill: true,
+            ..Default::default()
+        }),
+        fast_deadlines(),
+        Arc::new(FileExistsReconciler),
+        Some(&expected),
+        Some(record_dir.clone()),
+    );
+    assert!(
+        matches!(
+            attempt.disposition(),
+            Some(AttemptDisposition::Uncertain { .. })
+        ),
+        "an unproved-tree launch failure must stay Uncertain even with a confirming reconciler: {:?}",
+        attempt.disposition()
+    );
+    assert_eq!(attempt.phase(), AttemptPhase::UncertainCleanup);
+    let _ = std::fs::remove_file(&expected_file);
+    let _ = std::fs::remove_dir_all(&record_dir);
+}
+
+// FR3 P1.3 — a finalize with an expected output different from
+// the one bound at spawn refuses the caller's identity: the
+// child ran and the reconciler would confirm the caller's file,
+// but the disposition must be Uncertain, never a success for
+// the wrong identity.
+#[test]
+fn fr3_finalize_mismatch_is_uncertain() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let file_a = temp_file("fr3-mismatch-a");
+    let file_b = temp_file("fr3-mismatch-b");
+    std::fs::write(&file_a, b"bytes").unwrap();
+    std::fs::write(&file_b, b"bytes").unwrap();
+    let registry = restored_registry();
+    let record_dir = std::env::temp_dir().join(format!(
+        "owned-process-fr3-mismatch-{}",
+        unique("mismatch")
+    ));
+    let id = identity("fr3mismatch");
+    let attempt = OwnedAttempt::launch_with(
+        &registry,
+        id.clone(),
+        spec_for(&id, "sleep", &["100"]),
+        fast_deadlines(),
+        Arc::new(FileExistsReconciler),
+        Some(&expected_for(&file_a)),
+        Some(record_dir.clone()),
+    );
+    assert_eq!(attempt.phase(), AttemptPhase::Running);
+    let other = expected_for(&file_b);
+    let disp = attempt.finalize(Arc::new(FileExistsReconciler), Some(&other));
+    assert!(
+        matches!(disp, AttemptDisposition::Uncertain { .. }),
+        "a finalize with a mismatched expected identity must be Uncertain, got {disp:?}"
+    );
+    if let AttemptDisposition::Uncertain { reason, .. } = &disp {
+        assert!(
+            reason.contains("does not match the identity bound at spawn"),
+            "the refusal must name the mismatch: {reason}"
+        );
+    }
+    let _ = std::fs::remove_file(&file_a);
+    let _ = std::fs::remove_file(&file_b);
+    let _ = std::fs::remove_dir_all(&record_dir);
+}
+
+// FR3 P1.2 — a cleanup failure leaves a cleanup-pending record
+// and then an Uncertain record, never a clean record: the
+// durable sequence is [reserved, cleanup_pending, uncertain].
+#[test]
+fn fr3_cleanup_failure_leaves_pending_then_uncertain() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let cache_file = temp_file("fr3-cache-file");
+    std::fs::write(&cache_file, b"not a directory").unwrap();
+    let record_dir = std::env::temp_dir().join(format!(
+        "owned-process-fr3-cleanfail-{}",
+        unique("cleanfail")
+    ));
+    let attempt = OwnedAttempt::reserve(identity("fr3cleanfail"), fast_deadlines());
+    attempt.set_record_dir(record_dir.clone());
+    attempt.set_cache_root(cache_file.clone());
+    attempt.spawn(spec_for(attempt.identity(), "sleep", &["100"]));
+    let disp = attempt.finalize(Arc::new(NoopReconciler), None);
+    assert!(
+        matches!(disp, AttemptDisposition::Uncertain { .. }),
+        "a cleanup failure must be Uncertain, got {disp:?}"
+    );
+    assert_eq!(attempt.phase(), AttemptPhase::UncertainCleanup);
+    let (records, warnings) = load_attempt_records(&record_dir);
+    assert!(warnings.is_empty(), "no warnings: {warnings:?}");
+    let dispositions: Vec<&str> = records.iter().map(|r| r.disposition.as_str()).collect();
+    assert_eq!(
+        dispositions,
+        ["reserved", "cleanup_pending", "uncertain"],
+        "the durable sequence must never claim clean before verified cleanup: {dispositions:?}"
+    );
+    let _ = std::fs::remove_file(&cache_file);
+    let _ = std::fs::remove_dir_all(&record_dir);
+}
+
+// FR3 P1.2 — a clean terminal disposition writes the
+// cleanup-pending record first and the final clean record only
+// after verified cleanup: the durable sequence is [reserved,
+// cleanup_pending, succeeded], and the staging file is gone.
+#[test]
+fn fr3_clean_terminal_writes_pending_then_final() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let expected_file = temp_file("fr3-clean-ok");
+    std::fs::write(&expected_file, b"bytes").unwrap();
+    let expected = expected_for(&expected_file);
+    let cache_root = std::env::temp_dir().join(format!(
+        "owned-process-fr3-cleancache-{}",
+        unique("cleancache")
+    ));
+    let record_dir = std::env::temp_dir().join(format!(
+        "owned-process-fr3-cleanok-{}",
+        unique("cleanok")
+    ));
+    let id = identity("fr3cleanok");
+    // The step dir must exist for the cleanup to resolve it; a
+    // staging file for this attempt proves the cleanup ran.
+    let step_dir = cache_root.join("proj-w-battery").join("step-fr3cleanok");
+    std::fs::create_dir_all(&step_dir).unwrap();
+    let staging = step_dir.join(format!("{}.partial", id.attempt_id));
+    std::fs::write(&staging, b"partial").unwrap();
+    let attempt = OwnedAttempt::reserve(id.clone(), fast_deadlines());
+    attempt.set_record_dir(record_dir.clone());
+    attempt.set_cache_root(cache_root.clone());
+    attempt.spawn(spec_for(&id, "sleep", &["100"]));
+    let disp = attempt.finalize(Arc::new(FileExistsReconciler), Some(&expected));
+    assert!(
+        matches!(disp, AttemptDisposition::Succeeded { .. }),
+        "a clean run must Succeed, got {disp:?}"
+    );
+    assert_eq!(attempt.phase(), AttemptPhase::Reconciled);
+    assert!(!staging.exists(), "the verified cleanup must remove the staging file");
+    let (records, warnings) = load_attempt_records(&record_dir);
+    assert!(warnings.is_empty(), "no warnings: {warnings:?}");
+    let dispositions: Vec<&str> = records.iter().map(|r| r.disposition.as_str()).collect();
+    assert_eq!(
+        dispositions,
+        ["reserved", "cleanup_pending", "succeeded"],
+        "the clean record must come only after the pending record and verified cleanup: {dispositions:?}"
+    );
+    let _ = std::fs::remove_file(&expected_file);
+    let _ = std::fs::remove_dir_all(&record_dir);
+    let _ = std::fs::remove_dir_all(&cache_root);
 }
