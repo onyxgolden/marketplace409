@@ -15,7 +15,7 @@ use forge_capture_app::owned_process::{
     cleanup_attempt_dir, current_process_thread_count, load_attempt_records, AttemptControl,
     AttemptDisposition, AttemptIdentity, AttemptPhase, AttemptRegistry, CancelRequest, Deadlines,
     ExpectedOutput, LaunchFaults, LaunchPermit, LaunchSpec, OwnedAttempt, OwnedProcess,
-    PublicationReconciler, ReconcileOutcome, ReserveError,
+    PublicationReconciler, ReconcileOutcome, ReserveError, SpawnRefusal,
 };
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -541,12 +541,12 @@ fn registry_shutdown_all_cancels_live_attempts() {
     registry
         .reserve(Arc::clone(&a1) as Arc<dyn AttemptControl>)
         .expect("reserve a1");
-    a1.spawn(spec_for(a1.identity(), "never-exit", &[]));
+    a1.spawn(spec_for(a1.identity(), "never-exit", &[])).expect("spawn proceeds");
     let a2 = OwnedAttempt::reserve(identity("reg2"), fast_deadlines());
     registry
         .reserve(Arc::clone(&a2) as Arc<dyn AttemptControl>)
         .expect("reserve a2");
-    a2.spawn(spec_for(a2.identity(), "never-exit", &[]));
+    a2.spawn(spec_for(a2.identity(), "never-exit", &[])).expect("spawn proceeds");
     assert_eq!(registry.len(), 2);
     // The synthesis worker thread owns finalize; the registry's
     // shutdown only cancels and waits for the worker's terminal
@@ -961,7 +961,7 @@ fn fr1_reserve_before_spawn_duplicate_spawns_no_child() {
     registry
         .reserve(Arc::clone(&first) as Arc<dyn AttemptControl>)
         .expect("first reserve");
-    first.spawn(spec_for(first.identity(), "never-exit", &[]));
+    first.spawn(spec_for(first.identity(), "never-exit", &[])).expect("spawn proceeds");
     assert_eq!(first.phase(), AttemptPhase::Running);
     let second = OwnedAttempt::reserve(
         AttemptIdentity::new(
@@ -1004,7 +1004,7 @@ fn fr1_prelaunch_cancel_never_runs_child() {
         attempt.identity(),
         "sleep-heartbeat",
         &[&hb.to_string_lossy(), "60000"],
-    ));
+    )).expect("spawn proceeds");
     std::thread::sleep(Duration::from_millis(500));
     assert!(
         !hb.exists(),
@@ -1286,7 +1286,7 @@ fn fr1_record_and_cleanup_wired_into_terminal_path() {
     let attempt = OwnedAttempt::reserve(id.clone(), fast_deadlines());
     attempt.set_record_dir(record_dir.clone());
     attempt.set_cache_root(cache_root.clone());
-    attempt.spawn(spec_for(&id, "sleep", &["100"]));
+    attempt.spawn(spec_for(&id, "sleep", &["100"])).expect("spawn proceeds");
     let disp = attempt.finalize(Arc::new(FileExistsReconciler), Some(&expected_for(&expected_file)));
     assert!(disp.is_success(), "must Succeed, got {disp:?}");
     let record_path = attempt.last_record_path().expect("record path recorded");
@@ -1329,7 +1329,7 @@ fn fr1_restart_uncertain_record_survives() {
         fail_assign: true,
         fail_kill: true,
         ..Default::default()
-    }));
+    })).expect("spawn proceeds");
     assert_eq!(attempt.phase(), AttemptPhase::UncertainCleanup);
     let (records, warnings) = load_attempt_records(&record_dir);
     assert!(warnings.is_empty(), "no warnings: {warnings:?}");
@@ -1402,7 +1402,7 @@ fn fr2_uncertain_blocks_retry_after_remove_attempt() {
     registry
         .reserve(Arc::clone(&attempt) as Arc<dyn AttemptControl>)
         .expect("reserve");
-    attempt.spawn(spec_for(attempt.identity(), "never-exit", &[]));
+    attempt.spawn(spec_for(attempt.identity(), "never-exit", &[])).expect("spawn proceeds");
     assert_eq!(attempt.phase(), AttemptPhase::Running);
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(attempt.request_cancel(), CancelRequest::Accepted);
@@ -1449,7 +1449,7 @@ fn fr2_shutdown_timeout_is_durable_uncertain() {
         std::env::temp_dir().join(format!("owned-process-fr2-shutdown-{}", unique("shutdown")));
     let attempt = OwnedAttempt::reserve(identity("fr2shutdown"), fast_deadlines());
     attempt.set_record_dir(record_dir.clone());
-    attempt.spawn(spec_for(attempt.identity(), "never-exit", &[]));
+    attempt.spawn(spec_for(attempt.identity(), "never-exit", &[])).expect("spawn proceeds");
     assert_eq!(attempt.phase(), AttemptPhase::Running);
     // No finalize worker runs: the shutdown's bounded wait expires
     // with the tree unproved.
@@ -1540,7 +1540,7 @@ fn fr2_cleanup_failure_is_uncertain() {
     std::fs::write(&cache_file, b"not a directory").unwrap();
     let attempt = OwnedAttempt::reserve(identity("fr2cleanup"), fast_deadlines());
     attempt.set_cache_root(cache_file.clone());
-    attempt.spawn(spec_for(attempt.identity(), "sleep", &["100"]));
+    attempt.spawn(spec_for(attempt.identity(), "sleep", &["100"])).expect("spawn proceeds");
     let disp = attempt.finalize(Arc::new(NoopReconciler), None);
     assert!(
         matches!(disp, AttemptDisposition::Uncertain { .. }),
@@ -1625,7 +1625,9 @@ fn fr2_launch_finalize_race_no_vacuous_cancel() {
     );
     let worker = {
         let a = Arc::clone(&attempt);
-        std::thread::spawn(move || a.spawn(spec))
+        std::thread::spawn(move || {
+            let _ = a.spawn(spec);
+        })
     };
     // Wait until the spawn has entered the launch (phase
     // Launching), then give it time to reach the post-resume delay
@@ -1670,7 +1672,7 @@ fn fr2_cancel_before_spawn_never_runs_child() {
         attempt.identity(),
         "sleep-heartbeat",
         &[&hb_str, "60000"],
-    ));
+    )).expect("spawn proceeds");
     assert!(
         matches!(
             attempt.disposition(),
@@ -1803,7 +1805,7 @@ fn fr2_prelaunch_cancel_with_expected_reconciles() {
         permit,
         Arc::new(UncertainReconciler),
         Some(&expected),
-    );
+    ).expect("spawn proceeds");
     assert!(
         matches!(
             attempt.disposition(),
@@ -1821,7 +1823,7 @@ fn fr2_prelaunch_cancel_with_expected_reconciles() {
         permit,
         Arc::new(DeniedReconciler),
         Some(&expected),
-    );
+    ).expect("spawn proceeds");
     assert!(
         matches!(
             attempt.disposition(),
@@ -1854,7 +1856,7 @@ fn fr2_crash_before_terminal_blocks_on_restart() {
         attempt.identity(),
         "sleep-heartbeat",
         &[&hb_str, "60000"],
-    ));
+    )).expect("spawn proceeds");
     assert_eq!(attempt.phase(), AttemptPhase::Running);
     let deadline = Instant::now() + Duration::from_secs(5);
     while read_heartbeat(&hb).is_none() && Instant::now() < deadline {
@@ -1934,7 +1936,9 @@ fn fr3_late_child_never_overwrites_terminal_phase() {
     );
     let worker = {
         let a = Arc::clone(&attempt);
-        std::thread::spawn(move || a.spawn(spec))
+        std::thread::spawn(move || {
+            let _ = a.spawn(spec);
+        })
     };
     // Wait until the spawn has entered the launch, then finalize:
     // the finalize must land while the child is running but not
@@ -2077,7 +2081,7 @@ fn fr3_cleanup_failure_leaves_pending_then_uncertain() {
     let attempt = OwnedAttempt::reserve(identity("fr3cleanfail"), fast_deadlines());
     attempt.set_record_dir(record_dir.clone());
     attempt.set_cache_root(cache_file.clone());
-    attempt.spawn(spec_for(attempt.identity(), "sleep", &["100"]));
+    attempt.spawn(spec_for(attempt.identity(), "sleep", &["100"])).expect("spawn proceeds");
     let disp = attempt.finalize(Arc::new(NoopReconciler), None);
     assert!(
         matches!(disp, AttemptDisposition::Uncertain { .. }),
@@ -2124,7 +2128,7 @@ fn fr3_clean_terminal_writes_pending_then_final() {
     let attempt = OwnedAttempt::reserve(id.clone(), fast_deadlines());
     attempt.set_record_dir(record_dir.clone());
     attempt.set_cache_root(cache_root.clone());
-    attempt.spawn(spec_for(&id, "sleep", &["100"]));
+    attempt.spawn(spec_for(&id, "sleep", &["100"])).expect("spawn proceeds");
     let disp = attempt.finalize(Arc::new(FileExistsReconciler), Some(&expected));
     assert!(
         matches!(disp, AttemptDisposition::Succeeded { .. }),
@@ -2148,9 +2152,10 @@ fn fr3_clean_terminal_writes_pending_then_final() {
 // FR4 P1.1 — a permit is bound to the exact control instance: a
 // second OwnedAttempt with the same identity (project, step,
 // attempt, request token) cannot launch with the first attempt's
-// permit. The spawn fails closed before any child exists — the
-// heartbeat file is never written — and the second attempt ends
-// Failed, Reconciled. Deterministic: the refusal happens in
+// permit. FR5 P1.1: the refusal is typed and non-mutating — the
+// spawn returns the typed refusal, the second attempt stays
+// Reserved with no disposition, and no child runs (the heartbeat
+// file is never written). Deterministic: the refusal happens in
 // `spawn_with` before the launch, not on a timing window.
 #[test]
 fn fr4_permit_bound_to_live_reservation() {
@@ -2171,19 +2176,26 @@ fn fr4_permit_bound_to_live_reservation() {
     assert_ne!(a.instance_id(), b.instance_id(), "two controls must differ");
     b.set_record_dir(record_dir.clone());
     let hb = temp_file("fr4-permit-hb");
-    b.spawn_with(
+    let result = b.spawn_with(
         spec_for(&id, "sleep-heartbeat", &[&hb.to_string_lossy(), "60000"]),
         permit,
         Arc::new(FileExistsReconciler),
         Some(&expected),
     );
     assert!(
-        matches!(b.disposition(), Some(AttemptDisposition::Failed { reason })
-            if reason.contains("different attempt instance")),
-        "B spawning with A's permit must fail closed on the instance: {:?}",
+        matches!(result, Err(SpawnRefusal::WrongInstance)),
+        "B spawning with A's permit must refuse with the typed refusal, got {result:?}"
+    );
+    assert_eq!(
+        b.phase(),
+        AttemptPhase::Reserved,
+        "a refused spawn must leave B Reserved, not terminalize it"
+    );
+    assert!(
+        b.disposition().is_none(),
+        "a refused spawn must install no disposition: {:?}",
         b.disposition()
     );
-    assert_eq!(b.phase(), AttemptPhase::Reconciled);
     assert!(!b.spawned(), "B must never have spawned");
     assert!(
         !hb.exists(),
@@ -2195,7 +2207,8 @@ fn fr4_permit_bound_to_live_reservation() {
 
 // FR4 P1.1 — a permit issued before shutdown can never launch
 // after it: the shutdown invalidates the gate, and the reserved
-// attempt is terminalized to Cancelled, so the spawn refuses and
+// attempt is terminalized to Cancelled, so the spawn refuses
+// (FR5 P1.1: a typed refusal, not a second terminalization) and
 // no child runs (the heartbeat file is never written). The
 // gate-level proof — that the permit itself is spent — is the
 // deterministic lib test `fr4_shutdown_invalidates_outstanding_permits`;
@@ -2218,11 +2231,28 @@ fn fr4_shutdown_race_never_runs_child() {
     let out = registry.request_shutdown_all(Duration::from_secs(5));
     assert_eq!(out.len(), 1, "shutdown must report the attempt");
     let hb = temp_file("fr4-shutdown-hb");
-    attempt.spawn_with(
+    let result = attempt.spawn_with(
         spec_for(&id, "sleep-heartbeat", &[&hb.to_string_lossy(), "60000"]),
         permit,
         Arc::new(FileExistsReconciler),
         Some(&expected),
+    );
+    assert!(
+        matches!(
+            result,
+            Err(SpawnRefusal::NotSpawnable {
+                phase: AttemptPhase::Reconciled
+            })
+        ),
+        "a spawn after shutdown must refuse with the typed refusal, got {result:?}"
+    );
+    assert!(
+        matches!(
+            attempt.disposition(),
+            Some(AttemptDisposition::Cancelled { .. })
+        ),
+        "the shutdown's Cancelled disposition must stand (the refusal must not re-terminalize it): {:?}",
+        attempt.disposition()
     );
     assert!(
         !attempt.spawned(),
@@ -2232,6 +2262,166 @@ fn fr4_shutdown_race_never_runs_child() {
     assert!(
         !hb.exists(),
         "no child may have run: the heartbeat file must not exist"
+    );
+    let _ = std::fs::remove_file(&expected_file);
+    let _ = std::fs::remove_dir_all(&record_dir);
+}
+
+// FR5 P1.1 — a duplicate permit while the first child is really
+// running: the second spawn refuses with the typed refusal and
+// must not terminalize the running attempt or reap its child.
+// The legitimate child keeps running (the attempt stays Running
+// with no disposition) until it is cancelled; the refused spawn
+// installs no disposition, writes no record, and runs no cleanup.
+#[test]
+fn fr5_duplicate_permit_while_child_running_refuses_without_mutation() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let expected_file = temp_file("fr5-dup-running");
+    std::fs::write(&expected_file, b"bytes").unwrap();
+    let expected = expected_for(&expected_file);
+    let record_dir = std::env::temp_dir().join(format!(
+        "owned-process-fr5-dup-running-{}",
+        unique("dup-running")
+    ));
+    let registry = registry_for_store(&record_dir);
+    let id = identity("fr5duprunning");
+    let attempt = OwnedAttempt::reserve(id.clone(), fast_deadlines());
+    let first = synthesis_permit(&registry, &attempt, &record_dir, &expected);
+    // A duplicate issuance for the same control shares the same
+    // single-use gate.
+    let second = registry
+        .issue_launch_permit(attempt.identity(), &expected)
+        .expect("issue duplicate permit");
+    attempt
+        .spawn_with(
+            spec_for(&id, "never-exit", &[]),
+            first,
+            Arc::new(FileExistsReconciler),
+            Some(&expected),
+        )
+        .expect("first spawn proceeds");
+    assert_eq!(
+        attempt.phase(),
+        AttemptPhase::Running,
+        "the legitimate child must be running"
+    );
+    let result = attempt.spawn_with(
+        spec_for(&id, "never-exit", &[]),
+        second,
+        Arc::new(FileExistsReconciler),
+        Some(&expected),
+    );
+    assert!(
+        matches!(
+            result,
+            Err(SpawnRefusal::NotSpawnable {
+                phase: AttemptPhase::Running
+            })
+        ),
+        "a duplicate permit while the child is running must refuse with the typed refusal, got {result:?}"
+    );
+    assert_eq!(
+        attempt.phase(),
+        AttemptPhase::Running,
+        "the running attempt must stay Running after a refused duplicate permit"
+    );
+    assert!(
+        attempt.disposition().is_none(),
+        "a refused duplicate permit must install no disposition: {:?}",
+        attempt.disposition()
+    );
+    // The legitimate child is still alive: cancelling it is what
+    // ends it, not the refused spawn.
+    assert_eq!(attempt.request_cancel(), CancelRequest::Accepted);
+    let disp = attempt.finalize(Arc::new(NoopReconciler), None);
+    assert!(
+        matches!(disp, AttemptDisposition::Cancelled { .. }),
+        "the running child must end Cancelled on cancel, got {disp:?}"
+    );
+    let _ = std::fs::remove_file(&expected_file);
+    let _ = std::fs::remove_dir_all(&record_dir);
+}
+
+// FR5 P1.1 — a wrong permit against a really running control: the
+// spawn refuses with the typed refusal, the running control keeps
+// its child, and the foreign control stays Reserved with no
+// disposition and no child of its own (the heartbeat file is never
+// written). This is the live-process proof of the lib test
+// `fr5_wrong_permit_against_running_control_refuses_without_mutation`.
+#[test]
+fn fr5_wrong_permit_against_running_control_refuses_without_mutation() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let expected_file = temp_file("fr5-wrong-running");
+    std::fs::write(&expected_file, b"bytes").unwrap();
+    let expected = expected_for(&expected_file);
+    let record_dir = std::env::temp_dir().join(format!(
+        "owned-process-fr5-wrong-running-{}",
+        unique("wrong-running")
+    ));
+    let registry = registry_for_store(&record_dir);
+    let id = identity("fr5wrongrunning");
+    let a = OwnedAttempt::reserve(id.clone(), fast_deadlines());
+    // Two permits for A, issued while A is Reserved (a duplicate
+    // issuance shares A's single-use gate); the first launches A,
+    // the second is the wrong permit presented to B.
+    let permit = synthesis_permit(&registry, &a, &record_dir, &expected);
+    let a_permit = registry
+        .issue_launch_permit(a.identity(), &expected)
+        .expect("issue a duplicate permit for A");
+    a.spawn_with(
+        spec_for(&id, "never-exit", &[]),
+        permit,
+        Arc::new(FileExistsReconciler),
+        Some(&expected),
+    )
+    .expect("A's spawn proceeds");
+    assert_eq!(
+        a.phase(),
+        AttemptPhase::Running,
+        "A's legitimate child must be running"
+    );
+    // B: a distinct control with the same identity, carrying A's
+    // permit (the wrong permit for B).
+    let b = OwnedAttempt::reserve(id.clone(), fast_deadlines());
+    assert_ne!(a.instance_id(), b.instance_id(), "two controls must differ");
+    b.set_record_dir(record_dir.clone());
+    let hb = temp_file("fr5-wrong-running-hb");
+    let result = b.spawn_with(
+        spec_for(&id, "sleep-heartbeat", &[&hb.to_string_lossy(), "60000"]),
+        a_permit,
+        Arc::new(FileExistsReconciler),
+        Some(&expected),
+    );
+    assert!(
+        matches!(result, Err(SpawnRefusal::WrongInstance)),
+        "B spawning with A's permit must refuse with the typed refusal, got {result:?}"
+    );
+    assert_eq!(
+        b.phase(),
+        AttemptPhase::Reserved,
+        "a refused spawn must leave B Reserved, not terminalize it"
+    );
+    assert!(
+        b.disposition().is_none(),
+        "a refused spawn must install no disposition on B: {:?}",
+        b.disposition()
+    );
+    assert!(!b.spawned(), "B must never have spawned");
+    assert!(
+        !hb.exists(),
+        "no child may have run for B: the heartbeat file must not exist"
+    );
+    // A's child is untouched by the refused spawn.
+    assert_eq!(
+        a.phase(),
+        AttemptPhase::Running,
+        "A must still be Running after the refused spawn against it"
+    );
+    assert_eq!(a.request_cancel(), CancelRequest::Accepted);
+    let disp = a.finalize(Arc::new(NoopReconciler), None);
+    assert!(
+        matches!(disp, AttemptDisposition::Cancelled { .. }),
+        "A's running child must end Cancelled on cancel, got {disp:?}"
     );
     let _ = std::fs::remove_file(&expected_file);
     let _ = std::fs::remove_dir_all(&record_dir);

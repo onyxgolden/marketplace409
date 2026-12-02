@@ -948,6 +948,48 @@ pub struct LaunchPermit {
     gate: std::sync::Arc<PermitGate>,
 }
 
+/// A rejected launch authorization (FR5 P1.1). A refusal is typed
+/// and non-mutating: it never changes the attempt, its records,
+/// its cleanup, or its disposition, and it never spends the
+/// single-use gate — only the legitimate launch owner (the holder
+/// of the live gate, spawning a `Reserved` attempt through its
+/// permit) may terminalize the attempt. A refused spawn leaves the
+/// attempt `Reserved` (or in whatever phase it already had), so
+/// the legitimate launch can still proceed afterwards.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpawnRefusal {
+    /// The single-use gate was already consumed or invalidated
+    /// (replay, duplicate issuance, shutdown, removal).
+    PermitConsumed,
+    /// The permit belongs to a different attempt identity
+    /// (project/step/attempt/request token).
+    WrongIdentity,
+    /// The permit belongs to a different attempt instance (a
+    /// distinct control carrying the same identity).
+    WrongInstance,
+    /// The permit's expected output does not match the expected
+    /// output the spawn was called with.
+    WrongExpected,
+    /// A synthesis spawn with a launch permit requires an
+    /// expected output, and none was supplied.
+    MissingExpected,
+    /// The permit's durable record store does not match the
+    /// attempt's record directory.
+    WrongStore,
+    /// The attempt carries a bound expected output and must spawn
+    /// through its launch permit; the non-synthesis convenience
+    /// cannot launch it.
+    PermitRequired,
+    /// A synthesis spawn was called with an expected output but
+    /// no launch permit. Unreachable through the public API
+    /// (`spawn_with` always takes a permit); a programming error,
+    /// not a launch.
+    MissingPermit,
+    /// The attempt is not in a phase that can spawn (already
+    /// launched, or already terminal).
+    NotSpawnable { phase: AttemptPhase },
+}
+
 /// A proof-bound durable reconciliation successor. Only
 /// [`AttemptRegistry::verify_reconciliation_successor`] constructs
 /// one, and only after re-reading the durable store and finding a
@@ -959,6 +1001,17 @@ pub struct LaunchPermit {
 /// authorization string. All fields are private; the struct is
 /// not Clone, so a successor cannot be duplicated into a second
 /// release.
+///
+/// FR5 P1.2 — the proof binds the exact record, not just its
+/// disposition and reference: `generation` and `record_digest`
+/// (the stable FNV-1a digest of the record's canonical JSON)
+/// are captured at verification, and
+/// [`AttemptRegistry::release_blocked`] re-reads the store and
+/// re-verifies them. A same-second same-reference replacement
+/// (a different record at the same generation, or the same
+/// generation with different content) fails the release — the
+/// successor proves the exact record the operator verified,
+/// never a lookalike.
 #[derive(Debug)]
 pub struct ReconciliationSuccessor {
     project_id: String,
@@ -968,6 +1021,11 @@ pub struct ReconciliationSuccessor {
     reference: String,
     record_path: PathBuf,
     recorded_unix_secs: u64,
+    /// The generation of the reconciled record this successor
+    /// proves (FR5 P1.2).
+    generation: u64,
+    /// The stable digest of that exact record (FR5 P1.2).
+    record_digest: String,
 }
 
 /// Registry of live synthesis attempts, keyed by
@@ -1544,7 +1602,11 @@ impl AttemptRegistry {
                 warnings[0]
             ));
         }
-        let latest = latest_record_for_identity(&records, identity);
+        // FR5 P1.3: a conflicting terminal tie makes the latest
+        // ambiguous — fail closed, never pick a line.
+        let latest = latest_record_for_identity(&records, identity).map_err(|e| {
+            format!("cannot verify a reconciliation successor: {e}")
+        })?;
         let Some(record) = latest else {
             return Err(format!(
                 "no record for attempt {} in {}",
@@ -1572,6 +1634,11 @@ impl AttemptRegistry {
             reference: reference.to_string(),
             record_path: record_dir.join(format!("{}.jsonl", identity.attempt_id)),
             recorded_unix_secs: record.recorded_unix_secs,
+            // FR5 P1.2: bind the exact record — its generation
+            // and its stable digest — so the release re-verifies
+            // the same record, not a lookalike.
+            generation: record.generation,
+            record_digest: record_digest(record),
         })
     }
 
@@ -1661,16 +1728,29 @@ impl AttemptRegistry {
             &successor.attempt_id,
             &successor.request_token,
         );
-        let latest = latest_record_for_identity(&records, &successor_identity);
+        // FR5 P1.2/P1.3: the re-read is serialized under the
+        // shared store lock (the public loader acquires it), so
+        // no writer can append between the re-read and the
+        // release. A conflicting terminal tie fails closed here.
+        let latest = latest_record_for_identity(&records, &successor_identity).map_err(|e| {
+            format!("cannot release a blocked attempt: {e}")
+        })?;
         let Some(record) = latest else {
             return Err(format!(
                 "successor record for attempt {} is no longer in the store; re-verify before releasing",
                 successor.attempt_id
             ));
         };
+        // FR5 P1.2: re-verify the EXACT record — disposition,
+        // reference, recording second, generation, and digest.
+        // A same-second same-reference replacement (a different
+        // record at the same generation, or the same generation
+        // with different content) fails the release.
         if record.disposition != "reconciled"
             || record.reason != successor.reference
             || record.recorded_unix_secs != successor.recorded_unix_secs
+            || record.generation != successor.generation
+            || record_digest(record) != successor.record_digest
         {
             return Err(format!(
                 "successor record for attempt {} is no longer the latest reconciled record; re-verify before releasing",
@@ -1777,10 +1857,11 @@ impl AttemptRegistry {
             }
         }
         let (records, mut warnings) = load_attempt_records(record_dir);
-        // Latest record per attempt, by generation (FR4 P1.3):
-        // the highest generation wins, ties broken by file order
-        // (the later line wins), so a stale lower-generation
-        // record can never supersede a blocking takeover.
+        // Latest record per attempt (FR5 P1.2/P1.3): the highest
+        // generation wins, with a terminal record at the max
+        // generation superseding a pending record there, so a
+        // stale lower-generation record can never supersede a
+        // blocking takeover.
         let mut latest: HashMap<(String, String, String), &AttemptRecord> = HashMap::new();
         for record in &records {
             let key = (
@@ -1788,19 +1869,47 @@ impl AttemptRegistry {
                 record.step_id.clone(),
                 record.attempt_id.clone(),
             );
-            match latest.get(&key) {
-                Some(current) if current.generation > record.generation => {}
-                _ => {
-                    latest.insert(key, record);
-                }
+            if latest.contains_key(&key) {
+                continue;
+            }
+            if let Some(l) = latest_record_for_attempt(
+                &records,
+                &record.project_id,
+                &record.step_id,
+                &record.attempt_id,
+            ) {
+                latest.insert(key, l);
+            }
+        }
+        // FR5 P1.3: an attempt whose terminal records conflict
+        // at the max generation (for any token it carries) is
+        // ambiguous — its key is poisoned (never restored as a
+        // single BlockedRecord that would pick one outcome)
+        // until an operator reconciles the store and clears it.
+        let mut conflicted_keys: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
+        for record in &records {
+            if terminal_tie_conflict(
+                &records,
+                &record.project_id,
+                &record.step_id,
+                &record.attempt_id,
+                &record.request_token,
+            )
+            .is_some()
+            {
+                conflicted_keys.insert((record.project_id.clone(), record.step_id.clone()));
             }
         }
         // Group the latest unresolved records by key: a key is
         // restorable only when exactly one attempt is unresolved
-        // for it.
+        // for it. A conflicted attempt is never restorable.
         let mut unresolved_by_key: HashMap<(String, String), Vec<&&AttemptRecord>> =
             HashMap::new();
         for ((project, step, _attempt), record) in &latest {
+            if conflicted_keys.contains(&(project.clone(), step.clone())) {
+                continue;
+            }
             if is_unresolved_disposition(&record.disposition) {
                 unresolved_by_key
                     .entry((project.clone(), step.clone()))
@@ -1811,6 +1920,17 @@ impl AttemptRegistry {
         let mut restored = 0usize;
         {
             let mut guard = self.inner.lock().unwrap();
+            for key in &conflicted_keys {
+                if guard.map.contains_key(key) || guard.poisoned_keys.contains_key(key) {
+                    continue;
+                }
+                let reason = format!(
+                    "key {}/{} has conflicting terminal records at the same generation; reconcile the store and clear with clear_poisoned_key",
+                    key.0, key.1
+                );
+                guard.poisoned_keys.insert(key.clone(), reason.clone());
+                warnings.push(format!("conflict: {reason}"));
+            }
             for (key, attempts) in &unresolved_by_key {
                 if guard.map.contains_key(key) {
                     continue;
@@ -2377,15 +2497,32 @@ impl AttemptRecord {
 }
 
 /// The latest record for one exact identity (including the
-/// request token): the highest generation wins, ties broken by
-/// file order. Used wherever a reconciliation successor must be
+/// request token): the highest generation wins, with a terminal
+/// record at the max generation superseding a pending record
+/// there. Used wherever a reconciliation successor must be
 /// validated against the exact attempt, never a same-id
-/// attempt carrying another token.
+/// attempt carrying another token. FR5 P1.3: returns an error
+/// on a conflicting terminal tie at the max generation — the
+/// latest is ambiguous and the caller must fail closed, not
+/// pick a line.
 fn latest_record_for_identity<'a>(
     records: &'a [AttemptRecord],
     identity: &AttemptIdentity,
-) -> Option<&'a AttemptRecord> {
-    records
+) -> Result<Option<&'a AttemptRecord>, String> {
+    // The tie is per identity (including the token), so check
+    // it before picking a latest.
+    if let Some(desc) = terminal_tie_conflict(
+        records,
+        &identity.project_id,
+        &identity.step_id,
+        &identity.attempt_id,
+        &identity.request_token,
+    ) {
+        return Err(format!(
+            "conflicting terminal records for this attempt: {desc}"
+        ));
+    }
+    let identity_records: Vec<&AttemptRecord> = records
         .iter()
         .filter(|r| {
             r.project_id == identity.project_id
@@ -2393,7 +2530,25 @@ fn latest_record_for_identity<'a>(
                 && r.attempt_id == identity.attempt_id
                 && r.request_token == identity.request_token
         })
-        .max_by_key(|r| r.generation)
+        .collect();
+    let Some(max_gen) = identity_records.iter().map(|r| r.generation).max() else {
+        return Ok(None);
+    };
+    // A terminal record at the max generation supersedes a
+    // pending record there; the last terminal record in file
+    // order is the latest write.
+    if let Some(t) = identity_records
+        .iter()
+        .rev()
+        .find(|r| r.generation == max_gen && is_terminal_disposition(&r.disposition))
+    {
+        return Ok(Some(t));
+    }
+    Ok(identity_records
+        .iter()
+        .rev()
+        .find(|r| r.generation == max_gen)
+        .copied())
 }
 
 /// Append a reconciled record for an operator reconciliation,
@@ -2458,6 +2613,253 @@ pub fn truncate_reason(reason: &str) -> String {
     }
 }
 
+/// Test-only fault injection for the record append path (FR5
+/// P1.2/P1.3): a per-store delay (holding the append open so a
+/// concurrent writer or release can be sequenced against it) and
+/// a forced append failure. Compiled out in non-test builds; the
+/// production append path never consults them. The fault is keyed
+/// by the record directory, so parallel tests in other stores are
+/// unaffected; a test sets a fault for its own store and clears it
+/// on drop (see `AppendFaultGuard` in the tests).
+#[cfg(test)]
+static TEST_RECORD_APPEND_FAULTS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, TestAppendFault>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+#[cfg(test)]
+#[derive(Clone, Copy, Default)]
+struct TestAppendFault {
+    /// Stall the append this long (ms) after the fault is read.
+    delay_ms: u64,
+    /// Fail the append without writing anything.
+    fail: bool,
+    /// True while an append for this store is inside its delay.
+    /// A test waits on this as a barrier: it proves the append
+    /// has started and is stalled, so a concurrent operation
+    /// runs strictly during it.
+    entered: bool,
+}
+
+#[cfg(test)]
+fn test_append_fault_set(dir: &std::path::Path, delay_ms: u64, fail: bool) {
+    let mut faults = TEST_RECORD_APPEND_FAULTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    faults.insert(
+        dir.to_path_buf(),
+        TestAppendFault {
+            delay_ms,
+            fail,
+            entered: false,
+        },
+    );
+}
+
+#[cfg(test)]
+fn test_append_fault_clear(dir: &std::path::Path) {
+    let mut faults = TEST_RECORD_APPEND_FAULTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    faults.remove(dir);
+}
+
+#[cfg(test)]
+fn test_append_fault_entered(dir: &std::path::Path) -> bool {
+    let faults = TEST_RECORD_APPEND_FAULTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    faults.get(dir).map(|f| f.entered).unwrap_or(false)
+}
+
+/// The single shared record-store lock (FR5 P1.2/P1.3): every
+/// production writer and every release serializes through it, so
+/// a terminal commit and a takeover claim cannot interleave and a
+/// release cannot read a half-written store. Lock order is
+/// store, then attempt state (never the reverse). The lock is a
+/// plain `Mutex<()>` — it guards the directory, not a value.
+static RECORD_STORE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Acquire the shared record-store lock (poison is recovered:
+/// a poisoned lock still guards the store; the caller re-verifies
+/// the store contents under it).
+fn record_store_lock() -> std::sync::MutexGuard<'static, ()> {
+    RECORD_STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The stable digest of one record (FR5 P1.2): FNV-1a over the
+/// record's canonical JSON (the serialized struct fields, in
+/// order). A reconciliation successor binds to this digest, so a
+/// release can prove it releases the exact record the operator
+/// verified — not a same-generation replacement with different
+/// content.
+fn record_digest(record: &AttemptRecord) -> String {
+    let json = serde_json::to_string(record).unwrap_or_default();
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in json.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// True for a record disposition that is terminal: the attempt
+/// is over (succeeded, failed, cancelled, uncertain, or
+/// reconciled), as opposed to a pending record (reserved,
+/// cleanup_pending) that leaves the key unresolved.
+fn is_terminal_disposition(disposition: &str) -> bool {
+    matches!(
+        disposition,
+        "succeeded" | "failed" | "cancelled" | "uncertain" | "reconciled"
+    )
+}
+
+/// True when two records agree on everything a terminal record
+/// certifies: the disposition, the reason, the publication proof,
+/// and the late-commit flag. The timestamp is deliberately not
+/// compared — a duplicate re-write of the same outcome may carry
+/// a different recording time.
+fn terminal_dispositions_agree(a: &AttemptRecord, b: &AttemptRecord) -> bool {
+    a.disposition == b.disposition
+        && a.reason == b.reason
+        && a.publication_proof == b.publication_proof
+        && a.late_commit == b.late_commit
+}
+
+/// True when a durable record certifies the same terminal
+/// outcome as a disposition: the same disposition name, reason,
+/// publication proof, and late-commit flag. Used wherever a
+/// writer must tell whether the durable latest already names
+/// the outcome it is about to commit (a repair, or a terminal
+/// commit reusing an attempt id).
+fn record_matches_disposition(record: &AttemptRecord, disp: &AttemptDisposition) -> bool {
+    let (disposition_name, reason, publication_proof, late_commit) = match disp {
+        AttemptDisposition::Succeeded {
+            publication_proof,
+            late_commit,
+            ..
+        } => (
+            "succeeded",
+            String::new(),
+            Some(publication_proof.clone()),
+            *late_commit,
+        ),
+        AttemptDisposition::Failed { reason } => {
+            ("failed", truncate_reason(reason), None, false)
+        }
+        AttemptDisposition::Cancelled { .. } => ("cancelled", String::new(), None, false),
+        AttemptDisposition::Uncertain {
+            reason,
+            proof_reference,
+        } => (
+            "uncertain",
+            truncate_reason(reason),
+            Some(proof_reference.clone()),
+            false,
+        ),
+    };
+    record.disposition == disposition_name
+        && record.reason == reason
+        && record.publication_proof == publication_proof
+        && record.late_commit == late_commit
+}
+
+/// The conflicting-terminal-tie check (FR5 P1.3): among the
+/// terminal records for one exact identity (project/step/
+/// attempt/request token) at the highest generation present,
+/// if two disagree on what the terminal outcome was, the store
+/// is ambiguous and the restart must fail closed —
+/// later-line-wins would silently pick one outcome. Records
+/// carrying a different request token are a different identity
+/// and never conflict with each other. Returns a description of
+/// the conflict, or `None` when the terminal records at the max
+/// generation all agree (or there are none).
+fn terminal_tie_conflict(
+    records: &[AttemptRecord],
+    project_id: &str,
+    step_id: &str,
+    attempt_id: &str,
+    request_token: &str,
+) -> Option<String> {
+    let max_gen = records
+        .iter()
+        .filter(|r| {
+            r.project_id == project_id
+                && r.step_id == step_id
+                && r.attempt_id == attempt_id
+                && r.request_token == request_token
+        })
+        .map(|r| r.generation)
+        .max()?;
+    let terminal: Vec<&AttemptRecord> = records
+        .iter()
+        .filter(|r| {
+            r.project_id == project_id
+                && r.step_id == step_id
+                && r.attempt_id == attempt_id
+                && r.request_token == request_token
+                && r.generation == max_gen
+                && is_terminal_disposition(&r.disposition)
+        })
+        .collect();
+    let first = terminal.first()?;
+    for other in &terminal[1..] {
+        if !terminal_dispositions_agree(first, other) {
+            return Some(format!(
+                "attempt {project_id}/{step_id}/{attempt_id} (token {request_token}) has conflicting terminal records \
+                 at generation {max_gen}: {:?} vs {:?}",
+                (first.disposition.clone(), first.reason.clone()),
+                (other.disposition.clone(), other.reason.clone())
+            ));
+        }
+    }
+    None
+}
+
+/// The latest record for one attempt (FR5 P1.2/P1.3): the
+/// highest generation wins; at the max generation a terminal
+/// record supersedes a pending record (the terminal outcome is
+/// the authoritative one), and among agreeing terminal records
+/// the first in file order stands. A conflicting terminal tie
+/// at the max generation is NOT resolved here — the loader
+/// warns about it and the callers fail closed.
+fn latest_record_for_attempt<'a>(
+    records: &'a [AttemptRecord],
+    project_id: &str,
+    step_id: &str,
+    attempt_id: &str,
+) -> Option<&'a AttemptRecord> {
+    let max_gen = records
+        .iter()
+        .filter(|r| {
+            r.project_id == project_id && r.step_id == step_id && r.attempt_id == attempt_id
+        })
+        .map(|r| r.generation)
+        .max()?;
+    // A terminal record at the max generation supersedes a
+    // pending record there; the LAST terminal record in file
+    // order is the latest write (records for different tokens
+    // are different identities, and the later line is the more
+    // recent state for the attempt).
+    let terminal = records.iter().rev().find(|r| {
+        r.project_id == project_id
+            && r.step_id == step_id
+            && r.attempt_id == attempt_id
+            && r.generation == max_gen
+            && is_terminal_disposition(&r.disposition)
+    });
+    if let Some(t) = terminal {
+        return Some(t);
+    }
+    // No terminal record at the max generation: the last record
+    // written at that generation is the latest.
+    records.iter().rev().find(|r| {
+        r.project_id == project_id
+            && r.step_id == step_id
+            && r.attempt_id == attempt_id
+            && r.generation == max_gen
+    })
+}
+
 /// Append one attempt record (one JSON object per line) to the
 /// attempt-private record file `<record_dir>/<attempt_id>.jsonl`,
 /// created exclusively per attempt. Appending is single-writer by
@@ -2466,7 +2868,26 @@ pub fn truncate_reason(reason: &str) -> String {
 /// same file, so each append is a single O_APPEND `write_all` of
 /// the whole line — the reader always sees whole lines, never two
 /// records interleaved mid-line.
+///
+/// FR5 P1.2: every writer serializes through the shared
+/// record-store lock ([`record_store_lock`]); the public entry
+/// point acquires it and delegates to
+/// [`append_attempt_record_locked`]. Callers that already hold
+/// the lock (a terminal commit, a takeover claim) call the
+/// locked variant directly — the lock is not re-entrant.
 pub fn append_attempt_record(record_dir: &Path, record: &AttemptRecord) -> Result<PathBuf, String> {
+    let _guard = record_store_lock();
+    append_attempt_record_locked(record_dir, record)
+}
+
+/// The locked append (FR5 P1.2): the caller holds the shared
+/// record-store lock. A test-injected delay stalls here WITH the
+/// lock held, so a concurrent writer or release is sequenced
+/// strictly after this append.
+fn append_attempt_record_locked(
+    record_dir: &Path,
+    record: &AttemptRecord,
+) -> Result<PathBuf, String> {
     // The filename is the identity: a record whose attempt id is
     // not a single path component must never be written, or two
     // identities could alias to one file (or escape the store).
@@ -2476,6 +2897,45 @@ pub fn append_attempt_record(record_dir: &Path, record: &AttemptRecord) -> Resul
              record filenames must be single path components",
             record.attempt_id
         ));
+    }
+    // Test-only fault injection (FR5): see
+    // `TEST_RECORD_APPEND_FAULTS`. The fault is read once, before
+    // any I/O: a failing append writes nothing, and a delayed
+    // append stalls before the write (on the fixed code, under
+    // the store lock) while the caller waits on `entered`.
+    #[cfg(test)]
+    {
+        let fault = {
+            let faults = TEST_RECORD_APPEND_FAULTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match faults.get(record_dir) {
+                Some(f) => *f,
+                None => TestAppendFault::default(),
+            }
+        };
+        if fault.fail {
+            return Err("test-injected record append failure".to_string());
+        }
+        if fault.delay_ms > 0 {
+            {
+                let mut faults = TEST_RECORD_APPEND_FAULTS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(f) = faults.get_mut(record_dir) {
+                    f.entered = true;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(fault.delay_ms));
+            {
+                let mut faults = TEST_RECORD_APPEND_FAULTS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(f) = faults.get_mut(record_dir) {
+                    f.entered = false;
+                }
+            }
+        }
     }
     std::fs::create_dir_all(record_dir)
         .map_err(|e| format!("cannot create record dir: {e}"))?;
@@ -2515,12 +2975,18 @@ pub fn append_attempt_record(record_dir: &Path, record: &AttemptRecord) -> Resul
 /// the returned warnings — a corrupt line must not hide the
 /// uncertain dispositions the restart needs to see. Returns
 /// `(records, warnings)`.
-/// Load every attempt record from `<record_dir>/*.jsonl` (the
-/// restart side of [`append_attempt_record`]). Records are returned
-/// in file order; a malformed line is skipped with its file named in
-/// the returned warnings — a corrupt line must not hide the
-/// uncertain dispositions the restart needs to see. Returns
-/// `(records, warnings)`.
+///
+/// FR5 P1.2: every reader serializes through the shared
+/// record-store lock, so a release cannot read a half-written
+/// store. The public entry point acquires it and delegates to
+/// [`load_attempt_records_locked`].
+pub fn load_attempt_records(record_dir: &Path) -> (Vec<AttemptRecord>, Vec<String>) {
+    let _guard = record_store_lock();
+    load_attempt_records_locked(record_dir)
+}
+
+/// The locked loader (FR5 P1.2): the caller holds the shared
+/// record-store lock.
 ///
 /// The store is fail-closed: an unreadable directory (anything other
 /// than "not found", which is the fresh-store case) warns; a
@@ -2530,7 +2996,7 @@ pub fn append_attempt_record(record_dir: &Path, record: &AttemptRecord) -> Resul
 /// component) is skipped with a warning — the filename is the
 /// identity, so a mismatched record cannot be trusted to belong to
 /// the attempt it names.
-pub fn load_attempt_records(record_dir: &Path) -> (Vec<AttemptRecord>, Vec<String>) {
+fn load_attempt_records_locked(record_dir: &Path) -> (Vec<AttemptRecord>, Vec<String>) {
     let mut records = Vec::new();
     let mut warnings = Vec::new();
     let entries = match std::fs::read_dir(record_dir) {
@@ -2627,6 +3093,34 @@ pub fn load_attempt_records(record_dir: &Path) -> (Vec<AttemptRecord>, Vec<Strin
                     path.display(),
                     n + 1
                 )),
+            }
+        }
+    }
+    // FR5 P1.3: fail closed on conflicting same-generation
+    // terminal records, not later-line-wins. One `conflict:`
+    // warning per conflicted attempt; the callers refuse on it
+    // (verify/release/clear) or poison the key (restore).
+    {
+        let mut seen: Vec<(String, String, String, String)> = Vec::new();
+        for r in &records {
+            let key = (
+                r.project_id.clone(),
+                r.step_id.clone(),
+                r.attempt_id.clone(),
+                r.request_token.clone(),
+            );
+            if seen.contains(&key) {
+                continue;
+            }
+            seen.push(key);
+            if let Some(desc) = terminal_tie_conflict(
+                &records,
+                &r.project_id,
+                &r.step_id,
+                &r.attempt_id,
+                &r.request_token,
+            ) {
+                warnings.push(format!("conflict: {desc}"));
             }
         }
     }
@@ -4287,8 +4781,12 @@ impl OwnedAttempt {
     /// [`OwnedAttempt::spawn_with`] with its registry-issued
     /// [`LaunchPermit`] — this path can never carry an expected
     /// output, and it is for tests and non-synthesis use only.
-    pub fn spawn(&self, spec: LaunchSpec) {
-        self.spawn_impl(spec, None, Arc::new(NoRegistryProof), None);
+    ///
+    /// Returns `Err(SpawnRefusal)` for a rejected authorization
+    /// (see [`SpawnRefusal`]); `Ok(())` means the spawn proceeded
+    /// (the launch outcome itself is the terminal disposition).
+    pub fn spawn(&self, spec: LaunchSpec) -> Result<(), SpawnRefusal> {
+        self.spawn_impl(spec, None, Arc::new(NoRegistryProof), None)
     }
 
     /// Spawn the reserved child as a synthesis attempt, routing
@@ -4308,88 +4806,82 @@ impl OwnedAttempt {
     /// here (see [`AttemptState::expected_output`]): every later
     /// reconciliation is checked against the stored identity,
     /// never against an independent caller-supplied one.
+    ///
+    /// A refused authorization returns `Err(SpawnRefusal)` and
+    /// changes nothing (see [`SpawnRefusal`]); only the
+    /// legitimate launch owner may terminalize the attempt.
     pub fn spawn_with(
         &self,
         spec: LaunchSpec,
         permit: LaunchPermit,
         reconciler: Arc<dyn PublicationReconciler>,
         expected: Option<&ExpectedOutput>,
-    ) {
-        self.spawn_impl(spec, Some(permit), reconciler, expected);
+    ) -> Result<(), SpawnRefusal> {
+        self.spawn_impl(spec, Some(permit), reconciler, expected)
     }
 
     /// Shared spawn implementation. `permit` is `Some` for the
     /// synthesis path ([`OwnedAttempt::spawn_with`]) and `None`
     /// for the non-synthesis convenience
     /// ([`OwnedAttempt::spawn`]); an expected output with no
-    /// permit is unreachable through the public API and fails
-    /// closed.
+    /// permit is unreachable through the public API and is a
+    /// typed refusal, not a launch.
     fn spawn_impl(
         &self,
         spec: LaunchSpec,
         permit: Option<LaunchPermit>,
         reconciler: Arc<dyn PublicationReconciler>,
         expected: Option<&ExpectedOutput>,
-    ) {
+    ) -> Result<(), SpawnRefusal> {
         // A synthesis spawn without its registry permit is a
         // programming error, not a launch: refuse it before any
         // child exists.
         if expected.is_some() && permit.is_none() {
-            self.set_terminal(AttemptDisposition::Failed {
-                reason: "synthesis spawn requires a registry-issued launch permit; refusing launch"
-                    .to_string(),
-            });
-            return;
+            return Err(SpawnRefusal::MissingPermit);
+        }
+        // FR5 P1.1 — the phase is checked BEFORE the gate: a
+        // spawn that cannot proceed (already launched, or already
+        // terminal) refuses without spending the single-use gate,
+        // so a refused spawn never destroys the legitimate launch.
+        {
+            let phase = self
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .phase;
+            if phase != AttemptPhase::Reserved {
+                return Err(SpawnRefusal::NotSpawnable { phase });
+            }
         }
         // FR4 P1.1 — the permit is bound to the LIVE reservation,
         // not just to the identity strings, and it is consumed
-        // exactly once. Every check below fails the launch closed
-        // before any state change and before any child exists:
-        // the full request token, the exact control instance, the
-        // reservation generation (via the gate), the expected
-        // output (a permit with `expected: None` can no longer
-        // bypass the synthesis storage gate), and the canonical
-        // durable store (the attempt's record directory must be
-        // the store the permit was issued for).
+        // exactly once. FR5 P1.1 — every check below is a typed
+        // refusal, in this order: identity, instance, expected
+        // output, durable store, and only then the single-use
+        // gate (LAST, so a refused spawn never spends it). No
+        // check mutates the attempt, its records, or its
+        // disposition: the full request token, the exact control
+        // instance, the reservation generation (via the gate),
+        // the expected output (a permit with `expected: None`
+        // can no longer bypass the synthesis storage gate), and
+        // the canonical durable store (the attempt's record
+        // directory must be the store the permit was issued for).
         if let Some(permit) = &permit {
             if permit.key != self.identity.key()
                 || permit.attempt_id != self.identity.attempt_id
                 || permit.request_token != self.identity.request_token
             {
-                self.set_terminal(AttemptDisposition::Failed {
-                    reason: "launch permit is bound to a different attempt identity; refusing launch"
-                        .to_string(),
-                });
-                return;
+                return Err(SpawnRefusal::WrongIdentity);
             }
             if permit.instance_id != self.instance_id {
-                self.set_terminal(AttemptDisposition::Failed {
-                    reason: "launch permit is bound to a different attempt instance; refusing launch"
-                        .to_string(),
-                });
-                return;
-            }
-            if !permit.gate.try_consume() {
-                self.set_terminal(AttemptDisposition::Failed {
-                    reason: "launch permit has already been consumed or invalidated (replayed, stale, or shut down); refusing launch"
-                        .to_string(),
-                });
-                return;
+                return Err(SpawnRefusal::WrongInstance);
             }
             match expected {
                 None => {
-                    self.set_terminal(AttemptDisposition::Failed {
-                        reason: "synthesis spawn with a launch permit requires an expected output; refusing launch"
-                            .to_string(),
-                    });
-                    return;
+                    return Err(SpawnRefusal::MissingExpected);
                 }
                 Some(exp) if exp != &permit.expected => {
-                    self.set_terminal(AttemptDisposition::Failed {
-                        reason: "launch permit is bound to a different expected output; refusing launch"
-                            .to_string(),
-                    });
-                    return;
+                    return Err(SpawnRefusal::WrongExpected);
                 }
                 _ => {}
             }
@@ -4405,19 +4897,26 @@ impl OwnedAttempt {
                 .clone();
             match record_dir {
                 None => {
+                    // No durable store: a synthesis launch with
+                    // nowhere to write its prelaunch record can
+                    // never be durable. This is a durability
+                    // failure, not an authorization refusal, so
+                    // it terminalizes Uncertain (FR3-accepted)
+                    // and returns Ok — the call completed, the
+                    // attempt is terminal, and the disposition
+                    // (not the return) carries the outcome.
                     self.set_terminal(self.uncertain(
                         "synthesis attempt has no durable record directory configured; refusing launch",
                     ));
-                    return;
+                    return Ok(());
                 }
                 Some(dir) if !same_store_path(&dir, &permit.canonical_store) => {
-                    self.set_terminal(AttemptDisposition::Failed {
-                        reason: "launch permit is bound to a different durable record store; refusing launch"
-                            .to_string(),
-                    });
-                    return;
+                    return Err(SpawnRefusal::WrongStore);
                 }
                 _ => {}
+            }
+            if !permit.gate.try_consume() {
+                return Err(SpawnRefusal::PermitConsumed);
             }
         }
         // A non-synthesis convenience spawn must never carry a
@@ -4433,18 +4932,21 @@ impl OwnedAttempt {
                 .expected_output
                 .is_some();
             if bound {
-                self.set_terminal(AttemptDisposition::Failed {
-                    reason: "attempt has a bound expected output and must spawn through its launch permit; refusing convenience spawn"
-                        .to_string(),
-                });
-                return;
+                return Err(SpawnRefusal::PermitRequired);
             }
         }
         let launch_deadline = self.reserved_at + self.deadlines.launch;
         {
             let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if st.phase != AttemptPhase::Reserved {
-                return;
+                // The phase moved between the pre-check and this
+                // lock (a concurrent terminal install, cancel, or
+                // takeover): the attempt terminalized concurrently,
+                // so the gate — already spent by this call — is
+                // moot. Refuse without touching the installed
+                // disposition.
+                let phase = st.phase;
+                return Err(SpawnRefusal::NotSpawnable { phase });
             }
             // Bind the expected identity immutably, before any
             // terminal path can run: every later reconciliation is
@@ -4480,7 +4982,10 @@ impl OwnedAttempt {
                 } else {
                     self.set_terminal(disp);
                 }
-                return;
+                // The cancel terminalized the attempt (Cancelled,
+                // reconciled when an expected output was claimed):
+                // the call completed, no child exists.
+                return Ok(());
             }
             // A synthesis attempt (permit issued) without a
             // durable record directory refuses the launch: the
@@ -4499,7 +5004,10 @@ impl OwnedAttempt {
                 self.set_terminal(self.uncertain(
                     "synthesis attempt has no durable record directory configured; refusing launch",
                 ));
-                return;
+                // Durability failure, not a refusal: the attempt
+                // terminalized Uncertain (see the permit check
+                // above), so the call completed.
+                return Ok(());
             }
             st.phase = AttemptPhase::Launching;
         }
@@ -4533,7 +5041,10 @@ impl OwnedAttempt {
                     self.set_terminal(self.uncertain(&format!(
                         "prelaunch record could not be written durably: {e}"
                     )));
-                    return;
+                    // The attempt terminalized Uncertain (a
+                    // durability failure): the call completed, no
+                    // child exists.
+                    return Ok(());
                 }
             }
         }
@@ -4649,6 +5160,10 @@ impl OwnedAttempt {
                 }
             }
         }
+        // The spawn proceeded: the launch outcome (a running
+        // child, or a terminal disposition on launch failure) is
+        // on the attempt.
+        Ok(())
     }
 
     /// Reconcile a terminal disposition against an expected output
@@ -4704,7 +5219,10 @@ impl OwnedAttempt {
         deadlines: Deadlines,
     ) -> Arc<Self> {
         let attempt = Self::reserve(identity, deadlines);
-        attempt.spawn(spec);
+        // A refused spawn leaves the attempt Reserved (see
+        // [`SpawnRefusal`]); the caller reads the phase and
+        // disposition to tell a refusal from a launched child.
+        let _ = attempt.spawn(spec);
         attempt
     }
 
@@ -4767,7 +5285,10 @@ impl OwnedAttempt {
                 return attempt;
             }
         };
-        attempt.spawn_with(spec, permit, reconciler, Some(expected));
+        // A refused spawn leaves the attempt Reserved (see
+        // [`SpawnRefusal`]); the caller reads the phase and
+        // disposition to tell a refusal from a launched child.
+        let _ = attempt.spawn_with(spec, permit, reconciler, Some(expected));
         attempt
     }
 
@@ -4898,43 +5419,41 @@ impl OwnedAttempt {
     /// publishes under the lock. The terminal phase is
     /// `UncertainCleanup` for `Uncertain`, `Reconciled` otherwise.
     ///
-    /// Order matters, and it is fail-closed both ways. For a clean
-    /// disposition with staging to clean up:
-    /// 1a. A cleanup-pending record is written FIRST. The durable
-    ///     state must never claim clean before the cleanup is
-    ///     verified; a crash after this record leaves the key
-    ///     blocked, never clean with staging uncleaned.
-    /// 1b. A takeover that published while the pending record was
-    ///     written aborts the install (the installed disposition
-    ///     stands).
-    /// 1c. The dispatch deadline is checked before the cleanup:
-    ///     a clean disposition may not be published past it.
-    /// 1d. The cleanup runs; a failure turns the disposition
-    ///     `Uncertain` and appends an Uncertain record.
-    /// 1e. The final clean record is written ONLY after verified
-    ///     cleanup; its failure turns the disposition `Uncertain`
-    ///     (the pending record already blocks the key).
-    /// When no cleanup will run (unspawned, uncertain, or no
-    /// staging root), the durable record for the disposition is
-    /// written first, as before. A record that cannot be written
-    /// durably turns the disposition `Uncertain` and skips
-    /// cleanup, so the staging evidence stays in place.
+    /// FR5 P1.3 — the fencing protocol. The bounded caller response
+    /// (finalize/shutdown return within budget, via the takeover
+    /// protocol) is separated from durable worker completion (the
+    /// single serialized terminal commit):
+    /// 1. A cleanup-pending record is written FIRST (for a clean
+    ///    disposition with staging to clean up). The durable
+    ///    state must never claim clean before the cleanup is
+    ///    verified; a crash after this record leaves the key
+    ///    blocked, never clean with staging uncleaned.
+    /// 2. The single serialized terminal commit: under the shared
+    ///    record-store lock, the generation check, the deadline
+    ///    check, the durable append, and the in-memory publish
+    ///    are one atomic step. Either the whole commit lands (the
+    ///    durable record and the published disposition agree) or
+    ///    it aborts to the installed disposition (a takeover that
+    ///    serialized first). A deadline expiring DURING the final
+    ///    sync no longer flips a committed outcome — the
+    ///    serialized commit stands. There is no post-append
+    ///    deadline correction record: a compensating append is
+    ///    not safety proof.
+    /// 3. The cleanup runs AFTER the commit, only for a clean
+    ///    installed disposition (post-commit hygiene, not a
+    ///    gate). A cleanup failure after a clean commit leaves
+    ///    the staging in place, records the failure, and the
+    ///    clean disposition stands — the staging evidence is
+    ///    preserved until a safe cleanup decision, never deleted
+    ///    to prove a failure.
     ///
     /// A clean disposition is therefore never published without a
     /// durable record behind it, and an `Uncertain` disposition
     /// never loses its evidence to a cleanup that ran first.
-    /// The record/cleanup I/O is bounded by the dispatch deadline
-    /// (the pre-publish and pre-cleanup zero-budget checks): the
-    /// terminal work does not run past the total attempt budget
-    /// and then publish clean anyway.
-    ///
-    /// Known boundary: a final-record failure after verified
-    /// cleanup leaves the attempt `UncertainCleanup` with the
-    /// staging already cleaned — the blocking state is preserved,
-    /// but the cleanup evidence is gone. A takeover landing
-    /// mid-cleanup may delete staging for an attempt that ends
-    /// `Uncertain`; the blocking state is preserved. Both are
-    /// inherent to not holding the state lock across I/O.
+    /// The record I/O is bounded by the dispatch deadline (the
+    /// pre-commit zero-budget checks): the terminal work does not
+    /// run past the total attempt budget and then publish clean
+    /// anyway.
     fn install_terminal(
         &self,
         disp: AttemptDisposition,
@@ -4999,9 +5518,7 @@ impl OwnedAttempt {
             )
         };
         let mut disp = disp;
-        let mut cleanup_outcome: Option<CleanupOutcome> = None;
         let mut record_error: Option<String> = None;
-        let mut record_path: Option<PathBuf> = None;
         // A cleanup will run only for a spawned, non-uncertain
         // attempt with a staging root.
         let will_clean = spawned
@@ -5040,7 +5557,7 @@ impl OwnedAttempt {
                     &AttemptRecord::cleanup_pending(&self.identity)
                         .with_generation(claimed_generation),
                 ) {
-                    Ok(path) => record_path = Some(path),
+                    Ok(_) => {}
                     Err(e) => {
                         eprintln!(
                             "owned_process: cannot write cleanup-pending attempt record: {e}"
@@ -5061,114 +5578,43 @@ impl OwnedAttempt {
                 }
             }
             if !matches!(disp, AttemptDisposition::Uncertain { .. }) {
-                // Generation checkpoint before the cleanup: a
+                // Generation checkpoint before the commit: a
                 // takeover that bumped while the pending record
-                // was written must stop the destructive cleanup.
+                // was written must stop this install from
+                // committing a stale record. (The commit itself
+                // re-checks under the store lock.)
                 match self.check_terminal_generation(claimed_generation) {
                     GenerationCheck::Published(installed) => {
                         return self.abort_superseded_install(installed, record_dir);
                     }
                     GenerationCheck::Superseded => {
                         return self.install_uncertain_takeover(
-                            "terminal install superseded by a takeover before cleanup",
+                            "terminal install superseded by a takeover before the terminal commit",
                         );
                     }
                     GenerationCheck::Current => {}
                 }
-                // 1c. Deadline check before the cleanup: a clean
-                // disposition may not be published past the
-                // dispatch deadline.
+                // Deadline decision before the commit: a clean
+                // disposition may not be committed past the
+                // dispatch deadline. The commit appends the
+                // Uncertain record — the cleanup runs after the
+                // commit, only for a clean installed disposition.
                 if self.remaining_dispatch_budget().is_zero() {
-                    disp = self.uncertain("dispatch deadline expired before terminal cleanup");
-                    let _ =
-                        self.append_terminal_record(&record_dir, &disp, claimed_generation);
-                } else {
-                    // 1d. Cleanup.
-                    let root = cache_root.as_ref().expect("will_clean implies a cache root");
-                    match cleanup_attempt_dir(
-                        root,
-                        &self.identity.project_id,
-                        &self.identity.step_id,
-                        &self.identity.attempt_id,
-                    ) {
-                        Ok(outcome) => cleanup_outcome = Some(outcome),
-                        Err(e) => {
-                            eprintln!("owned_process: cleanup failed: {e}");
-                            record_error = Some(e);
-                            disp = self.uncertain(
-                                "terminal cleanup failed; staging evidence retained",
-                            );
-                            let _ = self.append_terminal_record(
-                                &record_dir,
-                                &disp,
-                                claimed_generation,
-                            );
-                        }
-                    }
-                    // 1e. Final clean record ONLY after verified
-                    // cleanup — and only after a generation AND
-                    // deadline check immediately before the
-                    // append (FR4 P1.3): the deadline is decided
-                    // before the final record is written, never
-                    // after it.
-                    if !matches!(disp, AttemptDisposition::Uncertain { .. }) {
-                        match self.check_terminal_generation(claimed_generation) {
-                            GenerationCheck::Published(installed) => {
-                                return self.abort_superseded_install(installed, record_dir);
-                            }
-                            GenerationCheck::Superseded => {
-                                return self.install_uncertain_takeover(
-                                    "terminal install superseded by a takeover before the final record",
-                                );
-                            }
-                            GenerationCheck::Current => {}
-                        }
-                        if self.remaining_dispatch_budget().is_zero() {
-                            disp = self.uncertain(
-                                "dispatch deadline expired before terminal record",
-                            );
-                            let _ = self.append_terminal_record(
-                                &record_dir,
-                                &disp,
-                                claimed_generation,
-                            );
-                        } else {
-                            match self.append_terminal_record(&record_dir, &disp, claimed_generation)
-                            {
-                                Ok(path) => record_path = path.or(record_path),
-                                Err(e) => {
-                                    record_error = Some(e);
-                                    disp = self.uncertain(
-                                        "final terminal record could not be written durably",
-                                    );
-                                    let _ = self.append_terminal_record(
-                                        &record_dir,
-                                        &disp,
-                                        claimed_generation,
-                                    );
-                                }
-                            }
-                            // A takeover may have published while the
-                            // final record was written.
-                            if let Some(installed) = self.published_disposition() {
-                                return self.abort_superseded_install(installed, record_dir);
-                            }
-                        }
-                    }
+                    disp = self.uncertain("dispatch deadline expired before terminal commit");
                 }
             }
         } else {
             // No cleanup will run. Generation AND deadline are
-            // decided BEFORE the terminal record is appended
-            // (FR4 P1.3): a clean disposition is never written
-            // first and then "corrected" by a second append.
+            // decided BEFORE the terminal commit (FR4 P1.3/FR5
+            // P1.3): a clean disposition is never written first
+            // and then "corrected" by a second append.
             match self.check_terminal_generation(claimed_generation) {
                 GenerationCheck::Published(installed) => {
                     return self.abort_superseded_install(installed, record_dir);
                 }
                 GenerationCheck::Superseded => {
                     return self.install_uncertain_takeover(
-                        "terminal install superseded by a takeover before the terminal record",
+                        "terminal install superseded by a takeover before the terminal commit",
                     );
                 }
                 GenerationCheck::Current => {}
@@ -5176,106 +5622,67 @@ impl OwnedAttempt {
             if self.remaining_dispatch_budget().is_zero()
                 && !matches!(disp, AttemptDisposition::Uncertain { .. })
             {
-                disp = self.uncertain("dispatch deadline expired before terminal record");
-            }
-            // Durable record first, for the disposition as
-            // decided. A record that cannot be written durably
-            // turns the disposition `Uncertain`.
-            if let Some(dir) = &record_dir {
-                let phase = match &disp {
-                    AttemptDisposition::Uncertain { .. } => AttemptPhase::UncertainCleanup,
-                    _ => AttemptPhase::Reconciled,
-                };
-                let record = AttemptRecord::from_disposition(&self.identity, phase, &disp)
-                    .with_generation(claimed_generation);
-                match append_attempt_record(dir, &record) {
-                    Ok(path) => record_path = Some(path),
-                    Err(e) => {
-                        eprintln!("owned_process: cannot write attempt record: {e}");
-                        record_error = Some(e);
-                        disp = self.uncertain("terminal record could not be written durably");
-                    }
-                }
+                disp = self.uncertain("dispatch deadline expired before terminal commit");
             }
         }
-        // Post-append deadline check (secondary correction
-        // only): the deadline may have expired DURING the single
-        // final append (a slow sync), after the pre-append check
-        // passed. The decision predates the expiry, but the total
-        // bound was exceeded, so the disposition turns Uncertain
-        // — with a generation-bumped correction record, so the
-        // durable latest names the uncertainty. If the correction
-        // itself cannot be written durably, the clean disposition
-        // stands (the durable latest names it) and the failure
-        // is recorded: durable and in-memory must agree.
-        if self.remaining_dispatch_budget().is_zero()
-            && !matches!(disp, AttemptDisposition::Uncertain { .. })
-        {
-            let corrected = self.uncertain("dispatch deadline expired during terminal record sync");
-            // One above the highest generation already in the
-            // store, so the correction supersedes the clean
-            // record just appended (and any record from a
-            // previous process).
-            let correction_generation = self.next_terminal_generation(&record_dir);
-            match self.append_terminal_record(&record_dir, &corrected, correction_generation) {
-                Ok(path) => {
-                    record_path = path.or(record_path);
-                    disp = corrected;
+        // 2. The single serialized terminal commit: the
+        // generation check, the deadline check, the durable
+        // append, and the publish are one atomic step under the
+        // shared record-store lock. A takeover that serialized
+        // first wins; a clean commit that serialized first
+        // stands. There is no post-append deadline correction:
+        // a deadline expiring during the final sync no longer
+        // flips a committed outcome.
+        let installed = {
+            let _store_guard = record_store_lock();
+            self.commit_terminal_locked(
+                disp,
+                reconciled,
+                &record_dir,
+                claimed_generation,
+                record_error,
+            )
+        };
+        // 3. The cleanup runs AFTER the commit, only for a clean
+        // installed disposition. A failure leaves the staging in
+        // place, records the failure, and the clean disposition
+        // stands — the staging evidence is preserved until a
+        // safe cleanup decision.
+        if will_clean && !matches!(installed, AttemptDisposition::Uncertain { .. }) {
+            let root = cache_root.as_ref().expect("will_clean implies a cache root");
+            match cleanup_attempt_dir(
+                root,
+                &self.identity.project_id,
+                &self.identity.step_id,
+                &self.identity.attempt_id,
+            ) {
+                Ok(outcome) => {
+                    let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    st.last_cleanup = Some(outcome);
                 }
                 Err(e) => {
-                    eprintln!("owned_process: cannot write deadline-correction record: {e}");
-                    record_error = Some(e);
+                    eprintln!("owned_process: cleanup failed after clean commit: {e}");
+                    let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    st.last_record_error = Some(e);
                 }
             }
         }
-        // 3. Publish under the lock. A takeover that published
-        // while the record/cleanup work ran aborts the install:
-        // the installed disposition stands, and the durable
-        // latest is repaired to name it.
-        let phase = match &disp {
-            AttemptDisposition::Uncertain { .. } => AttemptPhase::UncertainCleanup,
-            _ => AttemptPhase::Reconciled,
-        };
-        {
-            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(installed) = &st.disposition {
-                let installed = installed.clone();
-                let dir = st.record_dir.clone();
-                drop(st);
-                return self.abort_superseded_install(installed, dir);
-            }
-            st.disposition = Some(disp.clone());
-            st.phase = phase;
-            st.terminal_installing = false;
-            st.terminal_reconciled = reconciled;
-            st.finalizing = false;
-            st.completion_decided = true;
-            if let Some(outcome) = cleanup_outcome {
-                st.last_cleanup = Some(outcome);
-            }
-            if let Some(path) = record_path {
-                st.last_record_path = Some(path);
-            }
-            if let Some(e) = record_error {
-                st.last_record_error = Some(e);
-            }
-            self.changed.notify_all();
-        }
-        disp
+        installed
     }
 
-    /// The next terminal authority generation for a repair or
-    /// takeover record (FR4 P1.3): one above the highest
-    /// generation already in the store for this attempt (or
-    /// above the in-memory counter when the store cannot be
-    /// read), so the repair always supersedes every record
+    /// Claim the next terminal authority generation for a
+    /// repair, takeover, or terminal commit (FR5 P1.3): one above
+    /// the highest generation already in the store for this
+    /// attempt (or above the in-memory counter when the store
+    /// cannot be read), so the claim supersedes every record
     /// already in the file — including records written by a
     /// previous process, whose generations the in-memory
     /// counter never saw. Updates the in-memory counter to the
-    /// returned value. The store is read WITHOUT the state lock
-    /// (never hold the lock across I/O); the counter update
-    /// takes the max, so a concurrent bump cannot regress it.
-    fn next_terminal_generation(&self, record_dir: &Option<PathBuf>) -> u64 {
+    /// returned value. The caller holds the shared record-store
+    /// lock (the store is read under it, so the claim is
+    /// atomic with the read); the counter update takes the max,
+    /// so a concurrent bump cannot regress it.
+    fn claim_terminal_generation_locked(&self, record_dir: &Option<PathBuf>) -> u64 {
         let current = self
             .inner
             .lock()
@@ -5283,7 +5690,7 @@ impl OwnedAttempt {
             .terminal_generation;
         let mut next = current + 1;
         if let Some(dir) = record_dir {
-            let (records, _) = load_attempt_records(dir);
+            let (records, _) = load_attempt_records_locked(dir);
             if let Some(max) = records
                 .iter()
                 .filter(|r| {
@@ -5329,17 +5736,20 @@ impl OwnedAttempt {
             .clone()
     }
 
-    /// Append the durable record for a terminal disposition
-    /// (phase from the disposition: `Uncertain` →
-    /// `UncertainCleanup`, anything else → `Reconciled`),
-    /// stamped with the given terminal authority generation
-    /// (FR4 P1.3). Returns the record path on success (`None`
+    /// The locked terminal-record append (FR5 P1.3): the caller
+    /// holds the shared record-store lock (a terminal commit or
+    /// a takeover claim), so the append is serialized with every
+    /// other writer and release. Appends the durable record for
+    /// a terminal disposition (phase from the disposition:
+    /// `Uncertain` → `UncertainCleanup`, anything else →
+    /// `Reconciled`), stamped with the given terminal authority
+    /// generation. Returns the record path on success (`None`
     /// when no record dir is configured). A failure is reported
     /// once and returned; the caller turns it into an `Uncertain`
     /// disposition. This helper does NOT touch
     /// `terminal_installing`: a waiter never holds the claim, and
     /// a claim holder clears it after this returns.
-    fn append_terminal_record(
+    fn append_terminal_record_locked(
         &self,
         record_dir: &Option<PathBuf>,
         disp: &AttemptDisposition,
@@ -5354,13 +5764,175 @@ impl OwnedAttempt {
         };
         let record =
             AttemptRecord::from_disposition(&self.identity, phase, disp).with_generation(generation);
-        match append_attempt_record(dir, &record) {
+        match append_attempt_record_locked(dir, &record) {
             Ok(path) => Ok(Some(path)),
             Err(e) => {
                 eprintln!("owned_process: cannot write attempt record: {e}");
                 Err(e)
             }
         }
+    }
+
+    /// The single serialized terminal commit (FR5 P1.3): the
+    /// caller holds the shared record-store lock, and under it
+    /// the generation check, the deadline check, the durable
+    /// append, and the in-memory publish are one atomic step.
+    /// Either the whole commit lands (the durable record and
+    /// the published disposition agree) or it aborts to the
+    /// installed disposition (a takeover that serialized first).
+    /// A clean commit can never land after a takeover claim, and
+    /// a takeover can never claim after a clean commit has
+    /// published: whichever serializes first wins, the other
+    /// defers. A deadline expiring DURING the final sync no
+    /// longer flips a committed outcome — the serialized commit
+    /// stands (the bounded caller response is the takeover
+    /// protocol, not a correction record). `prior_record_error`
+    /// carries a record failure from the pre-commit work (a
+    /// failed cleanup-pending record); it is recorded alongside
+    /// a commit failure, the earlier one first. Returns the
+    /// disposition in force.
+    fn commit_terminal_locked(
+        &self,
+        disp: AttemptDisposition,
+        reconciled: bool,
+        record_dir: &Option<PathBuf>,
+        claimed_generation: u64,
+        prior_record_error: Option<String>,
+    ) -> AttemptDisposition {
+        let mut disp = disp;
+        let mut record_error: Option<String> = None;
+        let mut record_path: Option<PathBuf> = None;
+        // Generation checkpoint, under the lock: a takeover that
+        // serialized first has already published (or bumped) —
+        // this install defers to it.
+        match self.check_terminal_generation(claimed_generation) {
+            GenerationCheck::Published(installed) => {
+                return self.abort_superseded_install_locked(installed, record_dir.clone());
+            }
+            GenerationCheck::Superseded => {
+                return self.install_uncertain_takeover_locked(
+                    "terminal install superseded by a takeover before the terminal commit",
+                );
+            }
+            GenerationCheck::Current => {}
+        }
+        // Deadline check, under the lock and before the append:
+        // a clean disposition may not be committed past the
+        // dispatch deadline. The commit appends the Uncertain
+        // record, never a clean one followed by a correction.
+        if self.remaining_dispatch_budget().is_zero()
+            && !matches!(disp, AttemptDisposition::Uncertain { .. })
+        {
+            disp = self.uncertain("dispatch deadline expired before terminal commit");
+        }
+        // The commit generation: the claimed generation, raised
+        // to at least the store's max for this attempt, so a
+        // terminal record always supersedes records a previous
+        // process left (which the in-memory counter never saw).
+        // In the normal same-process case the store max is at
+        // most the claimed generation, so this is the claimed
+        // generation unchanged. But the commit must never CREATE
+        // a conflicting tie: when the store's latest terminal
+        // record for this identity disagrees with the disposition
+        // being committed (an earlier attempt reusing this id, or
+        // an already-conflicted store), the commit claims a
+        // fresh generation above it instead of tying with it.
+        // The in-memory counter is raised to the commit
+        // generation, so a later takeover claims above it.
+        let mut commit_generation = claimed_generation;
+        if let Some(dir) = record_dir {
+            let (records, _) = load_attempt_records_locked(dir);
+            if let Some(max) = records
+                .iter()
+                .filter(|r| {
+                    r.project_id == self.identity.project_id
+                        && r.step_id == self.identity.step_id
+                        && r.attempt_id == self.identity.attempt_id
+                })
+                .map(|r| r.generation)
+                .max()
+            {
+                commit_generation = commit_generation.max(max);
+                let bump = match latest_record_for_identity(&records, &self.identity) {
+                    Ok(Some(latest))
+                        if latest.generation == commit_generation
+                            && is_terminal_disposition(&latest.disposition)
+                            && !record_matches_disposition(latest, &disp) =>
+                    {
+                        true
+                    }
+                    Ok(_) => false,
+                    // The store already holds a conflicting tie;
+                    // supersede it with a fresh generation.
+                    Err(_) => true,
+                };
+                if bump {
+                    commit_generation += 1;
+                }
+            }
+        }
+        {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if commit_generation > st.terminal_generation {
+                st.terminal_generation = commit_generation;
+            }
+        }
+        // The durable append, under the lock. A failure turns
+        // the disposition Uncertain (the pending record already
+        // blocks the key); the Uncertain record is appended too,
+        // and if that also fails the failure is recorded and the
+        // in-memory Uncertain stands with the pending record
+        // blocking the key — fail-closed, never clean without a
+        // durable record.
+        match self.append_terminal_record_locked(record_dir, &disp, commit_generation) {
+            Ok(path) => record_path = path,
+            Err(e) => {
+                record_error = Some(e);
+                disp = self.uncertain("terminal record could not be written durably");
+                match self.append_terminal_record_locked(record_dir, &disp, commit_generation) {
+                    Ok(path) => record_path = path,
+                    Err(e) => {
+                        record_error = Some(e);
+                    }
+                }
+            }
+        }
+        // Publish under the state lock. A takeover cannot have
+        // published while this commit held the store lock (a
+        // takeover claim needs the same lock), so a published
+        // disposition here is unreachable — but if one is found,
+        // the installed disposition stands and the durable
+        // latest is repaired to name it.
+        let phase = match &disp {
+            AttemptDisposition::Uncertain { .. } => AttemptPhase::UncertainCleanup,
+            _ => AttemptPhase::Reconciled,
+        };
+        {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(installed) = &st.disposition {
+                let installed = installed.clone();
+                let dir = st.record_dir.clone();
+                drop(st);
+                return self.abort_superseded_install_locked(installed, dir);
+            }
+            st.disposition = Some(disp.clone());
+            st.phase = phase;
+            st.terminal_installing = false;
+            st.terminal_reconciled = reconciled;
+            st.finalizing = false;
+            st.completion_decided = true;
+            if let Some(path) = record_path {
+                st.last_record_path = Some(path);
+            }
+            // The pre-commit record failure (if any) is recorded
+            // first; a commit failure is recorded when there was
+            // no earlier one.
+            if let Some(e) = prior_record_error.or(record_error) {
+                st.last_record_error = Some(e);
+            }
+            self.changed.notify_all();
+        }
+        disp
     }
 
     /// Install blocking durable uncertainty on behalf of a waiter
@@ -5380,11 +5952,15 @@ impl OwnedAttempt {
     /// refused by the claim (it sees the published disposition
     /// and returns it).
     ///
-    /// FR4 P1.3 — the generation/commit protocol: the takeover
-    /// bumps the terminal generation BEFORE appending its
-    /// uncertain record, so the record is the durable latest
-    /// whatever a stale installer appends afterwards. When a
-    /// disposition is already published at entry, the takeover
+    /// FR5 P1.3 — the fencing protocol: the whole takeover claim
+    /// (generation bump + append + publish) is serialized under
+    /// the shared record-store lock, so a clean commit can never
+    /// land after a takeover claim, and a takeover can never
+    /// claim after a clean commit has published. A failed
+    /// takeover append still fences the installer, because the
+    /// in-memory generation bump is visible to the installer's
+    /// pre-append check under the same lock. When a disposition
+    /// is already published at entry, the takeover
     /// repair-appends it with a fresh generation instead of
     /// writing a spurious uncertain record: the durable latest
     /// must name the installed disposition. A failed repair is
@@ -5392,6 +5968,15 @@ impl OwnedAttempt {
     /// — the durable state then stays blocking (fail-closed)
     /// until an operator reconciles it.
     fn install_uncertain_takeover(&self, reason: &str) -> AttemptDisposition {
+        let _guard = record_store_lock();
+        self.install_uncertain_takeover_locked(reason)
+    }
+
+    /// The locked takeover claim (FR5 P1.3): the caller holds
+    /// the shared record-store lock. The generation bump, the
+    /// uncertain append, and the publish are one atomic step
+    /// under it.
+    fn install_uncertain_takeover_locked(&self, reason: &str) -> AttemptDisposition {
         let disp = self.uncertain(reason);
         let record_dir = {
             self.inner
@@ -5407,17 +5992,21 @@ impl OwnedAttempt {
         // attempt), then return it. No uncertain record is
         // written for a disposition that already stands.
         if let Some(installed) = self.published_disposition() {
-            return self.abort_superseded_install(installed, record_dir);
+            return self.abort_superseded_install_locked(installed, record_dir);
         }
         // Bump the generation BEFORE appending: the uncertain
         // record is the durable latest whatever a stale
         // installer appends afterwards. The generation is one
         // above the highest already in the store, so it
         // supersedes records written by a previous process too.
-        let generation = self.next_terminal_generation(&record_dir);
+        // The bump is under the store lock, so even a failed
+        // append fences the installer: the installer's
+        // pre-append check sees the bumped generation and
+        // defers.
+        let generation = self.claim_terminal_generation_locked(&record_dir);
         // Durable record FIRST: the blocking state must survive a
         // crash between here and the publish.
-        let record_result = self.append_terminal_record(&record_dir, &disp, generation);
+        let record_result = self.append_terminal_record_locked(&record_dir, &disp, generation);
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(installed) = &st.disposition {
             // A disposition was published while the record was
@@ -5428,7 +6017,7 @@ impl OwnedAttempt {
             let installed = installed.clone();
             let dir = st.record_dir.clone();
             drop(st);
-            return self.abort_superseded_install(installed, dir);
+            return self.abort_superseded_install_locked(installed, dir);
         }
         if let Err(e) = record_result {
             st.last_record_error = Some(e);
@@ -5459,8 +6048,24 @@ impl OwnedAttempt {
     /// kept for the failed-append case, where it is the only
     /// thing that keeps durable and in-memory in agreement.
     /// The caller must hold no state guard when calling this
-    /// (it locks).
+    /// (it locks). FR5 P1.3: the repair is serialized under the
+    /// shared record-store lock.
     fn abort_superseded_install(
+        &self,
+        installed: AttemptDisposition,
+        record_dir: Option<PathBuf>,
+    ) -> AttemptDisposition {
+        let _guard = record_store_lock();
+        self.abort_superseded_install_locked(installed, record_dir)
+    }
+
+    /// The locked repair-append (FR5 P1.3): the caller holds
+    /// the shared record-store lock. The repair record is
+    /// appended only when the durable latest does not already
+    /// name the installed disposition — a redundant repair
+    /// would create a same-generation duplicate that the tie
+    /// rule must then resolve.
+    fn abort_superseded_install_locked(
         &self,
         installed: AttemptDisposition,
         record_dir: Option<PathBuf>,
@@ -5468,11 +6073,34 @@ impl OwnedAttempt {
         // One above the highest generation already in the
         // store, so the repair supersedes every record already
         // in the file — including a takeover's uncertain record
-        // and records written by a previous process.
-        let generation = self.next_terminal_generation(&record_dir);
-        if let Err(e) = self.append_terminal_record(&record_dir, &installed, generation) {
-            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            st.last_record_error = Some(e);
+        // and records written by a previous process. Skip the
+        // append when the durable latest already names the
+        // installed disposition (same disposition, reason,
+        // proof, and late-commit flag): a redundant repair
+        // would only add a duplicate.
+        let needs_repair = match &record_dir {
+            None => false,
+            Some(dir) => {
+                let (records, _) = load_attempt_records_locked(dir);
+                match latest_record_for_attempt(
+                    &records,
+                    &self.identity.project_id,
+                    &self.identity.step_id,
+                    &self.identity.attempt_id,
+                ) {
+                    None => true,
+                    Some(latest) => !record_matches_disposition(latest, &installed),
+                }
+            }
+        };
+        if needs_repair {
+            let generation = self.claim_terminal_generation_locked(&record_dir);
+            if let Err(e) =
+                self.append_terminal_record_locked(&record_dir, &installed, generation)
+            {
+                let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                st.last_record_error = Some(e);
+            }
         }
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         st.terminal_installing = false;
@@ -5541,10 +6169,8 @@ impl OwnedAttempt {
         // is still the one reconciled (a concurrent installer may
         // have replaced it first — the claim blocks that while it
         // is held, but the check is the guard), append the durable
-        // record for the replacement, then publish. The
-        // replacement record is stamped with the current terminal
-        // generation (FR4 P1.3).
-        let (record_dir, claimed_generation) = {
+        // record for the replacement, then publish.
+        let record_dir = {
             let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if st.disposition.as_ref() != Some(&current) {
                 return st.disposition.clone().unwrap_or(current);
@@ -5569,7 +6195,7 @@ impl OwnedAttempt {
                 }
             }
             st.terminal_installing = true;
-            (st.record_dir.clone(), st.terminal_generation)
+            st.record_dir.clone()
         };
         let mut replacement = replacement;
         let mut record_error: Option<String> = None;
@@ -5579,8 +6205,18 @@ impl OwnedAttempt {
                 AttemptDisposition::Uncertain { .. } => AttemptPhase::UncertainCleanup,
                 _ => AttemptPhase::Reconciled,
             };
+            // FR5 P1.3: the replacement is a new authority claim,
+            // so it is stamped one generation above the highest
+            // already in the store — never the same generation as
+            // the record it replaces. A same-generation
+            // replacement would be a conflicting terminal tie,
+            // and the restart fails closed on those.
+            let replacement_generation = {
+                let _store_guard = record_store_lock();
+                self.claim_terminal_generation_locked(&record_dir)
+            };
             let record = AttemptRecord::from_disposition(&self.identity, phase, &replacement)
-                .with_generation(claimed_generation);
+                .with_generation(replacement_generation);
             match append_attempt_record(dir, &record) {
                 Ok(path) => record_path = Some(path),
                 Err(e) => {
@@ -7335,16 +7971,25 @@ mod tests {
         let attempt = OwnedAttempt::reserve(test_identity(), Deadlines::for_tests());
         assert_eq!(attempt.phase(), AttemptPhase::Reserved);
         assert!(attempt.disposition().is_none());
-        attempt.spawn(LaunchSpec::new(PathBuf::from("/abs/helper.exe"), vec![]));
+        attempt.spawn(LaunchSpec::new(PathBuf::from("/abs/helper.exe"), vec![])).expect("spawn proceeds");
         // On this platform the launch is refused (no Windows job);
         // the attempt is terminal Failed, and a second spawn is a
-        // no-op that changes nothing.
+        // typed refusal (FR5 P1.1) that changes nothing.
         assert_eq!(attempt.phase(), AttemptPhase::Reconciled);
         assert!(matches!(
             attempt.disposition(),
             Some(AttemptDisposition::Failed { .. })
         ));
-        attempt.spawn(LaunchSpec::new(PathBuf::from("/abs/helper.exe"), vec![]));
+        let second = attempt.spawn(LaunchSpec::new(PathBuf::from("/abs/helper.exe"), vec![]));
+        assert!(
+            matches!(
+                second,
+                Err(SpawnRefusal::NotSpawnable {
+                    phase: AttemptPhase::Reconciled
+                })
+            ),
+            "a second spawn of a terminal attempt must refuse without mutating it, got {second:?}"
+        );
         assert!(matches!(
             attempt.disposition(),
             Some(AttemptDisposition::Failed { .. })
@@ -7355,7 +8000,7 @@ mod tests {
     fn prelaunch_cancel_never_spawns() {
         let attempt = OwnedAttempt::reserve(test_identity(), Deadlines::for_tests());
         assert_eq!(attempt.request_cancel(), CancelRequest::Accepted);
-        attempt.spawn(LaunchSpec::new(PathBuf::from("/abs/helper.exe"), vec![]));
+        attempt.spawn(LaunchSpec::new(PathBuf::from("/abs/helper.exe"), vec![])).expect("spawn proceeds");
         // No child ever existed: Cancelled with the vacuous proof,
         // never a launch failure.
         assert!(matches!(
@@ -7484,7 +8129,7 @@ mod tests {
         let attempt = OwnedAttempt::reserve(test_identity(), Deadlines::for_tests());
         attempt.set_record_dir(dir.clone());
         attempt.set_cache_root(std::env::temp_dir().join("owned_process_fr1_cache_test"));
-        attempt.spawn(LaunchSpec::new(PathBuf::from("/abs/helper.exe"), vec![]));
+        attempt.spawn(LaunchSpec::new(PathBuf::from("/abs/helper.exe"), vec![])).expect("spawn proceeds");
         let path = attempt
             .last_record_path()
             .expect("record must be written by set_terminal");
@@ -7529,11 +8174,16 @@ mod tests {
             reason: "tree unproved".to_string(),
             proof_reference: "attempt:att-test-001".to_string(),
         };
+        // FR5 P1.3: the second record is a later write, so it
+        // carries a higher generation — two terminal records for
+        // the same identity at the same generation with different
+        // content are a conflicting tie, not a round-trip.
         let rec2 = AttemptRecord::from_disposition(
             &test_identity(),
             AttemptPhase::UncertainCleanup,
             &unc,
-        );
+        )
+        .with_generation(1);
         append_attempt_record(&dir, &rec2).unwrap();
         // A malformed line in a second file must not hide the rest.
         std::fs::write(dir.join("att-other.jsonl"), "{not json\n").unwrap();
@@ -7772,7 +8422,7 @@ mod tests {
         let attempt = OwnedAttempt::reserve(test_identity(), Deadlines::for_tests());
         attempt.set_record_dir(dir.clone());
         attempt.set_cache_root(std::env::temp_dir().join("owned_process_fr2_cache_test"));
-        attempt.spawn(LaunchSpec::new(PathBuf::from("/abs/helper.exe"), vec![]));
+        attempt.spawn(LaunchSpec::new(PathBuf::from("/abs/helper.exe"), vec![])).expect("spawn proceeds");
         let (records, warnings) = load_attempt_records(&dir);
         assert!(warnings.is_empty(), "no warnings expected: {warnings:?}");
         assert_eq!(
@@ -7796,7 +8446,7 @@ mod tests {
         let attempt = OwnedAttempt::reserve(test_identity(), Deadlines::for_tests());
         attempt.set_record_dir(file.clone());
         attempt.set_cache_root(std::env::temp_dir().join("owned_process_fr2_cache_test2"));
-        attempt.spawn(LaunchSpec::new(PathBuf::from("/abs/helper.exe"), vec![]));
+        attempt.spawn(LaunchSpec::new(PathBuf::from("/abs/helper.exe"), vec![])).expect("spawn proceeds");
         assert!(
             matches!(
                 attempt.disposition(),
@@ -8114,7 +8764,7 @@ mod tests {
     fn fr2_finalize_reconciles_stored_failure() {
         let expected = fr2_expected();
         let attempt = OwnedAttempt::reserve(test_identity(), Deadlines::for_tests());
-        attempt.spawn(LaunchSpec::new(PathBuf::from("/abs/helper.exe"), vec![]));
+        attempt.spawn(LaunchSpec::new(PathBuf::from("/abs/helper.exe"), vec![])).expect("spawn proceeds");
         assert!(matches!(
             attempt.disposition(),
             Some(AttemptDisposition::Failed { .. })
@@ -8126,7 +8776,7 @@ mod tests {
         );
 
         let attempt = OwnedAttempt::reserve(test_identity(), Deadlines::for_tests());
-        attempt.spawn(LaunchSpec::new(PathBuf::from("/abs/helper.exe"), vec![]));
+        attempt.spawn(LaunchSpec::new(PathBuf::from("/abs/helper.exe"), vec![])).expect("spawn proceeds");
         let disp = attempt.finalize(Arc::new(Fr2DenyReconciler), Some(&expected));
         assert!(
             matches!(disp, AttemptDisposition::Failed { .. }),
@@ -8134,7 +8784,7 @@ mod tests {
         );
 
         let attempt = OwnedAttempt::reserve(test_identity(), Deadlines::for_tests());
-        attempt.spawn(LaunchSpec::new(PathBuf::from("/abs/helper.exe"), vec![]));
+        attempt.spawn(LaunchSpec::new(PathBuf::from("/abs/helper.exe"), vec![])).expect("spawn proceeds");
         let disp = attempt.finalize(Arc::new(Fr2ConfirmReconciler), Some(&expected));
         assert!(
             matches!(
@@ -8161,7 +8811,7 @@ mod tests {
             permit,
             Arc::new(NoRegistryProof),
             Some(&expected),
-        );
+        ).expect("spawn proceeds");
         assert!(
             matches!(
                 attempt.disposition(),
@@ -8178,7 +8828,7 @@ mod tests {
             permit,
             Arc::new(Fr2DenyReconciler),
             Some(&expected),
-        );
+        ).expect("spawn proceeds");
         assert!(
             matches!(
                 attempt.disposition(),
@@ -8203,7 +8853,7 @@ mod tests {
             permit,
             Arc::new(NoRegistryProof),
             Some(&expected),
-        );
+        ).expect("spawn proceeds");
         assert!(
             matches!(
                 attempt.disposition(),
@@ -8221,7 +8871,7 @@ mod tests {
             permit,
             Arc::new(Fr2DenyReconciler),
             Some(&expected),
-        );
+        ).expect("spawn proceeds");
         assert!(
             matches!(
                 attempt.disposition(),
@@ -8246,7 +8896,7 @@ mod tests {
             permit,
             Arc::new(Fr2BlockedReconciler),
             Some(&expected),
-        );
+        ).expect("spawn proceeds");
         let elapsed = started.elapsed();
         assert!(
             matches!(
@@ -8551,38 +9201,72 @@ mod tests {
         ));
     }
 
-    // FR3 P1.1 — a permit bound to a different identity fails the
-    // launch closed: no child, a Failed disposition, never a
-    // spawn under the wrong identity.
+    // FR3 P1.1 — a spawn with a foreign permit fails closed:
+    // FR5: the refusal is typed and non-mutating — the second
+    // attempt keeps its Reserved phase and no disposition, and
+    // the first attempt's permit stays live so its own launch
+    // still works.
     #[test]
     fn fr3_spawn_with_wrong_permit_fails_closed() {
-        let registry = restored_registry("wrong_permit");
+        let expected = fr2_expected();
+        let dir = std::env::temp_dir().join("owned_process_fr3_wrong_permit_records");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let registry = restored_registry_for_store(&dir);
         let first = OwnedAttempt::reserve(test_identity(), Deadlines::for_tests());
+        first.set_record_dir(dir.clone());
         registry
             .reserve(Arc::clone(&first) as Arc<dyn AttemptControl>)
             .expect("reserve first");
         let permit = registry
-            .issue_launch_permit(first.identity(), &fr2_expected())
+            .issue_launch_permit(first.identity(), &expected)
             .expect("issue permit");
+        // A second permit for the first attempt, issued upfront
+        // (a duplicate issuance shares the gate): it proves the
+        // refused spawn did not spend the gate.
+        let permit_first_again = registry
+            .issue_launch_permit(first.identity(), &expected)
+            .expect("re-issue permit for first");
         let second = OwnedAttempt::reserve(
             AttemptIdentity::new("proj-test", "step-other", "att-other", "tok-other"),
             Deadlines::for_tests(),
         );
-        second.spawn_with(
+        let result = second.spawn_with(
             LaunchSpec::new(PathBuf::from("/abs/helper.exe"), vec![]),
             permit,
             Arc::new(NoRegistryProof),
-            Some(&fr2_expected()),
+            Some(&expected),
         );
         assert!(
-            matches!(
-                second.disposition(),
-                Some(AttemptDisposition::Failed { .. })
-            ),
-            "a spawn with a foreign permit must fail closed: {:?}",
+            matches!(result, Err(SpawnRefusal::WrongIdentity)),
+            "refused spawn must return the typed refusal, got {result:?}"
+        );
+        assert!(
+            second.disposition().is_none(),
+            "a spawn with a foreign permit must refuse without installing a disposition: {:?}",
             second.disposition()
         );
-        assert_eq!(second.phase(), AttemptPhase::Reconciled);
+        assert_eq!(
+            second.phase(),
+            AttemptPhase::Reserved,
+            "the refused attempt must stay Reserved"
+        );
+        assert!(!second.spawned(), "the refused attempt must never have spawned");
+        // The first attempt's own launch still works: the refused
+        // spawn never spent its gate (the prelaunch record is the
+        // evidence the authorization passed).
+        first.spawn_with(
+            LaunchSpec::new(PathBuf::from("/abs/helper.exe"), vec![]),
+            permit_first_again,
+            Arc::new(NoRegistryProof),
+            Some(&expected),
+        ).expect("spawn proceeds");
+        assert!(
+            first.last_record_path().is_some(),
+            "the legitimate launch must still proceed after a refused foreign permit: {:?}",
+            first.disposition()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // FR3 P1.1 — a synthesis spawn without a durable record
@@ -8603,7 +9287,7 @@ mod tests {
             permit,
             Arc::new(NoRegistryProof),
             Some(&fr2_expected()),
-        );
+        ).expect("spawn proceeds");
         assert!(
             matches!(
                 attempt.disposition(),
@@ -8991,7 +9675,7 @@ mod tests {
         };
         let attempt = OwnedAttempt::reserve(test_identity(), deadlines);
         attempt.set_record_dir(dir.clone());
-        attempt.spawn(LaunchSpec::new(PathBuf::from("/abs/helper.exe"), vec![]));
+        attempt.spawn(LaunchSpec::new(PathBuf::from("/abs/helper.exe"), vec![])).expect("spawn proceeds");
         assert!(
             matches!(
                 attempt.disposition(),
@@ -9142,11 +9826,17 @@ mod tests {
         .unwrap();
         let (records, warnings) = load_attempt_records(&dir);
         assert!(warnings.is_empty(), "no warnings: {warnings:?}");
-        let reconciled_secs = records
+        let reconciled_record = records
             .iter()
             .find(|r| r.disposition == "reconciled")
-            .expect("a reconciled record for T2")
-            .recorded_unix_secs;
+            .expect("a reconciled record for T2");
+        let reconciled_secs = reconciled_record.recorded_unix_secs;
+        // FR5 P1.2: bind the successor to T2's exact record
+        // (generation + digest), so the release reaches the
+        // token check — the proof itself is valid, only the
+        // token is wrong for the blocked T1 attempt.
+        let reconciled_generation = reconciled_record.generation;
+        let reconciled_digest = record_digest(reconciled_record);
         let registry = AttemptRegistry::new();
         let (restored, warnings) = registry.restore_blocked(&dir);
         assert!(warnings.is_empty(), "no warnings: {warnings:?}");
@@ -9162,6 +9852,8 @@ mod tests {
             reference: "op: reconciled, proof row-9".to_string(),
             record_path: dir.join("att-test-001.jsonl"),
             recorded_unix_secs: reconciled_secs,
+            generation: reconciled_generation,
+            record_digest: reconciled_digest,
         };
         assert!(registry
             .release_blocked("proj-test", "step-test", "att-test-001", &successor_t2)
@@ -9210,6 +9902,12 @@ mod tests {
         .unwrap();
         let (records_b, _) = load_attempt_records(&dir_b);
         let reconciled_secs = records_b[0].recorded_unix_secs;
+        // FR5 P1.2: bind the successor to B's exact record
+        // (generation + digest), so the release reaches the
+        // store check — the proof itself is valid, only the
+        // store is wrong.
+        let reconciled_generation = records_b[0].generation;
+        let reconciled_digest = record_digest(&records_b[0]);
         let registry = AttemptRegistry::new();
         let (restored, warnings) = registry.restore_blocked(&dir_a);
         assert!(warnings.is_empty(), "no warnings: {warnings:?}");
@@ -9223,6 +9921,8 @@ mod tests {
             reference: "op: reconciled, proof row-9".to_string(),
             record_path: dir_b.join("att-test-001.jsonl"),
             recorded_unix_secs: reconciled_secs,
+            generation: reconciled_generation,
+            record_digest: reconciled_digest,
         };
         assert!(registry
             .release_blocked("proj-test", "step-test", "att-test-001", &successor_b)
@@ -9312,10 +10012,10 @@ mod tests {
     // fixed head.
     // ---------------------------------------------------------------------------
 
-    // FR4 P1.1 — two distinct controls with the same identity:
-    // a permit issued for A never launches B, even though B
-    // carries the same project/step/attempt/token. The permit is
-    // bound to the exact control instance.
+    // FR4 P1.1 — a permit is bound to the exact control
+    // instance: B spawning with A's permit refuses, and FR5 the
+    // refusal is typed and non-mutating — B keeps its Reserved
+    // phase and no disposition, and A's own launch still works.
     #[test]
     fn fr4_two_distinct_controls_same_identity_permit_is_bound() {
         let expected = fr2_expected();
@@ -9331,24 +10031,50 @@ mod tests {
         let permit = registry
             .issue_launch_permit(a.identity(), &expected)
             .expect("issue permit for A");
+        // A second permit for A, issued upfront (a duplicate
+        // issuance shares the gate): it proves the refused spawn
+        // did not spend A's gate.
+        let permit_a_again = registry
+            .issue_launch_permit(a.identity(), &expected)
+            .expect("re-issue permit for A");
         // B: a distinct control with the same identity.
         let b = OwnedAttempt::reserve(test_identity(), Deadlines::for_tests());
         assert_ne!(a.instance_id(), b.instance_id(), "two controls must differ");
         b.set_record_dir(dir.clone());
-        b.spawn_with(
+        let result = b.spawn_with(
             LaunchSpec::new(PathBuf::from("/abs/helper.exe"), vec![]),
             permit,
             Arc::new(NoRegistryProof),
             Some(&expected),
         );
         assert!(
-            matches!(b.disposition(), Some(AttemptDisposition::Failed { reason })
-                if reason.contains("different attempt instance")),
-            "B spawning with A's permit must fail closed on the instance: {:?}",
+            matches!(result, Err(SpawnRefusal::WrongInstance)),
+            "refused spawn must return the typed refusal, got {result:?}"
+        );
+        assert!(
+            b.disposition().is_none(),
+            "B spawning with A's permit must refuse without installing a disposition: {:?}",
             b.disposition()
         );
-        assert_eq!(b.phase(), AttemptPhase::Reconciled);
+        assert_eq!(
+            b.phase(),
+            AttemptPhase::Reserved,
+            "the refused attempt must stay Reserved"
+        );
         assert!(!b.spawned(), "B must never have spawned");
+        // A's own launch still works (the prelaunch record is the
+        // evidence the authorization passed).
+        a.spawn_with(
+            LaunchSpec::new(PathBuf::from("/abs/helper.exe"), vec![]),
+            permit_a_again,
+            Arc::new(NoRegistryProof),
+            Some(&expected),
+        ).expect("spawn proceeds");
+        assert!(
+            a.last_record_path().is_some(),
+            "A's own launch must still proceed after B's refusal: {:?}",
+            a.disposition()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -9390,7 +10116,12 @@ mod tests {
 
     // FR4 P1.1 — a stale permit after removal/re-registration:
     // removing A invalidates its permit, so it can never launch
-    // B (the new reservation for the same identity).
+    // B (the new reservation for the same identity). FR5: the
+    // refusal is typed and non-mutating — B keeps its Reserved
+    // phase and no disposition, and B's own permit still launches
+    // it. The operative refusal here is WrongInstance (B is a
+    // distinct control from A); the invalidated gate is a second,
+    // redundant reason the permit cannot launch B.
     #[test]
     fn fr4_stale_permit_after_removal_is_rejected() {
         let expected = fr2_expected();
@@ -9422,24 +10153,54 @@ mod tests {
         registry
             .reserve(Arc::clone(&b) as Arc<dyn AttemptControl>)
             .expect("reserve B");
-        b.spawn_with(
+        // B's own permit, issued upfront (a fresh gate for the new
+        // generation): it proves the refused stale permit did not
+        // spend B's launch.
+        let permit_b = registry
+            .issue_launch_permit(b.identity(), &expected)
+            .expect("issue permit for B");
+        let result = b.spawn_with(
             LaunchSpec::new(PathBuf::from("/abs/helper.exe"), vec![]),
             permit,
             Arc::new(NoRegistryProof),
             Some(&expected),
         );
         assert!(
-            matches!(b.disposition(), Some(AttemptDisposition::Failed { .. })),
-            "B spawning with A's stale permit must fail closed: {:?}",
+            matches!(result, Err(SpawnRefusal::WrongInstance)),
+            "refused spawn must return the typed refusal, got {result:?}"
+        );
+        assert!(
+            b.disposition().is_none(),
+            "B spawning with A's stale permit must refuse without installing a disposition: {:?}",
             b.disposition()
         );
+        assert_eq!(
+            b.phase(),
+            AttemptPhase::Reserved,
+            "the refused attempt must stay Reserved"
+        );
         assert!(!b.spawned(), "B must never have spawned");
+        // B's own launch still works (the prelaunch record is the
+        // evidence the authorization passed).
+        b.spawn_with(
+            LaunchSpec::new(PathBuf::from("/abs/helper.exe"), vec![]),
+            permit_b,
+            Arc::new(NoRegistryProof),
+            Some(&expected),
+        ).expect("spawn proceeds");
+        assert!(
+            b.last_record_path().is_some(),
+            "B's own launch must still proceed after the refused stale permit: {:?}",
+            b.disposition()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     // FR4 P1.1 — a permit issued for one request token never
     // launches an attempt carrying another token, even when the
-    // project/step/attempt all match.
+    // project/step/attempt all match. FR5: the refusal is typed
+    // and non-mutating — B keeps its Reserved phase and no
+    // disposition, and A's own launch still works.
     #[test]
     fn fr4_permit_wrong_request_token_is_rejected() {
         let expected = fr2_expected();
@@ -9455,29 +10216,60 @@ mod tests {
         let permit = registry
             .issue_launch_permit(a.identity(), &expected)
             .expect("issue permit for A");
+        // A second permit for A, issued upfront (a duplicate
+        // issuance shares the gate): it proves the refused spawn
+        // did not spend A's gate.
+        let permit_a_again = registry
+            .issue_launch_permit(a.identity(), &expected)
+            .expect("re-issue permit for A");
         let b = OwnedAttempt::reserve(
             AttemptIdentity::new("proj-test", "step-test", "att-test-001", "tok-other"),
             Deadlines::for_tests(),
         );
         b.set_record_dir(dir.clone());
-        b.spawn_with(
+        let result = b.spawn_with(
             LaunchSpec::new(PathBuf::from("/abs/helper.exe"), vec![]),
             permit,
             Arc::new(NoRegistryProof),
             Some(&expected),
         );
         assert!(
-            matches!(b.disposition(), Some(AttemptDisposition::Failed { reason })
-                if reason.contains("different attempt identity")),
-            "a spawn with a permit for another request token must fail closed: {:?}",
+            matches!(result, Err(SpawnRefusal::WrongIdentity)),
+            "refused spawn must return the typed refusal, got {result:?}"
+        );
+        assert!(
+            b.disposition().is_none(),
+            "a spawn with a permit for another request token must refuse without installing a disposition: {:?}",
             b.disposition()
         );
+        assert_eq!(
+            b.phase(),
+            AttemptPhase::Reserved,
+            "the refused attempt must stay Reserved"
+        );
         assert!(!b.spawned(), "B must never have spawned");
+        // A's own launch still works (the prelaunch record is the
+        // evidence the authorization passed).
+        a.spawn_with(
+            LaunchSpec::new(PathBuf::from("/abs/helper.exe"), vec![]),
+            permit_a_again,
+            Arc::new(NoRegistryProof),
+            Some(&expected),
+        ).expect("spawn proceeds");
+        assert!(
+            a.last_record_path().is_some(),
+            "A's own launch must still proceed after the refused wrong-token permit: {:?}",
+            a.disposition()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     // FR4 P1.1 — a permit issued for one durable store never
     // launches an attempt whose record dir is another store.
+    // FR5: the refusal is typed and non-mutating — the attempt
+    // keeps its Reserved phase and no disposition, and the gate
+    // is never spent by the refused spawn, so pointing the record
+    // dir at the permit's store and spawning again works.
     #[test]
     fn fr4_permit_wrong_store_is_rejected() {
         let expected = fr2_expected();
@@ -9496,27 +10288,59 @@ mod tests {
         let permit = registry
             .issue_launch_permit(attempt.identity(), &expected)
             .expect("issue permit");
-        attempt.spawn_with(
+        // A second permit, issued upfront (a duplicate issuance
+        // shares the gate): it proves the refused spawn did not
+        // spend the gate.
+        let permit_again = registry
+            .issue_launch_permit(attempt.identity(), &expected)
+            .expect("re-issue permit");
+        let result = attempt.spawn_with(
             LaunchSpec::new(PathBuf::from("/abs/helper.exe"), vec![]),
             permit,
             Arc::new(NoRegistryProof),
             Some(&expected),
         );
         assert!(
-            matches!(attempt.disposition(), Some(AttemptDisposition::Failed { reason })
-                if reason.contains("different durable record store")),
-            "a spawn whose record dir is not the permit's store must fail closed: {:?}",
+            matches!(result, Err(SpawnRefusal::WrongStore)),
+            "refused spawn must return the typed refusal, got {result:?}"
+        );
+        assert!(
+            attempt.disposition().is_none(),
+            "a spawn whose record dir is not the permit's store must refuse without installing a disposition: {:?}",
             attempt.disposition()
         );
+        assert_eq!(
+            attempt.phase(),
+            AttemptPhase::Reserved,
+            "the refused attempt must stay Reserved"
+        );
         assert!(!attempt.spawned(), "the attempt must never have spawned");
+        // Pointing the record dir at the permit's store and
+        // spawning with the unspent gate works (the prelaunch
+        // record is the evidence the authorization passed).
+        attempt.set_record_dir(dir_a.clone());
+        attempt.spawn_with(
+            LaunchSpec::new(PathBuf::from("/abs/helper.exe"), vec![]),
+            permit_again,
+            Arc::new(NoRegistryProof),
+            Some(&expected),
+        ).expect("spawn proceeds");
+        assert!(
+            attempt.last_record_path().is_some(),
+            "the launch must proceed once the record dir matches the permit's store: {:?}",
+            attempt.disposition()
+        );
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
     }
 
     // FR4 P1.1 — a permit with an expected output cannot be
     // spent without one: `spawn_with` with `expected: None`
-    // fails closed, so the synthesis storage gate cannot be
-    // bypassed.
+    // refuses, so the synthesis storage gate cannot be bypassed.
+    // FR5: the refusal is typed and non-mutating — the attempt
+    // keeps its Reserved phase and no disposition, and the gate
+    // is never spent by the refused spawn, so spawning with the
+    // expected output still works.
     #[test]
     fn fr4_spawn_with_missing_expected_is_rejected() {
         let expected = fr2_expected();
@@ -9532,24 +10356,56 @@ mod tests {
         let permit = registry
             .issue_launch_permit(attempt.identity(), &expected)
             .expect("issue permit");
-        attempt.spawn_with(
+        // A second permit, issued upfront (a duplicate issuance
+        // shares the gate): it proves the refused spawn did not
+        // spend the gate.
+        let permit_again = registry
+            .issue_launch_permit(attempt.identity(), &expected)
+            .expect("re-issue permit");
+        let result = attempt.spawn_with(
             LaunchSpec::new(PathBuf::from("/abs/helper.exe"), vec![]),
             permit,
             Arc::new(NoRegistryProof),
             None,
         );
         assert!(
-            matches!(attempt.disposition(), Some(AttemptDisposition::Failed { reason })
-                if reason.contains("requires an expected output")),
-            "a permit spawn without an expected output must fail closed: {:?}",
+            matches!(result, Err(SpawnRefusal::MissingExpected)),
+            "refused spawn must return the typed refusal, got {result:?}"
+        );
+        assert!(
+            attempt.disposition().is_none(),
+            "a permit spawn without an expected output must refuse without installing a disposition: {:?}",
             attempt.disposition()
         );
+        assert_eq!(
+            attempt.phase(),
+            AttemptPhase::Reserved,
+            "the refused attempt must stay Reserved"
+        );
         assert!(!attempt.spawned(), "the attempt must never have spawned");
+        // Spawning with the expected output still works (the
+        // prelaunch record is the evidence the authorization
+        // passed).
+        attempt.spawn_with(
+            LaunchSpec::new(PathBuf::from("/abs/helper.exe"), vec![]),
+            permit_again,
+            Arc::new(NoRegistryProof),
+            Some(&expected),
+        ).expect("spawn proceeds");
+        assert!(
+            attempt.last_record_path().is_some(),
+            "the launch must proceed once the expected output is supplied: {:?}",
+            attempt.disposition()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     // FR4 P1.1 — a permit bound to one expected output never
-    // launches with a different one.
+    // launches with a different one. FR5: the refusal is typed
+    // and non-mutating — the attempt keeps its Reserved phase
+    // and no disposition, and the gate is never spent by the
+    // refused spawn, so spawning with the bound expected output
+    // still works.
     #[test]
     fn fr4_spawn_with_mismatched_expected_is_rejected() {
         let expected = fr2_expected();
@@ -9571,25 +10427,56 @@ mod tests {
         let permit = registry
             .issue_launch_permit(attempt.identity(), &expected)
             .expect("issue permit");
-        attempt.spawn_with(
+        // A second permit, issued upfront (a duplicate issuance
+        // shares the gate): it proves the refused spawn did not
+        // spend the gate.
+        let permit_again = registry
+            .issue_launch_permit(attempt.identity(), &expected)
+            .expect("re-issue permit");
+        let result = attempt.spawn_with(
             LaunchSpec::new(PathBuf::from("/abs/helper.exe"), vec![]),
             permit,
             Arc::new(NoRegistryProof),
             Some(&other),
         );
         assert!(
-            matches!(attempt.disposition(), Some(AttemptDisposition::Failed { reason })
-                if reason.contains("different expected output")),
-            "a permit spawn with a mismatched expected output must fail closed: {:?}",
+            matches!(result, Err(SpawnRefusal::WrongExpected)),
+            "refused spawn must return the typed refusal, got {result:?}"
+        );
+        assert!(
+            attempt.disposition().is_none(),
+            "a permit spawn with a mismatched expected output must refuse without installing a disposition: {:?}",
             attempt.disposition()
         );
+        assert_eq!(
+            attempt.phase(),
+            AttemptPhase::Reserved,
+            "the refused attempt must stay Reserved"
+        );
         assert!(!attempt.spawned(), "the attempt must never have spawned");
+        // Spawning with the bound expected output still works
+        // (the prelaunch record is the evidence the authorization
+        // passed).
+        attempt.spawn_with(
+            LaunchSpec::new(PathBuf::from("/abs/helper.exe"), vec![]),
+            permit_again,
+            Arc::new(NoRegistryProof),
+            Some(&expected),
+        ).expect("spawn proceeds");
+        assert!(
+            attempt.last_record_path().is_some(),
+            "the launch must proceed with the bound expected output: {:?}",
+            attempt.disposition()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     // FR4 P1.1 — the non-synthesis convenience is not an actual
     // synthesis path: once an expected output is bound at permit
-    // issuance, the attempt must spawn through its permit.
+    // issuance, the attempt must spawn through its permit. FR5:
+    // the refusal is typed and non-mutating — the attempt keeps
+    // its Reserved phase and no disposition, and spawning through
+    // the permit still works.
     #[test]
     fn fr4_convenience_spawn_refuses_permit_issued_attempt() {
         let expected = fr2_expected();
@@ -9602,17 +10489,38 @@ mod tests {
         registry
             .reserve(Arc::clone(&attempt) as Arc<dyn AttemptControl>)
             .expect("reserve");
-        let _permit = registry
+        let permit = registry
             .issue_launch_permit(attempt.identity(), &expected)
             .expect("issue permit");
-        attempt.spawn(LaunchSpec::new(PathBuf::from("/abs/helper.exe"), vec![]));
+        let result = attempt.spawn(LaunchSpec::new(PathBuf::from("/abs/helper.exe"), vec![]));
         assert!(
-            matches!(attempt.disposition(), Some(AttemptDisposition::Failed { reason })
-                if reason.contains("must spawn through its launch permit")),
-            "a convenience spawn of a permit-issued attempt must fail closed: {:?}",
+            matches!(result, Err(SpawnRefusal::PermitRequired)),
+            "refused spawn must return the typed refusal, got {result:?}"
+        );
+        assert!(
+            attempt.disposition().is_none(),
+            "a convenience spawn of a permit-issued attempt must refuse without installing a disposition: {:?}",
             attempt.disposition()
         );
+        assert_eq!(
+            attempt.phase(),
+            AttemptPhase::Reserved,
+            "the refused attempt must stay Reserved"
+        );
         assert!(!attempt.spawned(), "the attempt must never have spawned");
+        // Spawning through the permit still works (the prelaunch
+        // record is the evidence the authorization passed).
+        attempt.spawn_with(
+            LaunchSpec::new(PathBuf::from("/abs/helper.exe"), vec![]),
+            permit,
+            Arc::new(NoRegistryProof),
+            Some(&expected),
+        ).expect("spawn proceeds");
+        assert!(
+            attempt.last_record_path().is_some(),
+            "the launch must proceed through the permit after the refused convenience spawn: {:?}",
+            attempt.disposition()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -9963,5 +10871,863 @@ mod tests {
             attempt.last_record_error()
         );
         let _ = std::fs::remove_file(&file);
+    }
+
+    // ------------------------------------------------------------------
+    // FR5 helpers
+    // ------------------------------------------------------------------
+
+    /// A test-only record-append fault for one store, cleared on
+    /// drop. `set_fault` replaces the fault mid-test: an append
+    /// that already read its copy is unaffected, so changing it
+    /// only affects appends that start after the change.
+    struct AppendFaultGuard {
+        dir: PathBuf,
+    }
+
+    impl AppendFaultGuard {
+        fn set(dir: &Path, delay_ms: u64, fail: bool) -> Self {
+            test_append_fault_set(dir, delay_ms, fail);
+            Self {
+                dir: dir.to_path_buf(),
+            }
+        }
+
+        fn set_fault(&self, delay_ms: u64, fail: bool) {
+            test_append_fault_set(&self.dir, delay_ms, fail);
+        }
+
+        /// Wait until an append for this store is inside its
+        /// delay (the barrier). Panics on timeout instead of
+        /// hanging the suite.
+        fn wait_entered(&self) {
+            let start = std::time::Instant::now();
+            loop {
+                if test_append_fault_entered(&self.dir) {
+                    return;
+                }
+                if start.elapsed() > std::time::Duration::from_secs(5) {
+                    panic!(
+                        "timed out waiting for the record append to enter its delay for {}",
+                        self.dir.display()
+                    );
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    }
+
+    impl Drop for AppendFaultGuard {
+        fn drop(&mut self) {
+            test_append_fault_clear(&self.dir);
+        }
+    }
+
+    /// The durable disposition name for an in-memory disposition,
+    /// so a test can compare in-memory and durable authority.
+    fn disposition_name(disp: &AttemptDisposition) -> &'static str {
+        match disp {
+            AttemptDisposition::Succeeded { .. } => "succeeded",
+            AttemptDisposition::Failed { .. } => "failed",
+            AttemptDisposition::Cancelled { .. } => "cancelled",
+            AttemptDisposition::Uncertain { .. } => "uncertain",
+        }
+    }
+
+    /// A blocked attempt in a fresh registry bound to `dir`:
+    /// reserved, record dir set, disposition installed as
+    /// `UncertainCleanup` (the state a waiter leaves behind).
+    /// Returns `(registry, attempt)`.
+    fn blocked_attempt_in_store(dir: &Path) -> (AttemptRegistry, Arc<OwnedAttempt>) {
+        let registry = restored_registry_for_store(dir);
+        let attempt = OwnedAttempt::reserve(test_identity(), Deadlines::for_tests());
+        attempt.set_record_dir(dir.to_path_buf());
+        registry
+            .reserve(Arc::clone(&attempt) as Arc<dyn AttemptControl>)
+            .expect("reserve blocked attempt");
+        {
+            let mut st = attempt.inner.lock().unwrap_or_else(|e| e.into_inner());
+            st.disposition = Some(AttemptDisposition::Uncertain {
+                reason: "tree unproved".to_string(),
+                proof_reference: "attempt:att-test-001".to_string(),
+            });
+            st.phase = AttemptPhase::UncertainCleanup;
+            st.terminal_installing = false;
+            st.finalizing = false;
+        }
+        (registry, attempt)
+    }
+
+    // FR5 P1.1 — a duplicate permit while the first child is
+    // running must be a refusal, not a mutation: the running
+    // attempt keeps its phase and disposition, and the refusal
+    // never installs a terminal failure over the legitimate
+    // child. State-level: this platform cannot launch a real
+    // child, so the Running phase is set directly and the gate
+    // is pre-consumed to simulate the first spawn. The real-child
+    // case is covered by the W11 battery on Windows.
+    #[test]
+    fn fr5_duplicate_permit_while_child_running_refuses_without_mutation() {
+        let expected = fr2_expected();
+        let dir = std::env::temp_dir().join("owned_process_fr5_dup_running_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let registry = restored_registry_for_store(&dir);
+        let attempt = OwnedAttempt::reserve(test_identity(), Deadlines::for_tests());
+        attempt.set_record_dir(dir.clone());
+        registry
+            .reserve(Arc::clone(&attempt) as Arc<dyn AttemptControl>)
+            .expect("reserve");
+        let first = registry
+            .issue_launch_permit(attempt.identity(), &expected)
+            .expect("issue first permit");
+        let second = registry
+            .issue_launch_permit(attempt.identity(), &expected)
+            .expect("issue second permit");
+        assert!(
+            std::sync::Arc::ptr_eq(&first.gate, &second.gate),
+            "a duplicate issuance must share the same single-use gate"
+        );
+        // Simulate the first spawn: the gate is consumed and the
+        // child is running.
+        assert!(first.gate.try_consume(), "the first consumption must succeed");
+        {
+            let mut st = attempt.inner.lock().unwrap_or_else(|e| e.into_inner());
+            st.phase = AttemptPhase::Running;
+        }
+        let result = attempt.spawn_with(
+            LaunchSpec::new(PathBuf::from("/abs/helper.exe"), vec![]),
+            second,
+            Arc::new(NoRegistryProof),
+            Some(&expected),
+        );
+        assert!(
+            matches!(result, Err(SpawnRefusal::NotSpawnable { phase: AttemptPhase::Running })),
+            "refused spawn must return the typed refusal, got {result:?}"
+        );
+        assert!(
+            attempt.disposition().is_none(),
+            "a refused duplicate permit must not install any disposition: {:?}",
+            attempt.disposition()
+        );
+        assert_eq!(
+            attempt.phase(),
+            AttemptPhase::Running,
+            "the running attempt must stay Running after a refused duplicate permit"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // FR5 P1.1 — the same refusal during Launching: a second
+    // invocation while the first launch is still in flight must
+    // not terminalize the attempt.
+    #[test]
+    fn fr5_duplicate_permit_during_launching_refuses_without_mutation() {
+        let expected = fr2_expected();
+        let dir = std::env::temp_dir().join("owned_process_fr5_dup_launching_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let registry = restored_registry_for_store(&dir);
+        let attempt = OwnedAttempt::reserve(test_identity(), Deadlines::for_tests());
+        attempt.set_record_dir(dir.clone());
+        registry
+            .reserve(Arc::clone(&attempt) as Arc<dyn AttemptControl>)
+            .expect("reserve");
+        let first = registry
+            .issue_launch_permit(attempt.identity(), &expected)
+            .expect("issue first permit");
+        let second = registry
+            .issue_launch_permit(attempt.identity(), &expected)
+            .expect("issue second permit");
+        assert!(first.gate.try_consume(), "the first consumption must succeed");
+        {
+            let mut st = attempt.inner.lock().unwrap_or_else(|e| e.into_inner());
+            st.phase = AttemptPhase::Launching;
+        }
+        let result = attempt.spawn_with(
+            LaunchSpec::new(PathBuf::from("/abs/helper.exe"), vec![]),
+            second,
+            Arc::new(NoRegistryProof),
+            Some(&expected),
+        );
+        assert!(
+            matches!(result, Err(SpawnRefusal::NotSpawnable { phase: AttemptPhase::Launching })),
+            "refused spawn must return the typed refusal, got {result:?}"
+        );
+        assert!(
+            attempt.disposition().is_none(),
+            "a refused duplicate permit must not install any disposition: {:?}",
+            attempt.disposition()
+        );
+        assert_eq!(
+            attempt.phase(),
+            AttemptPhase::Launching,
+            "the launching attempt must stay Launching after a refused duplicate permit"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // FR5 P1.1 — a wrong permit against an active control must
+    // be a refusal, not a mutation: the running control keeps
+    // its phase and disposition, and the other attempt's permit
+    // stays live so its own launch still works.
+    #[test]
+    fn fr5_wrong_permit_against_running_control_refuses_without_mutation() {
+        let expected = fr2_expected();
+        let dir = std::env::temp_dir().join("owned_process_fr5_wrong_running_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let registry = restored_registry_for_store(&dir);
+        let a = OwnedAttempt::reserve(test_identity(), Deadlines::for_tests());
+        a.set_record_dir(dir.clone());
+        registry
+            .reserve(Arc::clone(&a) as Arc<dyn AttemptControl>)
+            .expect("reserve A");
+        let _permit_a = registry
+            .issue_launch_permit(a.identity(), &expected)
+            .expect("issue permit for A");
+        // B: a distinct attempt (a different key) with its own
+        // permit.
+        let b = OwnedAttempt::reserve(
+            AttemptIdentity::new("proj-test", "step-other", "att-other", "tok-other"),
+            Deadlines::for_tests(),
+        );
+        b.set_record_dir(dir.clone());
+        registry
+            .reserve(Arc::clone(&b) as Arc<dyn AttemptControl>)
+            .expect("reserve B");
+        let permit_b = registry
+            .issue_launch_permit(b.identity(), &expected)
+            .expect("issue permit for B");
+        // A is running (state-level: no real child on this
+        // platform).
+        {
+            let mut st = a.inner.lock().unwrap_or_else(|e| e.into_inner());
+            st.phase = AttemptPhase::Running;
+        }
+        let result = a.spawn_with(
+            LaunchSpec::new(PathBuf::from("/abs/helper.exe"), vec![]),
+            permit_b,
+            Arc::new(NoRegistryProof),
+            Some(&expected),
+        );
+        assert!(
+            matches!(result, Err(SpawnRefusal::NotSpawnable { phase: AttemptPhase::Running })),
+            "refused spawn must return the typed refusal, got {result:?}"
+        );
+        assert!(
+            a.disposition().is_none(),
+            "a refused wrong permit must not install any disposition on the running control: {:?}",
+            a.disposition()
+        );
+        assert_eq!(
+            a.phase(),
+            AttemptPhase::Running,
+            "the running control must stay Running after a refused wrong permit"
+        );
+        // B's permit was never spent by A's refusal: a duplicate
+        // issuance for B still launches it (the prelaunch record
+        // is the evidence the authorization passed).
+        let permit_b2 = registry
+            .issue_launch_permit(b.identity(), &expected)
+            .expect("re-issue permit for B");
+        b.spawn_with(
+            LaunchSpec::new(PathBuf::from("/abs/helper.exe"), vec![]),
+            permit_b2,
+            Arc::new(NoRegistryProof),
+            Some(&expected),
+        ).expect("spawn proceeds");
+        assert!(
+            b.last_record_path().is_some(),
+            "B's own launch must still proceed after A's refusal: {:?}",
+            b.disposition()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // FR5 P1.1 — shutdown after consumption, before launch: a
+    // spawn with the invalidated permit must refuse without
+    // overwriting the Cancelled disposition the shutdown
+    // installed. (Guard: the old code's `set_terminal` is already
+    // a no-op on a terminal attempt, so this passes before the
+    // fix too; it pins the contract.)
+    #[test]
+    fn fr5_shutdown_after_consumption_before_launch_refuses_without_mutation() {
+        let expected = fr2_expected();
+        let registry = restored_registry("shutdown_refusal_fr5");
+        let attempt = OwnedAttempt::reserve(test_identity(), Deadlines::for_tests());
+        registry
+            .reserve(Arc::clone(&attempt) as Arc<dyn AttemptControl>)
+            .expect("reserve");
+        let permit = registry
+            .issue_launch_permit(attempt.identity(), &expected)
+            .expect("issue permit");
+        let out = registry.request_shutdown_all(Duration::from_secs(5));
+        assert_eq!(out.len(), 1, "shutdown must report the attempt");
+        assert!(
+            matches!(
+                attempt.disposition(),
+                Some(AttemptDisposition::Cancelled { .. })
+            ),
+            "the shutdown must have installed Cancelled: {:?}",
+            attempt.disposition()
+        );
+        let result = attempt.spawn_with(
+            LaunchSpec::new(PathBuf::from("/abs/helper.exe"), vec![]),
+            permit,
+            Arc::new(NoRegistryProof),
+            Some(&expected),
+        );
+        assert!(
+            matches!(result, Err(SpawnRefusal::NotSpawnable { phase: AttemptPhase::Reconciled })),
+            "refused spawn must return the typed refusal, got {result:?}"
+        );
+        assert!(
+            matches!(
+                attempt.disposition(),
+                Some(AttemptDisposition::Cancelled { .. })
+            ),
+            "a refused spawn after shutdown must leave Cancelled alone: {:?}",
+            attempt.disposition()
+        );
+        assert!(!attempt.spawned(), "the attempt must never have spawned");
+    }
+
+    // FR5 P1.2 — a same-second, same-reference replacement binds
+    // to the latest generation: two reconciled records with the
+    // same reference and the same second, at different
+    // generations, are distinguished only by generation and
+    // record digest. A successor verified against the older one
+    // must fail the release once the newer one lands.
+    #[test]
+    fn fr5_same_second_same_reference_replacement_binds_latest() {
+        let dir = std::env::temp_dir().join("owned_process_fr5_same_second_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = test_identity();
+        let (registry, _attempt) = blocked_attempt_in_store(&dir);
+        // The first reconciled record, generation 0, second 1000000.
+        let mut first = AttemptRecord::reconciled(&id, "op: reconciled, proof row-9");
+        first.recorded_unix_secs = 1_000_000;
+        first.generation = 0;
+        append_attempt_record(&dir, &first).unwrap();
+        let successor = registry
+            .verify_reconciliation_successor(&id, "op: reconciled, proof row-9")
+            .expect("verify first successor");
+        // The replacement: same reference, same second, higher
+        // generation (a re-reconciliation).
+        let mut second = AttemptRecord::reconciled(&id, "op: reconciled, proof row-9");
+        second.recorded_unix_secs = 1_000_000;
+        second.generation = 1;
+        append_attempt_record(&dir, &second).unwrap();
+        assert!(
+            registry
+                .release_blocked("proj-test", "step-test", "att-test-001", &successor)
+                .is_err(),
+            "a successor bound to the older same-second record must fail once the replacement lands"
+        );
+        assert!(
+            registry.is_blocked("proj-test", "step-test"),
+            "the key must stay blocked after a refused stale release"
+        );
+        // A fresh verify against the latest releases it.
+        let fresh = registry
+            .verify_reconciliation_successor(&id, "op: reconciled, proof row-9")
+            .expect("re-verify against the latest");
+        assert_eq!(
+            registry
+                .release_blocked("proj-test", "step-test", "att-test-001", &fresh)
+                .expect("release with the fresh successor"),
+            true
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // FR5 P1.2 — a concurrent direct append and release are
+    // serialized by the shared store lock: the release runs
+    // while an operator append is in flight (stalled by the
+    // delay seam) and must fail, because the successor is no
+    // longer the latest once the append lands.
+    #[test]
+    fn fr5_concurrent_direct_append_and_release_is_serialized() {
+        let dir = std::env::temp_dir().join("owned_process_fr5_concurrent_release_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = test_identity();
+        let (registry, _attempt) = blocked_attempt_in_store(&dir);
+        append_reconciled_record(&dir, &id, "op: reconciled, proof row-9")
+            .expect("append reconciled record");
+        let successor = registry
+            .verify_reconciliation_successor(&id, "op: reconciled, proof row-9")
+            .expect("verify successor");
+        // A newer reconciled record is appended concurrently; its
+        // append is stalled by the delay seam, so the release runs
+        // strictly while the append is in flight.
+        let guard = AppendFaultGuard::set(&dir, 500, false);
+        let dir2 = dir.clone();
+        let id2 = id.clone();
+        let appender = std::thread::spawn(move || {
+            append_reconciled_record(&dir2, &id2, "op: reconciled, proof row-9")
+        });
+        guard.wait_entered();
+        let released = registry.release_blocked(
+            "proj-test",
+            "step-test",
+            "att-test-001",
+            &successor,
+        );
+        assert!(
+            released.is_err(),
+            "a release racing a newer record must fail: {released:?}"
+        );
+        assert!(
+            registry.is_blocked("proj-test", "step-test"),
+            "the key must stay blocked after a refused racing release"
+        );
+        let appended = appender.join().expect("appender joins");
+        assert!(
+            appended.is_ok(),
+            "the concurrent append must land: {appended:?}"
+        );
+        drop(guard);
+        // A fresh verify against the new latest releases it.
+        let fresh = registry
+            .verify_reconciliation_successor(&id, "op: reconciled, proof row-9")
+            .expect("re-verify against the latest");
+        assert_eq!(
+            registry
+                .release_blocked("proj-test", "step-test", "att-test-001", &fresh)
+                .expect("release with the fresh successor"),
+            true
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // FR5 P1.2 — the same release, with no append in flight,
+    // stays valid: a release that verified and released before
+    // the newer record lands is not retroactively wrong, and the
+    // store's latest is still a reconciled record.
+    #[test]
+    fn fr5_release_before_concurrent_append_stays_valid() {
+        let dir = std::env::temp_dir().join("owned_process_fr5_release_first_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = test_identity();
+        let (registry, _attempt) = blocked_attempt_in_store(&dir);
+        append_reconciled_record(&dir, &id, "op: reconciled, proof row-9")
+            .expect("append reconciled record");
+        let successor = registry
+            .verify_reconciliation_successor(&id, "op: reconciled, proof row-9")
+            .expect("verify successor");
+        assert_eq!(
+            registry
+                .release_blocked("proj-test", "step-test", "att-test-001", &successor)
+                .expect("release before the newer append"),
+            true
+        );
+        append_reconciled_record(&dir, &id, "op: reconciled, proof row-9")
+            .expect("append the newer record after the release");
+        assert!(
+            !registry.is_blocked("proj-test", "step-test"),
+            "the key stays released after a later reconciled record"
+        );
+        let (records, warnings) = load_attempt_records(&dir);
+        assert!(warnings.is_empty(), "no warnings: {warnings:?}");
+        let latest = records
+            .iter()
+            .max_by_key(|r| r.generation)
+            .expect("records exist");
+        assert_eq!(
+            latest.disposition, "reconciled",
+            "the durable latest after a valid release is reconciled: {records:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // FR5 P1.2 — a successor built by hand, with a plausible
+    // reference, second and path but never verified against the
+    // store's latest record, carries no proof binding and must
+    // not release anything.
+    #[test]
+    fn fr5_hand_built_successor_without_proof_binding_cannot_release() {
+        let dir = std::env::temp_dir().join("owned_process_fr5_forged_successor_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = test_identity();
+        let (registry, _attempt) = blocked_attempt_in_store(&dir);
+        append_reconciled_record(&dir, &id, "op: reconciled, proof row-9")
+            .expect("append reconciled record");
+        let (records, _) = load_attempt_records(&dir);
+        let secs = records
+            .iter()
+            .find(|r| r.disposition == "reconciled")
+            .expect("a reconciled record exists")
+            .recorded_unix_secs;
+        // FR5 P1.2: the forged successor carries a plausible
+        // reference, second and path, but a WRONG generation and
+        // a WRONG digest — it was never verified against the
+        // store's latest record, so the proof binding fails and
+        // the release is refused.
+        let forged = ReconciliationSuccessor {
+            project_id: "proj-test".to_string(),
+            step_id: "step-test".to_string(),
+            attempt_id: "att-test-001".to_string(),
+            request_token: "tok-test-001".to_string(),
+            reference: "op: reconciled, proof row-9".to_string(),
+            record_path: dir.join("att-test-001.jsonl"),
+            recorded_unix_secs: secs,
+            generation: u64::MAX,
+            record_digest: "0000000000000000".to_string(),
+        };
+        assert!(
+            registry
+                .release_blocked("proj-test", "step-test", "att-test-001", &forged)
+                .is_err(),
+            "a hand-built successor with no proof binding must not release"
+        );
+        assert!(
+            registry.is_blocked("proj-test", "step-test"),
+            "the key must stay blocked after a refused forged release"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // FR5 P1.3 — the deadline expiring DURING the final sync
+    // does not flip a serialized commit: the installer checked
+    // the deadline before the append (it had budget left), the
+    // append stalled past the deadline, and the commit stands.
+    // No compensating correction record may be appended.
+    #[test]
+    fn fr5_deadline_during_final_sync_commit_stands() {
+        let dir = std::env::temp_dir().join("owned_process_fr5_deadline_sync_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = test_identity();
+        // A short total budget with a wide margin: the deadline
+        // expires DURING the final append (the delay seam stalls
+        // it for 2000ms), not before it. The 1000ms budget leaves
+        // ample slack for the reserve-to-commit setup even when
+        // the suite runs in parallel on a loaded machine, and
+        // the 2000ms stall leaves a wide window for the deadline
+        // to fall inside it — the test pins the protocol (the
+        // commit stands), not a race.
+        let deadlines = Deadlines {
+            attempt: Duration::from_millis(1000),
+            launch: Duration::from_secs(5),
+            terminate: Duration::from_secs(10),
+            drain: Duration::from_secs(2),
+            reader_join: Duration::from_secs(2),
+        };
+        let attempt = OwnedAttempt::reserve(id.clone(), deadlines);
+        attempt.set_record_dir(dir.clone());
+        let guard = AppendFaultGuard::set(&dir, 2000, false);
+        let returned = attempt.set_terminal(AttemptDisposition::Succeeded {
+            exit_code: 0,
+            result_frame: String::new(),
+            publication_proof: "test:clean".to_string(),
+            late_commit: false,
+        });
+        drop(guard);
+        assert!(
+            matches!(returned, AttemptDisposition::Succeeded { .. }),
+            "the serialized commit stands when the deadline expires during the sync: {returned:?}"
+        );
+        assert!(
+            matches!(
+                attempt.disposition(),
+                Some(AttemptDisposition::Succeeded { .. })
+            ),
+            "the installed disposition must be the clean one: {:?}",
+            attempt.disposition()
+        );
+        let (records, warnings) = load_attempt_records(&dir);
+        assert!(warnings.is_empty(), "no warnings: {warnings:?}");
+        assert_eq!(
+            records.len(),
+            1,
+            "no correction record may be appended after a standing commit: {records:?}"
+        );
+        assert_eq!(
+            records[0].disposition, "succeeded",
+            "the durable latest must be the clean record: {records:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // FR5 P1.3 — a takeover claim racing a clean commit fences
+    // the installer: the installer's final append is stalled by
+    // the delay seam, the takeover claims while it is stalled
+    // and its own append is made to fail, and the installer then
+    // finishes. In-memory and durable authority must agree —
+    // the old code leaves the in-memory disposition Uncertain
+    // while the durable latest is the clean record (a restart
+    // would treat it as clean and retry under a live child).
+    #[test]
+    fn fr5_takeover_claim_before_clean_fences_installer() {
+        let dir = std::env::temp_dir().join("owned_process_fr5_fence_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = test_identity();
+        // A prelaunch record: the attempt spawned in a previous
+        // life, so a restart has evidence to block on.
+        append_attempt_record(&dir, &AttemptRecord::prelaunch(&id).with_generation(0))
+            .unwrap();
+        let attempt = OwnedAttempt::reserve(id.clone(), Deadlines::for_tests());
+        attempt.set_record_dir(dir.clone());
+        // The installer thread: its final append is stalled by
+        // the delay seam.
+        let guard = AppendFaultGuard::set(&dir, 500, false);
+        let attempt2 = Arc::clone(&attempt);
+        let installer = std::thread::spawn(move || {
+            attempt2.set_terminal(AttemptDisposition::Succeeded {
+                exit_code: 0,
+                result_frame: String::new(),
+                publication_proof: "test:clean".to_string(),
+                late_commit: false,
+            })
+        });
+        // Wait until the installer's append is inside its delay:
+        // the pre-append checks have passed and the clean record
+        // is about to be written.
+        guard.wait_entered();
+        // Now the takeover claims while the installer's append is
+        // stalled — and its own append is made to FAIL, so no
+        // durable uncertain record exists.
+        guard.set_fault(0, true);
+        let takeover = attempt.install_uncertain_takeover("test fence: waiter timed out");
+        // Let the installer finish, then drop the fault.
+        let installed = installer.join().expect("installer joins");
+        drop(guard);
+        // In-memory and durable authority must agree, whichever
+        // side serialized first.
+        let in_memory = attempt
+            .disposition()
+            .expect("a disposition must be installed");
+        assert_eq!(
+            installed, in_memory,
+            "the installer's return must be the installed disposition"
+        );
+        assert_eq!(
+            takeover, in_memory,
+            "the takeover's return must be the installed disposition"
+        );
+        let (records, warnings) = load_attempt_records(&dir);
+        assert!(warnings.is_empty(), "no warnings: {warnings:?}");
+        let latest = records
+            .iter()
+            .max_by_key(|r| r.generation)
+            .expect("records exist");
+        assert_eq!(
+            latest.disposition,
+            disposition_name(&in_memory),
+            "in-memory {in_memory:?} and durable latest {latest:?} must agree"
+        );
+        // Restart: the restored state must agree with the
+        // in-memory disposition too.
+        let fresh = AttemptRegistry::new();
+        let (restored, warnings) = fresh.restore_blocked(&dir);
+        assert!(warnings.is_empty(), "no warnings: {warnings:?}");
+        let blocked = fresh.is_blocked("proj-test", "step-test");
+        assert_eq!(
+            blocked,
+            matches!(in_memory, AttemptDisposition::Uncertain { .. }),
+            "a restart must agree with the installed disposition (restored {restored}, blocked {blocked})"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // FR5 P1.3 — a takeover defers to a durable clean
+    // disposition: when the clean record is already installed,
+    // the takeover returns it and writes no uncertain record.
+    // (Guard: the old code already defers here; it pins the
+    // contract.)
+    #[test]
+    fn fr5_takeover_defers_to_durable_clean() {
+        let dir = std::env::temp_dir().join("owned_process_fr5_defer_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = test_identity();
+        let attempt = OwnedAttempt::reserve(id.clone(), Deadlines::for_tests());
+        attempt.set_record_dir(dir.clone());
+        let returned = attempt.set_terminal(AttemptDisposition::Succeeded {
+            exit_code: 0,
+            result_frame: String::new(),
+            publication_proof: "registry:row-1".to_string(),
+            late_commit: false,
+        });
+        assert!(
+            matches!(returned, AttemptDisposition::Succeeded { .. }),
+            "the clean install must return Succeeded: {returned:?}"
+        );
+        let takeover = attempt.install_uncertain_takeover("test deferral");
+        assert!(
+            matches!(takeover, AttemptDisposition::Succeeded { .. }),
+            "a takeover must defer to the installed clean disposition: {takeover:?}"
+        );
+        let (records, warnings) = load_attempt_records(&dir);
+        assert!(warnings.is_empty(), "no warnings: {warnings:?}");
+        assert!(
+            records.iter().all(|r| r.disposition == "succeeded"),
+            "no uncertain record may be written for a clean disposition: {records:?}"
+        );
+        let latest = records
+            .iter()
+            .max_by_key(|r| r.generation)
+            .expect("records exist");
+        assert_eq!(latest.disposition, "succeeded");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // FR5 P1.3 — a failed takeover write still fences the
+    // installer in-process, and a restart still blocks on the
+    // prelaunch record: no clean record may be written after
+    // the takeover published uncertainty. (Guard: the old code
+    // already fences in-process via the published disposition;
+    // it pins the contract and the restart semantics.)
+    #[test]
+    fn fr5_takeover_write_failure_fences_installer_and_restart_blocks() {
+        let dir = std::env::temp_dir().join("owned_process_fr5_failed_takeover_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = test_identity();
+        append_attempt_record(&dir, &AttemptRecord::prelaunch(&id).with_generation(0))
+            .unwrap();
+        let attempt = OwnedAttempt::reserve(id.clone(), Deadlines::for_tests());
+        attempt.set_record_dir(dir.clone());
+        let guard = AppendFaultGuard::set(&dir, 0, true);
+        let takeover = attempt.install_uncertain_takeover("test failed takeover write");
+        assert!(
+            matches!(takeover, AttemptDisposition::Uncertain { .. }),
+            "a failed takeover must still publish uncertainty: {takeover:?}"
+        );
+        assert!(
+            attempt.last_record_error().is_some(),
+            "a failed takeover write must be recorded, got {:?}",
+            attempt.last_record_error()
+        );
+        drop(guard);
+        let installed = attempt.set_terminal(AttemptDisposition::Succeeded {
+            exit_code: 0,
+            result_frame: String::new(),
+            publication_proof: "test:clean".to_string(),
+            late_commit: false,
+        });
+        assert!(
+            matches!(installed, AttemptDisposition::Uncertain { .. }),
+            "the installer must return the published uncertainty, never a clean record: {installed:?}"
+        );
+        let (records, warnings) = load_attempt_records(&dir);
+        assert!(warnings.is_empty(), "no warnings: {warnings:?}");
+        assert!(
+            records.iter().all(|r| r.disposition != "succeeded"),
+            "no clean record may be written after a failed takeover: {records:?}"
+        );
+        // Restart: the prelaunch record blocks the key.
+        let fresh = AttemptRegistry::new();
+        let (restored, warnings) = fresh.restore_blocked(&dir);
+        assert!(warnings.is_empty(), "no warnings: {warnings:?}");
+        assert_eq!(restored, 1, "the prelaunch record must block its key");
+        assert!(fresh.is_blocked("proj-test", "step-test"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // FR5 P1.3 — conflicting same-generation terminal records
+    // fail closed: two terminal records for one attempt at the
+    // same generation with different content cannot both be
+    // authoritative, so the loader warns, the restore poisons
+    // the key, and no release is possible until an operator
+    // reconciles the store.
+    #[test]
+    fn fr5_same_generation_conflicting_terminal_records_fail_closed() {
+        let dir = std::env::temp_dir().join("owned_process_fr5_tie_conflict_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = test_identity();
+        let clean = AttemptRecord::from_disposition(
+            &id,
+            AttemptPhase::Reconciled,
+            &AttemptDisposition::Succeeded {
+                exit_code: 0,
+                result_frame: String::new(),
+                publication_proof: "registry:row-1".to_string(),
+                late_commit: false,
+            },
+        )
+        .with_generation(0);
+        let failed = AttemptRecord::from_disposition(
+            &id,
+            AttemptPhase::Reconciled,
+            &AttemptDisposition::Failed {
+                reason: "operator says otherwise".to_string(),
+            },
+        )
+        .with_generation(0);
+        append_attempt_record(&dir, &clean).unwrap();
+        append_attempt_record(&dir, &failed).unwrap();
+        let (records, warnings) = load_attempt_records(&dir);
+        assert!(
+            !warnings.is_empty(),
+            "conflicting same-generation terminal records must warn: {records:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("conflict")),
+            "the warning must name the conflict: {warnings:?}"
+        );
+        let registry = AttemptRegistry::new();
+        let (restored, warnings) = registry.restore_blocked(&dir);
+        assert!(
+            warnings.iter().any(|w| w.contains("conflict")),
+            "restore must surface the conflict: {warnings:?}"
+        );
+        assert_eq!(
+            restored, 0,
+            "a conflicted attempt must not be restored as a clean record"
+        );
+        assert!(
+            registry.is_blocked("proj-test", "step-test"),
+            "a conflicted key must stay blocked until an operator reconciles it"
+        );
+        assert!(
+            registry
+                .verify_reconciliation_successor(&id, "op: reconciled, proof row-9")
+                .is_err(),
+            "a conflicted store must refuse verification"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // FR5 P1.3 — agreeing duplicates at the same generation are
+    // NOT a conflict: a repair-append duplicating the installed
+    // disposition names the same outcome twice.
+    #[test]
+    fn fr5_same_generation_agreeing_terminal_records_are_not_a_conflict() {
+        let dir = std::env::temp_dir().join("owned_process_fr5_tie_agree_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = test_identity();
+        let clean = AttemptRecord::from_disposition(
+            &id,
+            AttemptPhase::Reconciled,
+            &AttemptDisposition::Succeeded {
+                exit_code: 0,
+                result_frame: String::new(),
+                publication_proof: "registry:row-1".to_string(),
+                late_commit: false,
+            },
+        )
+        .with_generation(0);
+        append_attempt_record(&dir, &clean).unwrap();
+        append_attempt_record(&dir, &clean).unwrap();
+        let (records, warnings) = load_attempt_records(&dir);
+        assert!(
+            warnings.is_empty(),
+            "agreeing duplicates must not warn: {warnings:?} {records:?}"
+        );
+        let registry = AttemptRegistry::new();
+        let (restored, warnings) = registry.restore_blocked(&dir);
+        assert!(warnings.is_empty(), "no warnings: {warnings:?}");
+        assert_eq!(restored, 0, "a clean record restores nothing");
+        assert!(!registry.is_blocked("proj-test", "step-test"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
