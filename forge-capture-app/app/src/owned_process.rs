@@ -1203,9 +1203,12 @@ mod windows_impl {
     use std::sync::atomic::{AtomicBool, Ordering};
     use windows::Win32::Foundation::{
         CloseHandle, GetLastError, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT,
-        WAIT_OBJECT_0,
+        WAIT_OBJECT_0, GENERIC_READ,
     };
     use windows::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
     use windows::Win32::System::Console::{GetStdHandle, STD_INPUT_HANDLE};
     use windows::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, QueryInformationJobObject,
@@ -1388,6 +1391,35 @@ mod windows_impl {
         Some(block)
     }
 
+    /// Open the NUL device for the child's stdin. A null handle must
+    /// never be passed as hStdInput: on this platform a null stdin
+    /// does not reliably error at once (a read can block), while NUL
+    /// returns EOF immediately — the same behavior as `Stdio::null()`.
+    /// The handle is inheritable so the child receives it.
+    fn open_nul_stdin() -> Result<OwnedHandle, OwnedProcessError> {
+        let mut sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: std::ptr::null_mut(),
+            bInheritHandle: true.into(),
+        };
+        let name = wide_null_terminated(OsStr::new("NUL"));
+        let handle = unsafe {
+            CreateFileW(
+                PCWSTR::from_raw(name.as_ptr()),
+                GENERIC_READ.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                Some(&mut sa),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+        }
+        .map_err(|_| OwnedProcessError::SpawnFailed(last_error("CreateFileW(NUL) for stdin")))?;
+        OwnedHandle::from_raw(handle).ok_or_else(|| {
+            OwnedProcessError::SpawnFailed("CreateFileW(NUL) returned null".to_string())
+        })
+    }
+
     /// Terminate a suspended child that never ran user code, reap it,
     /// and close its handles. Best effort; errors are ignored because
     /// the launch is already failing.
@@ -1525,10 +1557,32 @@ mod windows_impl {
             let program_wide = wide_null_terminated(spec.program.as_os_str());
             let mut command_line = build_command_line(&spec.program, &spec.args);
             let env_block = build_environment_block(spec);
-            let stdin_handle = if spec.stdin_null {
-                HANDLE::default()
+            // Stdin: an open NUL handle when the spec asks for null
+            // stdin (reads return EOF at once); the parent's stdin
+            // otherwise. Opened before spawn; the parent's copy is
+            // closed right after it.
+            let stdin_nul = if spec.stdin_null {
+                match open_nul_stdin() {
+                    Ok(h) => Some(h),
+                    Err(e) => {
+                        unsafe {
+                            let _ = CloseHandle(stdout_read);
+                            let _ = CloseHandle(stdout_write);
+                            let _ = CloseHandle(stderr_read);
+                            let _ = CloseHandle(stderr_write);
+                        }
+                        return Err(LaunchFailure {
+                            error: e,
+                            no_tree_proved: true,
+                        });
+                    }
+                }
             } else {
-                unsafe { GetStdHandle(STD_INPUT_HANDLE) }.unwrap_or_default()
+                None
+            };
+            let stdin_handle = match &stdin_nul {
+                Some(h) => h.raw(),
+                None => unsafe { GetStdHandle(STD_INPUT_HANDLE) }.unwrap_or_default(),
             };
             let mut si = STARTUPINFOW {
                 cb: std::mem::size_of::<STARTUPINFOW>() as u32,
@@ -1563,14 +1617,15 @@ mod windows_impl {
                     &mut pi,
                 )
             };
-            // The parent's copies of the write ends are closed
-            // immediately after spawn — the child holds its own
-            // inherited copies, and only then can EOF be observed
-            // when the tree dies.
+            // The parent's copies of the write ends (and the NUL
+            // stdin handle) are closed immediately after spawn — the
+            // child holds its own inherited copies, and only then can
+            // EOF be observed when the tree dies.
             unsafe {
                 let _ = CloseHandle(stdout_write);
                 let _ = CloseHandle(stderr_write);
             }
+            drop(stdin_nul);
             if let Err(e) = spawn {
                 let _ = e;
                 unsafe {
