@@ -11,6 +11,7 @@ import {
   prefetch,
   subscribe,
 } from "./swrCache";
+import { RENTAL_DASHBOARD_PAYLOAD_SWR_KEY_PREFIX } from "@/components/forge/rental/rentalDashboardPayloadKey";
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 
@@ -39,6 +40,21 @@ async function signedInModule(identity = "test-user") {
   mod.setCacheIdentity(identity);
   return mod;
 }
+
+// Like signedInModule, but with the rental dashboard prefix registered as
+// owner-scoped on the FRESH module instance (freshModule resets the
+// registry, so the key module's import-time registration does not carry
+// over — the production registration happens when the app imports the
+// key module; here it is explicit so the gate under test is the one
+// being exercised).
+async function scopedModule(identity = "test-user") {
+  const mod = await freshModule();
+  mod.registerOwnerScopedPrefix(RENTAL_DASHBOARD_PAYLOAD_SWR_KEY_PREFIX);
+  mod.setCacheIdentity(identity);
+  return mod;
+}
+
+const DASHBOARD_KEY = `${RENTAL_DASHBOARD_PAYLOAD_SWR_KEY_PREFIX}2026-12-02`;
 
 beforeEach(() => {
   clearSWRCache();
@@ -521,5 +537,237 @@ describe("patchCacheEntry write barrier (PR #863 fix round 1)", () => {
     await tick();
     expect(getCacheEntry("rental:tenants:v2:page:2").data.tenants[0].email).toBe("new@example.com");
     expect(getCacheEntry("rental:tenants:v2:page:2").error).toBe("");
+  });
+});
+
+describe("effective owner and invalidation channels (FR2 P1.3)", () => {
+  it("the disk namespace carries the effective owner once established, and the old format while it is unknown", async () => {
+    const { store } = installLocalStorageStub();
+    const mod = await signedInModule("user-a");
+    // Owner unknown: the entry persists under the old format.
+    await mod.fetchWithDedupe("owner-ns-1", () => Promise.resolve("v"));
+    expect(store.has("forge.swr.v1:user-a:owner-ns-1")).toBe(true);
+    expect(store.has("forge.swr.v1:user-a~owner-1:owner-ns-1")).toBe(false);
+    // Owner established: new entries persist under the owner namespace.
+    mod.setEffectiveOwnerId("owner-1");
+    await mod.fetchWithDedupe("owner-ns-2", () => Promise.resolve("v"));
+    expect(store.has("forge.swr.v1:user-a~owner-1:owner-ns-2")).toBe(true);
+    expect(store.has("forge.swr.v1:user-a:owner-ns-2")).toBe(false);
+    expect(mod.getEffectiveOwnerId()).toBe("owner-1");
+    vi.unstubAllGlobals();
+  });
+
+  it("establishing the owner (null -> owner) does not wipe memory; changing it does", async () => {
+    installLocalStorageStub();
+    const mod = await signedInModule("user-a");
+    await mod.fetchWithDedupe("owner-est-1", () => Promise.resolve("v"));
+    // Establishment: nothing in memory can belong to another owner yet,
+    // so the entry survives and no epoch bump orphans in-flight work.
+    mod.setEffectiveOwnerId("owner-1");
+    expect(mod.getCacheEntry("owner-est-1")?.data).toBe("v");
+    // Change: the old scope's entries are dropped and subscribers notified.
+    let notifications = 0;
+    const unsubscribe = mod.subscribe("owner-est-1", () => { notifications += 1; });
+    mod.setEffectiveOwnerId("owner-2");
+    expect(mod.getCacheEntry("owner-est-1")).toBeUndefined();
+    expect(mod.getEffectiveOwnerId()).toBe("owner-2");
+    expect(notifications).toBeGreaterThan(0);
+    unsubscribe();
+    vi.unstubAllGlobals();
+  });
+
+  it("an owner change orphans an in-flight resolution from the old scope", async () => {
+    installLocalStorageStub();
+    const mod = await signedInModule("user-a");
+    mod.setEffectiveOwnerId("owner-1");
+    let resolveLate;
+    const late = mod.fetchWithDedupe("owner-race-1", () => new Promise((resolve) => { resolveLate = resolve; }));
+    await tick();
+    mod.setEffectiveOwnerId("owner-2");
+    resolveLate("stale-owner-1");
+    await expect(late).resolves.toBe("stale-owner-1");
+    await tick();
+    expect(mod.getCacheEntry("owner-race-1")).toBeUndefined();
+    vi.unstubAllGlobals();
+  });
+
+  it("a cold boot establishes NO owner and hydrates nothing until a validated response binds the scope (FR3 P1.2)", async () => {
+    const { store } = installLocalStorageStub();
+    const mod = await scopedModule("user-a");
+    mod.setEffectiveOwnerId("owner-1");
+    await mod.fetchWithDedupe(DASHBOARD_KEY, () => Promise.resolve("owner-1-data"));
+    expect(store.has(`forge.swr.v1:user-a~owner-1:${DASHBOARD_KEY}`)).toBe(true);
+    // Cold boot as the same actor: the owner is NOT reloaded from any
+    // persisted hint — there is no hint anymore — and the owner's entry
+    // does not hydrate, not even for one paint.
+    const cold = await scopedModule("user-a");
+    expect(cold.getEffectiveOwnerId()).toBeNull();
+    expect(cold.getCacheEntry(DASHBOARD_KEY)).toBeUndefined();
+    // The scope is established by a validated response (simulated here
+    // by the same call the fetch client makes): only then does the
+    // owner's entry hydrate.
+    cold.setEffectiveOwnerId("owner-1");
+    expect(cold.getCacheEntry(DASHBOARD_KEY)?.data).toBe("owner-1-data");
+    // The owner changes (workspace switch): the old owner's entry is unreachable.
+    cold.setEffectiveOwnerId("owner-2");
+    expect(cold.getCacheEntry(DASHBOARD_KEY)).toBeUndefined();
+    const cold2 = await scopedModule("user-a");
+    expect(cold2.getEffectiveOwnerId()).toBeNull();
+    expect(cold2.getCacheEntry(DASHBOARD_KEY)).toBeUndefined();
+    vi.unstubAllGlobals();
+  });
+
+  it("a tampered owner hint pointing at another cached namespace has no effect (FR3 P1.2)", async () => {
+    const { store } = installLocalStorageStub();
+    const mod = await scopedModule("user-a");
+    mod.setEffectiveOwnerId("owner-1");
+    await mod.fetchWithDedupe(DASHBOARD_KEY, () => Promise.resolve("owner-1-data"));
+    // An attacker (or a stale FR2 session) forges a scope hint pointing
+    // at owner-2, and an owner-2 entry sits on disk too.
+    store.set("forge.swr.scope.v1:user-a", "owner-2");
+    mod.setEffectiveOwnerId("owner-2");
+    await mod.fetchWithDedupe(DASHBOARD_KEY, () => Promise.resolve("owner-2-data"));
+    // Cold boot: the forged hint is never read — the owner is null and
+    // NEITHER owner's entry hydrates before the scope is established.
+    const cold = await scopedModule("user-a");
+    expect(cold.getEffectiveOwnerId()).toBeNull();
+    expect(cold.getCacheEntry(DASHBOARD_KEY)).toBeUndefined();
+    // The scope is established as owner-1 (the validated response): only
+    // owner-1's entry hydrates; the hinted owner-2 namespace stays shut.
+    cold.setEffectiveOwnerId("owner-1");
+    expect(cold.getCacheEntry(DASHBOARD_KEY)?.data).toBe("owner-1-data");
+    vi.unstubAllGlobals();
+  });
+
+  it("actor unchanged, access to the hinted owner revoked between sessions: the old payload never hydrates (FR3 P1.2)", async () => {
+    const { store } = installLocalStorageStub();
+    const mod = await scopedModule("user-a");
+    mod.setEffectiveOwnerId("owner-1");
+    await mod.fetchWithDedupe(DASHBOARD_KEY, () => Promise.resolve("owner-1-data"));
+    expect(store.has(`forge.swr.v1:user-a~owner-1:${DASHBOARD_KEY}`)).toBe(true);
+    // Between sessions the actor's access to owner-1 is revoked; the
+    // server now resolves the actor to owner-2. Cold boot hydrates
+    // nothing, and once owner-2 is established by a validated response
+    // the revoked owner's entry stays unreachable (different namespace).
+    const cold = await scopedModule("user-a");
+    expect(cold.getCacheEntry(DASHBOARD_KEY)).toBeUndefined();
+    cold.setEffectiveOwnerId("owner-2");
+    expect(cold.getCacheEntry(DASHBOARD_KEY)).toBeUndefined();
+    expect(store.has(`forge.swr.v1:user-a~owner-1:${DASHBOARD_KEY}`)).toBe(true); // still on disk, never served
+    vi.unstubAllGlobals();
+  });
+
+  it("workspace/default owner changed out of band before reload: the new scope starts empty (FR3 P1.2)", async () => {
+    const { store } = installLocalStorageStub();
+    const mod = await scopedModule("user-a");
+    mod.setEffectiveOwnerId("owner-1");
+    await mod.fetchWithDedupe(DASHBOARD_KEY, () => Promise.resolve("owner-1-data"));
+    // The default owner is changed elsewhere (another tab, another
+    // device) before this browser reloads. Cold boot hydrates nothing;
+    // the new scope is established by a fresh validated response, and
+    // its cache starts empty — the old owner's payload is never served
+    // under the new scope, even for one paint.
+    const cold = await scopedModule("user-a");
+    expect(cold.getEffectiveOwnerId()).toBeNull();
+    expect(cold.getCacheEntry(DASHBOARD_KEY)).toBeUndefined();
+    cold.setEffectiveOwnerId("owner-2");
+    expect(cold.getCacheEntry(DASHBOARD_KEY)).toBeUndefined();
+    await cold.fetchWithDedupe(DASHBOARD_KEY, () => Promise.resolve("owner-2-data"));
+    expect(cold.getCacheEntry(DASHBOARD_KEY)?.data).toBe("owner-2-data");
+    expect(store.has(`forge.swr.v1:user-a~owner-2:${DASHBOARD_KEY}`)).toBe(true);
+    vi.unstubAllGlobals();
+  });
+
+  it("a legacy-format entry under the pre-establishment namespace never hydrates before scope validation (FR3 P1.2)", async () => {
+    const { store } = installLocalStorageStub();
+    // A stale entry from before the owner namespace existed sits under
+    // the actor-only namespace — the namespace a cold boot reads while
+    // the owner is unknown. The owner-scoped disk gate blocks it: the
+    // namespace alone would serve it.
+    store.set(`forge.swr.v1:user-a:${DASHBOARD_KEY}`, JSON.stringify({ data: "legacy-owner-data", error: "", updatedAt: Date.now() }));
+    const cold = await scopedModule("user-a");
+    expect(cold.getEffectiveOwnerId()).toBeNull();
+    expect(cold.getCacheEntry(DASHBOARD_KEY)).toBeUndefined();
+    // Even after the scope is established, the legacy entry stays
+    // unreachable (the namespace moved to the owner suffix) — it is
+    // never served as current data.
+    cold.setEffectiveOwnerId("owner-1");
+    expect(cold.getCacheEntry(DASHBOARD_KEY)).toBeUndefined();
+    vi.unstubAllGlobals();
+  });
+
+  it("the owner-scoped gate does not touch other keys: non-financial entries still hydrate pre-scope", async () => {
+    const { store } = installLocalStorageStub();
+    const mod = await scopedModule("user-a");
+    await mod.fetchWithDedupe("tenant-ledger:x", () => Promise.resolve("tenant-data"));
+    expect(store.has("forge.swr.v1:user-a:tenant-ledger:x")).toBe(true);
+    // Cold boot before any scope is established: the non-owner-scoped
+    // entry still hydrates (the gate covers only registered financial
+    // prefixes), while the dashboard key does not.
+    const cold = await scopedModule("user-a");
+    expect(cold.getCacheEntry("tenant-ledger:x")?.data).toBe("tenant-data");
+    expect(cold.getCacheEntry(DASHBOARD_KEY)).toBeUndefined();
+    vi.unstubAllGlobals();
+  });
+
+  it("invalidatePrefix removes disk entries under the owner namespace that were never loaded into memory", async () => {
+    const { store } = installLocalStorageStub();
+    const mod = await signedInModule("user-a");
+    mod.setEffectiveOwnerId("owner-1");
+    await mod.fetchWithDedupe("property-expenses:x", () => Promise.resolve(1));
+    await mod.fetchWithDedupe("tenant-ledger:x", () => Promise.resolve(2));
+    expect(store.has("forge.swr.v1:user-a~owner-1:property-expenses:x")).toBe(true);
+    // Fresh session: nothing in memory, everything on disk. FR3 (P1.2):
+    // the owner is NOT reloaded from a hint — the session establishes it
+    // from a validated response before touching owner-namespaced disk.
+    const mod2 = await signedInModule("user-a");
+    expect(mod2.getEffectiveOwnerId()).toBeNull();
+    mod2.setEffectiveOwnerId("owner-1");
+    mod2.invalidatePrefix("property-expenses:");
+    expect(mod2.getCacheEntry("property-expenses:x")).toBeUndefined();
+    expect(store.has("forge.swr.v1:user-a~owner-1:property-expenses:x")).toBe(false);
+    expect(mod2.getCacheEntry("tenant-ledger:x")?.data).toBe(2);
+    vi.unstubAllGlobals();
+  });
+
+  it("invalidation channels: invalidate, invalidatePrefix, and patchCacheEntry advance the channel; unrelated channels do not move", async () => {
+    const mod = await freshModule();
+    const prefix = "rental-dashboard:";
+    expect(mod.getChannelGeneration(prefix)).toBe(0);
+    // A channel that is never touched stays at 0.
+    expect(mod.getChannelGeneration("other:")).toBe(0);
+    await mod.fetchWithDedupe(`${prefix}k`, () => Promise.resolve("v"));
+    mod.invalidate(`${prefix}k`);
+    expect(mod.getChannelGeneration(prefix)).toBe(1);
+    expect(mod.getChannelGeneration("other:")).toBe(0);
+    await mod.fetchWithDedupe(`${prefix}k`, () => Promise.resolve("v"));
+    mod.invalidatePrefix(prefix);
+    expect(mod.getChannelGeneration(prefix)).toBe(2);
+    expect(mod.getChannelGeneration("other:")).toBe(0);
+    await mod.fetchWithDedupe(`${prefix}k`, () => Promise.resolve("v"));
+    expect(mod.patchCacheEntry(`${prefix}k`, () => "patched")).toBe(true);
+    expect(mod.getChannelGeneration(prefix)).toBe(3);
+    expect(mod.getChannelGeneration("other:")).toBe(0);
+    // A declined patch is not a mutation: the channel does not move.
+    expect(mod.patchCacheEntry(`${prefix}k`, () => undefined)).toBe(false);
+    expect(mod.getChannelGeneration(prefix)).toBe(3);
+  });
+
+  it("an identity change and clearSWRCache reset the channels", async () => {
+    const mod = await signedInModule("user-a");
+    const prefix = "rental-dashboard:";
+    expect(mod.getChannelGeneration(prefix)).toBe(0);
+    await mod.fetchWithDedupe(`${prefix}k`, () => Promise.resolve("v"));
+    mod.invalidatePrefix(prefix);
+    expect(mod.getChannelGeneration(prefix)).toBe(1);
+    mod.setCacheIdentity("user-b");
+    expect(mod.getChannelGeneration(prefix)).toBe(0);
+    await mod.fetchWithDedupe(`${prefix}k`, () => Promise.resolve("v"));
+    mod.invalidatePrefix(prefix);
+    expect(mod.getChannelGeneration(prefix)).toBe(1);
+    mod.clearSWRCache();
+    expect(mod.getChannelGeneration(prefix)).toBe(0);
+    expect(mod.getEffectiveOwnerId()).toBeNull();
+    vi.unstubAllGlobals();
   });
 });

@@ -29,6 +29,137 @@ const PERSIST_MAX_BYTES = 2_000_000; // per-entry cap; oversized payloads stay m
 // onAuthStateChange); until it is set, the disk is never touched -- fail closed.
 let cacheIdentity = null;
 
+// Effective owner (FR2 P1.3): the server-resolved owner whose data this
+// cache holds — the actor's workspace, resolved per request by
+// createAuthenticatedForgeApplication (a validated ?workspace= selection
+// can move it without the actor changing). The SWRIdentityBridge only
+// knows the ACTING user id (session.user.id); the owner is learned from
+// a validated server response (the summary/reports canonicalOwnerId) and
+// bound here. The disk namespace and the identity epoch both cover the
+// (actor, owner) pair: an owner change for the same actor invalidates
+// exactly like an actor change, and a persisted entry can never hydrate
+// under the wrong owner.
+//
+// FR3 (P1.2): there is deliberately NO persisted owner hint. FR2 stored
+// the previous owner in localStorage and reloaded it on setCacheIdentity
+// so a reload could hydrate under the right owner without a fetch — but
+// that hint is client-controlled and stale after a revocation, a
+// workspace/default-owner change made elsewhere, or a membership change
+// between sessions, so it could hydrate (and render for one paint) the
+// old owner's financial payload before the current authority was
+// established. A persisted payload now hydrates only after a validated
+// server response binds the scope in-session; the first render after a
+// reload is unhydrated until that first authoritative response lands.
+// Any forge.swr.scope.v1:* keys left in a browser from FR2 are inert —
+// nothing reads them anymore.
+let effectiveOwnerId = null;
+
+// Owner-scoped disk gate (FR3 P1.2): key prefixes whose persisted entries
+// hold owner-scoped financial data (the rental dashboard payload). Disk
+// entries under a registered prefix hydrate and persist ONLY once an
+// effective owner is established in-session. This closes the hole the
+// namespace alone leaves: an entry planted under the pre-establishment
+// (actor-only) namespace would otherwise hydrate before any scope was
+// established, because the actor-only namespace IS the current namespace
+// while the owner is unknown. Registration is explicit — a module that
+// owns an owner-scoped key prefix calls registerOwnerScopedPrefix at
+// import time; the cache itself never names a consumer's keys.
+const ownerScopedPrefixes = new Set();
+
+/** Register a key prefix whose disk entries require an established effective owner. */
+export function registerOwnerScopedPrefix(prefix) {
+  if (typeof prefix === "string" && prefix.length > 0) ownerScopedPrefixes.add(prefix);
+}
+
+function isOwnerScopedKey(key) {
+  if (key == null) return false;
+  for (const prefix of ownerScopedPrefixes) {
+    if (key.startsWith(prefix)) return true;
+  }
+  return false;
+}
+
+// Invalidation channels (FR2 P1.3): a channel is a key prefix (e.g. the
+// rental dashboard prefix). invalidate()/invalidatePrefix()/
+// patchCacheEntry() advance the generation for every channel that is a
+// prefix of the invalidated key, so a second consumer that dedups through
+// its own in-flight map (the rental summary client) can retire its
+// pre-mutation promise instead of joining it. The generation is the
+// shared authority between the SWR layer and the fetch client: a fetch
+// that starts under generation N and resolves after the channel moved
+// is stale and must be rejected, never committed under the new version.
+const channelGenerations = new Map(); // prefix -> int
+
+/** The current invalidation generation for a key-prefix channel (0 when never invalidated). */
+export function getChannelGeneration(prefix) {
+  if (prefix == null) return 0;
+  if (!channelGenerations.has(prefix)) channelGenerations.set(prefix, 0);
+  return channelGenerations.get(prefix);
+}
+
+function bumpChannel(prefix) {
+  channelGenerations.set(prefix, (channelGenerations.get(prefix) ?? 0) + 1);
+}
+
+// Advance every registered channel that is a prefix of `key` — the
+// invalidation of one key retires in-flight work for every channel that
+// covers it (a channel is a prefix, so a longer key matches its channel).
+function bumpChannelsForKey(key) {
+  if (key == null) return;
+  for (const prefix of [...channelGenerations.keys()]) {
+    if (key.startsWith(prefix)) bumpChannel(prefix);
+  }
+}
+
+// Advance the channel for `prefix` itself plus any broader registered
+// channel it sits under (e.g. invalidating "rental:dashboard-summary:v4:"
+// also moves a "rental:" channel, if one is registered).
+function bumpChannelsForPrefix(prefix) {
+  if (prefix == null) return;
+  bumpChannel(prefix);
+  for (const registered of [...channelGenerations.keys()]) {
+    if (registered !== prefix && prefix.startsWith(registered)) bumpChannel(registered);
+  }
+}
+
+/** The effective owner id this cache is scoped to, or null when not yet established for the current actor. */
+export function getEffectiveOwnerId() {
+  return effectiveOwnerId;
+}
+
+/**
+ * Bind the effective owner for the current actor. Called by the fetch
+ * client after a response's canonicalOwnerId is validated.
+ *
+ * First establishment (no owner yet): set it. No epoch bump, no clear,
+ * no notify — nothing in memory can belong to a different owner yet (no
+ * entry is ever written before the owner is established), and the
+ * establishing fetch's own result must commit, not be orphaned by an
+ * epoch move it caused.
+ *
+ * Owner change (same actor, new owner — e.g. a workspace switch or a
+ * revoked membership): this is an identity-level change. The epoch bumps,
+ * in-memory entries/in-flight work/versions are dropped, channel
+ * generations reset, and subscribers are notified, exactly as
+ * setCacheIdentity does — the old owner's data must never be served or
+ * hydrated again under the new owner. The caller (the validating client)
+ * rejects the response that carried the new owner, so the new scope is
+ * established by a fresh fetch, never by committing the detecting one.
+ */
+export function setEffectiveOwnerId(ownerId) {
+  const next = ownerId ?? null;
+  if (next === effectiveOwnerId) return;
+  const hadOwner = effectiveOwnerId != null;
+  effectiveOwnerId = next;
+  if (!hadOwner) return; // establishment, not a change — see above
+  identityEpoch += 1;
+  entries.clear();
+  inflight.clear();
+  versions.clear();
+  channelGenerations.clear();
+  for (const key of listeners.keys()) notify(key);
+}
+
 // Bumped on every identity change (and full cache clear). In-flight fetches
 // capture the epoch at start; a resolution that arrives after the epoch moved
 // is dropped -- otherwise a late response from user A's request could be
@@ -60,10 +191,19 @@ export function setCacheIdentity(identityId) {
   const next = identityId ?? null;
   if (next === cacheIdentity) return;
   cacheIdentity = next;
+  // The new actor's owner is unknown until a validated server response
+  // establishes it — FR3 (P1.2) removed the persisted scope hint, which
+  // could hydrate the previous owner's financial payload before the
+  // current authority was established. The first render after a sign-in
+  // or reload is unhydrated for owner-scoped keys until the first
+  // authoritative response binds the scope (see the owner-scoped disk
+  // gate); non-owner-scoped entries hydrate as before.
+  effectiveOwnerId = null;
   identityEpoch += 1; // orphan every in-flight resolution from the previous identity
   entries.clear();
   inflight.clear();
   versions.clear();
+  channelGenerations.clear();
   for (const key of listeners.keys()) notify(key);
 }
 
@@ -71,9 +211,24 @@ function storageAvailable() {
   return typeof window !== "undefined" && typeof window.localStorage !== "undefined";
 }
 
-/** Disk namespace for the current identity, or null when there is no identity (fail closed). */
+/**
+ * Disk namespace for the current identity, or null when there is no identity (fail closed).
+ * The effective owner rides as a `~owner` suffix on the identity segment
+ * (FR2 P1.3): `forge.swr.v1:<actor>~<owner>:<key>`. The `~` keeps the
+ * single-`:` data-key parse in dropPersistedPrefix intact (owner and actor
+ * ids are UUIDs and never contain `~`), and the suffix is omitted while
+ * the owner is unknown so pre-establishment entries keep the old format.
+ * An entry written under owner A is unreachable under owner B (different
+ * namespace) and under "unscoped" — so a persisted financial payload can
+ * never hydrate until the authoritative scope is established. The
+ * owner-scoped disk gate (FR3 P1.2) covers the remaining hole: while the
+ * owner is unknown the current namespace IS the actor-only one, so a
+ * legacy entry planted there is blocked by the gate, not the namespace.
+ */
 function identityPrefix() {
-  return cacheIdentity == null ? null : `${PERSIST_PREFIX}${cacheIdentity}:`;
+  if (cacheIdentity == null) return null;
+  const ownerSuffix = effectiveOwnerId == null ? "" : `~${effectiveOwnerId}`;
+  return `${PERSIST_PREFIX}${cacheIdentity}${ownerSuffix}:`;
 }
 
 function diskKey(key) {
@@ -83,6 +238,13 @@ function diskKey(key) {
 
 function persistEntry(key, entry) {
   if (!storageAvailable() || key == null || entry == null) return;
+  // FR3 (P1.2): never persist owner-scoped financial data before the
+  // scope is established — a disk entry written while the owner is
+  // unknown could hydrate under the wrong scope later. The fetch client
+  // establishes the owner during response validation, before the hook
+  // commits the entry, so this is defense in depth, not the primary
+  // barrier; a refused write stays memory-only for this session.
+  if (effectiveOwnerId == null && isOwnerScopedKey(key)) return;
   const name = diskKey(key);
   if (name == null) return; // no identity: memory-only
   // Never persist error states -- the disk keeps the last good copy, so a cold
@@ -105,6 +267,14 @@ function persistEntry(key, entry) {
 
 function readPersistedEntry(key) {
   if (!storageAvailable() || key == null) return undefined;
+  // FR3 (P1.2): an owner-scoped entry never hydrates before the scope is
+  // established — not even one paint. This covers entries planted under
+  // the pre-establishment (actor-only) namespace as well as the owner
+  // namespace: while the owner is unknown the current namespace IS the
+  // actor-only one, so a namespace check alone would serve a legacy
+  // entry. The entry is left on disk (not deleted): once a validated
+  // response establishes the owner, the owner-namespaced copy hydrates.
+  if (effectiveOwnerId == null && isOwnerScopedKey(key)) return undefined;
   const name = diskKey(key);
   if (name == null) return undefined; // no identity: never hydrate from disk
   try {
@@ -299,12 +469,27 @@ export function patchCacheEntry(key, updater) {
   if (next === undefined) return false;
   versions.set(key, (versions.get(key) ?? 0) + 1);
   inflight.delete(key);
+  // FR2 (P1.3): a confirmed patch is a mutation of this key's data — the
+  // channel moves too, so an in-flight read that started before the patch
+  // is stale and cannot be joined or committed afterwards.
+  bumpChannelsForKey(key);
   setEntry(key, { data: next, error: "", updatedAt: Date.now() });
   return true;
 }
 
 /** Drop the cached entry so the next read refetches. In-flight work is orphaned. */
 export function invalidate(key) {
+  invalidateEntry(key);
+  // FR2 (P1.3): advance the invalidation channel(s) this key belongs to,
+  // so a second consumer's own in-flight dedup (the rental summary
+  // client) retires its pre-mutation promise instead of joining it.
+  bumpChannelsForKey(key);
+}
+
+// The entry/version/inflight/disk/notify half of invalidate, without the
+// channel bump — invalidatePrefix uses it so one prefix invalidation
+// moves each affected channel exactly once (not once per matching key).
+function invalidateEntry(key) {
   versions.set(key, (versions.get(key) ?? 0) + 1);
   inflight.delete(key);
   entries.delete(key);
@@ -315,8 +500,14 @@ export function invalidate(key) {
 /** Invalidate every key starting with prefix (e.g. "property-expenses:"). */
 export function invalidatePrefix(prefix) {
   for (const key of [...entries.keys(), ...inflight.keys(), ...versions.keys()]) {
-    if (key.startsWith(prefix)) invalidate(key);
+    if (key.startsWith(prefix)) invalidateEntry(key);
   }
+  // The channel for the prefix itself moves exactly once per call — even
+  // when no key was in memory (a disk-only key has no in-flight promise
+  // to retire, but the next fetch must still not join work that predates
+  // this invalidation). The per-key bumps are folded into this single
+  // bump so the generation is a clean per-invalidation counter.
+  bumpChannelsForPrefix(prefix);
   // Persisted-only keys: entries that live on disk but were never loaded into
   // memory this session would otherwise survive and hydrate stale data.
   dropPersistedPrefix(prefix);
@@ -337,7 +528,9 @@ export function clearSWRCache() {
   inflight.clear();
   versions.clear();
   listeners.clear();
+  channelGenerations.clear();
   cacheIdentity = null;
+  effectiveOwnerId = null;
   identityEpoch += 1; // orphan every in-flight resolution
   clearPersistedEntries();
 }
