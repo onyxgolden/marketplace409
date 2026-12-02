@@ -2493,8 +2493,10 @@ mod tests {
 
     #[test]
     fn launch_spec_rejects_empty_args() {
+        // Absolute program (via temp_dir, portable) so the failure
+        // is genuinely about the empty argument, not the path.
         let spec = LaunchSpec::new(
-            PathBuf::from("/abs/helper.exe"),
+            std::env::temp_dir().join("helper.exe"),
             vec![OsString::from("")],
         );
         assert!(matches!(
@@ -2505,8 +2507,12 @@ mod tests {
 
     #[test]
     fn launch_spec_accepts_absolute_program() {
+        // temp_dir() is absolute on every platform; a Unix-style
+        // "/abs/..." literal is NOT absolute on Windows (no drive
+        // prefix), so it must not be used here.
+        let program = std::env::temp_dir().join("helper.exe");
         let spec = LaunchSpec::new(
-            PathBuf::from("/abs/helper.exe"),
+            program,
             vec![OsString::from("--mode"), OsString::from("sleep")],
         )
         .with_env(OsString::from("HELPER_MODE"), Some(OsString::from("ok")))
