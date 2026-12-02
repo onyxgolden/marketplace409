@@ -125,7 +125,7 @@ fn assert_heartbeat_stopped(path: &PathBuf) {
 // single RESULT ok frame, exit 0, reconciled with tree empty.
 #[test]
 fn w01_happy_path_result_ok_reconciled() {
-    let _guard = TEST_LOCK.lock().unwrap();
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let expected_file = temp_file("w01");
     std::fs::write(&expected_file, b"bytes").unwrap();
     let attempt = launch("w01", "sleep", &["100"], fast_deadlines());
@@ -148,7 +148,7 @@ fn w01_happy_path_result_ok_reconciled() {
 // must be dead after finalize, proved by its stopped heartbeat.
 #[test]
 fn w02_cancel_kills_grandchild_tree() {
-    let _guard = TEST_LOCK.lock().unwrap();
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let hb = temp_file("w02-hb");
     let attempt = launch(
         "w02",
@@ -179,7 +179,7 @@ fn w02_cancel_kills_grandchild_tree() {
 // W03 — cancel before any RESULT frame: Cancelled, no late publish.
 #[test]
 fn w03_cancel_before_result_is_cancelled() {
-    let _guard = TEST_LOCK.lock().unwrap();
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let attempt = launch("w03", "never-exit", &[], fast_deadlines());
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(attempt.request_cancel(), CancelRequest::Accepted);
@@ -196,7 +196,7 @@ fn w03_cancel_before_result_is_cancelled() {
 // ok frame and the descendant is dead.
 #[test]
 fn w04_direct_exit_with_lingering_descendant() {
-    let _guard = TEST_LOCK.lock().unwrap();
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let hb = temp_file("w04-hb");
     let expected_file = temp_file("w04");
     std::fs::write(&expected_file, b"bytes").unwrap();
@@ -221,7 +221,7 @@ fn w04_direct_exit_with_lingering_descendant() {
 // fails with a timeout, proved by the stopped heartbeat.
 #[test]
 fn w05_attempt_deadline_kills_and_fails() {
-    let _guard = TEST_LOCK.lock().unwrap();
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let hb = temp_file("w05-hb");
     let mut deadlines = Deadlines::for_tests();
     deadlines.attempt = Duration::from_secs(1);
@@ -251,7 +251,7 @@ fn w05_attempt_deadline_kills_and_fails() {
 // the reconciler confirms it, the attempt succeeds as late.
 #[test]
 fn w06_late_publish_confirmed_after_cancel() {
-    let _guard = TEST_LOCK.lock().unwrap();
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let out = temp_file("w06-out");
     let attempt = launch(
         "w06",
@@ -289,7 +289,7 @@ fn w06_late_publish_confirmed_after_cancel() {
 // all fail; none is ever treated as success.
 #[test]
 fn w07_frame_validation() {
-    let _guard = TEST_LOCK.lock().unwrap();
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for (tag, mode, args, hint) in [
         ("w07a", "no-result", vec![], "no valid RESULT frame"),
         ("w07b", "two-results", vec![], "no valid RESULT frame"),
@@ -321,7 +321,7 @@ fn w07_frame_validation() {
 // helper records both in a probe file.
 #[test]
 fn w08_stdin_null_and_env_pass_through() {
-    let _guard = TEST_LOCK.lock().unwrap();
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let probe = temp_file("w08-probe");
     let id = identity("w08");
     let spec = LaunchSpec::new(
@@ -359,7 +359,7 @@ fn w08_stdin_null_and_env_pass_through() {
 // Uncertain; the attempt is then finalized cleanly.
 #[test]
 fn w09_uncertain_is_blocking_not_a_pass() {
-    let _guard = TEST_LOCK.lock().unwrap();
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let attempt = launch("w09", "never-exit", &[], fast_deadlines());
     std::thread::sleep(Duration::from_millis(200));
     let disp = attempt.shutdown(Duration::from_millis(1));
@@ -382,7 +382,7 @@ fn w09_uncertain_is_blocking_not_a_pass() {
 // they are Failed, not Uncertain.
 #[test]
 fn w09b_launch_faults_fail_clean() {
-    let _guard = TEST_LOCK.lock().unwrap();
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for (tag, fault) in [
         (
             "w09b1",
@@ -443,7 +443,7 @@ fn w09b_launch_faults_fail_clean() {
 // W10 — no handle/thread leak over 20 launch/finalize cycles.
 #[test]
 fn w10_no_handle_or_thread_leak_over_cycles() {
-    let _guard = TEST_LOCK.lock().unwrap();
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let handles_before =
         OwnedProcess::current_process_handle_count().expect("W10: handle count readable");
     let threads_before = current_process_thread_count().expect("W10: thread count readable");
@@ -475,7 +475,7 @@ fn w10_no_handle_or_thread_leak_over_cycles() {
 // reports each disposition; none is uncertain.
 #[test]
 fn registry_shutdown_all_cancels_live_attempts() {
-    let _guard = TEST_LOCK.lock().unwrap();
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let registry = AttemptRegistry::new();
     let a1 = launch("reg1", "never-exit", &[], fast_deadlines());
     let a2 = launch("reg2", "never-exit", &[], fast_deadlines());
@@ -486,7 +486,29 @@ fn registry_shutdown_all_cancels_live_attempts() {
         .reserve(Arc::clone(&a2) as Arc<dyn AttemptControl>)
         .expect("reserve a2");
     assert_eq!(registry.len(), 2);
+    // The synthesis worker thread owns finalize; the registry's
+    // shutdown only cancels and waits for the worker's terminal
+    // disposition. Spawn the workers first so the cancel has a
+    // finalize loop to observe it.
+    let h1 = {
+        let a = Arc::clone(&a1);
+        std::thread::spawn(move || a.finalize(&NoopReconciler, None))
+    };
+    let h2 = {
+        let a = Arc::clone(&a2);
+        std::thread::spawn(move || a.finalize(&NoopReconciler, None))
+    };
     let outcomes = registry.request_shutdown_all(Duration::from_secs(10));
+    let d1 = h1.join().expect("finalize thread 1");
+    let d2 = h2.join().expect("finalize thread 2");
+    assert!(
+        matches!(d1, AttemptDisposition::Cancelled { .. }),
+        "worker 1 must Cancel, got {d1:?}"
+    );
+    assert!(
+        matches!(d2, AttemptDisposition::Cancelled { .. }),
+        "worker 2 must Cancel, got {d2:?}"
+    );
     assert_eq!(outcomes.len(), 2);
     assert!(
         outcomes
