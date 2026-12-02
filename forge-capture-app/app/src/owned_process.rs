@@ -322,9 +322,26 @@ impl AttemptPhase {
 /// a reconciliation's tree proof survives a restart.)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TreeZeroProof {
-    pub active_processes: u32,
-    pub job_signaled: bool,
-    pub waited_ms: u64,
+    active_processes: u32,
+    job_signaled: bool,
+    waited_ms: u64,
+}
+
+impl TreeZeroProof {
+    /// Read-only accessors (FR7 P1.1): the fields are private so
+    /// no caller can fabricate a proof by assigning them; a proof
+    /// is only built from an actual job query.
+    pub fn active_processes(&self) -> u32 {
+        self.active_processes
+    }
+
+    pub fn job_signaled(&self) -> bool {
+        self.job_signaled
+    }
+
+    pub fn waited_ms(&self) -> u64 {
+        self.waited_ms
+    }
 }
 
 /// Typed verified evidence for a reconciliation (FR6 P1.1): a
@@ -341,16 +358,47 @@ pub struct TreeZeroProof {
 /// it never substitutes for the typed fields.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ReconciliationEvidence {
-    pub tree_zero: TreeZeroProof,
-    pub readers_drained: bool,
-    pub publication: ReconcileOutcome,
-    pub cleanup_verified: bool,
-    pub reference: String,
+    tree_zero: TreeZeroProof,
+    readers_drained: bool,
+    publication: ReconcileOutcome,
+    cleanup_verified: bool,
+    reference: String,
 }
 
 impl ReconciliationEvidence {
+    /// Read-only accessors (FR7 P1.1): the fields are private so
+    /// no caller can fabricate evidence by assigning them.
+    /// Evidence only arrives deserialized from the store (where
+    /// it was written by a verified operation) or, in tests, from
+    /// the test-only constructors below.
+    pub fn tree_zero(&self) -> TreeZeroProof {
+        self.tree_zero
+    }
+
+    pub fn readers_drained(&self) -> bool {
+        self.readers_drained
+    }
+
+    pub fn publication(&self) -> &ReconcileOutcome {
+        &self.publication
+    }
+
+    pub fn cleanup_verified(&self) -> bool {
+        self.cleanup_verified
+    }
+
+    pub fn reference(&self) -> &str {
+        &self.reference
+    }
+
     /// A fully proved reconciliation: tree zero, readers drained,
     /// publication confirmed by the registry, cleanup verified.
+    /// Test-only (FR7 P1.1): production code has no constructor
+    /// that manufactures evidence from an arbitrary reference —
+    /// evidence only arrives deserialized from the store, where
+    /// it was written by actual verified operations. Recovery
+    /// stays HOLD until a real proof path exists.
+    #[cfg(test)]
     pub fn verified(reference: &str) -> Self {
         Self {
             tree_zero: TreeZeroProof {
@@ -370,6 +418,8 @@ impl ReconciliationEvidence {
     /// An unproved reconciliation: no typed proof at all. It
     /// exists so tests (and callers) can name the failure mode
     /// explicitly instead of passing an arbitrary string.
+    /// Test-only (FR7 P1.1), like `verified` above.
+    #[cfg(test)]
     pub fn unproved(reference: &str) -> Self {
         Self {
             tree_zero: TreeZeroProof {
@@ -1689,8 +1739,10 @@ impl AttemptRegistry {
         };
         // FR6 P1.1: ONE store guard across the load and the latest
         // computation, so no writer can append between the read
-        // and the successor binding.
-        let _store_guard = record_store_lock_for(Some(&record_dir));
+        // and the successor binding. FR7 P1.1: a lock failure is a
+        // typed error — verify refuses, never degrades.
+        let _store_guard = record_store_lock_for(Some(&record_dir))
+            .map_err(|e| format!("cannot verify a reconciliation successor: {e}"))?;
         let (records, warnings) = load_attempt_records_locked(&record_dir);
         if !warnings.is_empty() {
             return Err(format!(
@@ -1744,7 +1796,7 @@ impl AttemptRegistry {
                 ));
             }
         };
-        if evidence.reference != reference {
+        if evidence.reference() != reference {
             return Err(format!(
                 "latest reconciled record for attempt {} carries evidence for a different reference; re-verify with its exact reference",
                 identity.attempt_id
@@ -1847,7 +1899,10 @@ impl AttemptRegistry {
         // store — the same order restore_blocked uses; no path
         // takes the registry lock while holding the store guard.)
         let mut guard = self.inner.lock().unwrap();
-        let _store_guard = record_store_lock_for(Some(&canonical_store));
+        // FR7 P1.1: a lock failure is a typed error — release
+        // refuses, never degrades.
+        let _store_guard = record_store_lock_for(Some(&canonical_store))
+            .map_err(|e| format!("cannot release a blocked attempt: {e}"))?;
         self.release_blocked_locked(&mut guard, &canonical_store, &key, successor)
     }
 
@@ -2665,7 +2720,7 @@ impl AttemptRecord {
             request_token: identity.request_token.clone(),
             phase: format!("{:?}", AttemptPhase::Reconciled),
             disposition: "reconciled".to_string(),
-            reason: truncate_reason(&evidence.reference),
+            reason: truncate_reason(evidence.reference()),
             publication_proof: None,
             late_commit: false,
             recorded_unix_secs,
@@ -2765,7 +2820,9 @@ fn append_reconciled_record(
     identity: &AttemptIdentity,
     evidence: &ReconciliationEvidence,
 ) -> Result<PathBuf, String> {
-    let _guard = record_store_lock_for(Some(record_dir));
+    // FR7 P1.1: a lock failure is a typed error — the operator
+    // helper refuses, never degrades.
+    let _guard = record_store_lock_for(Some(record_dir)).map_err(|e| e.to_string())?;
     append_reconciled_record_locked(record_dir, identity, evidence)
 }
 
@@ -2855,6 +2912,19 @@ struct TestAppendFault {
     /// The bytes are on disk but unproven; the locked append
     /// must truncate them back off (FR6 P1.3).
     fail_sync: bool,
+    /// Write only a prefix of the line, then report the write as
+    /// failed (FR7 P1.3): the torn bytes must be rolled back or
+    /// the store marked uncertain — never left as a readable
+    /// record.
+    partial_write: bool,
+    /// Report the rollback truncation as failed (FR7 P1.3): the
+    /// unproven bytes stay in the file and the store must be
+    /// marked uncertain, so no decision certifies them.
+    fail_truncate: bool,
+    /// Report the directory sync as failed (FR7 P1.3): the
+    /// append must fail — a directory sync is required, not
+    /// best-effort.
+    fail_dir_sync: bool,
     /// True while an append for this store is inside its delay.
     /// A test waits on this as a barrier: it proves the append
     /// has started and is stalled, so a concurrent operation
@@ -2879,6 +2949,9 @@ fn test_append_fault_set(dir: &std::path::Path, delay_ms: u64, fail: bool) {
             delay_ms,
             fail,
             fail_sync: false,
+            partial_write: false,
+            fail_truncate: false,
+            fail_dir_sync: false,
             entered: false,
             entered_count: 0,
         },
@@ -2894,6 +2967,112 @@ fn test_append_fault_set_sync(dir: &std::path::Path, fail_sync: bool) {
         .unwrap_or_else(|e| e.into_inner());
     let entry = faults.entry(dir.to_path_buf()).or_default();
     entry.fail_sync = fail_sync;
+}
+
+/// Set only the partial_write fault for a store (FR7 P1.3): the
+/// append writes a prefix of the line, then reports the write as
+/// failed.
+#[cfg(test)]
+fn test_append_fault_set_partial(dir: &std::path::Path, partial_write: bool) {
+    let mut faults = TEST_RECORD_APPEND_FAULTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let entry = faults.entry(dir.to_path_buf()).or_default();
+    entry.partial_write = partial_write;
+}
+
+/// Set only the fail_truncate fault for a store (FR7 P1.3): the
+/// rollback truncation after a failed sync/write is reported failed,
+/// so the unproven bytes stay in the file.
+#[cfg(test)]
+fn test_append_fault_set_truncate(dir: &std::path::Path, fail_truncate: bool) {
+    let mut faults = TEST_RECORD_APPEND_FAULTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let entry = faults.entry(dir.to_path_buf()).or_default();
+    entry.fail_truncate = fail_truncate;
+}
+
+/// Set only the fail_dir_sync fault for a store (FR7 P1.3): the
+/// directory sync after a write is reported failed.
+#[cfg(test)]
+fn test_append_fault_set_dir_sync(dir: &std::path::Path, fail_dir_sync: bool) {
+    let mut faults = TEST_RECORD_APPEND_FAULTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let entry = faults.entry(dir.to_path_buf()).or_default();
+    entry.fail_dir_sync = fail_dir_sync;
+}
+
+/// Test-only fault injection for the record-store lock file (FR7
+/// P1.1/P1.2): stall or fail the lock-file open, or fail the OS
+/// lock call with a non-`WouldBlock` error. The lock must never
+/// degrade to process-only on these failures — it must return a
+/// typed error — and the bounded timeout path must never open the
+/// lock file at all. Keyed by the record directory, like the
+/// append faults.
+#[cfg(test)]
+static TEST_STORE_LOCK_FAULTS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, TestStoreLockFault>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+#[cfg(test)]
+#[derive(Clone, Copy, Default)]
+struct TestStoreLockFault {
+    /// Stall the lock-file open this long (ms).
+    stall_open_ms: u64,
+    /// Fail the lock-file open with a synthetic I/O error.
+    fail_open: bool,
+    /// Fail the OS lock call with a synthetic non-`WouldBlock`
+    /// I/O error.
+    fail_lock: bool,
+    /// True while a lock-file open for this store is inside its
+    /// stall. A test waits on this as a barrier — and, for the
+    /// bounded timeout path, asserts it NEVER becomes true (the
+    /// timeout path must not touch the lock file at all).
+    entered_open: bool,
+}
+
+#[cfg(test)]
+fn test_store_lock_fault_set(dir: &std::path::Path, fault: TestStoreLockFault) {
+    let mut faults = TEST_STORE_LOCK_FAULTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    faults.insert(dir.to_path_buf(), fault);
+}
+
+#[cfg(test)]
+fn test_store_lock_fault_get(dir: &std::path::Path) -> TestStoreLockFault {
+    let faults = TEST_STORE_LOCK_FAULTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    faults.get(dir).copied().unwrap_or_default()
+}
+
+#[cfg(test)]
+fn test_store_lock_fault_mark_entered_open(dir: &std::path::Path) {
+    let mut faults = TEST_STORE_LOCK_FAULTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(f) = faults.get_mut(dir) {
+        f.entered_open = true;
+    }
+}
+
+#[cfg(test)]
+fn test_store_lock_fault_entered_open(dir: &std::path::Path) -> bool {
+    let faults = TEST_STORE_LOCK_FAULTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    faults.get(dir).map(|f| f.entered_open).unwrap_or(false)
+}
+
+#[cfg(test)]
+fn test_store_lock_fault_clear(dir: &std::path::Path) {
+    let mut faults = TEST_STORE_LOCK_FAULTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    faults.remove(dir);
 }
 
 #[cfg(test)]
@@ -2958,17 +3137,52 @@ struct StoreLockGuard {
     _file: Option<std::fs::File>,
 }
 
+/// A typed record-store lock failure (FR7 P1.1). A bound durable
+/// store must never degrade to process-only exclusion on a lock
+/// error: the caller gets this error, performs zero writes and
+/// zero releases, and holds. `OpenFailed` is the lock file
+/// itself failing to open (or create); `LockFailed` is a
+/// non-`WouldBlock` OS lock error. Contention is NOT an error:
+/// the blocking path blocks on it and the try path returns
+/// `Ok(None)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StoreLockError {
+    OpenFailed(String),
+    LockFailed(String),
+}
+
+impl std::fmt::Display for StoreLockError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StoreLockError::OpenFailed(e) => {
+                write!(f, "record store lock open failed: {e}")
+            }
+            StoreLockError::LockFailed(e) => {
+                write!(f, "record store lock failed: {e}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for StoreLockError {}
+
 /// Acquire the shared record-store guard for a store (poison is
 /// recovered: a poisoned lock still guards the store; the caller
 /// re-verifies the store contents under it). The OS file lock
-/// blocks until acquired, like the process mutex.
-fn record_store_lock_for(dir: Option<&Path>) -> StoreLockGuard {
+/// blocks until acquired, like the process mutex. FR7 P1.1: a
+/// lock-file open error or a non-`WouldBlock` lock error is a
+/// typed [`StoreLockError`] — the caller must fail closed (zero
+/// writes, zero releases), never degrade to process-mutex-only.
+fn record_store_lock_for(dir: Option<&Path>) -> Result<StoreLockGuard, StoreLockError> {
     let process = RECORD_STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let file = dir.and_then(|d| store_lock_file(d));
-    StoreLockGuard {
+    let file = match dir {
+        None => None,
+        Some(d) => Some(store_lock_file(d)?),
+    };
+    Ok(StoreLockGuard {
         _process: process,
         _file: file,
-    }
+    })
 }
 
 /// Acquire the shared record-store guard with no store directory
@@ -2977,18 +3191,24 @@ fn record_store_lock_for(dir: Option<&Path>) -> StoreLockGuard {
 /// process mutex without a store.
 #[cfg(test)]
 fn record_store_lock() -> StoreLockGuard {
-    record_store_lock_for(None)
+    record_store_lock_for(None).expect("the test-only process-mutex-only lock must acquire")
 }
 
 /// Try to acquire the shared record-store guard within `bound`
-/// (FR6 P1.3): returns `None` on timeout instead of blocking.
+/// (FR6 P1.3): returns `Ok(None)` on timeout instead of blocking.
 /// The bounded caller (a takeover, a repair) uses this so a
 /// stalled filesystem can never make it wait unbounded; the
 /// durable worker (a terminal commit) keeps the blocking
-/// acquisition. Retries on `WouldBlock` contention only; a plain
-/// I/O error opening the lock file degrades to process-mutex-only
-/// like the blocking path.
-fn try_record_store_lock_for(dir: Option<&Path>, bound: Duration) -> Option<StoreLockGuard> {
+/// acquisition. Retries on `WouldBlock` contention only. FR7
+/// P1.1: a plain I/O error opening the lock file, or a
+/// non-`WouldBlock` OS lock error, is a typed
+/// [`StoreLockError`] — never a silent degrade to
+/// process-mutex-only, and never `Ok(None)` (contention alone
+/// returns `Ok(None)`).
+fn try_record_store_lock_for(
+    dir: Option<&Path>,
+    bound: Duration,
+) -> Result<Option<StoreLockGuard>, StoreLockError> {
     use fs2::FileExt;
     let deadline = std::time::Instant::now() + bound;
     loop {
@@ -3002,7 +3222,7 @@ fn try_record_store_lock_for(dir: Option<&Path>, bound: Duration) -> Option<Stor
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => {
                 if std::time::Instant::now() >= deadline {
-                    return None;
+                    return Ok(None);
                 }
                 std::thread::sleep(std::time::Duration::from_millis(5));
                 continue;
@@ -3011,60 +3231,66 @@ fn try_record_store_lock_for(dir: Option<&Path>, bound: Duration) -> Option<Stor
         let file = match dir {
             None => None,
             Some(d) => match open_store_lock_file(d) {
-                Ok(f) => match f.try_lock_exclusive() {
-                    Ok(()) => Some(f),
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        // Another process holds the file lock;
-                        // drop the process mutex and retry
-                        // until the bound.
-                        drop(process);
-                        if std::time::Instant::now() >= deadline {
-                            return None;
+                Ok(f) => {
+                    // Test-only (FR7 P1.1): a synthetic
+                    // non-`WouldBlock` lock error. It is a typed
+                    // error, never a degrade.
+                    #[cfg(test)]
+                    if test_store_lock_fault_get(d).fail_lock {
+                        return Err(StoreLockError::LockFailed(
+                            "test-injected store lock failure".to_string(),
+                        ));
+                    }
+                    match f.try_lock_exclusive() {
+                        Ok(()) => Some(f),
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            // Another process holds the file lock;
+                            // drop the process mutex and retry
+                            // until the bound.
+                            drop(process);
+                            if std::time::Instant::now() >= deadline {
+                                return Ok(None);
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                            continue;
                         }
-                        std::thread::sleep(std::time::Duration::from_millis(5));
-                        continue;
+                        Err(e) => {
+                            // A non-`WouldBlock` lock error:
+                            // fail closed, never degrade.
+                            return Err(StoreLockError::LockFailed(e.to_string()));
+                        }
                     }
-                    Err(_) => {
-                        // A plain I/O error: degrade to
-                        // process-mutex-only.
-                        None
-                    }
-                },
-                Err(_) => None,
+                }
+                Err(e) => {
+                    return Err(StoreLockError::OpenFailed(e.to_string()));
+                }
             },
         };
-        return Some(StoreLockGuard {
+        return Ok(Some(StoreLockGuard {
             _process: process,
             _file: file,
-        });
+        }));
     }
 }
 
 /// Open (creating) the store's interprocess lock file, then take
-/// the blocking exclusive OS lock on it. Returns `None` on a plain
-/// I/O error (the caller degrades to process-mutex-only).
-fn store_lock_file(dir: &Path) -> Option<std::fs::File> {
+/// the blocking exclusive OS lock on it. FR7 P1.1: every failure
+/// is a typed [`StoreLockError`] — the caller must fail closed,
+/// never degrade to process-mutex-only.
+fn store_lock_file(dir: &Path) -> Result<std::fs::File, StoreLockError> {
     use fs2::FileExt;
-    let file = match open_store_lock_file(dir) {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!(
-                "owned_process: cannot open record-store lock file in {}: {e}; continuing with the process-local lock only",
-                dir.display()
-            );
-            return None;
-        }
-    };
-    match file.lock_exclusive() {
-        Ok(()) => Some(file),
-        Err(e) => {
-            eprintln!(
-                "owned_process: cannot lock record-store lock file in {}: {e}; continuing with the process-local lock only",
-                dir.display()
-            );
-            None
-        }
+    let file = open_store_lock_file(dir).map_err(|e| StoreLockError::OpenFailed(e.to_string()))?;
+    // Test-only (FR7 P1.1): a synthetic non-`WouldBlock` lock
+    // error. It is a typed error, never a degrade.
+    #[cfg(test)]
+    if test_store_lock_fault_get(dir).fail_lock {
+        return Err(StoreLockError::LockFailed(
+            "test-injected store lock failure".to_string(),
+        ));
     }
+    file.lock_exclusive()
+        .map(|()| file)
+        .map_err(|e| StoreLockError::LockFailed(e.to_string()))
 }
 
 /// Open (creating) `<dir>/.store.lock`. The file carries no data;
@@ -3075,6 +3301,24 @@ fn store_lock_file(dir: &Path) -> Option<std::fs::File> {
 /// exists); a load that creates an empty dir still reads an empty
 /// store.
 fn open_store_lock_file(dir: &Path) -> std::io::Result<std::fs::File> {
+    // Test-only (FR7 P1.1/P1.2): stall or fail the lock-file open.
+    // The stall is a barrier: `entered_open` proves the open was
+    // attempted, so a test can assert a path never touches the lock
+    // file at all.
+    #[cfg(test)]
+    {
+        let fault = test_store_lock_fault_get(dir);
+        if fault.stall_open_ms > 0 {
+            test_store_lock_fault_mark_entered_open(dir);
+            std::thread::sleep(std::time::Duration::from_millis(fault.stall_open_ms));
+        }
+        if fault.fail_open {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "test-injected store lock open failure",
+            ));
+        }
+    }
     std::fs::create_dir_all(dir)?;
     std::fs::OpenOptions::new()
         .create(true)
@@ -3089,6 +3333,62 @@ fn open_store_lock_file(dir: &Path) -> std::io::Result<std::fs::File> {
 /// durable worker holds. Short enough to keep a timeout waiter
 /// within its budget, long enough to absorb ordinary contention.
 const TAKEOVER_LOCK_BOUND: Duration = Duration::from_millis(250);
+
+/// One framed record line (FR7 P1.3): strict framing for the
+/// record store. The checksum is `record_digest(&record)`
+/// (SHA-256 over the canonical record JSON); the loader requires
+/// `v == 1` and a matching checksum, and — for certification — a
+/// matching commit line (see [`FramedCommit`]). A bare record JSON
+/// line (the pre-FR7 format) is not a frame and is skipped with
+/// an `uncertain:` warning: no legacy fallback.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct FramedRecord {
+    v: u32,
+    sha256: String,
+    record: AttemptRecord,
+}
+
+/// The commit line for one framed record (FR7 P1.3): the second
+/// line of a two-phase append. A record is certified only when
+/// its frame line AND its commit line are both durable in the
+/// file — a frame line without its commit line is an uncertain
+/// write (its sync, dir sync, or readback failed, or the process
+/// crashed mid-append) and is never loaded as a decision. This
+/// is durable in the bytes themselves, so it survives a real
+/// crash/restart: no process-local state is needed to keep an
+/// unproven write uncertain.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct FramedCommit {
+    v: u32,
+    commit: String,
+}
+
+/// Sync a record directory (FR7 P1.3): the file's creation and
+/// size must survive a crash, not just its contents. Unix: open
+/// the directory and sync it. Windows: open with
+/// `FILE_FLAG_BACKUP_SEMANTICS` (`0x02000000`) and flush. A
+/// failure fails the append — directory sync is required, not
+/// best-effort.
+fn sync_record_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::fs::File::open(dir)?.sync_all()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(0x02000000) // FILE_FLAG_BACKUP_SEMANTICS
+            .open(dir)?
+            .sync_all()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = dir;
+        Ok(())
+    }
+}
 
 /// The stable digest of one record (FR6 P1.1): SHA-256 hex (64
 /// chars) over the record's canonical JSON (the serialized struct
@@ -3287,7 +3587,9 @@ fn latest_record_for_attempt<'a>(
 /// the lock (a terminal commit, a takeover claim) call the
 /// locked variant directly — the lock is not re-entrant.
 pub fn append_attempt_record(record_dir: &Path, record: &AttemptRecord) -> Result<PathBuf, String> {
-    let _guard = record_store_lock_for(Some(record_dir));
+    // FR7 P1.1: a lock failure is a typed error — the append
+    // fails, zero writes, never degrades.
+    let _guard = record_store_lock_for(Some(record_dir)).map_err(|e| e.to_string())?;
     append_attempt_record_locked(record_dir, record)
 }
 
@@ -3349,44 +3651,118 @@ fn append_attempt_record_locked(
             }
         }
     }
-    std::fs::create_dir_all(record_dir)
-        .map_err(|e| format!("cannot create record dir: {e}"))?;
+    std::fs::create_dir_all(record_dir).map_err(|e| format!("cannot create record dir: {e}"))?;
     let path = record_dir.join(format!("{}.jsonl", record.attempt_id));
-    let line = serde_json::to_string(record).map_err(|e| format!("cannot serialize record: {e}"))?;
-    use std::io::Write;
-    // FR6 P1.3 — the length before this append, so a failed sync
-    // can truncate the unproven bytes back off (below). A clean
-    // record that was written but never synced must never be
-    // readable as certification.
-    let prior_len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    // FR7 P1.3 — strict framed, two-phase append. The prior
+    // length is established FIRST: any metadata error other than
+    // NotFound fails the append before writing, so prior history
+    // is never truncated on unknown length.
+    let prior_len = match std::fs::metadata(&path) {
+        Ok(m) => m.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => {
+            return Err(format!(
+                "cannot establish prior record length for {}: {e}",
+                path.display()
+            ));
+        }
+    };
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&path)
         .map_err(|e| format!("cannot open record file: {e}"))?;
-    // One write for the whole line: a concurrent appender (a
-    // terminal installer racing a takeover) cannot interleave
+    // The frame line and its commit line: the record is certified
+    // only when BOTH are durable in the file.
+    let digest = record_digest(record);
+    let frame = FramedRecord {
+        v: 1,
+        sha256: digest.clone(),
+        record: record.clone(),
+    };
+    let frame_line =
+        serde_json::to_string(&frame).map_err(|e| format!("cannot serialize record: {e}"))?;
+    let frame_bytes = format!("{frame_line}\n");
+    let commit_line = serde_json::to_string(&FramedCommit {
+        v: 1,
+        commit: digest.clone(),
+    })
+    .map_err(|e| format!("cannot serialize record commit: {e}"))?;
+    let commit_bytes = format!("{commit_line}\n");
+    // Rollback: truncate to the prior length, sync, and verify
+    // the length. A failed or unverified rollback still returns
+    // Err from the append — the bytes left behind are uncertain
+    // by construction (a frame line without its commit line, or
+    // a torn frame line failing its digest), so the loader warns
+    // and skips them. No destructive truncation of prior history
+    // on unknown length: the prior length was established above.
+    let rollback = |file: &mut std::fs::File| -> bool {
+        #[cfg(test)]
+        let truncate_failed = {
+            let faults = TEST_RECORD_APPEND_FAULTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            faults
+                .get(record_dir)
+                .map(|f| f.fail_truncate)
+                .unwrap_or(false)
+        };
+        #[cfg(not(test))]
+        let truncate_failed = false;
+        if !truncate_failed {
+            let _ = file.set_len(prior_len);
+            let _ = file.sync_all();
+        }
+        std::fs::metadata(&path)
+            .map(|m| m.len() == prior_len)
+            .unwrap_or(false)
+    };
+    use std::io::Write;
+    // One write for the whole frame line: a concurrent appender
+    // (a terminal installer racing a takeover) cannot interleave
     // mid-line; the reader sees whole lines or none.
-    file.write_all(format!("{line}\n").as_bytes())
-        .map_err(|e| format!("cannot write record: {e}"))?;
-    // Durability: the record is the evidence a restart relies on,
-    // so it is fsynced before the caller is told it exists. A
-    // failed sync is a failed write, never a silent success.
-    // FR6 P1.3: on a sync failure the just-written bytes are
-    // truncated back to the pre-append length (best effort), so
-    // an unproven clean record can never be read back as
-    // certification — a compensating append is not safety proof.
+    // Test-only (FR7 P1.3): a partial write — a prefix of the
+    // frame line lands, then the write is reported failed.
+    #[cfg(test)]
+    let write_result = {
+        let partial_write = {
+            let faults = TEST_RECORD_APPEND_FAULTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            faults
+                .get(record_dir)
+                .map(|f| f.partial_write)
+                .unwrap_or(false)
+        };
+        if partial_write {
+            let half = frame_bytes.len() / 2;
+            let _ = file.write_all(&frame_bytes.as_bytes()[..half]);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "test-injected partial record write",
+            ))
+        } else {
+            file.write_all(frame_bytes.as_bytes())
+        }
+    };
+    #[cfg(not(test))]
+    let write_result = file.write_all(frame_bytes.as_bytes());
+    if let Err(e) = write_result {
+        rollback(&mut file);
+        return Err(format!("cannot write record: {e}"));
+    }
+    // Durability: the frame line is fsynced before the commit
+    // line is written. A failed sync is a failed write, never a
+    // silent success.
     // Test-only: the `fail_sync` fault reports the sync as failed
-    // after the write, so the truncation is testable.
+    // after the write (both syncs — a persistent sync failure
+    // fails every sync).
     #[cfg(test)]
     let fail_sync = {
         let faults = TEST_RECORD_APPEND_FAULTS
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        faults
-            .get(record_dir)
-            .map(|f| f.fail_sync)
-            .unwrap_or(false)
+        faults.get(record_dir).map(|f| f.fail_sync).unwrap_or(false)
     };
     let sync_result = file.sync_all();
     #[cfg(test)]
@@ -3399,17 +3775,83 @@ fn append_attempt_record_locked(
         sync_result
     };
     if let Err(e) = sync_result {
-        let _ = file.set_len(prior_len);
-        let _ = file.sync_all();
+        rollback(&mut file);
         return Err(format!("cannot sync record file: {e}"));
     }
-    // Best-effort directory sync (unix only) so the file's creation
-    // itself survives a crash. A failure here does not fail the
-    // write: the file sync above is the durability guarantee.
-    #[cfg(unix)]
+    // The commit line: written and synced after the frame line.
+    // Only when both lines are durable is the record certified.
+    if let Err(e) = file.write_all(commit_bytes.as_bytes()) {
+        rollback(&mut file);
+        return Err(format!("cannot write record commit: {e}"));
+    }
+    let sync_result = file.sync_all();
+    #[cfg(test)]
+    let sync_result = if fail_sync {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            "test-injected record sync failure",
+        ))
+    } else {
+        sync_result
+    };
+    if let Err(e) = sync_result {
+        rollback(&mut file);
+        return Err(format!("cannot sync record file: {e}"));
+    }
+    // Directory sync is REQUIRED (FR7 P1.3): the file's creation
+    // and size must survive a crash, not just its contents. A
+    // failure fails the append (with rollback), never a silent
+    // success.
+    let dir_sync_result = sync_record_dir(record_dir);
+    #[cfg(test)]
+    let dir_sync_result = {
+        let fail_dir_sync = {
+            let faults = TEST_RECORD_APPEND_FAULTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            faults
+                .get(record_dir)
+                .map(|f| f.fail_dir_sync)
+                .unwrap_or(false)
+        };
+        if fail_dir_sync {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "test-injected record dir sync failure",
+            ))
+        } else {
+            dir_sync_result
+        }
+    };
+    if let Err(e) = dir_sync_result {
+        rollback(&mut file);
+        return Err(format!("cannot sync record dir: {e}"));
+    }
+    // Exact durable readback (FR7 P1.3): re-read the appended
+    // byte range and verify it equals the written frame + commit
+    // bytes. A mismatch (or an unreadable range) fails the
+    // append — the record is not certified.
     {
-        if let Ok(dir) = std::fs::File::open(record_dir) {
-            let _ = dir.sync_all();
+        use std::io::{Read, Seek, SeekFrom};
+        let mut expected = frame_bytes.into_bytes();
+        expected.extend_from_slice(commit_bytes.as_bytes());
+        let readback = (|| -> std::io::Result<Vec<u8>> {
+            let mut f = std::fs::File::open(&path)?;
+            f.seek(SeekFrom::Start(prior_len))?;
+            let mut buf = Vec::new();
+            f.read_to_end(&mut buf)?;
+            Ok(buf)
+        })();
+        match readback {
+            Ok(bytes) if bytes == expected => {}
+            Ok(_) => {
+                rollback(&mut file);
+                return Err(format!("record readback mismatch for {}", path.display()));
+            }
+            Err(e) => {
+                rollback(&mut file);
+                return Err(format!("cannot read back record {}: {e}", path.display()));
+            }
         }
     }
     Ok(path)
@@ -3427,8 +3869,15 @@ fn append_attempt_record_locked(
 /// store. The public entry point acquires it and delegates to
 /// [`load_attempt_records_locked`].
 pub fn load_attempt_records(record_dir: &Path) -> (Vec<AttemptRecord>, Vec<String>) {
-    let _guard = record_store_lock_for(Some(record_dir));
-    load_attempt_records_locked(record_dir)
+    // FR7 P1.1: a lock failure is a typed error surfaced as an
+    // "unavailable" warning — zero records, never a degraded read.
+    match record_store_lock_for(Some(record_dir)) {
+        Ok(_guard) => load_attempt_records_locked(record_dir),
+        Err(e) => (
+            Vec::new(),
+            vec![format!("record store unavailable: {e}; no records loaded")],
+        ),
+    }
 }
 
 /// The locked loader (FR5 P1.2): the caller holds the shared
@@ -3515,31 +3964,70 @@ fn load_attempt_records_locked(record_dir: &Path) -> (Vec<AttemptRecord>, Vec<St
                 continue;
             }
         };
+        // FR7 P1.3 — strict framed records with two-phase commit.
+        // A frame line is certified only when its commit line is
+        // present in the same file; a frame without a commit is
+        // an uncertain write (its sync, dir sync, or readback
+        // failed, or the process crashed mid-append) and is never
+        // loaded as a decision. A line that is not a valid frame
+        // (torn write, corrupt bytes, legacy bare record JSON) is
+        // skipped with an `uncertain:` warning — no legacy
+        // fallback.
+        let mut frames: Vec<(usize, FramedRecord)> = Vec::new();
+        let mut commits: std::collections::HashSet<String> = std::collections::HashSet::new();
         for (n, line) in text.lines().enumerate() {
             let line = line.trim();
             if line.is_empty() {
                 continue;
             }
-            match serde_json::from_str::<AttemptRecord>(line) {
-                Ok(r) => {
-                    if !valid_id_component(&r.attempt_id) || r.attempt_id != stem {
+            if let Ok(commit) = serde_json::from_str::<FramedCommit>(line) {
+                if commit.v == 1 {
+                    commits.insert(commit.commit);
+                    continue;
+                }
+            }
+            match serde_json::from_str::<FramedRecord>(line) {
+                Ok(frame) => {
+                    if frame.v != 1 || frame.sha256 != record_digest(&frame.record) {
                         warnings.push(format!(
-                            "record {}:{} has attempt id {:?} but its file is {:?}; skipped",
+                            "uncertain record {}:{}: bad frame version or checksum; skipped",
                             path.display(),
-                            n + 1,
-                            r.attempt_id,
-                            stem
+                            n + 1
                         ));
                         continue;
                     }
-                    records.push(r);
+                    frames.push((n, frame));
                 }
-                Err(e) => warnings.push(format!(
-                    "malformed record {}:{}: {e}",
+                Err(_) => {
+                    warnings.push(format!(
+                        "uncertain record {}:{}: malformed line; skipped",
+                        path.display(),
+                        n + 1
+                    ));
+                }
+            }
+        }
+        for (n, frame) in frames {
+            if !commits.contains(&frame.sha256) {
+                warnings.push(format!(
+                    "uncertain write {}:{}: record has no commit line; skipped",
                     path.display(),
                     n + 1
-                )),
+                ));
+                continue;
             }
+            let r = frame.record;
+            if !valid_id_component(&r.attempt_id) || r.attempt_id != stem {
+                warnings.push(format!(
+                    "record {}:{} has attempt id {:?} but its file is {:?}; skipped",
+                    path.display(),
+                    n + 1,
+                    r.attempt_id,
+                    stem
+                ));
+                continue;
+            }
+            records.push(r);
         }
     }
     // FR5 P1.3: fail closed on conflicting same-generation
@@ -3571,6 +4059,21 @@ fn load_attempt_records_locked(record_dir: &Path) -> (Vec<AttemptRecord>, Vec<St
         }
     }
     (records, warnings)
+}
+
+/// True when the loader warnings make one attempt's history
+/// ambiguous (FR7 P1.3): a warning names that attempt's file
+/// (`<attempt_id>.jsonl`), or is a dir-level read failure, or is
+/// a `conflict:` for that attempt. Callers refuse to mint a
+/// generation or commit from ambiguous history — never guess.
+fn store_history_ambiguous_for_attempt(warnings: &[String], attempt_id: &str) -> bool {
+    let file_name = format!("{attempt_id}.jsonl");
+    warnings.iter().any(|w| {
+        w.contains(&file_name)
+            || w.contains("cannot read record dir")
+            || w.contains("cannot read record dir entry")
+            || (w.starts_with("conflict:") && w.contains(attempt_id))
+    })
 }
 
 /// Sub-budget for one reconcile call. The frozen
@@ -6126,17 +6629,62 @@ impl OwnedAttempt {
         // post-commit cleanup — the cleanup already ran and was
         // verified before this commit, or the disposition is
         // Uncertain and the staging is preserved as evidence.)
-        let installed = {
-            let _store_guard = record_store_lock_for(record_dir.as_deref());
-            self.commit_terminal_locked(
+        let installed = match record_store_lock_for(record_dir.as_deref()) {
+            Ok(_store_guard) => self.commit_terminal_locked(
                 disp,
                 reconciled,
                 &record_dir,
                 claimed_generation,
                 record_error,
-            )
+            ),
+            Err(e) => {
+                // FR7 P1.1: the store lock cannot be acquired — the
+                // commit cannot write, so nothing is published
+                // durably. Publish Uncertain in-memory with the
+                // failure recorded; the pending record (if any)
+                // already blocks the key, and the worker retains
+                // authority to complete the commit when the store
+                // is reachable again.
+                self.publish_uncertain_refusal(
+                    format!("terminal commit refused: {e}"),
+                    record_error,
+                )
+            }
         };
         installed
+    }
+
+    /// Publish an Uncertain disposition in-memory for a refused
+    /// durable write (FR7 P1.3): the store is ambiguous or
+    /// unreachable, so nothing is appended and the key stays
+    /// blocked by whatever record already blocks it. The refusal
+    /// is recorded in `last_record_error` (with any prior record
+    /// error kept alongside). Returns the published Uncertain
+    /// disposition. If a disposition is already published, it
+    /// stands and is returned instead.
+    fn publish_uncertain_refusal(
+        &self,
+        refusal: String,
+        prior_record_error: Option<String>,
+    ) -> AttemptDisposition {
+        let uncertain = self.uncertain(&refusal);
+        let mut recorded = refusal;
+        if let Some(prior) = prior_record_error {
+            recorded = format!("{recorded}; earlier record error: {prior}");
+        }
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(installed) = &st.disposition {
+            return installed.clone();
+        }
+        st.disposition = Some(uncertain.clone());
+        st.phase = AttemptPhase::UncertainCleanup;
+        st.terminal_installing = false;
+        st.terminal_reconciled = false;
+        st.finalizing = false;
+        st.completion_decided = true;
+        st.last_record_error = Some(recorded);
+        self.changed.notify_all();
+        uncertain
     }
 
     /// Claim the next terminal authority generation for a
@@ -6151,7 +6699,7 @@ impl OwnedAttempt {
     /// lock (the store is read under it, so the claim is
     /// atomic with the read); the counter update takes the max,
     /// so a concurrent bump cannot regress it.
-    fn claim_terminal_generation_locked(&self, record_dir: &Option<PathBuf>) -> u64 {
+    fn claim_terminal_generation_locked(&self, record_dir: &Option<PathBuf>) -> Option<u64> {
         let current = self
             .inner
             .lock()
@@ -6159,7 +6707,12 @@ impl OwnedAttempt {
             .terminal_generation;
         let mut next = current + 1;
         if let Some(dir) = record_dir {
-            let (records, _) = load_attempt_records_locked(dir);
+            let (records, warnings) = load_attempt_records_locked(dir);
+            // FR7 P1.3: refuse ambiguous history — never mint a
+            // generation from a store that cannot be read.
+            if store_history_ambiguous_for_attempt(&warnings, &self.identity.attempt_id) {
+                return None;
+            }
             if let Some(max) = records
                 .iter()
                 .filter(|r| {
@@ -6176,7 +6729,7 @@ impl OwnedAttempt {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         next = next.max(st.terminal_generation + 1);
         st.terminal_generation = next;
-        next
+        Some(next)
     }
 
     /// Check the terminal authority at a checkpoint: the claimed
@@ -6308,9 +6861,25 @@ impl OwnedAttempt {
         // fresh generation above it instead of tying with it.
         // The in-memory counter is raised to the commit
         // generation, so a later takeover claims above it.
+        // FR7 P1.3: on ambiguous history — a conflicting tie, an
+        // uncertain write, an unreadable file — the commit
+        // REFUSES instead of minting a higher generation: it
+        // publishes Uncertain in-memory, appends nothing, and
+        // preserves the cleanup-pending record (the key stays
+        // blocked). The old `Err(_) => bump` supersede is gone.
         let mut commit_generation = claimed_generation;
         if let Some(dir) = record_dir {
-            let (records, _) = load_attempt_records_locked(dir);
+            let (records, warnings) = load_attempt_records_locked(dir);
+            if store_history_ambiguous_for_attempt(&warnings, &self.identity.attempt_id) {
+                return self.publish_uncertain_refusal(
+                    format!(
+                        "terminal commit refused: ambiguous record history for attempt {}: {}",
+                        self.identity.attempt_id,
+                        warnings.join("; ")
+                    ),
+                    prior_record_error,
+                );
+            }
             if let Some(max) = records
                 .iter()
                 .filter(|r| {
@@ -6322,21 +6891,25 @@ impl OwnedAttempt {
                 .max()
             {
                 commit_generation = commit_generation.max(max);
-                let bump = match latest_record_for_identity(&records, &self.identity) {
-                    Ok(Some(latest))
-                        if latest.generation == commit_generation
-                            && is_terminal_disposition(&latest.disposition)
-                            && !record_matches_disposition(latest, &disp) =>
-                    {
-                        true
+                let latest = match latest_record_for_identity(&records, &self.identity) {
+                    Ok(latest) => latest,
+                    Err(e) => {
+                        return self.publish_uncertain_refusal(
+                            format!(
+                                "terminal commit refused: conflicting terminal records for attempt {}: {e}",
+                                self.identity.attempt_id
+                            ),
+                            prior_record_error,
+                        );
                     }
-                    Ok(_) => false,
-                    // The store already holds a conflicting tie;
-                    // supersede it with a fresh generation.
-                    Err(_) => true,
                 };
-                if bump {
-                    commit_generation += 1;
+                if let Some(latest) = latest {
+                    if latest.generation == commit_generation
+                        && is_terminal_disposition(&latest.disposition)
+                        && !record_matches_disposition(latest, &disp)
+                    {
+                        commit_generation += 1;
+                    }
                 }
             }
         }
@@ -6404,62 +6977,55 @@ impl OwnedAttempt {
         disp
     }
 
-    /// Install blocking durable uncertainty on behalf of a waiter
-    /// whose wait for the terminal installer expired. The
-    /// Uncertain record is appended FIRST (so the durable state
-    /// blocks the key even if this process dies before the
-    /// publish), and only then is the disposition installed under
-    /// the lock. If a disposition was published while the record
-    /// was being appended, the installed disposition stands and a
-    /// repair record is appended for it, so the durable latest
-    /// always names the installed disposition. The returned
-    /// disposition is the one in force. This is the separate
-    /// bounded cleanup/recovery semantic: the waiter does not
-    /// return a bare Uncertain while the original installer may
-    /// later publish clean — it publishes the blocking state
-    /// itself, and the original installer's later publish is
-    /// refused by the claim (it sees the published disposition
-    /// and returns it).
+    /// The bounded takeover (FR7 P1.2): pure in-memory, zero
+    /// filesystem operations, zero store-lock acquisition. The
+    /// caller only wants the disposition already published by the
+    /// worker (the installer thread, which owns the durable
+    /// terminal work) — or [`AttemptDisposition::Pending`] when
+    /// nothing is published yet. A bounded in-memory wait (100 ms
+    /// of `try_lock` spins on the state lock) absorbs a publish
+    /// that lands concurrently; it never touches the store, so a
+    /// stalled lock-file open or a stalled append can never make
+    /// the caller wait, and no competing takeover can be claimed
+    /// on a caller timeout. The worker retains authority and
+    /// completes the durable commit when its I/O finishes.
+    /// `install_uncertain_takeover_locked` (the durable claim)
+    /// stays for the worker paths that already hold the store
+    /// guard. `finalize`/`set_terminal` treat `Pending` as
+    /// return-only (never written).
     ///
-    /// FR5 P1.3 — the fencing protocol: the whole takeover claim
-    /// (generation bump + append + publish) is serialized under
-    /// the shared record-store guard, so a clean commit can never
-    /// land after a takeover claim, and a takeover can never
-    /// claim after a clean commit has published. A failed
-    /// takeover append still fences the installer, because the
-    /// in-memory generation bump is visible to the installer's
-    /// pre-append check under the same lock. When a disposition
-    /// is already published at entry, the takeover
-    /// repair-appends it with a fresh generation instead of
-    /// writing a spurious uncertain record: the durable latest
-    /// must name the installed disposition. A failed repair is
-    /// recorded and the installed disposition is still returned
-    /// — the durable state then stays blocking (fail-closed)
-    /// until an operator reconciles it.
-    ///
-    /// FR6 P1.3 — bounded: the takeover acquires the store guard
-    /// with [`try_record_store_lock_for`] (250 ms bound). When
-    /// the guard cannot be acquired within the bound — the worker
-    /// holds it across a stalled append/sync — the takeover
-    /// returns [`AttemptDisposition::Pending`] with ZERO mutation
-    /// (no generation bump, no append, no publish). The caller
-    /// returns within its bound while the worker retains
-    /// authority and completes the durable commit when the stall
-    /// clears; a serialized commit may legitimately finish after
-    /// the deadline. No competing terminal takeover is forced,
-    /// and the waiter never waits on the same I/O the worker
-    /// holds.
-    fn install_uncertain_takeover(&self, reason: &str) -> AttemptDisposition {
-        let record_dir = {
-            self.inner
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .record_dir
-                .clone()
-        };
-        match try_record_store_lock_for(record_dir.as_deref(), TAKEOVER_LOCK_BOUND) {
-            Some(_guard) => self.install_uncertain_takeover_locked(reason),
-            None => AttemptDisposition::Pending,
+    /// History: FR5/F6 made this a durable claim (generation
+    /// bump + uncertain append + publish, serialized under the
+    /// store guard, bounded by a 250 ms try-lock). That still
+    /// performed synchronous I/O after the lock acquisition — a
+    /// stalled open or append could stall the caller past its
+    /// deadline. FR7 moves the durable claim to the worker
+    /// (the installer thread) and leaves this path in-memory
+    /// only.
+    fn install_uncertain_takeover(&self, _reason: &str) -> AttemptDisposition {
+        let deadline = std::time::Instant::now() + Duration::from_millis(100);
+        loop {
+            match self.inner.try_lock() {
+                Ok(st) => {
+                    return st
+                        .disposition
+                        .clone()
+                        .unwrap_or(AttemptDisposition::Pending);
+                }
+                Err(std::sync::TryLockError::Poisoned(e)) => {
+                    let st = e.into_inner();
+                    return st
+                        .disposition
+                        .clone()
+                        .unwrap_or(AttemptDisposition::Pending);
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if std::time::Instant::now() >= deadline {
+                        return AttemptDisposition::Pending;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
         }
     }
 
@@ -6493,8 +7059,21 @@ impl OwnedAttempt {
         // The bump is under the store lock, so even a failed
         // append fences the installer: the installer's
         // pre-append check sees the bumped generation and
-        // defers.
-        let generation = self.claim_terminal_generation_locked(&record_dir);
+        // defers. FR7 P1.3: an ambiguous store history refuses
+        // the claim — the takeover publishes Uncertain
+        // in-memory, appends nothing, and the key stays blocked.
+        let generation = match self.claim_terminal_generation_locked(&record_dir) {
+            Some(g) => g,
+            None => {
+                return self.publish_uncertain_refusal(
+                    format!(
+                        "takeover refused: ambiguous record history for attempt {}",
+                        self.identity.attempt_id
+                    ),
+                    None,
+                );
+            }
+        };
         // Durable record FIRST: the blocking state must survive a
         // crash between here and the publish.
         let record_result = self.append_terminal_record_locked(&record_dir, &disp, generation);
@@ -6554,13 +7133,26 @@ impl OwnedAttempt {
         record_dir: Option<PathBuf>,
     ) -> AttemptDisposition {
         match try_record_store_lock_for(record_dir.as_deref(), TAKEOVER_LOCK_BOUND) {
-            Some(_guard) => self.abort_superseded_install_locked(installed, record_dir),
-            None => {
+            Ok(Some(_guard)) => self.abort_superseded_install_locked(installed, record_dir),
+            Ok(None) => {
                 let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 st.last_record_error = Some(
                     "repair append skipped: record store guard unavailable within the takeover bound; durable latest may lag the installed disposition"
                         .to_string(),
                 );
+                st.terminal_installing = false;
+                self.changed.notify_all();
+                installed
+            }
+            Err(e) => {
+                // FR7 P1.1: a lock failure is a typed error — the
+                // repair append is skipped (never forced on a
+                // failed lock), the failure is recorded, and the
+                // installed disposition is still returned.
+                let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                st.last_record_error = Some(format!(
+                    "repair append skipped: record store lock failed ({e}); durable latest may lag the installed disposition"
+                ));
                 st.terminal_installing = false;
                 self.changed.notify_all();
                 installed
@@ -6586,33 +7178,56 @@ impl OwnedAttempt {
         // append when the durable latest already names the
         // installed disposition (same disposition, reason,
         // proof, and late-commit flag): a redundant repair
-        // would only add a duplicate.
+        // would only add a duplicate. FR7 P1.3: on ambiguous
+        // history, skip the repair (never decide from untrusted
+        // history); the installed disposition is still returned.
+        let mut repair_skipped: Option<String> = None;
         let needs_repair = match &record_dir {
             None => false,
             Some(dir) => {
-                let (records, _) = load_attempt_records_locked(dir);
-                match latest_record_for_attempt(
-                    &records,
-                    &self.identity.project_id,
-                    &self.identity.step_id,
-                    &self.identity.attempt_id,
-                ) {
-                    None => true,
-                    Some(latest) => !record_matches_disposition(latest, &installed),
+                let (records, warnings) = load_attempt_records_locked(dir);
+                if store_history_ambiguous_for_attempt(&warnings, &self.identity.attempt_id) {
+                    repair_skipped = Some(format!(
+                        "repair append skipped: ambiguous record history for attempt {}; durable latest may lag the installed disposition",
+                        self.identity.attempt_id
+                    ));
+                    false
+                } else {
+                    match latest_record_for_attempt(
+                        &records,
+                        &self.identity.project_id,
+                        &self.identity.step_id,
+                        &self.identity.attempt_id,
+                    ) {
+                        None => true,
+                        Some(latest) => !record_matches_disposition(latest, &installed),
+                    }
                 }
             }
         };
         if needs_repair {
-            let generation = self.claim_terminal_generation_locked(&record_dir);
-            if let Err(e) =
-                self.append_terminal_record_locked(&record_dir, &installed, generation)
-            {
-                let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                st.last_record_error = Some(e);
+            match self.claim_terminal_generation_locked(&record_dir) {
+                Some(generation) => {
+                    if let Err(e) =
+                        self.append_terminal_record_locked(&record_dir, &installed, generation)
+                    {
+                        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        st.last_record_error = Some(e);
+                    }
+                }
+                None => {
+                    repair_skipped = Some(format!(
+                        "repair append skipped: ambiguous record history for attempt {}; durable latest may lag the installed disposition",
+                        self.identity.attempt_id
+                    ));
+                }
             }
         }
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         st.terminal_installing = false;
+        if let Some(e) = repair_skipped {
+            st.last_record_error = Some(e);
+        }
         self.changed.notify_all();
         installed
     }
@@ -6724,8 +7339,38 @@ impl OwnedAttempt {
             // replaces. A same-generation replacement would be a
             // conflicting terminal tie, and the restart fails
             // closed on those.
-            let _store_guard = record_store_lock_for(Some(dir));
-            let replacement_generation = self.claim_terminal_generation_locked(&record_dir);
+            // FR7 P1.1: a lock failure is a typed error — the
+            // replacement is NOT written and the current
+            // disposition is returned unwritten (the install
+            // claim is released, the failure recorded).
+            let _store_guard = match record_store_lock_for(Some(dir)) {
+                Ok(guard) => guard,
+                Err(e) => {
+                    let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    st.terminal_installing = false;
+                    st.last_record_error = Some(format!(
+                        "reconciled replacement refused: record store lock failed ({e})"
+                    ));
+                    self.changed.notify_all();
+                    return current;
+                }
+            };
+            let replacement_generation = match self.claim_terminal_generation_locked(&record_dir) {
+                Some(g) => g,
+                None => {
+                    // FR7 P1.3: ambiguous history — the
+                    // replacement is not written; return the
+                    // current disposition unwritten.
+                    let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    st.terminal_installing = false;
+                    st.last_record_error = Some(format!(
+                        "reconciled replacement refused: ambiguous record history for attempt {}",
+                        self.identity.attempt_id
+                    ));
+                    self.changed.notify_all();
+                    return current;
+                }
+            };
             let record = AttemptRecord::from_disposition(&self.identity, phase, &replacement)
                 .with_generation(replacement_generation);
             match append_attempt_record_locked(dir, &record) {
@@ -9570,7 +10215,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let record_json = r#"{"project_id":"proj-x","step_id":"step-x","attempt_id":"att-x","request_token":"tok-x","phase":"CleanupPending","disposition":"cleanup_pending","reason":"","publication_proof":null,"late_commit":false,"recorded_unix_secs":1700000000}"#;
-        std::fs::write(dir.join("att-x.jsonl"), format!("{record_json}\n")).unwrap();
+        fr7_write_framed_record_json(&dir, record_json);
         let registry = AttemptRegistry::new();
         let (restored, warnings) = registry.restore_blocked(&dir);
         assert!(warnings.is_empty(), "no warnings: {warnings:?}");
@@ -10227,7 +10872,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let uncertain = r#"{"project_id":"proj-x","step_id":"step-x","attempt_id":"att-x","request_token":"tok-x","phase":"UncertainCleanup","disposition":"uncertain","reason":"takeover","publication_proof":"attempt:att-x","late_commit":false,"recorded_unix_secs":1700000000,"generation":1}"#;
         let clean = r#"{"project_id":"proj-x","step_id":"step-x","attempt_id":"att-x","request_token":"tok-x","phase":"Reconciled","disposition":"succeeded","reason":"","publication_proof":"registry:row-1","late_commit":false,"recorded_unix_secs":1700000001,"generation":0}"#;
-        std::fs::write(dir.join("att-x.jsonl"), format!("{uncertain}\n{clean}\n")).unwrap();
+        fr7_write_framed_record_json(&dir, uncertain);
+        fr7_write_framed_record_json(&dir, clean);
         let registry = AttemptRegistry::new();
         let (restored, warnings) = registry.restore_blocked(&dir);
         assert!(warnings.is_empty(), "no warnings: {warnings:?}");
@@ -10252,7 +10898,8 @@ mod tests {
         let dir = std::env::temp_dir().join("owned_process_fr4_takeover_after_clean_test");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("att-x.jsonl"), format!("{clean}\n{uncertain}\n")).unwrap();
+        fr7_write_framed_record_json(&dir, clean);
+        fr7_write_framed_record_json(&dir, uncertain);
         let registry = AttemptRegistry::new();
         let (restored, warnings) = registry.restore_blocked(&dir);
         assert!(warnings.is_empty(), "no warnings: {warnings:?}");
@@ -10263,7 +10910,7 @@ mod tests {
         let dir = std::env::temp_dir().join("owned_process_fr4_clean_alone_test");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("att-x.jsonl"), format!("{clean}\n")).unwrap();
+        fr7_write_framed_record_json(&dir, clean);
         let registry = AttemptRegistry::new();
         let (restored, warnings) = registry.restore_blocked(&dir);
         assert!(warnings.is_empty(), "no warnings: {warnings:?}");
@@ -10289,7 +10936,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let uncertain = r#"{"project_id":"proj-x","step_id":"step-x","attempt_id":"att-x","request_token":"tok-x","phase":"UncertainCleanup","disposition":"uncertain","reason":"takeover","publication_proof":"attempt:att-x","late_commit":false,"recorded_unix_secs":1700000000,"generation":1}"#;
-        std::fs::write(dir.join("att-x.jsonl"), format!("{uncertain}\n")).unwrap();
+        fr7_write_framed_record_json(&dir, uncertain);
         let registry = AttemptRegistry::new();
         let (restored, warnings) = registry.restore_blocked(&dir);
         assert!(warnings.is_empty(), "no warnings: {warnings:?}");
@@ -11398,6 +12045,45 @@ mod tests {
     // FR5 helpers
     // ------------------------------------------------------------------
 
+    /// Write one framed + committed record directly to a store
+    /// file (FR7 P1.3): the test-side equivalent of a durable
+    /// append, for tests that place history without running the
+    /// installer. The frame carries the record's digest; the
+    /// commit line certifies it.
+    fn fr7_write_framed_record(dir: &Path, record: &AttemptRecord) {
+        let digest = record_digest(record);
+        let frame = FramedRecord {
+            v: 1,
+            sha256: digest.clone(),
+            record: record.clone(),
+        };
+        let frame_line = serde_json::to_string(&frame).unwrap();
+        let commit_line = serde_json::to_string(&FramedCommit {
+            v: 1,
+            commit: digest,
+        })
+        .unwrap();
+        let path = dir.join(format!("{}.jsonl", record.attempt_id));
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .unwrap();
+        writeln!(file, "{frame_line}").unwrap();
+        writeln!(file, "{commit_line}").unwrap();
+        file.sync_all().unwrap();
+    }
+
+    /// Write one record parsed from its raw JSON (FR7 P1.3):
+    /// for the FR3/FR4 tests that place history as literal JSON.
+    /// The record is framed + committed, so it loads as a
+    /// certified record.
+    fn fr7_write_framed_record_json(dir: &Path, record_json: &str) {
+        let record: AttemptRecord = serde_json::from_str(record_json).unwrap();
+        fr7_write_framed_record(dir, &record);
+    }
+
     /// A test-only record-append fault for one store, cleared on
     /// drop. `set_fault` replaces the fault mid-test: an append
     /// that already read its copy is unaffected, so changing it
@@ -11463,7 +12149,23 @@ mod tests {
                 .record_dir
                 .clone()
         };
-        let _guard = record_store_lock_for(record_dir.as_deref());
+        // FR7 P1.1: a lock failure is a typed error — the claim
+        // cannot run without the store guard. Record the failure
+        // and return the installed disposition (the repair is
+        // skipped, as in `abort_superseded_install`'s error arm);
+        // with nothing installed, return an unpublished
+        // Uncertain (return-only, never written).
+        let _guard = match record_store_lock_for(record_dir.as_deref()) {
+            Ok(guard) => guard,
+            Err(e) => {
+                let mut st = attempt.inner.lock().unwrap_or_else(|e| e.into_inner());
+                st.last_record_error = Some(format!("takeover lock failed: {e}"));
+                return st
+                    .disposition
+                    .clone()
+                    .unwrap_or_else(|| attempt.uncertain(&format!("takeover lock failed: {e}")));
+            }
+        };
         attempt.install_uncertain_takeover_locked(reason)
     }
 
@@ -12715,7 +13417,15 @@ mod tests {
         let start = std::time::Instant::now();
         let last_disposition = loop {
             if let Ok(text) = std::fs::read_to_string(&record_file) {
-                if let Some(last) = text.lines().filter(|l| !l.trim().is_empty()).last() {
+                // FR7 P1.3: each record is a frame line (carrying
+                // the disposition) followed by a commit line (no
+                // disposition) — the last FRAME line is the
+                // durable latest.
+                if let Some(last) = text
+                    .lines()
+                    .filter(|l| l.contains("\"disposition\""))
+                    .last()
+                {
                     if last.contains("\"disposition\":\"cleanup_pending\"") {
                         break "cleanup_pending";
                     }
@@ -12957,6 +13667,815 @@ mod tests {
             "a successor with the exact evidence must release"
         );
         assert!(!registry.is_blocked("proj-test", "step-test"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ------------------------------------------------------------------
+    // FR7
+    // ------------------------------------------------------------------
+
+    /// A test-only record-store lock fault for one store, cleared on
+    /// drop (mirrors `AppendFaultGuard`).
+    struct StoreLockFaultGuard {
+        dir: PathBuf,
+    }
+
+    impl StoreLockFaultGuard {
+        fn set(dir: &Path, fault: TestStoreLockFault) -> Self {
+            test_store_lock_fault_set(dir, fault);
+            Self {
+                dir: dir.to_path_buf(),
+            }
+        }
+
+        fn stall_open(dir: &Path, stall_ms: u64) -> Self {
+            Self::set(
+                dir,
+                TestStoreLockFault {
+                    stall_open_ms: stall_ms,
+                    ..Default::default()
+                },
+            )
+        }
+
+        fn fail_lock(dir: &Path) -> Self {
+            Self::set(
+                dir,
+                TestStoreLockFault {
+                    fail_lock: true,
+                    ..Default::default()
+                },
+            )
+        }
+    }
+
+    impl Drop for StoreLockFaultGuard {
+        fn drop(&mut self) {
+            test_store_lock_fault_clear(&self.dir);
+        }
+    }
+
+    /// A succeeded record for the test identity, for direct-append
+    /// tests that do not run the installer.
+    fn fr7_clean_record() -> AttemptRecord {
+        AttemptRecord::from_disposition(
+            &test_identity(),
+            AttemptPhase::Reconciled,
+            &AttemptDisposition::Succeeded {
+                exit_code: 0,
+                result_frame: String::new(),
+                publication_proof: "test:clean".to_string(),
+                late_commit: false,
+            },
+        )
+    }
+
+    // FR7 P1.1 — a lock file that cannot be opened must fail
+    // closed: the append errors, nothing is written, the load
+    // warns, and verify/release refuse. (FR6: the acquisition
+    // degrades to process-mutex-only and the append lands.)
+    #[test]
+    fn fr7_lock_open_failure_fails_closed() {
+        let dir = std::env::temp_dir().join("owned_process_fr7_lock_open_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // The lock file path is a directory, so the lock file
+        // cannot be opened.
+        std::fs::create_dir(dir.join(".store.lock")).unwrap();
+        assert!(
+            append_attempt_record(&dir, &fr7_clean_record()).is_err(),
+            "an append must fail when the store lock cannot be opened"
+        );
+        assert!(
+            !dir.join("att-test-001.jsonl").exists(),
+            "a failed lock must write nothing"
+        );
+        let (records, warnings) = load_attempt_records(&dir);
+        assert!(
+            records.is_empty(),
+            "an unopenable lock must load no history: {records:?}"
+        );
+        assert!(
+            !warnings.is_empty(),
+            "a load with an unopenable lock must warn: {warnings:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // FR7 P1.1 — verify/release must refuse when the store lock
+    // cannot be opened, even when the successor record is already
+    // durable. The record is placed first (lock working), then the
+    // lock is broken.
+    #[test]
+    fn fr7_lock_open_failure_refuses_verify_and_release() {
+        let dir = std::env::temp_dir().join("owned_process_fr7_lock_open_verify_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = test_identity();
+        let (registry, _attempt) = blocked_attempt_in_store(&dir);
+        append_reconciled_record(
+            &dir,
+            &id,
+            &ReconciliationEvidence::verified("op: reconciled, proof row-9"),
+        )
+        .expect("place the reconciled record while the lock works");
+        let successor = registry
+            .verify_reconciliation_successor(&id, "op: reconciled, proof row-9")
+            .expect("verify while the lock works");
+        // Break the lock: remove the lock FILE the earlier
+        // acquisition created, then make the lock path a directory.
+        let _ = std::fs::remove_file(dir.join(".store.lock"));
+        std::fs::create_dir(dir.join(".store.lock")).unwrap();
+        assert!(
+            registry
+                .verify_reconciliation_successor(&id, "op: reconciled, proof row-9")
+                .is_err(),
+            "verify must fail when the store lock cannot be opened"
+        );
+        assert!(
+            registry
+                .release_blocked("proj-test", "step-test", "att-test-001", &successor)
+                .is_err(),
+            "release must fail when the store lock cannot be opened"
+        );
+        assert!(
+            registry.is_blocked("proj-test", "step-test"),
+            "the key must stay blocked after a refused release"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // FR7 P1.1 — a non-`WouldBlock` OS lock error must fail
+    // closed, not degrade to a process-mutex-only guard: the append
+    // errors and nothing is written, and the bounded takeover
+    // returns Pending with zero mutation instead of claiming.
+    #[test]
+    fn fr7_lock_os_error_fails_closed() {
+        let dir = std::env::temp_dir().join("owned_process_fr7_lock_os_error_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _fault = StoreLockFaultGuard::fail_lock(&dir);
+        assert!(
+            append_attempt_record(&dir, &fr7_clean_record()).is_err(),
+            "an append must fail on a non-contention OS lock error, never degrade"
+        );
+        assert!(
+            !dir.join("att-test-001.jsonl").exists(),
+            "a failed lock must write nothing"
+        );
+        let id = test_identity();
+        let attempt = OwnedAttempt::reserve(id.clone(), Deadlines::for_tests());
+        attempt.set_record_dir(dir.clone());
+        let returned = attempt.install_uncertain_takeover("test lock error");
+        assert!(
+            matches!(returned, AttemptDisposition::Pending),
+            "a takeover on a lock error must return Pending, not claim: {returned:?}"
+        );
+        let (records, _) = load_attempt_records(&dir);
+        assert!(
+            records.is_empty(),
+            "a Pending takeover must write no record: {records:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // FR7 P1.2 — the bounded takeover must return Pending within
+    // its bound when the lock-file OPEN stalls: it must not open
+    // the lock file at all. (FR6: the try-lock opens the file
+    // synchronously and stalls ~2000 ms.)
+    #[test]
+    fn fr7_takeover_returns_pending_when_lock_file_open_stalls() {
+        let dir = std::env::temp_dir().join("owned_process_fr7_takeover_lock_open_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = test_identity();
+        let attempt = OwnedAttempt::reserve(id.clone(), Deadlines::for_tests());
+        attempt.set_record_dir(dir.clone());
+        let _fault = StoreLockFaultGuard::stall_open(&dir, 2000);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let attempt2 = Arc::clone(&attempt);
+        let takeover = std::thread::spawn(move || {
+            let d = attempt2.install_uncertain_takeover("test stalled lock open");
+            let _ = tx.send(d);
+        });
+        // Join FIRST: the record-store lock is a single global
+        // mutex, so an unjoined takeover thread still stalled on
+        // I/O would hold it and pollute the next test's try-lock.
+        // The recv_timeout result (kept) is what proves the bound.
+        let received = rx.recv_timeout(std::time::Duration::from_millis(1000));
+        takeover.join().expect("takeover joins");
+        let returned = match received {
+            Ok(d) => d,
+            Err(_) => rx
+                .recv()
+                .expect("the joined takeover must have sent its disposition"),
+        };
+        assert!(
+            matches!(returned, AttemptDisposition::Pending),
+            "the takeover must return Pending, not block or claim: {returned:?}"
+        );
+        assert!(
+            !test_store_lock_fault_entered_open(&dir),
+            "the bounded takeover must never open the lock file"
+        );
+        let (records, _) = load_attempt_records(&dir);
+        assert!(
+            records.is_empty(),
+            "a Pending takeover must write no record: {records:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // FR7 P1.2 — the bounded takeover must return Pending within
+    // its bound when its OWN append would stall (lock uncontended):
+    // a successful try-lock must not lead to synchronous I/O on
+    // the caller path. (FR6: the locked takeover stalls on its own
+    // append.)
+    #[test]
+    fn fr7_takeover_returns_pending_when_append_would_stall() {
+        let dir = std::env::temp_dir().join("owned_process_fr7_takeover_append_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = test_identity();
+        let attempt = OwnedAttempt::reserve(id.clone(), Deadlines::for_tests());
+        attempt.set_record_dir(dir.clone());
+        let guard = AppendFaultGuard::set(&dir, 2000, false);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let attempt2 = Arc::clone(&attempt);
+        let takeover = std::thread::spawn(move || {
+            let d = attempt2.install_uncertain_takeover("test stalled append");
+            let _ = tx.send(d);
+        });
+        // Join FIRST: the record-store lock is a single global
+        // mutex — see the lock-open test above.
+        let received = rx.recv_timeout(std::time::Duration::from_millis(1000));
+        takeover.join().expect("takeover joins");
+        let returned = match received {
+            Ok(d) => d,
+            Err(_) => rx
+                .recv()
+                .expect("the joined takeover must have sent its disposition"),
+        };
+        assert!(
+            matches!(returned, AttemptDisposition::Pending),
+            "the takeover must return Pending, not block or claim: {returned:?}"
+        );
+        drop(guard);
+        let (records, _) = load_attempt_records(&dir);
+        assert!(
+            records.is_empty(),
+            "a Pending takeover must write no record: {records:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // FR7 P1.2 — a caller deadline performs no mutation at all:
+    // no record, no published disposition, no generation bump.
+    // (FR6: the takeover bumps the generation, appends, and
+    // publishes uncertainty.)
+    #[test]
+    fn fr7_takeover_caller_deadline_no_mutation() {
+        let dir = std::env::temp_dir().join("owned_process_fr7_takeover_no_mutation_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = test_identity();
+        let attempt = OwnedAttempt::reserve(id.clone(), Deadlines::for_tests());
+        attempt.set_record_dir(dir.clone());
+        let generation_before = attempt
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .terminal_generation;
+        let guard = AppendFaultGuard::set(&dir, 2000, false);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let attempt2 = Arc::clone(&attempt);
+        let takeover = std::thread::spawn(move || {
+            let d = attempt2.install_uncertain_takeover("test deadline no mutation");
+            let _ = tx.send(d);
+        });
+        // Join FIRST: the record-store lock is a single global
+        // mutex — see the lock-open test above.
+        let received = rx.recv_timeout(std::time::Duration::from_millis(1000));
+        takeover.join().expect("takeover joins");
+        let returned = match received {
+            Ok(d) => d,
+            Err(_) => rx
+                .recv()
+                .expect("the joined takeover must have sent its disposition"),
+        };
+        assert!(
+            matches!(returned, AttemptDisposition::Pending),
+            "the takeover must return Pending: {returned:?}"
+        );
+        drop(guard);
+        let (records, _) = load_attempt_records(&dir);
+        assert!(
+            records.is_empty(),
+            "a Pending takeover must write no record: {records:?}"
+        );
+        let st = attempt.inner.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            st.disposition.is_none(),
+            "a Pending takeover must publish no disposition: {:?}",
+            st.disposition
+        );
+        assert_eq!(
+            st.terminal_generation, generation_before,
+            "a Pending takeover must not bump the generation"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // FR7 P1.3 — a failed sync whose rollback truncation also fails
+    // leaves unproven bytes in the file: the load must warn that
+    // the history is uncertain, and no decision may certify the
+    // record. (FR6: the bytes parse as a valid record with no
+    // warning, so a restart would certify them.)
+    #[test]
+    fn fr7_failed_truncate_poisons_store() {
+        let dir = std::env::temp_dir().join("owned_process_fr7_fail_truncate_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        test_append_fault_set_sync(&dir, true);
+        test_append_fault_set_truncate(&dir, true);
+        assert!(
+            append_attempt_record(&dir, &fr7_clean_record()).is_err(),
+            "a failed sync must fail the append"
+        );
+        // The unproven bytes stay in the file (the truncation failed).
+        let text = std::fs::read_to_string(dir.join("att-test-001.jsonl"))
+            .expect("record file must exist");
+        assert!(
+            text.contains("\"disposition\":\"succeeded\""),
+            "with a failed truncation the unproven bytes stay in the file: {text}"
+        );
+        let (records, warnings) = load_attempt_records(&dir);
+        assert!(
+            warnings.iter().any(|w| w.contains("uncertain")),
+            "the load must warn that the history is uncertain: {warnings:?}"
+        );
+        // No decision may certify the unproven record: a restart
+        // reports the store unavailable until it is reconciled.
+        let fresh = AttemptRegistry::new();
+        let (restored, warnings) = fresh.restore_blocked(&dir);
+        assert_eq!(restored, 0, "an uncertain write must restore nothing");
+        assert!(
+            warnings.iter().any(|w| w.contains("uncertain")),
+            "a restart must see the uncertain write: {warnings:?}"
+        );
+        assert!(
+            fresh.record_store_unavailable().is_some(),
+            "the store must be unavailable until the uncertain write is reconciled"
+        );
+        assert!(
+            records.is_empty() || !records.iter().any(|r| r.disposition == "succeeded"),
+            "an unproven clean record must never load as certification: {records:?}"
+        );
+        test_append_fault_set_sync(&dir, false);
+        test_append_fault_set_truncate(&dir, false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // FR7 P1.3 — a partial write must be rolled back (the file
+    // returns to its prior length) or the store marked uncertain;
+    // a torn record must never load. (FR6: the write error returns
+    // early with no rollback, so the torn bytes stay readable.)
+    #[test]
+    fn fr7_partial_write_rolls_back_or_poisons() {
+        let dir = std::env::temp_dir().join("owned_process_fr7_partial_write_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        test_append_fault_set_partial(&dir, true);
+        assert!(
+            append_attempt_record(&dir, &fr7_clean_record()).is_err(),
+            "a partial write must fail the append"
+        );
+        let len = std::fs::metadata(dir.join("att-test-001.jsonl"))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let (records, warnings) = load_attempt_records(&dir);
+        assert!(
+            len == 0 || warnings.iter().any(|w| w.contains("uncertain")),
+            "a partial write must be rolled back (empty file) or marked uncertain: len={len}, warnings={warnings:?}"
+        );
+        assert!(
+            records.is_empty(),
+            "a torn record must never load: {records:?}"
+        );
+        test_append_fault_set_partial(&dir, false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // FR7 P1.3 — crash/restart: an unproven clean write (failed
+    // sync, failed truncation) must not be treated as a decision
+    // by a fresh registry. (FR6: the bytes parse cleanly with no
+    // warning, so the restart certifies them.)
+    #[test]
+    fn fr7_crash_restart_keeps_uncertain_pending() {
+        let dir = std::env::temp_dir().join("owned_process_fr7_crash_restart_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        test_append_fault_set_sync(&dir, true);
+        test_append_fault_set_truncate(&dir, true);
+        assert!(
+            append_attempt_record(&dir, &fr7_clean_record()).is_err(),
+            "the unproven append must fail"
+        );
+        let fresh = AttemptRegistry::new();
+        let (restored, warnings) = fresh.restore_blocked(&dir);
+        assert_eq!(restored, 0, "an uncertain write must restore nothing");
+        assert!(
+            warnings.iter().any(|w| w.contains("uncertain")),
+            "a restart must see the uncertain write: {warnings:?}"
+        );
+        assert!(
+            fresh.record_store_unavailable().is_some(),
+            "the store must be unavailable until the uncertain write is reconciled"
+        );
+        assert!(
+            !fresh.is_blocked("proj-test", "step-test"),
+            "no clean decision may be certified from an unproven write"
+        );
+        test_append_fault_set_sync(&dir, false);
+        test_append_fault_set_truncate(&dir, false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // FR7 P1.3 — a failed directory sync must fail the append: the
+    // directory sync is required, not best-effort. (FR6: the
+    // failure is ignored and the append succeeds.)
+    #[test]
+    fn fr7_failed_dir_sync_fails_append() {
+        let dir = std::env::temp_dir().join("owned_process_fr7_dir_sync_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        test_append_fault_set_dir_sync(&dir, true);
+        assert!(
+            append_attempt_record(&dir, &fr7_clean_record()).is_err(),
+            "a failed directory sync must fail the append"
+        );
+        test_append_fault_set_dir_sync(&dir, false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // FR7 P1.3 — a conflicting tie must refuse the terminal commit
+    // instead of minting a higher generation: the commit returns
+    // Uncertain, mints no generation, appends no terminal record,
+    // and the cleanup-pending record stays (the key stays blocked).
+    // (FR6: the commit supersedes the tie with a fresh generation
+    // and publishes clean.)
+    #[test]
+    fn fr7_conflicting_tie_refuses_commit() {
+        let dir = std::env::temp_dir().join("owned_process_fr7_tie_refuses_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache_root = std::env::temp_dir().join("owned_process_fr7_tie_refuses_cache");
+        let _ = std::fs::remove_dir_all(&cache_root);
+        let staging = fr6_staging_file(&cache_root);
+        // A conflicting tie for the test identity: same generation,
+        // disagreeing terminal records.
+        let id = test_identity();
+        let clean = AttemptRecord::from_disposition(
+            &id,
+            AttemptPhase::Reconciled,
+            &AttemptDisposition::Succeeded {
+                exit_code: 0,
+                result_frame: String::new(),
+                publication_proof: "test:clean".to_string(),
+                late_commit: false,
+            },
+        )
+        .with_generation(5);
+        let failed = AttemptRecord::from_disposition(
+            &id,
+            AttemptPhase::Reconciled,
+            &AttemptDisposition::Failed {
+                reason: "boom".to_string(),
+            },
+        )
+        .with_generation(5);
+        append_attempt_record(&dir, &clean).expect("place the clean tie record");
+        append_attempt_record(&dir, &failed).expect("place the failed tie record");
+        let attempt = fr6_terminal_ready_attempt(&dir, &cache_root);
+        let returned = attempt.set_terminal(AttemptDisposition::Succeeded {
+            exit_code: 0,
+            result_frame: String::new(),
+            publication_proof: "test:clean".to_string(),
+            late_commit: false,
+        });
+        assert!(
+            matches!(returned, AttemptDisposition::Uncertain { .. }),
+            "a commit over a conflicting tie must be Uncertain, never clean: {returned:?}"
+        );
+        assert!(
+            !staging.exists(),
+            "the verified cleanup ran before the refused commit"
+        );
+        assert!(
+            attempt.last_record_error().is_some(),
+            "the refusal must be recorded: {:?}",
+            attempt.last_record_error()
+        );
+        let (records, _) = load_attempt_records(&dir);
+        assert_eq!(
+            records.iter().map(|r| r.generation).max(),
+            Some(5),
+            "the refused commit must mint no higher generation: {records:?}"
+        );
+        assert!(
+            !records
+                .iter()
+                .any(|r| r.disposition == "succeeded" && r.generation > 5),
+            "no clean record may supersede the tie: {records:?}"
+        );
+        assert!(
+            records.iter().any(|r| r.disposition == "cleanup_pending"),
+            "the cleanup-pending record must stay: the key stays blocked: {records:?}"
+        );
+        // Restart: the tie poisons the key (never a single outcome).
+        let fresh = AttemptRegistry::new();
+        let (restored, warnings) = fresh.restore_blocked(&dir);
+        assert_eq!(restored, 0, "a conflicting tie must restore nothing");
+        assert!(
+            warnings.iter().any(|w| w.contains("conflict")),
+            "a restart must see the conflict: {warnings:?}"
+        );
+        assert!(fresh.is_blocked("proj-test", "step-test"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&cache_root);
+    }
+
+    // FR7 P1.1 — an arbitrary reference cannot certify: a
+    // reconciled record carrying unproved evidence, placed by a
+    // direct write, must not verify — and the operator helper must
+    // still refuse to write it. (FR6 already pins the verify
+    // refusal; FR7 pins it again under the new regime where no
+    // production code can manufacture the evidence at all.)
+    #[test]
+    fn fr7_arbitrary_reference_cannot_certify() {
+        let dir = std::env::temp_dir().join("owned_process_fr7_arbitrary_ref_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = test_identity();
+        let (_registry, _attempt) = blocked_attempt_in_store(&dir);
+        append_attempt_record(
+            &dir,
+            &AttemptRecord::reconciled(
+                &id,
+                &ReconciliationEvidence::unproved("op: arbitrary reference, nothing verified"),
+            ),
+        )
+        .unwrap();
+        let registry = restored_registry_for_store(&dir);
+        assert!(
+            registry
+                .verify_reconciliation_successor(&id, "op: arbitrary reference, nothing verified")
+                .is_err(),
+            "a successor for a record with no typed verified evidence must be refused"
+        );
+        assert!(
+            append_reconciled_record(
+                &dir,
+                &id,
+                &ReconciliationEvidence::unproved("op: another unproved reference"),
+            )
+            .is_err(),
+            "the operator helper must refuse unproved evidence at write time"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // FR7 P1.3 — a persistent sync failure never certifies clean:
+    // every append fails, the terminal install is Uncertain, the
+    // failure is recorded, and no `succeeded` record exists.
+    #[test]
+    fn fr7_persistent_sync_failure_never_certifies_clean() {
+        let dir = std::env::temp_dir().join("owned_process_fr7_persistent_sync_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache_root = std::env::temp_dir().join("owned_process_fr7_persistent_sync_cache");
+        let _ = std::fs::remove_dir_all(&cache_root);
+        let attempt = fr6_terminal_ready_attempt(&dir, &cache_root);
+        test_append_fault_set_sync(&dir, true);
+        let returned = attempt.set_terminal(AttemptDisposition::Succeeded {
+            exit_code: 0,
+            result_frame: String::new(),
+            publication_proof: "test:clean".to_string(),
+            late_commit: false,
+        });
+        assert!(
+            matches!(returned, AttemptDisposition::Uncertain { .. }),
+            "a persistent sync failure must be Uncertain, never clean: {returned:?}"
+        );
+        assert!(
+            attempt.last_record_error().is_some(),
+            "the sync failure must be recorded"
+        );
+        let (records, _) = load_attempt_records(&dir);
+        assert!(
+            !records.iter().any(|r| r.disposition == "succeeded"),
+            "no clean record may be certified under a persistent sync failure: {records:?}"
+        );
+        test_append_fault_set_sync(&dir, false);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&cache_root);
+    }
+
+    // FR7 P1.3 — a metadata error fails the append before any
+    // write: the prior history is untouched. (Guard: the failure
+    // mode is the same on the old code — the ordering is what is
+    // pinned.)
+    #[cfg(unix)]
+    #[test]
+    fn fr7_metadata_error_fails_before_write() {
+        let dir = std::env::temp_dir().join("owned_process_fr7_metadata_error_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // A symlink loop: metadata fails with ELOOP.
+        let target = dir.join("att-test-001.jsonl");
+        std::os::unix::fs::symlink(&target, &target).unwrap();
+        assert!(
+            append_attempt_record(&dir, &fr7_clean_record()).is_err(),
+            "an append must fail when the prior length cannot be established"
+        );
+        // The loop is untouched: still a symlink, no regular file
+        // replaced it.
+        assert!(
+            std::fs::symlink_metadata(&target)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "a failed append must not replace the prior history"
+        );
+        let (records, _) = load_attempt_records(&dir);
+        assert!(
+            records.is_empty(),
+            "no record may load from an unreadable history: {records:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // FR7 P1.1 — the lock file identity is stable across
+    // acquisitions: the file is never unlinked/recreated, so the
+    // OS lock always names the same file. (Guard: already true on
+    // the old code.)
+    #[cfg(unix)]
+    #[test]
+    fn fr7_lock_identity_stable() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join("owned_process_fr7_lock_identity_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = {
+            let _guard = record_store_lock_for(Some(&dir))
+                .expect("the lock must acquire for the identity check");
+            std::fs::metadata(dir.join(".store.lock")).unwrap()
+        };
+        let second = {
+            let _guard = record_store_lock_for(Some(&dir))
+                .expect("the lock must acquire for the identity check");
+            std::fs::metadata(dir.join(".store.lock")).unwrap()
+        };
+        assert_eq!(
+            (first.dev(), first.ino()),
+            (second.dev(), second.ino()),
+            "the lock file identity must be stable across acquisitions"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // FR7 P1.1 — hidden child-process helper: when
+    // FR7_LOCK_HOLDER_DIR is set, hold the store lock for
+    // FR7_LOCK_HOLDER_SECS and signal readiness via
+    // FR7_LOCK_HOLDER_READY. Otherwise a no-op pass (normal suite
+    // runs execute it trivially).
+    #[test]
+    fn fr7_lock_holder_child_process() {
+        let Ok(dir) = std::env::var("FR7_LOCK_HOLDER_DIR") else {
+            return;
+        };
+        let ready = std::env::var("FR7_LOCK_HOLDER_READY").expect("FR7_LOCK_HOLDER_READY");
+        let secs: u64 = std::env::var("FR7_LOCK_HOLDER_SECS")
+            .unwrap_or_else(|_| "2".into())
+            .parse()
+            .expect("FR7_LOCK_HOLDER_SECS parses");
+        let dir = PathBuf::from(dir);
+        let _guard = record_store_lock_for(Some(&dir))
+            .expect("the lock-holder child must acquire the store lock");
+        std::fs::write(&ready, b"ready").expect("signal readiness");
+        std::thread::sleep(std::time::Duration::from_secs(secs));
+    }
+
+    // FR7 P1.3 — the ambiguous-history helper: a warning names
+    // the attempt's own file, or is a dir-level read failure, or
+    // is a `conflict:` for that attempt. Warnings about other
+    // attempts, or clean loads, are not ambiguous for this one.
+    #[test]
+    fn fr7_store_history_ambiguous_for_attempt() {
+        let attempt = "att-test-001";
+        let own_uncertain = "uncertain write /tmp/store/att-test-001.jsonl:1: record has no commit line; skipped"
+            .to_string();
+        let own_malformed = "uncertain record /tmp/store/att-test-001.jsonl:1: malformed line; skipped"
+            .to_string();
+        let dir_read = "cannot read record dir /tmp/store: No such file or directory (os error 2)"
+            .to_string();
+        let dir_entry =
+            "cannot read record dir entry in /tmp/store: Permission denied (os error 13)"
+                .to_string();
+        let own_conflict = "conflict: attempt proj-test/step-test/att-test-001 (token tok-test-001) has conflicting terminal records at generation 5: succeeded vs failed"
+            .to_string();
+        let other_uncertain = "uncertain write /tmp/store/att-other.jsonl:1: record has no commit line; skipped"
+            .to_string();
+        let other_conflict = "conflict: attempt proj-test/step-test/att-other (token tok-other) has conflicting terminal records at generation 5: succeeded vs failed"
+            .to_string();
+        let unavailable = "record store unavailable: record store lock open failed: File exists (os error 17); no records loaded"
+            .to_string();
+        // Own file, by path.
+        assert!(store_history_ambiguous_for_attempt(
+            &[own_uncertain],
+            attempt
+        ));
+        // Own file, malformed line.
+        assert!(store_history_ambiguous_for_attempt(
+            &[own_malformed],
+            attempt
+        ));
+        // Dir-level read failure (the whole store is unreadable).
+        assert!(store_history_ambiguous_for_attempt(&[dir_read], attempt));
+        assert!(store_history_ambiguous_for_attempt(
+            &[dir_entry],
+            attempt
+        ));
+        // A conflict for this attempt.
+        assert!(store_history_ambiguous_for_attempt(
+            &[own_conflict],
+            attempt
+        ));
+        // A clean load is not ambiguous.
+        assert!(!store_history_ambiguous_for_attempt(&[], attempt));
+        // Another attempt's file is not ambiguous for this one.
+        assert!(!store_history_ambiguous_for_attempt(
+            &[other_uncertain],
+            attempt
+        ));
+        // A conflict for another attempt is not ambiguous here.
+        assert!(!store_history_ambiguous_for_attempt(
+            &[other_conflict],
+            attempt
+        ));
+        // An unavailable-store warning names no file: not
+        // ambiguous by itself (the caller that sees it already
+        // refuses on the load failure).
+        assert!(!store_history_ambiguous_for_attempt(
+            &[unavailable],
+            attempt
+        ));
+    }
+
+    // FR7 P1.1 — the interprocess lock actually excludes a
+    // separate process: while the child holds the OS lock, the
+    // try-lock times out (never degrades); after the child exits,
+    // the OS releases the lock (no stale lock).
+    #[test]
+    fn fr7_interprocess_lock_excludes_separate_process() {
+        let dir = std::env::temp_dir().join("owned_process_fr7_separate_process_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ready = std::env::temp_dir().join("owned_process_fr7_lock_holder_ready");
+        let _ = std::fs::remove_file(&ready);
+        let exe = std::env::current_exe().expect("current test exe");
+        let mut child = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "owned_process::tests::fr7_lock_holder_child_process",
+                "--nocapture",
+            ])
+            .env("FR7_LOCK_HOLDER_DIR", &dir)
+            .env("FR7_LOCK_HOLDER_READY", &ready)
+            .env("FR7_LOCK_HOLDER_SECS", "3")
+            .spawn()
+            .expect("spawn the lock-holder child");
+        let start = std::time::Instant::now();
+        loop {
+            if ready.exists() {
+                break;
+            }
+            if start.elapsed() > std::time::Duration::from_secs(10) {
+                panic!("the lock-holder child never signalled readiness");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let tried = try_record_store_lock_for(Some(&dir), std::time::Duration::from_millis(250))
+            .expect("the try-lock must not error while another process holds the OS lock");
+        assert!(
+            tried.is_none(),
+            "the try-lock must not acquire while another process holds the OS lock"
+        );
+        let status = child.wait().expect("the lock-holder child joins");
+        assert!(status.success(), "the lock-holder child must exit cleanly");
+        let _guard =
+            record_store_lock_for(Some(&dir)).expect("the lock must acquire after the child exits");
+        let _ = std::fs::remove_file(&ready);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
