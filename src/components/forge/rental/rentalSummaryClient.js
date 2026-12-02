@@ -13,6 +13,18 @@
 //      body that won't parse as JSON is retried with a short backoff. An HTTP !ok is the server's
 //      definitive answer and is never retried.
 //
+// FR1 (P1.3): the dedup is keyed by the requested Chicago reference date AND
+// the SWR identity epoch — never a single module-global promise. A request
+// for a new date (midnight rollover) or a new identity (account switch)
+// never joins an old in-flight pair: it starts its own fetch, and a
+// resolution that arrives after the date/epoch moved is rejected as stale
+// instead of being handed to the new caller. The response is validated
+// (identity + date) before it is cached or displayed, so no persistent
+// stale financial data is ever accepted as current.
+
+import { rentalReferenceDate } from "@/application/rental/rentalReferenceDate";
+import { getIdentityEpoch } from "@/hooks/swrCache";
+//
 // Endpoint contract (unchanged from the two previous call sites, except the
 // rental read is now the Slice-1 Summary projection, not the monolith):
 //   - /api/rental?surface=summary is a hard requirement: !ok throws
@@ -32,7 +44,11 @@ const RENTAL_REPORTS_URL = "/api/rental/reports";
 // in the worst transient case.
 const DEFAULT_RETRY_DELAYS_MS = [250, 750];
 
-let inflightPayloadPromise = null;
+let inflightPayloads = new Map(); // key `${date}|${identityEpoch}` -> Promise
+
+function dedupKey(date, epoch) {
+  return `${date}|${epoch}`;
+}
 
 function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -65,9 +81,42 @@ async function fetchJsonWithNetworkRetry(url, delaysMs) {
   }
 }
 
-async function loadRentalSummaryPayload(retryDelaysMs) {
+// Validates the summary response BEFORE it is cached or displayed:
+// the payload must belong to a signed-in acting user and the effective
+// owner, and an aggregate payload must be for the date that was requested.
+// A response that arrives after a date rollover or an identity switch is
+// stale — reject it so the caller refetches fresh instead of displaying
+// another identity's (or yesterday's) numbers. The reports half stays
+// soft (its failure is reported, never thrown), but a summary validation
+// failure rejects the whole pair — an unavailable report must never mask
+// a bad summary, and a bad summary must never ride along with a good
+// report.
+function validateRentalSummaryResponse(rentalBody, date, epoch) {
+  if (rentalBody === null || typeof rentalBody !== "object" || Array.isArray(rentalBody)) {
+    throw new Error("Rental summary response is malformed.");
+  }
+  if (typeof rentalBody.actingUserId !== "string" || rentalBody.actingUserId.length === 0
+    || typeof rentalBody.canonicalOwnerId !== "string" || rentalBody.canonicalOwnerId.length === 0) {
+    throw new Error("Rental summary response is missing its acting user or effective owner.");
+  }
+  if (Object.hasOwn(rentalBody, "financialAggregate")) {
+    const aggregate = rentalBody.financialAggregate;
+    if (aggregate === null || typeof aggregate !== "object" || Array.isArray(aggregate)) {
+      throw new Error("Rental summary aggregate is malformed.");
+    }
+    if (aggregate.referenceDate !== date) {
+      throw new Error(`Rental summary aggregate is for ${aggregate.referenceDate}, not the requested date ${date}.`);
+    }
+  }
+  if (getIdentityEpoch() !== epoch || rentalReferenceDate() !== date) {
+    throw new Error("Rental summary response arrived after an identity or date change; refetch it.");
+  }
+}
+
+async function loadRentalSummaryPayload(retryDelaysMs, date, epoch) {
   const { response: rentalResponse, body: rentalBody } = await fetchJsonWithNetworkRetry(RENTAL_SUMMARY_URL, retryDelaysMs);
   if (!rentalResponse.ok) throw new Error(rentalBody.error || "Rental summary could not be loaded.");
+  validateRentalSummaryResponse(rentalBody, date, epoch);
 
   // Reports stays soft, exactly as the priorities hook treated it before: only the two
   // report-dependent needs-attention categories need it, so its failure must not fail the
@@ -79,26 +128,38 @@ async function loadRentalSummaryPayload(retryDelaysMs) {
     })
     .catch((reason) => ({ available: false, report: null, error: reason?.message || "Rental report could not be loaded." }));
 
+  // Re-check after the reports fetch: the identity/date may have moved
+  // while the second request was in flight, and the pair must not resolve
+  // with a summary that is stale for the caller who will display it.
+  if (getIdentityEpoch() !== epoch || rentalReferenceDate() !== date) {
+    throw new Error("Rental summary response arrived after an identity or date change; refetch it.");
+  }
   return { rentalBody, reports };
 }
 
 // Returns { rentalBody, reports: { available, report, error } }.
 //
-// Concurrent callers share the in-flight network pair; the entry is cleared on settle so the
-// next call fetches fresh. Pass { refresh: true } to bypass a shared in-flight pair and force
-// a fresh fetch (used by the priorities "Next"/"Retry" paths, which must always evaluate
-// against current authoritative state). retryDelaysMs is configurable for tests.
+// Concurrent callers for the SAME date and identity share the in-flight
+// network pair; a caller for a different date or identity starts its own
+// fetch and never joins the old pair. The entry is cleared on settle so
+// the next call fetches fresh. Pass { refresh: true } to bypass a shared
+// in-flight pair and force a fresh fetch (used by the priorities
+// "Next"/"Retry" paths, which must always evaluate against current
+// authoritative state). retryDelaysMs is configurable for tests.
 export function getRentalSummaryPayload({ refresh = false, retryDelaysMs = DEFAULT_RETRY_DELAYS_MS } = {}) {
-  if (!refresh && inflightPayloadPromise) return inflightPayloadPromise;
-  const pending = loadRentalSummaryPayload(retryDelaysMs);
+  const date = rentalReferenceDate();
+  const epoch = getIdentityEpoch();
+  const key = dedupKey(date, epoch);
+  if (!refresh && inflightPayloads.has(key)) return inflightPayloads.get(key);
+  const pending = loadRentalSummaryPayload(retryDelaysMs, date, epoch);
   const tracked = pending.finally(() => {
-    if (inflightPayloadPromise === tracked) inflightPayloadPromise = null;
+    if (inflightPayloads.get(key) === tracked) inflightPayloads.delete(key);
   });
-  if (!refresh) inflightPayloadPromise = tracked;
+  if (!refresh) inflightPayloads.set(key, tracked);
   return tracked;
 }
 
-// Test-only escape hatch: drops the in-flight entry so tests never share network state.
+// Test-only escape hatch: drops the in-flight entries so tests never share network state.
 export function resetRentalSummaryClient() {
-  inflightPayloadPromise = null;
+  inflightPayloads.clear();
 }

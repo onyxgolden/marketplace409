@@ -25,6 +25,7 @@
 import { NextResponse } from "next/server";
 import { fetchAllOwnerFinancialEvents } from "@/domains/rentec-financial-history-import/fetchAllOwnerFinancialEvents";
 import { rentalReferenceDate } from "./rentalReferenceDate";
+import { validateFinancialAggregates } from "./buildRentalSummaryFromAggregates";
 
 // Slice 2B: server-only rollback switch for the Summary financial
 // aggregate. The aggregate RPC path runs ONLY when the server environment
@@ -43,6 +44,11 @@ function financialAggregatesEnabled() {
 // owner and the single Chicago reference date. An RPC failure is fatal
 // (throwIfError throws, exactly like a failed event fetch): no automatic
 // fallback to the raw path, no zeros, no empty success.
+// FR1 (P1.3): the aggregate is validated at this server boundary BEFORE
+// success — full schema validation plus the requested reference date — so
+// a malformed RPC response (false/0/empty marker, missing required data,
+// wrong date) throws here instead of shipping a corrupt payload the
+// dashboard would have to guess about.
 async function fetchSummaryFinancialAggregates(supabaseClient, effectiveOwnerId) {
   const referenceDate = rentalReferenceDate();
   const { data, error } = await supabaseClient.rpc(
@@ -51,6 +57,12 @@ async function fetchSummaryFinancialAggregates(supabaseClient, effectiveOwnerId)
   );
   if (error) throw error;
   if (!data) throw new Error("Rental summary aggregate returned no data.");
+  validateFinancialAggregates(data);
+  if (data.referenceDate !== referenceDate) {
+    throw new Error(
+      `Rental summary aggregate referenceDate ${data.referenceDate} does not match requested date ${referenceDate}.`,
+    );
+  }
   return { data, error: null };
 }
 

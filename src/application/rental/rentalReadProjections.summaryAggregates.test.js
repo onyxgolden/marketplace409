@@ -24,12 +24,32 @@ const OWNER_ID = "owner_1";
 const AGGREGATE = {
   schemaVersion: 1,
   referenceDate: rentalReferenceDate(),
-  totalEventCount: 2,
+  totalEventCount: 1,
   portfolioMonths: [{ monthKey: "2026-11", collectedCents: 160000, expensesCents: 0, eligibleEventCount: 1 }],
-  propertyGroups: [],
+  propertyGroups: [
+    {
+      rawPropertyId: "prop_a",
+      eventCount: 1,
+      capitalImprovementsCents: 0,
+      periods: {
+        monthToDate: { incomeCents: 0, operatingExpensesCents: 0, propertyTaxCents: 0, capitalImprovementsCents: 0 },
+        yearToDate: { incomeCents: 160000, operatingExpensesCents: 0, propertyTaxCents: 0, capitalImprovementsCents: 0 },
+        allTime: { incomeCents: 160000, operatingExpensesCents: 0, propertyTaxCents: 0, capitalImprovementsCents: 0 },
+      },
+      expenseCategories: { monthToDate: [], yearToDate: [], allTime: [] },
+      capitalCategories: { monthToDate: [], yearToDate: [], allTime: [] },
+    },
+  ],
   pre2014: { eventCount: 0, incomeCents: 0, operatingExpensesCents: 0, propertyTaxCents: 0, capitalImprovementsCents: 0 },
   diagnostics: { ineligibleEventCount: 0, setupEchoEventCount: 0, excludedAcquisitionEventCount: 0, excludedAcquisitionCents: 0 },
 };
+
+// The day before the requested reference date (computed, not hardcoded —
+// the suite must stay green whatever day it runs).
+function previousDate(dateString) {
+  const [year, month, day] = dateString.split("-").map(Number);
+  return new Date(Date.UTC(year, month - 1, day - 1)).toISOString().slice(0, 10);
+}
 const EVENT_ROWS = [
   { id: "evt-1", event_date: "2026-11-01", amount: "1600.00", transaction_kind: "income", normalized_category: "rent", property_id: "prop_a", source_system: "rentec", source_record_id: "r1", status: "active", is_deleted: false, business_scope: "business", affects_noi: true, capitalized: false, owner_id: OWNER_ID },
   { id: "evt-2", event_date: "2026-11-02", amount: "50.00", transaction_kind: "expense", normalized_category: "repairs_maintenance", property_id: "prop_a", source_system: "rentec", source_record_id: "r2", status: "active", is_deleted: false, business_scope: "business", affects_noi: true, capitalized: false, owner_id: OWNER_ID },
@@ -122,6 +142,43 @@ describe("getSummaryProjection — Slice 2B rollback switch", () => {
     await expect(
       getSummaryProjection({ supabaseClient: client, effectiveOwnerId: OWNER_ID, user: { id: "user-1" } }),
     ).rejects.toThrow(/no data/);
+  });
+
+  it("an RPC that returns a wrong-date aggregate throws: the date is checked at the server boundary before success", async () => {
+    process.env.FORGE_RENTAL_SUMMARY_AGGREGATES = "1";
+    const wrongDate = { ...AGGREGATE, referenceDate: previousDate(rentalReferenceDate()) };
+    const client = makeClient({ rpcData: wrongDate });
+    await expect(
+      getSummaryProjection({ supabaseClient: client, effectiveOwnerId: OWNER_ID, user: { id: "user-1" } }),
+    ).rejects.toThrow(/does not match requested date/);
+    expect(client.calls.from).not.toContain("financial_events");
+  });
+
+  it("an RPC that returns a malformed aggregate throws instead of returning a partial success", async () => {
+    process.env.FORGE_RENTAL_SUMMARY_AGGREGATES = "1";
+    const cases = {
+      "missing diagnostics": { ...AGGREGATE, diagnostics: undefined },
+      "unsafe cents": {
+        ...AGGREGATE,
+        portfolioMonths: [{ monthKey: "2026-11", collectedCents: 9007199254740992, expensesCents: 0, eligibleEventCount: 1 }],
+      },
+      "non-calendar date": { ...AGGREGATE, referenceDate: "2026-02-30" },
+      "counts do not reconcile": { ...AGGREGATE, totalEventCount: 99 },
+      "duplicate rawPropertyId": {
+        ...AGGREGATE,
+        propertyGroups: [AGGREGATE.propertyGroups[0], AGGREGATE.propertyGroups[0]],
+        totalEventCount: 2,
+      },
+      "string payload": "not-an-aggregate",
+    };
+    for (const [label, rpcData] of Object.entries(cases)) {
+      const client = makeClient({ rpcData });
+      await expect(
+        getSummaryProjection({ supabaseClient: client, effectiveOwnerId: OWNER_ID, user: { id: "user-1" } }),
+        label,
+      ).rejects.toThrow();
+      expect(client.calls.from, label).not.toContain("financial_events");
+    }
   });
 
   it("any other env value keeps the legacy path (only the exact opt-in switches)", async () => {

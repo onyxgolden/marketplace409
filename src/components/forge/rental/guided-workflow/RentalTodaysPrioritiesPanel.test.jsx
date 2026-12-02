@@ -4,7 +4,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import RentalTodaysPrioritiesPanel from "./RentalTodaysPrioritiesPanel";
 import { resetRentalSummaryClient } from "../rentalSummaryClient";
-import { RENTAL_DASHBOARD_PAYLOAD_SWR_KEY } from "../useRentalDashboardPayload";
+import { getRentalDashboardPayloadSwrKey } from "../useRentalDashboardPayload";
 import { clearSWRCache, fetchWithDedupe, setCacheIdentity } from "../../../../hooks/swrCache";
 
 function rentalBody(overrides = {}) {
@@ -231,7 +231,7 @@ describe("RentalTodaysPrioritiesPanel", () => {
       reports: { available: true, report: reportBody().report, error: "" },
     };
     await act(async () => {
-      await fetchWithDedupe(RENTAL_DASHBOARD_PAYLOAD_SWR_KEY, async () => staleRaw);
+      await fetchWithDedupe(getRentalDashboardPayloadSwrKey(), async () => staleRaw);
     });
     await flush();
     // The stale write must not initialize a session over the restart: still

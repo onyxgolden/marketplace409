@@ -64,6 +64,25 @@ function fail(message) {
   throw new AggregateValidationError(message);
 }
 
+// FR1 (P1.1): checked integer addition. Every accumulation in this file
+// goes through safeAdd: two individually safe integers can sum past
+// MAX_SAFE_INTEGER (MAX_SAFE_INTEGER + 2 rounds to an unsafe integer in a
+// double), and a later subtraction can hide the loss (cancellation). A
+// plain `+=` would silently keep the rounded value; safeAdd fails closed
+// instead. Subtractions of two safe integers are always safe (the result
+// stays inside [-MAX_SAFE_INTEGER, MAX_SAFE_INTEGER]), so only additions
+// need the check.
+const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+const MIN_SAFE_BIGINT = BigInt(Number.MIN_SAFE_INTEGER);
+
+function safeAdd(a, b, path) {
+  const sum = BigInt(a) + BigInt(b);
+  if (sum > MAX_SAFE_BIGINT || sum < MIN_SAFE_BIGINT) {
+    fail(`${path} exceeds the safe-integer range: ${a} + ${b}`);
+  }
+  return Number(sum);
+}
+
 function isRecord(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -87,9 +106,33 @@ function requireCount(value, path) {
   return value;
 }
 
+// FR1 (P1.1): setup cash inputs. Missing (null/undefined) reads as 0, as
+// the oracle's `Number(...) || 0` does; anything present must be a safe
+// non-negative integer — a fractional, negative, unsafe, or non-numeric
+// setup value is malformed and fails closed instead of coercing.
+function requireSetupCents(value, path) {
+  if (value === null || value === undefined) return 0;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+    fail(`${path} must be a non-negative safe integer, got ${String(value)}`);
+  }
+  return value;
+}
+
 function requireDateString(value, path) {
-  if (typeof value !== "string" || !DATE_RE.test(value) || Number.isNaN(Date.parse(value))) {
+  // A real calendar date, not just a YYYY-MM-DD shape: Date.parse rolls
+  // "2026-02-30" over to March 2 instead of rejecting it, so verify the
+  // components round-trip through UTC.
+  if (typeof value !== "string" || !DATE_RE.test(value)) {
     fail(`${path} must be a YYYY-MM-DD date string, got ${String(value)}`);
+  }
+  const [year, month, day] = value.split("-").map(Number);
+  const parsed = new Date(Date.UTC(year, month - 1, day));
+  if (
+    parsed.getUTCFullYear() !== year
+    || parsed.getUTCMonth() !== month - 1
+    || parsed.getUTCDate() !== day
+  ) {
+    fail(`${path} must be a valid calendar date, got ${String(value)}`);
   }
   return value;
 }
@@ -152,16 +195,38 @@ export function validateFinancialAggregates(aggregate) {
     requireCents(month.collectedCents, `portfolioMonths[${month.monthKey}].collectedCents`);
     requireCents(month.expensesCents, `portfolioMonths[${month.monthKey}].expensesCents`);
     requireCount(month.eligibleEventCount, `portfolioMonths[${month.monthKey}].eligibleEventCount`);
+    // The RPC emits a month only when it holds >= 1 chart-eligible event.
+    if (month.eligibleEventCount < 1) {
+      fail(`portfolioMonths[${month.monthKey}].eligibleEventCount must be positive, got ${month.eligibleEventCount}`);
+    }
   }
   if (!Array.isArray(aggregate.propertyGroups)) fail("propertyGroups must be an array");
   let groupedEventCount = 0;
+  // FR1 (P1.1): rawPropertyId must be unique across groups — including a
+  // second null group (the SQL groups by raw_property_id with NULL
+  // distinct, so a duplicate can only arrive in a malformed payload, but
+  // two null groups would silently double-merge in the adapter).
+  const seenRawPropertyIds = new Set();
   for (const group of aggregate.propertyGroups) {
     requireRecord(group, "propertyGroups entry");
     if (!(group.rawPropertyId === null
       || (typeof group.rawPropertyId === "string" && group.rawPropertyId.length > 0))) {
       fail("propertyGroups entry.rawPropertyId must be null or a non-empty string");
     }
-    groupedEventCount += requireCount(group.eventCount, "propertyGroups entry.eventCount");
+    const rawKey = group.rawPropertyId === null ? "\0null" : group.rawPropertyId;
+    if (seenRawPropertyIds.has(rawKey)) {
+      fail(`propertyGroups has duplicate rawPropertyId ${String(group.rawPropertyId)}`);
+    }
+    seenRawPropertyIds.add(rawKey);
+    groupedEventCount = safeAdd(
+      groupedEventCount,
+      requireCount(group.eventCount, "propertyGroups entry.eventCount"),
+      "propertyGroups eventCount total",
+    );
+    // The RPC emits a group only when it holds >= 1 eligible event.
+    if (group.eventCount < 1) {
+      fail(`propertyGroups entry.eventCount must be positive, got ${group.eventCount}`);
+    }
     requireCents(group.capitalImprovementsCents, "propertyGroups entry.capitalImprovementsCents");
     requireRecord(group.periods, "propertyGroups entry.periods");
     for (const key of PERIOD_KEYS) {
@@ -184,11 +249,17 @@ export function validateFinancialAggregates(aggregate) {
   requireCents(diagnostics.excludedAcquisitionCents, "diagnostics.excludedAcquisitionCents");
   // Provenance: every event is in exactly one disposition (eligible in one
   // raw group, echo, excluded acquisition, or ineligible), so the counts
-  // must reconcile exactly with the total.
-  const accounted = groupedEventCount
-    + diagnostics.ineligibleEventCount
-    + diagnostics.setupEchoEventCount
-    + diagnostics.excludedAcquisitionEventCount;
+  // must reconcile exactly with the total. Checked addition (FR1 P1.1):
+  // the reconciliation itself is a sum that must not overflow.
+  const accounted = safeAdd(
+    safeAdd(
+      safeAdd(groupedEventCount, diagnostics.ineligibleEventCount, "event count reconciliation"),
+      diagnostics.setupEchoEventCount,
+      "event count reconciliation",
+    ),
+    diagnostics.excludedAcquisitionEventCount,
+    "event count reconciliation",
+  );
   if (accounted !== aggregate.totalEventCount) {
     fail(
       `event counts do not reconcile: grouped ${groupedEventCount} + ineligible `
@@ -260,8 +331,8 @@ export function buildFinancialPerformanceFromAggregates(
       const yearBucket = monthsInRange(Number(key), 1, 12).reduce((acc, monthKey) => {
         const b = byMonth.get(monthKey) || emptyBucket();
         return {
-          collectedCents: acc.collectedCents + b.collectedCents,
-          expensesCents: acc.expensesCents + b.expensesCents,
+          collectedCents: safeAdd(acc.collectedCents, b.collectedCents, `chart year ${key} collectedCents`),
+          expensesCents: safeAdd(acc.expensesCents, b.expensesCents, `chart year ${key} expensesCents`),
         };
       }, emptyBucket());
       return seriesPoint(key, yearBucket);
@@ -269,9 +340,9 @@ export function buildFinancialPerformanceFromAggregates(
     return seriesPoint(key, byMonth.get(key));
   }));
   const totals = series.reduce((acc, point) => Object.freeze({
-    collectedCents: acc.collectedCents + point.collectedCents,
-    expensesCents: acc.expensesCents + point.expensesCents,
-    netCents: acc.netCents + point.netCents,
+    collectedCents: safeAdd(acc.collectedCents, point.collectedCents, "chart totals collectedCents"),
+    expensesCents: safeAdd(acc.expensesCents, point.expensesCents, "chart totals expensesCents"),
+    netCents: safeAdd(acc.netCents, point.netCents, "chart totals netCents"),
   }), { collectedCents: 0, expensesCents: 0, netCents: 0 });
   return Object.freeze({
     basis: "cash",
@@ -309,9 +380,17 @@ function emptyPropertyAccumulator({ propertyId, unitId, label }) {
 }
 
 function sortedCategories(map) {
+  // FR1 (P1.2): deterministic ordering — cents desc, display label asc,
+  // then raw category asc. The raw-category tie-break makes the order
+  // independent of the input array order: two categories with the same
+  // cents and the same display label (e.g. "repair" vs "Repair") resolve
+  // by raw category, matching the SQL's (cents desc, category asc) order.
+  // The oracle sorts by (cents desc, label) with first-seen event order
+  // for full ties and is NOT changed; the parity suite pins a tie fixture
+  // whose event order agrees with this decision, so the two agree.
   return [...map.entries()]
     .map(([category, cents]) => Object.freeze({ category, label: displayCategory(category), cents }))
-    .sort((a, b) => b.cents - a.cents || a.label.localeCompare(b.label));
+    .sort((a, b) => b.cents - a.cents || a.label.localeCompare(b.label) || (a.category < b.category ? -1 : a.category > b.category ? 1 : 0));
 }
 
 function freezePeriod(period) {
@@ -358,10 +437,10 @@ function sumPeriods(accumulators) {
   const total = { monthToDate: emptyPeriod(), yearToDate: emptyPeriod(), allTime: emptyPeriod() };
   for (const accumulator of accumulators) {
     for (const key of ["monthToDate", "yearToDate", "allTime"]) {
-      total[key].incomeCents += accumulator.periods[key].incomeCents;
-      total[key].operatingExpensesCents += accumulator.periods[key].operatingExpensesCents;
-      total[key].propertyTaxCents += accumulator.periods[key].propertyTaxCents;
-      total[key].capitalImprovementsCents += accumulator.periods[key].capitalImprovementsCents;
+      total[key].incomeCents = safeAdd(total[key].incomeCents, accumulator.periods[key].incomeCents, `portfolio totals ${key} incomeCents`);
+      total[key].operatingExpensesCents = safeAdd(total[key].operatingExpensesCents, accumulator.periods[key].operatingExpensesCents, `portfolio totals ${key} operatingExpensesCents`);
+      total[key].propertyTaxCents = safeAdd(total[key].propertyTaxCents, accumulator.periods[key].propertyTaxCents, `portfolio totals ${key} propertyTaxCents`);
+      total[key].capitalImprovementsCents = safeAdd(total[key].capitalImprovementsCents, accumulator.periods[key].capitalImprovementsCents, `portfolio totals ${key} capitalImprovementsCents`);
     }
   }
   return Object.freeze({
@@ -404,15 +483,24 @@ export function buildPropertyPerformanceFromAggregates(
   }
 
   // Setup cash, matched by canonical slug. A setup with no unit is ignored,
-  // exactly as the oracle ignores it.
+  // exactly as the oracle ignores it. FR1 (P1.1): setup inputs are validated
+  // as safe non-negative integers and summed with checked addition — the
+  // oracle's `Number(...) || 0` coercion is preserved untouched in the
+  // oracle, but the adapter fails closed on a malformed setup row instead
+  // of coercing it. Missing (null/undefined) values read as 0, as in the
+  // oracle; a present non-integer, negative, or unsafe value throws.
   for (const setup of Array.isArray(propertyFinancialSetups) ? propertyFinancialSetups : []) {
     if (!setup || !setup.property_id) continue;
     const accumulator = propertyAccumulators.get(canonicalPropertySlug(setup.property_id));
     if (!accumulator) continue;
-    const downPayment = Number(setup.down_payment_cents) || 0;
-    const closingCosts = Number(setup.closing_costs_cents) || 0;
+    const downPayment = requireSetupCents(setup.down_payment_cents, "setup down_payment_cents");
+    const closingCosts = requireSetupCents(setup.closing_costs_cents, "setup closing_costs_cents");
     accumulator.hasSetup = true;
-    accumulator.setupCashCents += downPayment + closingCosts;
+    accumulator.setupCashCents = safeAdd(
+      safeAdd(accumulator.setupCashCents, downPayment, "setup cash"),
+      closingCosts,
+      "setup cash",
+    );
   }
 
   const unassigned = emptyPropertyAccumulator({ propertyId: null, unitId: null, label: "Unassigned / unmatched" });
@@ -428,24 +516,28 @@ export function buildPropertyPerformanceFromAggregates(
       ? propertyAccumulators.get(canonical)
       : unassigned;
     if (accumulator === unassigned && rawSlug) unmatchedSlugs.add(rawSlug);
-    accumulator.eventCount += group.eventCount;
-    accumulator.capitalImprovementsCents += group.capitalImprovementsCents;
+    accumulator.eventCount = safeAdd(accumulator.eventCount, group.eventCount, "property eventCount");
+    accumulator.capitalImprovementsCents = safeAdd(
+      accumulator.capitalImprovementsCents,
+      group.capitalImprovementsCents,
+      "property capitalImprovementsCents",
+    );
     for (const key of PERIOD_KEYS) {
       const period = group.periods[key];
       const target = accumulator.periods[key];
-      target.incomeCents += period.incomeCents;
-      target.operatingExpensesCents += period.operatingExpensesCents;
-      target.propertyTaxCents += period.propertyTaxCents;
-      target.capitalImprovementsCents += period.capitalImprovementsCents;
+      target.incomeCents = safeAdd(target.incomeCents, period.incomeCents, `property ${key} incomeCents`);
+      target.operatingExpensesCents = safeAdd(target.operatingExpensesCents, period.operatingExpensesCents, `property ${key} operatingExpensesCents`);
+      target.propertyTaxCents = safeAdd(target.propertyTaxCents, period.propertyTaxCents, `property ${key} propertyTaxCents`);
+      target.capitalImprovementsCents = safeAdd(target.capitalImprovementsCents, period.capitalImprovementsCents, `property ${key} capitalImprovementsCents`);
     }
     for (const key of PERIOD_KEYS) {
       for (const entry of group.expenseCategories[key]) {
         const map = accumulator.expenseCategories[key];
-        map.set(entry.category, (map.get(entry.category) || 0) + entry.cents);
+        map.set(entry.category, safeAdd(map.get(entry.category) || 0, entry.cents, `expense category ${entry.category}`));
       }
       for (const entry of group.capitalCategories[key]) {
         const map = accumulator.capitalCategories[key];
-        map.set(entry.category, (map.get(entry.category) || 0) + entry.cents);
+        map.set(entry.category, safeAdd(map.get(entry.category) || 0, entry.cents, `capital category ${entry.category}`));
       }
     }
   }
@@ -457,7 +549,12 @@ export function buildPropertyPerformanceFromAggregates(
   const houseAccumulators = [...propertyAccumulators.values()];
   const portfolioTotals = sumPeriods(houseAccumulators);
   const portfolioInvestmentCents = houseAccumulators.reduce(
-    (sum, accumulator) => sum + accumulator.setupCashCents + accumulator.capitalImprovementsCents, 0,
+    (sum, accumulator) => safeAdd(
+      safeAdd(sum, accumulator.setupCashCents, "portfolio investmentCents"),
+      accumulator.capitalImprovementsCents,
+      "portfolio investmentCents",
+    ),
+    0,
   );
   const pre2014 = aggregate.pre2014;
 

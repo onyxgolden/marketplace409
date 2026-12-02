@@ -2,6 +2,7 @@ import { buildRentalPropertyPerformance } from "./buildRentalPropertyPerformance
 import {
   AggregateDateMismatchError,
   buildPropertyPerformanceFromAggregates,
+  validateFinancialAggregates,
 } from "./buildRentalSummaryFromAggregates";
 import { rentalReferenceDate } from "./rentalReferenceDate";
 import { isAwaitingDeposit, paymentNetCents } from "./paymentDepositState";
@@ -100,15 +101,23 @@ export function buildRentalDashboardSummary(data = {}, report = null, today = re
 
   // Slice 2B aggregate path: when the server shipped the v1 aggregate
   // instead of raw events, the property model comes from the adapter (the
-  // raw events are never reconstructed). A date mismatch means the
-  // aggregate is stale for this render date — propertyPerformance is
-  // explicitly null (the same unavailable state the oracle returns for a
-  // stale projection), never silently wrong windows and never zeros. Any
-  // other aggregate validation failure throws: a corrupt aggregate is a
-  // real error, not a date rollover.
-  const aggregate = data.financialAggregate ?? null;
+  // raw events are never reconstructed). FR1 (P1.3): aggregate mode is
+  // explicit — the PRESENCE of the financialAggregate key selects it, never
+  // the marker's truthiness. A malformed marker (false, 0, "", null, or a
+  // schema-invalid object) throws here instead of falling through to the
+  // legacy path with an empty event list (which would render an empty
+  // portfolio as if it were real). A missing key is legacy mode.
+  const hasFinancialAggregate = Object.hasOwn(data, "financialAggregate");
+  const aggregate = hasFinancialAggregate
+    ? validateFinancialAggregates(data.financialAggregate)
+    : null;
   let propertyPerformance;
-  if (aggregate) {
+  if (hasFinancialAggregate) {
+    // A date mismatch means the aggregate is stale for this render date —
+    // propertyPerformance is explicitly null (the same unavailable state
+    // the oracle returns for a stale projection), never silently wrong
+    // windows and never zeros. Any other aggregate validation failure
+    // throws: a corrupt aggregate is a real error, not a date rollover.
     try {
       propertyPerformance = buildPropertyPerformanceFromAggregates(aggregate, {
         units,
@@ -263,8 +272,8 @@ export function buildRentalDashboardSummary(data = {}, report = null, today = re
     // there are no raw events: the field is an explicit empty list (never fake
     // events) and the validated aggregate rides on financialAggregate for the
     // chart adapter (buildFinancialPerformanceFromAggregates).
-    financialEvents: Object.freeze(aggregate ? [] : (data.financialEvents || [])),
-    ...(aggregate ? { financialAggregate: Object.freeze(aggregate) } : {}),
+    financialEvents: Object.freeze(hasFinancialAggregate ? [] : (data.financialEvents || [])),
+    ...(hasFinancialAggregate ? { financialAggregate: Object.freeze(aggregate) } : {}),
     // Per-property performance read model (buildRentalPropertyPerformance in
     // legacy mode; the aggregate adapter in aggregate mode): one
     // row per house plus portfolio totals and the Unassigned / unmatched

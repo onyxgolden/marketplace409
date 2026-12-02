@@ -322,3 +322,251 @@ describe("buildPropertyPerformanceFromAggregates — property merge", () => {
     });
   });
 });
+
+// FR1 (P1.1 + P1.2) — checked arithmetic, strict validation, deterministic
+// category ordering. These tests prove the adapter fails closed on
+// overflow instead of silently rounding, even when a later subtraction
+// would have hidden the loss.
+const MAX_SAFE = Number.MAX_SAFE_INTEGER;
+
+function emptyPeriods(incomeCents = 0) {
+  const period = { incomeCents, operatingExpensesCents: 0, propertyTaxCents: 0, capitalImprovementsCents: 0 };
+  return {
+    monthToDate: { ...period },
+    yearToDate: { ...period },
+    allTime: { ...period },
+  };
+}
+
+function emptyCategories() {
+  return { monthToDate: [], yearToDate: [], allTime: [] };
+}
+
+function boundaryGroup(rawPropertyId, eventCount, periods) {
+  return {
+    rawPropertyId,
+    eventCount,
+    capitalImprovementsCents: 0,
+    periods,
+    expenseCategories: emptyCategories(),
+    capitalCategories: emptyCategories(),
+  };
+}
+
+// A minimal valid aggregate: groups carry the event counts, months carry
+// the chart series; diagnostics are zero so the provenance invariant is
+// total == sum(group eventCounts).
+function boundaryAggregate({ months = [], groups = [] }) {
+  return {
+    schemaVersion: 1,
+    referenceDate: REFERENCE_DATE,
+    totalEventCount: groups.reduce((sum, group) => sum + group.eventCount, 0),
+    portfolioMonths: months,
+    propertyGroups: groups,
+    pre2014: { eventCount: 0, incomeCents: 0, operatingExpensesCents: 0, propertyTaxCents: 0, capitalImprovementsCents: 0 },
+    diagnostics: { ineligibleEventCount: 0, setupEchoEventCount: 0, excludedAcquisitionEventCount: 0, excludedAcquisitionCents: 0 },
+  };
+}
+
+describe("validateFinancialAggregates — FR1 checked arithmetic and validation", () => {
+  it("accepts exactly MAX_SAFE_INTEGER cents and rejects MAX_SAFE_INTEGER + 1 (boundary exact max / max+1)", () => {
+    const atMax = validAggregate();
+    atMax.portfolioMonths[0].collectedCents = MAX_SAFE;
+    expect(() => validateFinancialAggregates(atMax)).not.toThrow();
+    const overMax = validAggregate();
+    overMax.portfolioMonths[0].collectedCents = MAX_SAFE + 1;
+    expect(() => validateFinancialAggregates(overMax)).toThrow(AggregateValidationError);
+  });
+
+  it("rejects duplicate rawPropertyId, including a second null group", () => {
+    const duplicate = validAggregate();
+    duplicate.propertyGroups.push(boundaryGroup("1900-west-decker", 1, emptyPeriods()));
+    duplicate.totalEventCount += 1;
+    expect(() => validateFinancialAggregates(duplicate)).toThrow(/duplicate rawPropertyId/);
+    const duplicateNull = validAggregate();
+    duplicateNull.propertyGroups.push(boundaryGroup(null, 1, emptyPeriods()));
+    duplicateNull.totalEventCount += 1;
+    expect(() => validateFinancialAggregates(duplicateNull)).toThrow(/duplicate rawPropertyId/);
+  });
+
+  it("rejects a zero-event property group and a zero-eligible month (groups are emitted only with >= 1 event)", () => {
+    const zeroGroup = validAggregate();
+    zeroGroup.propertyGroups[0].eventCount = 0;
+    zeroGroup.totalEventCount -= 7;
+    expect(() => validateFinancialAggregates(zeroGroup)).toThrow(/must be positive/);
+    const zeroMonth = validAggregate();
+    zeroMonth.portfolioMonths[0].eligibleEventCount = 0;
+    expect(() => validateFinancialAggregates(zeroMonth)).toThrow(/must be positive/);
+  });
+
+  it("rejects non-calendar dates (2026-02-30 rolls over in Date.parse; 2026-02-29 is not a leap day) and accepts real leap days", () => {
+    expect(() => validateFinancialAggregates(validAggregate({ referenceDate: "2026-02-30" }))).toThrow(/valid calendar date/);
+    expect(() => validateFinancialAggregates(validAggregate({ referenceDate: "2026-02-29" }))).toThrow(/valid calendar date/);
+    expect(() => validateFinancialAggregates(validAggregate({ referenceDate: "2024-02-29" }))).not.toThrow();
+    expect(() => validateFinancialAggregates(validAggregate({ referenceDate: "2026-02-28" }))).not.toThrow();
+  });
+
+  it("rejects a group-count sum that overflows the safe range during reconciliation", () => {
+    const overflow = boundaryAggregate({
+      groups: [
+        boundaryGroup("a-slug", MAX_SAFE, emptyPeriods()),
+        boundaryGroup("b-slug", MAX_SAFE, emptyPeriods()),
+      ],
+    });
+    // The grouped-eventCount sum itself overflows before reconciliation.
+    expect(() => validateFinancialAggregates(overflow)).toThrow(AggregateValidationError);
+  });
+});
+
+describe("checked accumulation — FR1 P1.1", () => {
+  it("chart: two months summing past MAX_SAFE_INTEGER throw instead of rounding (cross-month, same year)", () => {
+    const aggregate = boundaryAggregate({
+      months: [
+        { monthKey: "2026-01", collectedCents: MAX_SAFE, expensesCents: 0, eligibleEventCount: 1 },
+        { monthKey: "2026-02", collectedCents: 2, expensesCents: 0, eligibleEventCount: 1 },
+      ],
+      groups: [boundaryGroup("a-slug", 2, emptyPeriods())],
+    });
+    expect(() =>
+      buildFinancialPerformanceFromAggregates(aggregate, { period: { type: "year", year: 2026 } }),
+    ).toThrow(AggregateValidationError);
+  });
+
+  it("chart: a later subtraction must not hide the loss — MAX_SAFE + 2 collected, 2 expenses still throws", () => {
+    const aggregate = boundaryAggregate({
+      months: [
+        { monthKey: "2026-01", collectedCents: MAX_SAFE, expensesCents: 0, eligibleEventCount: 1 },
+        { monthKey: "2026-02", collectedCents: 2, expensesCents: 2, eligibleEventCount: 1 },
+      ],
+      groups: [boundaryGroup("a-slug", 2, emptyPeriods())],
+    });
+    // Without checked addition the collected sum would round to 2^53 and
+    // the net would come out 2 cents wrong (9007199254740990 instead of
+    // 9007199254740991) while looking safe. The sum throws first.
+    expect(() =>
+      buildFinancialPerformanceFromAggregates(aggregate, { period: { type: "year", year: 2026 } }),
+    ).toThrow(AggregateValidationError);
+  });
+
+  it("chart: two months in different years summing to exactly MAX_SAFE_INTEGER are accepted, exact (cross-year totals)", () => {
+    const aggregate = boundaryAggregate({
+      months: [
+        { monthKey: "2025-06", collectedCents: MAX_SAFE - 2, expensesCents: 0, eligibleEventCount: 1 },
+        { monthKey: "2026-06", collectedCents: 2, expensesCents: 0, eligibleEventCount: 1 },
+      ],
+      groups: [boundaryGroup("a-slug", 2, emptyPeriods())],
+    });
+    // allTime sums the yearly buckets (2025 + 2026) into the totals.
+    const result = buildFinancialPerformanceFromAggregates(aggregate, { period: { type: "allTime" } });
+    expect(result.totals.collectedCents).toBe(MAX_SAFE);
+  });
+
+  it("property: alias groups summing past MAX_SAFE_INTEGER throw (alias merge, cross-month windows)", () => {
+    const periodsMax = emptyPeriods(MAX_SAFE);
+    const periodsTwo = emptyPeriods(2);
+    const aggregate = boundaryAggregate({
+      months: [
+        { monthKey: "2026-12", collectedCents: MAX_SAFE, expensesCents: 0, eligibleEventCount: 1 },
+      ],
+      groups: [
+        boundaryGroup("1900-west-decker", 1, periodsMax),
+        boundaryGroup("1900-w-decker", 1, periodsTwo),
+      ],
+    });
+    expect(() =>
+      buildPropertyPerformanceFromAggregates(aggregate, { units: units(), propertyFinancialSetups: [], today: REFERENCE_DATE }),
+    ).toThrow(AggregateValidationError);
+  });
+
+  it("property: unassigned and category sums are checked too", () => {
+    const aggregate = boundaryAggregate({
+      months: [
+        { monthKey: "2026-12", collectedCents: MAX_SAFE, expensesCents: 0, eligibleEventCount: 1 },
+      ],
+      groups: [
+        boundaryGroup(null, 1, emptyPeriods(MAX_SAFE)),
+        boundaryGroup("unknown-slug", 1, emptyPeriods(2)),
+      ],
+    });
+    // Both groups land in Unassigned: the merge sum overflows.
+    expect(() =>
+      buildPropertyPerformanceFromAggregates(aggregate, { units: units(), propertyFinancialSetups: [], today: REFERENCE_DATE }),
+    ).toThrow(AggregateValidationError);
+  });
+
+  it("property: two setups for one house summing past MAX_SAFE_INTEGER throw; fractional, negative, unsafe, or non-numeric setup values throw", () => {
+    const aggregate = validAggregate();
+    expect(() =>
+      buildPropertyPerformanceFromAggregates(aggregate, {
+        units: units(),
+        propertyFinancialSetups: [
+          { property_id: "1900-w-decker", down_payment_cents: MAX_SAFE, closing_costs_cents: 0 },
+          { property_id: "1900-west-decker", down_payment_cents: 2, closing_costs_cents: 0 },
+        ],
+        today: REFERENCE_DATE,
+      }),
+    ).toThrow(AggregateValidationError);
+    for (const bad of [100.5, -1, MAX_SAFE + 1, "100"]) {
+      expect(() =>
+        buildPropertyPerformanceFromAggregates(aggregate, {
+          units: units(),
+          propertyFinancialSetups: [{ property_id: "1900-w-decker", down_payment_cents: bad, closing_costs_cents: 0 }],
+          today: REFERENCE_DATE,
+        }),
+      ).toThrow(AggregateValidationError);
+    }
+  });
+
+  it("property: null setup values read as 0, as in the oracle", () => {
+    const result = buildPropertyPerformanceFromAggregates(validAggregate(), {
+      units: units(),
+      propertyFinancialSetups: [{ property_id: "1900-w-decker", down_payment_cents: null, closing_costs_cents: undefined }],
+      today: REFERENCE_DATE,
+    });
+    const decker = result.properties.find((row) => row.propertyId === "1900-w-decker");
+    expect(decker.setupCashCents).toBe(0);
+    expect(decker.hasSetup).toBe(true);
+  });
+
+  it("property: portfolio totals are checked across houses", () => {
+    const aggregate = boundaryAggregate({
+      months: [
+        { monthKey: "2026-12", collectedCents: MAX_SAFE, expensesCents: 0, eligibleEventCount: 1 },
+      ],
+      groups: [
+        boundaryGroup("1900-w-decker", 1, emptyPeriods(MAX_SAFE)),
+        boundaryGroup("1218-wagner", 1, emptyPeriods(2)),
+      ],
+    });
+    expect(() =>
+      buildPropertyPerformanceFromAggregates(aggregate, { units: units(), propertyFinancialSetups: [], today: REFERENCE_DATE }),
+    ).toThrow(AggregateValidationError);
+  });
+});
+
+describe("category ordering — FR1 P1.2", () => {
+  it("orders same-cents, same-label categories deterministically by raw category, regardless of input order", () => {
+    const group = boundaryGroup("1900-w-decker", 1, emptyPeriods());
+    // "repair" and "Repair" both display as "Repair"; same cents, so the
+    // tie-break is the raw category ascending ("Repair" < "repair").
+    const categories = [
+      { category: "repair", cents: 5000 },
+      { category: "Repair", cents: 5000 },
+    ];
+    const withCategories = (list) => {
+      const aggregate = boundaryAggregate({ groups: [{ ...group, expenseCategories: { monthToDate: [], yearToDate: list, allTime: list } }] });
+      // Provenance: the group has 1 event; the categories ride on it.
+      return buildPropertyPerformanceFromAggregates(aggregate, { units: units(), propertyFinancialSetups: [], today: REFERENCE_DATE });
+    };
+    const forward = withCategories(categories);
+    const reversed = withCategories([...categories].reverse());
+    const expected = [
+      { category: "Repair", label: "Repair", cents: 5000 },
+      { category: "repair", label: "Repair", cents: 5000 },
+    ];
+    const deckerForward = forward.properties.find((row) => row.propertyId === "1900-w-decker");
+    const deckerReversed = reversed.properties.find((row) => row.propertyId === "1900-w-decker");
+    expect(deckerForward.expenseCategories.yearToDate).toEqual(expected);
+    expect(deckerReversed.expenseCategories.yearToDate).toEqual(expected);
+  });
+});

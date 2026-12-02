@@ -222,6 +222,8 @@ describe("RentalPageClient exception deep-linking", () => {
 
   it("clicking an action-needed exception box lands on the filtered queue, and Show all clears it", async () => {
     const rentalBody = {
+      actingUserId: "user_1",
+      canonicalOwnerId: "owner_1",
       units: [
         { id: "u1", label: "Unit 1", property_id: "p1" },
         { id: "u2", label: "Unit 2", property_id: "p1" },
@@ -264,6 +266,8 @@ describe("RentalPageClient exception deep-linking", () => {
 
   it("clicking the vacancy box lands on the properties queue filtered to vacant units", async () => {
     const rentalBody = {
+      actingUserId: "user_1",
+      canonicalOwnerId: "owner_1",
       units: [
         { id: "u1", label: "Occupied House", property_id: "p1" },
         { id: "u2", label: "Vacant House", property_id: "p1" },

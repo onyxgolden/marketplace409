@@ -386,14 +386,18 @@ function curatedRows() {
   add(eventRow({ id: "cur-13", ownerId: OWNER_A, propertyId: "curated-dup-house", date: "2026-11-15", amount: "100.00", kind: "income", category: "rent", source: "rentec", sourceRecordId: "dup-1" }));
   add(eventRow({ id: "cur-14", ownerId: OWNER_A, propertyId: "curated-dup-house", date: "2026-11-15", amount: "100.00", kind: "income", category: "rent", source: "rentec", status: "inactive", sourceRecordId: "dup-1" }));
   // Rounding rows: one amount per isolated future month (no generated row
-  // ever lands in 2028), so each month's cents prove that amount's
-  // conversion exactly.
+  // ever lands in 2028 or 2029), so each month's cents prove that amount's
+  // conversion exactly. The five small rows sit in 2029, apart from the
+  // MAX_SAFE row in 2028-06: under checked arithmetic (FR1 P1.1) the 2028
+  // year total would otherwise exceed the safe range by the small rows'
+  // 202 cents, and the adapter must refuse that sum — so the boundary
+  // month stands alone in its year.
   const rounding = [
-    ["cur-r01", "2028-01-10", "1.005", "income"],
-    ["cur-r02", "2028-02-10", "1.015", "income"],
-    ["cur-r03", "2028-03-10", "-1.005", "expense"],
-    ["cur-r04", "2028-04-10", "0.005", "income"],
-    ["cur-r05", "2028-05-10", "2.675", "expense"],
+    ["cur-r01", "2029-01-10", "1.005", "income"],
+    ["cur-r02", "2029-02-10", "1.015", "income"],
+    ["cur-r03", "2029-03-10", "-1.005", "expense"],
+    ["cur-r04", "2029-04-10", "0.005", "income"],
+    ["cur-r05", "2029-05-10", "2.675", "expense"],
     ["cur-r06", "2028-06-10", "90071992547409.91", "income"],
   ];
   for (const [id, date, amount, kind] of rounding) {
@@ -403,6 +407,20 @@ function curatedRows() {
       source: "rentec", affectsNoi: kind === "expense",
     }));
   }
+  // Category-parity rows (FR1 P1.2) on a dedicated house, 2026-11-10 (in
+  // the yearToDate/allTime windows, not monthToDate): a same-label tie
+  // ("repairs__maintenance" and "repairs_maintenance" both display as
+  // "Repairs Maintenance", same $50), an empty category and a literal
+  // "uncategorized" that must merge into one $50 bucket, and two tax rows
+  // ($75 + $25) proving the tax echo sums while classification stays raw.
+  // All six are eligible operating expenses, so the hand-computed
+  // diagnostics (ineligible 5) are untouched.
+  add(eventRow({ id: "cur-cat-01", ownerId: OWNER_A, propertyId: "curated-category-house", date: "2026-11-10", amount: "50.00", kind: "expense", category: "repairs__maintenance", source: "rentec", affectsNoi: true }));
+  add(eventRow({ id: "cur-cat-02", ownerId: OWNER_A, propertyId: "curated-category-house", date: "2026-11-10", amount: "50.00", kind: "expense", category: "repairs_maintenance", source: "rentec", affectsNoi: true }));
+  add(eventRow({ id: "cur-cat-03", ownerId: OWNER_A, propertyId: "curated-category-house", date: "2026-11-10", amount: "30.00", kind: "expense", category: "", source: "rentec", affectsNoi: true }));
+  add(eventRow({ id: "cur-cat-04", ownerId: OWNER_A, propertyId: "curated-category-house", date: "2026-11-10", amount: "20.00", kind: "expense", category: "uncategorized", source: "rentec", affectsNoi: true }));
+  add(eventRow({ id: "cur-cat-05", ownerId: OWNER_A, propertyId: "curated-category-house", date: "2026-11-10", amount: "75.00", kind: "expense", category: "property_tax", source: "rentec", affectsNoi: true }));
+  add(eventRow({ id: "cur-cat-06", ownerId: OWNER_A, propertyId: "curated-category-house", date: "2026-11-10", amount: "25.00", kind: "expense", category: "property_tax", source: "rentec", affectsNoi: true }));
   // Chart-only rows (no property effect): a refund, a deposit, a loan, and
   // a tax expense with NOI false (chart expense, never property tax).
   add(eventRow({ id: "cur-15", ownerId: OWNER_A, propertyId: null, date: "2026-11-20", amount: "-120.00", kind: "expense", category: "rent", source: "forge_rental_payment_adjustment", affectsNoi: false }));
@@ -435,6 +453,7 @@ function buildUnits() {
   const units = HOUSE_SLUGS.map((slug, i) => ({ id: `unit-${slug}`, property_id: slug, label: slugLabel(slug), status: "occupied" }));
   units.push({ id: "unit-1900-west-decker", property_id: "1900-west-decker", label: "1900 West Decker", status: "occupied" });
   units.push({ id: "unit-curated-mtd-house", property_id: "curated-mtd-house", label: "Curated MTD House", status: "occupied" });
+  units.push({ id: "unit-curated-category-house", property_id: "curated-category-house", label: "Curated Category House", status: "occupied" });
   units.push({ id: "unit-curated-dup-house", property_id: "curated-dup-house", label: "Curated Dup House", status: "occupied" });
   units.push({ id: "unit-curated-round-house", property_id: "curated-round-house", label: "Curated Round House", status: "occupied" });
   units.push({ id: "unit-999-no-events", property_id: "999-no-events", label: "999 No Events", status: "vacant" });
@@ -599,7 +618,8 @@ describe("parity — chart", () => {
     const years = buildRentalFinancialPerformance(snapshotEvents, { today: REFERENCE_DATE, period: { type: "allTime" } }).availableYears;
     for (const year of years) periods.push({ type: "year", year });
     periods.push({ type: "year", year: 2020 }); // a year with no data
-    periods.push({ type: "year", year: 2028 }); // the future rounding year
+    periods.push({ type: "year", year: 2028 }); // the MAX_SAFE rounding year
+    periods.push({ type: "year", year: 2029 }); // the small rounding year
     for (const period of periods) {
       const fromAggregate = buildFinancialPerformanceFromAggregates(aggregate, { period });
       const fromOracle = buildRentalFinancialPerformance(snapshotEvents, { today: REFERENCE_DATE, period });
@@ -699,11 +719,11 @@ describe("independent expectations — curated fixture", () => {
   it60("hand-computed chart months: the rounding rows convert exactly (float8 == JS toCents)", () => {
     const byMonth = new Map(curatedAggregate.portfolioMonths.map((m) => [m.monthKey, m]));
     const expected = [
-      ["2028-01", 100, 0], // 1.005 income -> 100 (numeric would give 101)
-      ["2028-02", 101, 0], // 1.015 income -> 101 (numeric would give 102)
-      ["2028-03", 0, 100], // -1.005 expense -> 100 (abs)
-      ["2028-04", 1, 0], // 0.005 income -> 1 (PG round() half-even would give 0)
-      ["2028-05", 0, 268], // 2.675 expense -> 268
+      ["2029-01", 100, 0], // 1.005 income -> 100 (numeric would give 101)
+      ["2029-02", 101, 0], // 1.015 income -> 101 (numeric would give 102)
+      ["2029-03", 0, 100], // -1.005 expense -> 100 (abs)
+      ["2029-04", 1, 0], // 0.005 income -> 1 (PG round() half-even would give 0)
+      ["2029-05", 0, 268], // 2.675 expense -> 268
       ["2028-06", 9007199254740991, 0], // MAX_SAFE boundary, exactly representable
     ];
     for (const [month, collected, expenses] of expected) {
@@ -711,7 +731,8 @@ describe("independent expectations — curated fixture", () => {
     }
     // The same values from the JS oracle, on the same snapshot.
     for (const [month, collected, expenses] of expected) {
-      const oracleMonth = buildRentalFinancialPerformance(curatedSnapshot, { today: REFERENCE_DATE, period: { type: "year", year: 2028 } })
+      const year = Number(month.slice(0, 4));
+      const oracleMonth = buildRentalFinancialPerformance(curatedSnapshot, { today: REFERENCE_DATE, period: { type: "year", year } })
         .series.find((point) => point.key === month);
       expect(oracleMonth).toEqual({ key: month, collectedCents: collected, expensesCents: expenses, netCents: collected - expenses });
     }
@@ -747,6 +768,46 @@ describe("independent expectations — curated fixture", () => {
     expect(house.setupCashCents).toBe(2150000);
     expect(house.investmentCents).toBe(2150000 + 195000);
     expect(house.hasSetup).toBe(true);
+  });
+
+  it60("hand-computed category parity (FR1 P1.2): empty + literal uncategorized merge, same-label tie order is deterministic, tax echo sums", () => {
+    const units = buildUnits();
+    const setups = buildSetups();
+    const fromAggregate = buildPropertyPerformanceFromAggregates(curatedAggregate, { units, propertyFinancialSetups: setups, today: REFERENCE_DATE });
+    const fromOracle = buildRentalPropertyPerformance({ units, financialEvents: curatedSnapshot, propertyFinancialSetups: setups, today: REFERENCE_DATE });
+    const house = fromAggregate.properties.find((row) => row.propertyId === "curated-category-house");
+    const oracleHouse = fromOracle.properties.find((row) => row.propertyId === "curated-category-house");
+    // Six eligible expenses, all 2026-11: outside monthToDate, inside
+    // yearToDate and allTime. Tax $75 + $25 = $100; total expenses $250.
+    expect(house.eventCount).toBe(6);
+    expect(house.monthToDate).toEqual({ incomeCents: 0, operatingExpensesCents: 0, profitCents: 0, propertyTaxCents: 0, capitalImprovementsCents: 0 });
+    expect(house.yearToDate).toEqual({ incomeCents: 0, operatingExpensesCents: 25000, profitCents: -25000, propertyTaxCents: 10000, capitalImprovementsCents: 0 });
+    expect(house.allTime).toEqual(house.yearToDate);
+    expect(house.expenseCategories.monthToDate).toEqual([]);
+    // Deterministic order (the FR1 decision): cents desc, display label
+    // asc, raw category asc. The two $50 repairs share a label, so the raw
+    // category breaks the tie ("repairs__maintenance" < "repairs_maintenance"
+    // — "_" sorts before "m"); "Uncategorized" sorts after "Repairs
+    // Maintenance" on the label. The empty category and the literal
+    // "uncategorized" merge into ONE $50 bucket.
+    const expectedCategories = [
+      { category: "property_tax", label: "Property Tax", cents: 10000 },
+      { category: "repairs__maintenance", label: "Repairs Maintenance", cents: 5000 },
+      { category: "repairs_maintenance", label: "Repairs Maintenance", cents: 5000 },
+      { category: "uncategorized", label: "Uncategorized", cents: 5000 },
+    ];
+    expect(house.expenseCategories.yearToDate).toEqual(expectedCategories);
+    expect(house.expenseCategories.allTime).toEqual(expectedCategories);
+    // No empty-string bucket survives: the "" row merged into "uncategorized".
+    expect(house.expenseCategories.yearToDate.some((entry) => entry.category === "")).toBe(false);
+    // The oracle agrees exactly on this house — including the tie order.
+    // (The fixture's ids put "repairs__maintenance" first in the snapshot,
+    // so the oracle's insertion order equals the canonical raw-ascending
+    // order; the adapter's unit tests prove its output is independent of
+    // input order.)
+    expect(oracleHouse.expenseCategories.yearToDate).toEqual(expectedCategories);
+    expect(oracleHouse.expenseCategories.allTime).toEqual(expectedCategories);
+    expect(oracleHouse.yearToDate).toEqual(house.yearToDate);
   });
 
   it60("hand-computed diagnostics: echo, excluded acquisition, and the duplicate retirement", () => {
@@ -916,22 +977,85 @@ describe("empty owner and snapshot consistency", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Overflow: the adapter fails closed above MAX_SAFE_INTEGER
+// Safe-integer guard: the SQL refuses to serialize a value past
+// MAX_SAFE_INTEGER (FR1 P1.1) — the RPC itself throws, so no unsafe value
+// can ever reach the adapter or a client.
 // ---------------------------------------------------------------------------
 
 describe("safe-integer overflow", () => {
-  it60("the RPC returns the boundary value but the adapter refuses an aggregate above MAX_SAFE_INTEGER", async () => {
+  it60("the RPC refuses a single amount one cent past MAX_SAFE_INTEGER", async () => {
     const unsafeDb = await setupSmallDb(
       [eventRow({ id: "ovf-01", ownerId: OWNER_A, propertyId: "curated-round-house", date: "2028-06-10", amount: "90071992547409.92", kind: "income", category: "rent", source: "rentec" })],
       loadMigrationSql(THIS_MIGRATION),
     );
     try {
-      const unsafe = await callRpc(unsafeDb, OWNER_A, OWNER_A, REFERENCE_DATE);
-      expect(unsafe.portfolioMonths[0].collectedCents).toBe(9007199254740992); // 2^53 — not a safe integer
-      expect(() => validateFinancialAggregates(unsafe)).toThrow(AggregateValidationError);
+      // 90071992547409.92 -> 9007199254740992 cents (2^53, one past the
+      // safe bound): the SQL guard raises instead of returning it.
+      await expect(callRpc(unsafeDb, OWNER_A, OWNER_A, REFERENCE_DATE)).rejects.toThrow(/safe-integer bound/);
     } finally {
       await unsafeDb.close();
     }
+  });
+
+  it60("the RPC refuses two exactly-safe amounts whose sum passes MAX_SAFE_INTEGER", async () => {
+    const unsafeDb = await setupSmallDb(
+      [
+        eventRow({ id: "ovf-02", ownerId: OWNER_A, propertyId: "curated-round-house", date: "2028-06-10", amount: "90071992547409.91", kind: "income", category: "rent", source: "rentec" }),
+        eventRow({ id: "ovf-03", ownerId: OWNER_A, propertyId: "curated-round-house", date: "2028-06-11", amount: "90071992547409.91", kind: "income", category: "rent", source: "rentec" }),
+      ],
+      loadMigrationSql(THIS_MIGRATION),
+    );
+    try {
+      // Each amount is exactly MAX_SAFE cents; their month sum is twice
+      // that, so the guard must fire on the sum, not just on single values.
+      await expect(callRpc(unsafeDb, OWNER_A, OWNER_A, REFERENCE_DATE)).rejects.toThrow(/safe-integer bound/);
+    } finally {
+      await unsafeDb.close();
+    }
+  });
+
+  it60("the RPC accepts a single amount at exactly MAX_SAFE_INTEGER", async () => {
+    const safeDb = await setupSmallDb(
+      [eventRow({ id: "ovf-04", ownerId: OWNER_A, propertyId: "curated-round-house", date: "2028-06-10", amount: "90071992547409.91", kind: "income", category: "rent", source: "rentec" })],
+      loadMigrationSql(THIS_MIGRATION),
+    );
+    try {
+      const safe = await callRpc(safeDb, OWNER_A, OWNER_A, REFERENCE_DATE);
+      expect(safe.portfolioMonths[0].collectedCents).toBe(9007199254740991);
+      expect(() => validateFinancialAggregates(safe)).not.toThrow();
+    } finally {
+      await safeDb.close();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// SQL gates: IS NOT TRUE on the nullable echo predicates (FR1)
+// ---------------------------------------------------------------------------
+
+describe("sql gates — IS NOT TRUE", () => {
+  it60("the migration text uses IS NOT TRUE (never NOT) on both nullable echo predicates", () => {
+    const sql = loadMigrationSql(THIS_MIGRATION);
+    const matches = sql.match(/\) is not true/g) ?? [];
+    expect(matches.length).toBe(2); // prop_capital + is_excluded_acq
+    expect(sql).not.toContain("not (f.source_system = 'property_financial_setup'");
+  });
+
+  it60("IS NOT TRUE maps a NULL predicate to a definite boolean where NOT leaves NULL", async () => {
+    // The DDL makes normalized_category NOT NULL, so a NULL can never
+    // arrive through the table today — this is the truth-table proof that
+    // the gate is load-bearing if the constraint ever relaxes: with NOT
+    // the flag would be NULL (and a downstream disposition would read it
+    // as "not capital / not excluded"), with IS NOT TRUE it is false.
+    const res = await db.query(`
+      select
+        (('property_financial_setup' = 'property_financial_setup'
+          and null::text in ('real_estate_purchase', 'closing_costs')) is not true) as gate_false,
+        (not ('property_financial_setup' = 'property_financial_setup'
+          and null::text in ('real_estate_purchase', 'closing_costs'))) as not_form;
+    `);
+    expect(res.rows[0].gate_false).toBe(true);
+    expect(res.rows[0].not_form).toBe(null);
   });
 });
 

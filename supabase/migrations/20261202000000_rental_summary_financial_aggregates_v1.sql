@@ -47,23 +47,30 @@
 -- JS on every input. The rounding is a fractional-part test, NOT round()
 -- and NOT floor(x + 0.5): PostgreSQL round(float8) is round-half-to-EVEN
 -- (rint), while JS Math.round is round-half-UP — they diverge exactly when
--- |amount| * 100 lands on a .5 boundary with an odd integer part (0.005:
+-- |amount| * 100 lands on a .5 boundary with an EVEN integer part (0.5:
 -- PG round gives 0, JS gives 1; 0.025: PG 2, JS 3). floor(x + 0.5) fixes
 -- the .5 ties but loses the +0.5 at huge magnitudes (ulp >= 1: the
 -- MAX_SAFE amount 90071992547409.91 rounds to ...992 instead of ...991),
 -- and casting the double product to numeric first rounds it to 15
 -- significant digits (1.005's product 100.49999999999998579 becomes
 -- exactly 100.5, then rounds to 101). The fractional-part test
--- floor(v) + (v - floor(v) >= 0.5) is exact for every double: the .5 tie
+-- floor(v) + (v - floor(v) >= 0.5) is exact for every finite non-negative
+-- double in the permitted domain: the .5 tie
 -- can only occur where the ulp is <= 0.5, so the subtraction is exact,
--- and at huge magnitudes the value is already an integer. Verified
+-- and at huge magnitudes the value is already an integer. Non-finite
+-- amounts (NaN/Infinity — outside the permitted domain) never reach the
+-- test: the double-to-bigint cast raises first, so they fail closed
+-- instead of silently converting. Verified
 -- 2026-12-02 against JS on the adversarial set (1.005, 1.015, 0.005,
 -- 0.025, 0.045, 2.675, negative, huge, zero) — identical on every input;
 -- the 2-decimal domain has zero divergences under any of the spellings.
 -- The parity suite proves float8 == JS toCents on that adversarial set
 -- and proves numeric == float8 on the 2-decimal domain. Sums are bigint;
 -- the adapter validates every cents value is a safe integer and fails
--- closed on overflow instead of silently wrapping.
+-- closed on overflow instead of silently wrapping. FR1: the RPC itself
+-- also refuses any emitted value above the JS safe-integer bound before
+-- serialization (see the guard before the return), so an unsafe total can
+-- never reach the adapter as a rounded JSON number.
 --
 -- Null handling (brief section 2): SQL mirrors the JS strict comparisons —
 -- IS DISTINCT FROM where JS uses ===/!== against a possibly-null value, so
@@ -122,6 +129,14 @@ begin
       -- floor(v) + 1 exactly when the fractional part is >= 0.5.
       (floor(f.cents_x) + case when f.cents_x - floor(f.cents_x) >= 0.5 then 1 else 0 end)::bigint as cents,
       f.normalized_category as category,
+      -- FR1 (P1.2): the GROUPING category normalizes an empty string to
+      -- 'uncategorized' (the oracle's `normalized_category ||
+      -- "uncategorized"` does the same); the raw `category` above stays
+      -- untouched for classification (tax, capital, echo, excluded
+      -- acquisition), so an empty category can never change a
+      -- classification. A literal 'uncategorized' row and an empty-category
+      -- row merge into one group, exactly as the oracle merges them.
+      coalesce(nullif(f.normalized_category, ''), 'uncategorized') as group_category,
       -- An empty-string slug is the same as no slug: the JS oracle treats
       -- '' as falsy (event.property_id || null), so the SQL normalizes it
       -- to NULL here and the two collapse into one unassigned group.
@@ -175,8 +190,8 @@ begin
         and f.source_system in ('rentec', 'rentec_api', 'manual', 'forge_rental_payment_adjustment', 'property_financial_setup')
         and (f.transaction_kind = 'expense'
           or (f.transaction_kind = 'asset_purchase' and f.normalized_category = 'capital_improvement'))
-        and not (f.source_system = 'property_financial_setup'
-          and f.normalized_category in ('real_estate_purchase', 'closing_costs'))
+        and (f.source_system = 'property_financial_setup'
+          and f.normalized_category in ('real_estate_purchase', 'closing_costs')) is not true
       ) as prop_capital,
       -- Setup echo (source + category only, no guards — the JS
       -- isSetupEchoEvent has none; the counting context applies the
@@ -194,8 +209,8 @@ begin
         and f.capitalized is true
         and f.transaction_kind = 'asset_purchase'
         and f.normalized_category is distinct from 'capital_improvement'
-        and not (f.source_system = 'property_financial_setup'
-          and f.normalized_category in ('real_estate_purchase', 'closing_costs'))
+        and (f.source_system = 'property_financial_setup'
+          and f.normalized_category in ('real_estate_purchase', 'closing_costs')) is not true
         and f.source_system in ('rentec', 'rentec_api', 'manual', 'forge_rental_payment_adjustment', 'property_financial_setup')
       ) as is_excluded_acq
     from (
@@ -281,11 +296,13 @@ begin
   ),
   -- Per-raw-slug per-category sums (single pass; a category is present in a
   -- window when its event COUNT there is > 0, even if the cents sum is 0 —
-  -- the JS builder keeps zero-valued categories the same way).
+  -- the JS builder keeps zero-valued categories the same way). Grouped by
+  -- group_category (FR1 P1.2): an empty category and a literal
+  -- 'uncategorized' collapse into one group, matching the oracle.
   prop_exp_cat as (
     select
       raw_property_id,
-      category,
+      group_category as category,
       coalesce(sum(cents) filter (where in_month), 0)::bigint as mtd_cents,
       count(*) filter (where in_month)::bigint as mtd_n,
       coalesce(sum(cents) filter (where in_year), 0)::bigint as ytd_cents,
@@ -294,12 +311,12 @@ begin
       count(*) filter (where in_all_time)::bigint as at_n
     from disposed
     where disposition = 'eligible' and prop_expense
-    group by raw_property_id, category
+    group by raw_property_id, group_category
   ),
   prop_cap_cat as (
     select
       raw_property_id,
-      category,
+      group_category as category,
       coalesce(sum(cents) filter (where in_month), 0)::bigint as mtd_cents,
       count(*) filter (where in_month)::bigint as mtd_n,
       coalesce(sum(cents) filter (where in_year), 0)::bigint as ytd_cents,
@@ -308,7 +325,7 @@ begin
       count(*) filter (where in_all_time)::bigint as at_n
     from disposed
     where disposition = 'eligible' and prop_capital
-    group by raw_property_id, category
+    group by raw_property_id, group_category
   ),
   -- Category arrays per raw slug, built in ONE aggregation over the
   -- single-pass per-category CTEs (jsonb_agg FILTER, not a correlated
@@ -424,6 +441,23 @@ begin
   cross join groups
   cross join pre2014
   cross join diag;
+
+  -- FR1 (P1.1): safe-integer bound, enforced BEFORE serialization. PG
+  -- bigint sums never wrap (they raise on overflow), but a bigint above
+  -- 2^53-1 would serialize into JSON as a number that JS parses rounded —
+  -- silently wrong cents. Refuse here: every number anywhere in the result
+  -- must be exactly representable as a JS safe integer. The adapter still
+  -- validates every field (defense in depth), but an unsafe total can no
+  -- longer reach it as a rounded JSON number.
+  if exists (
+    select 1
+    from jsonb_path_query(v_result, '$.**') as v
+    where jsonb_typeof(v) = 'number'
+      and abs((v::text)::numeric) > 9007199254740991
+  ) then
+    raise exception 'rental_summary_financial_aggregates_v1: aggregate value exceeds the JS safe-integer bound (9007199254740991).'
+      using errcode = 'numeric_value_out_of_range';
+  end if;
 
   return v_result;
 end;

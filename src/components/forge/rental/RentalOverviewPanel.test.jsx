@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import RentalOverviewPanel from "./RentalOverviewPanel";
 import { resetRentalSummaryClient } from "./rentalSummaryClient";
 import { clearSWRCache, seedCacheEntry } from "../../../hooks/swrCache";
-import { RENTAL_DASHBOARD_PAYLOAD_SWR_KEY } from "./useRentalDashboardPayload";
+import { getRentalDashboardPayloadSwrKey } from "./useRentalDashboardPayload";
 
 const baseData = { units: [{ id: "u1" }], leases: [{ id: "l1", unit_id: "u1", status: "active" }] };
 
@@ -151,7 +151,7 @@ describe("RentalOverviewPanel five-card dashboard", () => {
   });
 
   it("hydrates from the shared SWR disk cache with no network fetch — no reload flash", async () => {
-    seedCacheEntry(RENTAL_DASHBOARD_PAYLOAD_SWR_KEY, { rentalBody: richFixture(), reports: { available: true, report } });
+    seedCacheEntry(getRentalDashboardPayloadSwrKey(), { rentalBody: richFixture(), reports: { available: true, report } });
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("must not fetch"));
     mounted = mount(<RentalOverviewPanel onNavigate={() => {}} />);
     await flushEffects();
@@ -163,7 +163,7 @@ describe("RentalOverviewPanel five-card dashboard", () => {
   });
 
   it("shows the fatal alert when the cached payload reports the report endpoint unavailable", async () => {
-    seedCacheEntry(RENTAL_DASHBOARD_PAYLOAD_SWR_KEY, { rentalBody: richFixture(), reports: { available: false, report: null, error: "reports down" } });
+    seedCacheEntry(getRentalDashboardPayloadSwrKey(), { rentalBody: richFixture(), reports: { available: false, report: null, error: "reports down" } });
     vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("must not fetch"));
     mounted = mount(<RentalOverviewPanel onNavigate={() => {}} />);
     await flushEffects();
