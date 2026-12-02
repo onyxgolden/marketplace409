@@ -1382,15 +1382,23 @@ fn fr1_record_and_cleanup_wired_into_terminal_path() {
     assert!(record_path.exists(), "record file must exist: {record_path:?}");
     let (records, warnings) = load_attempt_records(&record_dir);
     assert!(warnings.is_empty(), "no warnings: {warnings:?}");
+    // FR10: three records — the terminal install writes the
+    // intermediate `cleanup_pending` record FIRST (step 1a: the
+    // durable state must never claim clean before the cleanup is
+    // verified), then the terminal `succeeded` record after the
+    // cleanup is verified. The pre-FR10 expectation of 2
+    // (reserved + succeeded) predates the cleanup-pending record
+    // on this path.
     assert_eq!(
         records.len(),
-        2,
-        "prelaunch 'reserved' plus terminal 'succeeded': {records:?}"
+        3,
+        "prelaunch 'reserved' plus intermediate 'cleanup_pending' plus terminal 'succeeded': {records:?}"
     );
     assert_eq!(records[0].disposition, "reserved");
-    assert_eq!(records[1].disposition, "succeeded");
-    assert_eq!(records[1].attempt_id, id.attempt_id);
-    assert!(!records[1].late_commit);
+    assert_eq!(records[1].disposition, "cleanup_pending");
+    assert_eq!(records[2].disposition, "succeeded");
+    assert_eq!(records[2].attempt_id, id.attempt_id);
+    assert!(!records[2].late_commit);
     let cleanup = attempt.last_cleanup().expect("cleanup must have run");
     assert!(
         cleanup.removed.contains(&staging),

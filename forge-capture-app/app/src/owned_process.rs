@@ -3746,6 +3746,18 @@ fn append_attempt_record_locked(
     };
     let mut file = std::fs::OpenOptions::new()
         .create(true)
+        // FR10: the handle MUST be write-capable, not
+        // append-only. The rollback below truncates with
+        // `set_len`, and on Windows `SetEndOfFile` requires
+        // write access — an append-only handle (`FILE_APPEND_DATA`
+        // alone) fails it with Access Denied, so a failed sync
+        // left the complete frame+commit pair readable on disk
+        // (fr6 on real Windows 11). `.append(true)` stays, so
+        // every write still lands at EOF; `.write(true)` only
+        // adds the access the rollback (and `sync_all`) needs.
+        // Same access-correction pattern FR9 applied to the
+        // directory handle in `sync_record_dir`.
+        .write(true)
         .append(true)
         .open(&path)
         .map_err(|e| format!("cannot open record file: {e}"))?;
@@ -3779,6 +3791,12 @@ fn append_attempt_record_locked(
     // the authority for any complete pair a failed rollback
     // leaves behind: the pair certifies only under the compound
     // guard, never because the rollback did or did not run.
+    // FR10: the file handle above is now write-capable, so the
+    // rollback's `set_len` is no longer systematically denied
+    // on Windows (an append-only handle failed it with Access
+    // Denied, leaving a complete pair readable after a failed
+    // sync — fr6). The best-effort caveat still stands for any
+    // other `set_len` failure.
     let rollback = |file: &mut std::fs::File| -> bool {
         #[cfg(test)]
         let truncate_failed = {
@@ -5907,6 +5925,17 @@ struct AttemptState {
     /// `Uncertain` instead of returning a disposition that was
     /// never reconciled.
     expects_publication: bool,
+    /// True when the installed `Uncertain` disposition came from
+    /// a `shutdown` whose bounded wait expired (FR10/W09): the
+    /// timeout reported only that the tree could not be proved
+    /// dead within the shutdown budget — an observation limit,
+    /// not a failed proof. A later `finalize` that can prove
+    /// the (cancel-requested) kill may supersede it with the
+    /// real `Cancelled`. Any other stored `Uncertain` is never
+    /// upgraded (see `replace_terminal_if_unreconciled`): only
+    /// this shutdown-timeout provenance is supersedeable, and
+    /// only by a proved cancel — never by a reconciler vote.
+    shutdown_timeout_uncertain: bool,
     /// The exact expected output identity bound at spawn (for a
     /// synthesis attempt). Immutable once set: every later
     /// reconciliation — `finalize`, the late commit, the
@@ -6016,6 +6045,7 @@ impl OwnedAttempt {
                 terminal_generation: 0,
                 terminal_reconciled: false,
                 expects_publication: false,
+                shutdown_timeout_uncertain: false,
                 expected_output: None,
                 disposition: None,
                 record_dir: None,
@@ -6625,6 +6655,27 @@ impl OwnedAttempt {
         budget.min(self.remaining_dispatch_budget())
     }
 
+    /// The kill/reap budget on the cancel/timeout path (FR10):
+    /// the dispatch deadline bounds the RUN, but the kill is the
+    /// enforcement of that bound — a timeout fires exactly when
+    /// the dispatch budget is exhausted, so a plain
+    /// `capped(terminate)` would hand `terminate_and_reap` a 0ns
+    /// budget, and a 0ns wait can never prove a real tree dead
+    /// (W05 on real Windows 11: "job did not empty within 0ns").
+    /// The floor is the smaller of the configured stage budget
+    /// and 5s: enough for a real kill under load, small against
+    /// the configured budgets (10s/30s terminate, 2s/5s reader
+    /// join). The dispatch deadline can still be overrun by at
+    /// most the floor on this path — the alternative (a 0ns kill
+    /// budget) makes every attempt-deadline timeout `Uncertain`
+    /// instead of the `Failed` the deadline exists to produce.
+    /// Scoped to the cancel/timeout path only: the DirectExit
+    /// drain path keeps plain `capped` (same latent shape, not
+    /// a failing test — left for the re-review to rule on).
+    fn teardown_budget(&self, budget: Duration) -> Duration {
+        self.capped(budget).max(budget.min(Duration::from_secs(5)))
+    }
+
     /// Set the durable record directory. The integration layer
     /// calls this before spawning; `set_terminal` then writes the
     /// attempt record here, so an `Uncertain` disposition survives
@@ -6910,13 +6961,46 @@ impl OwnedAttempt {
                             if outcome.failed.len() == 1 { "y" } else { "ies" }
                         );
                         eprintln!("owned_process: {e}");
+                        // FR10: the failed cleanup is recorded,
+                        // not just reported — the outcome itself
+                        // carries the failed entries, so it is
+                        // the record of the failure.
+                        {
+                            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            st.last_cleanup = Some(outcome);
+                        }
                         record_error = Some(e.clone());
-                        disp = self.uncertain(&format!("cleanup failed before terminal commit: {e}"));
+                        disp =
+                            self.uncertain(&format!("cleanup failed before terminal commit: {e}"));
                     }
                     Err(e) => {
                         eprintln!("owned_process: cleanup failed before terminal commit: {e}");
+                        // FR10: the failed cleanup is recorded,
+                        // not just reported. The step dir never
+                        // resolved (e.g. "cannot resolve step dir:
+                        // os error 3" when the cache root is not
+                        // a directory), so the failed entry names
+                        // the expected — unresolved — step path:
+                        // without a `last_cleanup` the failure
+                        // was invisible and the FR2 test's
+                        // "the failed cleanup must be recorded"
+                        // assertion failed.
+                        {
+                            let failed = CleanupOutcome {
+                                removed: Vec::new(),
+                                preserved: Vec::new(),
+                                failed: vec![(
+                                    root.join(&self.identity.project_id)
+                                        .join(&self.identity.step_id),
+                                    e.clone(),
+                                )],
+                            };
+                            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            st.last_cleanup = Some(failed);
+                        }
                         record_error = Some(e.clone());
-                        disp = self.uncertain(&format!("cleanup failed before terminal commit: {e}"));
+                        disp =
+                            self.uncertain(&format!("cleanup failed before terminal commit: {e}"));
                     }
                 }
             }
@@ -7790,7 +7874,10 @@ impl OwnedAttempt {
     ///   refused, never reconciled against;
     /// * stored `Some` + caller `None` → no effective identity: a
     ///   synthesis attempt finalized without its expected output
-    ///   holds `Uncertain` (the FR2 rule, preserved);
+    ///   holds `Uncertain` (the FR2 rule, preserved) — except a
+    ///   `Cancelled` disposition, which `finish` exempts (FR10:
+    ///   a proved kill claims no publication, so there is
+    ///   nothing unreconciled to hold);
     /// * stored `None` + caller `Some` → the caller's identity
     ///   (a non-synthesis attempt, or a prelaunch-cancelled one
     ///   whose identity was never bound — the late-commit path);
@@ -7836,6 +7923,9 @@ impl OwnedAttempt {
                 let d = d.clone();
                 let spawned = st.spawned;
                 let reconciled = st.terminal_reconciled;
+                let shutdown_timeout = st.shutdown_timeout_uncertain;
+                let cancel = st.cancel_requested;
+                let record_dir = st.record_dir.clone();
                 drop(st);
                 // A mismatch is moot once terminal: the installed
                 // disposition stands and is returned, never
@@ -7843,18 +7933,68 @@ impl OwnedAttempt {
                 if mismatch.is_some() {
                     return d;
                 }
-                // An already-terminal disposition is returned as
-                // installed — unless the caller now supplies an
-                // expected output for an attempt that never spawned
-                // and was never reconciled, in which case the
-                // stored disposition is reconciled (and possibly
-                // replaced) before it is returned.
-                if let Some(exp) = effective.as_ref() {
-                    if !spawned && !reconciled {
-                        return self.replace_terminal_if_unreconciled(&reconciler, exp);
+                // FR10/W09 — a shutdown-timeout Uncertain is an
+                // observation limit, not a proved outcome: when
+                // the attempt spawned, was never reconciled, and
+                // a cancel is requested, a later finalize that
+                // can prove the kill supersedes it with the real
+                // Cancelled. The cancel gate matters: with cancel
+                // requested the finalize loop can only produce
+                // Cancelled (or Uncertain on a failed kill) —
+                // never a success or failure that would rewrite
+                // history. Any other stored Uncertain stands: the
+                // marker is set only by `shutdown`'s timeout
+                // install (see `replace_terminal_if_unreconciled`
+                // for why a reconciler vote never upgrades one).
+                if shutdown_timeout
+                    && matches!(d, AttemptDisposition::Uncertain { .. })
+                    && spawned
+                    && !reconciled
+                    && cancel
+                {
+                    // Claim a fresh generation WITHOUT the state
+                    // lock held (it reads the record store): the
+                    // Cancelled record lands one generation above
+                    // the store max, so it never ties with the
+                    // Uncertain record it supersedes at the same
+                    // generation. Ambiguous history fails closed:
+                    // no fresh generation, no supersede.
+                    let Some(fresh) = self.claim_terminal_generation_locked(&record_dir) else {
+                        return d;
+                    };
+                    // Re-acquire and re-verify: another installer
+                    // may have moved first, or one may be in
+                    // flight — then the installed disposition
+                    // stands and no supersede runs.
+                    st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    let still = matches!(&st.disposition, Some(installed) if installed == &d)
+                        && st.shutdown_timeout_uncertain
+                        && !st.terminal_installing;
+                    if still {
+                        st.terminal_generation = fresh;
+                        st.disposition = None;
+                        st.shutdown_timeout_uncertain = false;
+                        // Back to running-with-cancel: the loop
+                        // below takes the Cancelled outcome and
+                        // the normal install publishes it.
+                        st.phase = AttemptPhase::Running;
+                    } else {
+                        return st.disposition.clone().unwrap_or(d);
                     }
+                } else {
+                    // An already-terminal disposition is returned as
+                    // installed — unless the caller now supplies an
+                    // expected output for an attempt that never spawned
+                    // and was never reconciled, in which case the
+                    // stored disposition is reconciled (and possibly
+                    // replaced) before it is returned.
+                    if let Some(exp) = effective.as_ref() {
+                        if !spawned && !reconciled {
+                            return self.replace_terminal_if_unreconciled(&reconciler, exp);
+                        }
+                    }
+                    return d;
                 }
-                return d;
             }
             if st.finalizing {
                 loop {
@@ -8085,12 +8225,35 @@ impl OwnedAttempt {
             // (terminate, reap, reader join) still ran, so the
             // tree is properly handled — but no disposition that
             // was never reconciled is returned.
+            //
+            // FR10: `Cancelled` is exempt. A cancel claims only
+            // that the tree was killed on request — proved by the
+            // `TreeZeroProof` from `terminate_and_reap` — never
+            // that the expected output was published, so there is
+            // nothing unreconciled to hold. The FR9 battery's
+            // diagnosis ("the two fr5 call sites were never
+            // updated to `launch_expected`") misattributes the
+            // mechanism: those children never exit and print no
+            // frame at all, so binding an identity to the spawn
+            // cannot change the outcome — the failure is this
+            // override converting the proved cancel into
+            // `Uncertain`. A synthesis cancel finalizes exactly
+            // like the non-synthesis w02/w03 cancels, and exactly
+            // like a cancel whose reconciler denies publication
+            // (`late_publish_or`: Denied + Cancelled → Cancelled).
+            // `Succeeded`/`Failed` still hold `Uncertain` when
+            // finalized without the expected output: a success or
+            // failure claim about a synthesis attempt without its
+            // publication proof is unproved.
             let expects_publication = self
                 .inner
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .expects_publication;
-            if expects_publication && expected.is_none() {
+            if expects_publication
+                && expected.is_none()
+                && !matches!(disp, AttemptDisposition::Cancelled { .. })
+            {
                 disp = self.uncertain(
                     "synthesis attempt finalized without an expected output identity; holding for reconciliation",
                 );
@@ -8119,13 +8282,17 @@ impl OwnedAttempt {
                     FinalizeOutcome::DirectExit(_) => unreachable!(),
                 };
                 match process {
-                    Some(proc) => match proc.terminate_and_reap(self.capped(self.deadlines.terminate)) {
+                    Some(proc) => match proc
+                        .terminate_and_reap(self.teardown_budget(self.deadlines.terminate))
+                    {
                         Ok(proof) => {
                             // Readers join on this path too: a
                             // cancel/timeout must not report a clean
                             // terminal result with a reader still
                             // blocked on the pipe.
-                            match proc.join_readers(self.capped(self.deadlines.reader_join)) {
+                            match proc
+                                .join_readers(self.teardown_budget(self.deadlines.reader_join))
+                            {
                                 Ok((stdout, stderr)) => {
                                     if let Some(e) = &stdout.read_error {
                                         return self.uncertain(&format!(
@@ -8803,9 +8970,26 @@ impl AttemptControl for OwnedAttempt {
             // A shutdown that times out installs durable blocking
             // uncertainty, never a bare value: the attempt stays
             // blocked for retry and the record survives a restart.
-            None => self.set_terminal(self.uncertain(&format!(
-                "attempt did not reach a terminal state within {budget:?}"
-            ))),
+            None => {
+                let reason = format!("attempt did not reach a terminal state within {budget:?}");
+                let disp = self.set_terminal(self.uncertain(&reason));
+                // FR10/W09: mark this Uncertain as supersedeable
+                // — but only when THIS shutdown's Uncertain is
+                // the installed disposition (a concurrent
+                // installer may have won the race, in which case
+                // its disposition stands and no marker is set).
+                // A later `finalize` that proves the
+                // (cancel-requested) kill may replace it with the
+                // real `Cancelled`; see `finalize`.
+                if matches!(&disp, AttemptDisposition::Uncertain { reason: r, .. } if r == &reason)
+                {
+                    let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.disposition.as_ref() == Some(&disp) {
+                        st.shutdown_timeout_uncertain = true;
+                    }
+                }
+                disp
+            }
         }
     }
 }
@@ -9960,6 +10144,102 @@ mod tests {
         let _ = std::fs::remove_file(&file);
     }
 
+    // FR10 (d) — a cleanup failure is recorded in `last_cleanup`,
+    // not just reported on stderr: the cache root is a file, so
+    // the step dir never resolves ("cannot resolve step dir") and
+    // the cleanup errors before any outcome exists. White-box:
+    // the attempt is staged as spawned with a cache root so the
+    // terminal install runs the cleanup.
+    #[test]
+    fn fr10_failed_cleanup_is_recorded_in_last_cleanup() {
+        let file = std::env::temp_dir().join("owned_process_fr10_failed_cleanup_file");
+        std::fs::write(&file, b"not a directory").unwrap();
+        let attempt = OwnedAttempt::reserve(test_identity(), Deadlines::for_tests());
+        attempt.set_cache_root(file.clone());
+        {
+            let mut st = attempt.inner.lock().unwrap_or_else(|e| e.into_inner());
+            st.spawned = true;
+            st.phase = AttemptPhase::Running;
+        }
+        let disp = attempt.set_terminal(AttemptDisposition::Succeeded {
+            exit_code: 0,
+            result_frame: String::new(),
+            publication_proof: "test:clean".to_string(),
+            late_commit: false,
+        });
+        assert!(
+            matches!(disp, AttemptDisposition::Uncertain { .. }),
+            "a cleanup failure must be Uncertain, got {disp:?}"
+        );
+        assert_eq!(attempt.phase(), AttemptPhase::UncertainCleanup);
+        let cleanup = attempt
+            .last_cleanup()
+            .expect("the failed cleanup must be recorded");
+        assert!(
+            !cleanup.failed.is_empty(),
+            "the recorded cleanup must carry the failure: {cleanup:?}"
+        );
+        assert!(
+            cleanup.failed[0].1.contains("cannot resolve step dir"),
+            "the recorded failure must name the step-dir resolution: {cleanup:?}"
+        );
+        let _ = std::fs::remove_file(&file);
+    }
+
+    // FR10 (e/W09) — a shutdown-timeout Uncertain is superseded
+    // by a later finalize that proves the cancel: the shutdown
+    // only reported that the tree could not be proved dead within
+    // 1ms. White-box: no child can spawn on Linux, so the attempt
+    // is staged as Running; `shutdown` installs the timeout
+    // Uncertain for real, then `finalize` proves the (vacuous)
+    // kill and returns the real Cancelled.
+    #[test]
+    fn fr10_shutdown_timeout_uncertain_superseded_by_finalize_cancel() {
+        let attempt = OwnedAttempt::reserve(test_identity(), Deadlines::for_tests());
+        {
+            let mut st = attempt.inner.lock().unwrap_or_else(|e| e.into_inner());
+            st.spawned = true;
+            st.phase = AttemptPhase::Running;
+        }
+        let shutdown_disp = attempt.shutdown(Duration::from_millis(1));
+        assert!(
+            matches!(shutdown_disp, AttemptDisposition::Uncertain { .. }),
+            "shutdown with a 1ms budget must report Uncertain, got {shutdown_disp:?}"
+        );
+        assert_eq!(attempt.phase(), AttemptPhase::UncertainCleanup);
+        let disp = attempt.finalize(Arc::new(NoRegistryProof), None);
+        assert!(
+            matches!(disp, AttemptDisposition::Cancelled { .. }),
+            "finalize after the shutdown race must still Cancel, got {disp:?}"
+        );
+        assert_eq!(attempt.phase(), AttemptPhase::Reconciled);
+    }
+
+    // FR10 (e/W09) — only a shutdown-timeout Uncertain is
+    // supersedeable: an Uncertain installed any other way stands,
+    // and a later finalize returns it as installed.
+    #[test]
+    fn fr10_non_shutdown_uncertain_is_not_superseded() {
+        let attempt = OwnedAttempt::reserve(test_identity(), Deadlines::for_tests());
+        {
+            let mut st = attempt.inner.lock().unwrap_or_else(|e| e.into_inner());
+            st.spawned = true;
+            st.phase = AttemptPhase::Running;
+            st.cancel_requested = true;
+        }
+        let installed = attempt.set_terminal(attempt.uncertain("test: unproved cleanup"));
+        assert!(
+            matches!(installed, AttemptDisposition::Uncertain { .. }),
+            "the staged Uncertain must install, got {installed:?}"
+        );
+        let disp = attempt.finalize(Arc::new(NoRegistryProof), None);
+        assert!(
+            matches!(disp, AttemptDisposition::Uncertain { .. }),
+            "a non-shutdown Uncertain must stand, got {disp:?}"
+        );
+        assert_eq!(attempt.phase(), AttemptPhase::UncertainCleanup);
+    }
+
     // ---- FR2 phase 2 (new APIs) -------------------------------------------
     //
     // A reconciler that positively verifies the claim is not
@@ -11081,6 +11361,103 @@ mod tests {
         assert!(
             matches!(disp, AttemptDisposition::Uncertain { .. }),
             "a pre-spawn finalize without an expected output must hold Uncertain, got {disp:?}"
+        );
+    }
+
+    // FR10 (a) — a synthesis attempt whose running child is
+    // cancelled finalizes Cancelled, not Uncertain: the cancel
+    // claims only the proved kill, never a publication, so the
+    // FR2 override in `finish` exempts it. White-box: no child
+    // can spawn on Linux, so the attempt is staged as Running
+    // with a cancel requested and no process — the finalize loop
+    // takes the Cancelled outcome with the vacuous tree-zero
+    // proof, exactly as the Windows path does after
+    // `terminate_and_reap` proves the real tree dead. (The two
+    // fr5 W tests are the same case with a real never-exit child
+    // on Windows; `launch_expected` cannot fix them — the child
+    // prints no frame at all — the failure is this override.)
+    #[test]
+    fn fr10_synthesis_cancel_finalizes_cancelled_without_expected() {
+        let expected = fr2_expected();
+        let attempt = OwnedAttempt::reserve(test_identity(), Deadlines::for_tests());
+        {
+            let mut st = attempt.inner.lock().unwrap_or_else(|e| e.into_inner());
+            st.expected_output = Some(expected);
+            st.expects_publication = true;
+            st.spawned = true;
+            st.phase = AttemptPhase::Running;
+            st.cancel_requested = true;
+        }
+        let disp = attempt.finalize(Arc::new(NoRegistryProof), None);
+        assert!(
+            matches!(disp, AttemptDisposition::Cancelled { .. }),
+            "a cancelled synthesis attempt must end Cancelled, got {disp:?}"
+        );
+        assert_eq!(attempt.phase(), AttemptPhase::Reconciled);
+    }
+
+    // FR10 (a) — the Cancelled exemption is narrow: a synthesis
+    // attempt that TIMES OUT and finalizes without its expected
+    // output still holds Uncertain. A timeout is a failure
+    // certification about the attempt, not an operator kill, so
+    // the FR2 rule still applies.
+    #[test]
+    fn fr10_synthesis_timeout_without_expected_stays_uncertain() {
+        let expected = fr2_expected();
+        let deadlines = Deadlines {
+            attempt: Duration::from_millis(1),
+            ..Deadlines::for_tests()
+        };
+        let attempt = OwnedAttempt::reserve(test_identity(), deadlines);
+        {
+            let mut st = attempt.inner.lock().unwrap_or_else(|e| e.into_inner());
+            st.expected_output = Some(expected);
+            st.expects_publication = true;
+            st.spawned = true;
+            st.phase = AttemptPhase::Running;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+        let disp = attempt.finalize(Arc::new(NoRegistryProof), None);
+        assert!(
+            matches!(disp, AttemptDisposition::Uncertain { .. }),
+            "a timed-out synthesis attempt finalized without its expected output must hold Uncertain, got {disp:?}"
+        );
+    }
+
+    // FR10 (e/W05) — the teardown floor: once the dispatch
+    // deadline has fired, `capped` is zero, but the kill still
+    // gets a real budget — at least the smaller of the configured
+    // stage budget and 5s. With budget left, the floor never
+    // exceeds the configured budget.
+    #[test]
+    fn fr10_teardown_budget_floors_past_dispatch_deadline() {
+        let attempt = OwnedAttempt::reserve(test_identity(), Deadlines::for_tests());
+        // Fresh: the full configured budgets apply.
+        assert_eq!(
+            attempt.teardown_budget(attempt.deadlines.terminate),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            attempt.teardown_budget(attempt.deadlines.reader_join),
+            Duration::from_secs(2)
+        );
+        // Past the dispatch deadline: `capped` is zero, but the
+        // teardown keeps its floor.
+        let deadlines = Deadlines {
+            attempt: Duration::from_millis(1),
+            ..Deadlines::for_tests()
+        };
+        let expired = OwnedAttempt::reserve(test_identity(), deadlines);
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(expired.remaining_dispatch_budget(), Duration::ZERO);
+        assert_eq!(expired.capped(expired.deadlines.terminate), Duration::ZERO);
+        assert_eq!(
+            expired.teardown_budget(expired.deadlines.terminate),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            expired.teardown_budget(expired.deadlines.reader_join),
+            Duration::from_secs(2)
         );
     }
 
