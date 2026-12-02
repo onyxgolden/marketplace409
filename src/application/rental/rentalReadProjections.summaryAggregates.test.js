@@ -56,12 +56,12 @@ const EVENT_ROWS = [
 ];
 
 function makeClient({ rpcData = AGGREGATE, rpcError = null } = {}) {
-  const calls = { from: [], rpc: [] };
-  function chainable(rows) {
+  const calls = { from: [], rpc: [], order: [] };
+  function chainable(rows, table = null) {
     const chain = {
       select: () => chain,
       eq: () => chain,
-      order: () => chain,
+      order: (column, options) => { calls.order.push({ table, column, ascending: options?.ascending }); return chain; },
       range: (start) => {
         // The legacy event fetch pages: page 1 returns the fixture rows,
         // later pages are empty (fewer than 1000 rows ends the loop).
@@ -79,7 +79,7 @@ function makeClient({ rpcData = AGGREGATE, rpcError = null } = {}) {
       calls.from.push(table);
       // The projection selects specific columns per table; the mock returns
       // empty rows for every table except financial_events (legacy path).
-      return chainable(table === "financial_events" ? EVENT_ROWS : []);
+      return chainable(table === "financial_events" ? EVENT_ROWS : [], table);
     },
     rpc: (name, params) => {
       calls.rpc.push({ name, params });
@@ -109,6 +109,11 @@ describe("getSummaryProjection — Slice 2B rollback switch", () => {
     expect(result.financialEvents).toEqual(EVENT_ROWS);
     expect(result).not.toHaveProperty("financialAggregate");
     expect(result.success).toBe(true);
+    // FR3 (P1.1): the legacy event read is id-ordered — the oracle's
+    // first-seen category order follows the fetched row order, and the SQL
+    // aggregate defines firstSeen as min(id), so the two agree only when
+    // this read is ordered by id.
+    expect(client.calls.order).toContainEqual({ table: "financial_events", column: "id", ascending: true });
   });
 
   it("with the env switch on: exactly one rpc call with the owner and the Chicago reference date, no event fetch", async () => {

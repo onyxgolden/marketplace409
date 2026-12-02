@@ -926,6 +926,47 @@ describe("independent expectations — curated fixture", () => {
 });
 
 // ---------------------------------------------------------------------------
+// FR3 P1.1 — firstSeen is insertion-order independent: the SQL aggregate
+// must return the identical result when the same rows are inserted in the
+// opposite (heap) order, and the oracle on the id-ordered snapshot must
+// agree with the aggregate on the tie houses in both directions. The live
+// legacy read is now id-ordered (fetchAllOwnerFinancialEvents with
+// { order: "id" }), so the live oracle sees the same order this snapshot
+// proves — min(id) provenance, not heap order.
+// ---------------------------------------------------------------------------
+
+describe("firstSeen insertion-order independence (FR3 P1.1)", () => {
+  it60("the same rows inserted in reverse order produce the identical aggregate", async () => {
+    const rows = curatedRows();
+    const forwardDb = await setupSmallDb(rows, loadMigrationSql(THIS_MIGRATION));
+    const reversedDb = await setupSmallDb([...rows].reverse(), loadMigrationSql(THIS_MIGRATION));
+    try {
+      const forward = await callRpc(forwardDb, OWNER_A, OWNER_A, REFERENCE_DATE);
+      const reversed = await callRpc(reversedDb, OWNER_A, OWNER_A, REFERENCE_DATE);
+      // The WHOLE aggregate — not just the category order — is identical:
+      // min(id) provenance, counts, cents, diagnostics, and pre-2014 do
+      // not depend on the physical order the rows were inserted in.
+      expect(reversed).toEqual(forward);
+      // And the oracle, run on the id-ordered snapshot of the reversed DB,
+      // agrees with the aggregate on the tie houses in both directions.
+      const snap = await asUser(reversedDb, OWNER_A, SNAPSHOT_SQL);
+      expect(snap.rows.map((row) => row.id)).toEqual([...snap.rows.map((row) => row.id)].sort());
+      const fromAggregate = buildPropertyPerformanceFromAggregates(reversed, { units: buildUnits(), propertyFinancialSetups: buildSetups(), today: REFERENCE_DATE });
+      const fromOracle = buildRentalPropertyPerformance({ units: buildUnits(), financialEvents: snap.rows, propertyFinancialSetups: buildSetups(), today: REFERENCE_DATE });
+      for (const propertyId of ["curated-category-house", "curated-category-rev-house"]) {
+        const a = fromAggregate.properties.find((row) => row.propertyId === propertyId);
+        const o = fromOracle.properties.find((row) => row.propertyId === propertyId);
+        expect(a.expenseCategories.yearToDate).toEqual(o.expenseCategories.yearToDate);
+        expect(a.expenseCategories.allTime).toEqual(o.expenseCategories.allTime);
+      }
+    } finally {
+      await forwardDb.close();
+      await reversedDb.close();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Rounding proof (direct SQL vs JS)
 // ---------------------------------------------------------------------------
 

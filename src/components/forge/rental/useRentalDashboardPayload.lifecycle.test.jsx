@@ -30,6 +30,14 @@ vi.mock("@/application/rental/rentalReferenceDate", () => ({
 }));
 vi.mock("./rentalSummaryClient", () => ({
   getRentalSummaryPayload: vi.fn(async () => {
+    // Mirror the real client's contract: response validation establishes
+    // the effective owner BEFORE the hook commits the entry, so the entry
+    // persists under the owner namespace — never the pre-establishment
+    // one. (The dynamic import runs at call time, after the mock
+    // factory is hoisted, so it resolves the same swrCache instance the
+    // hook uses.)
+    const { setEffectiveOwnerId } = await import("@/hooks/swrCache");
+    setEffectiveOwnerId("owner_1");
     mockState.calls += 1;
     const rentalBody = mockState.mode === "aggregate"
       ? { marker: `aggregate-${mockState.date}`, financialAggregate: { referenceDate: mockState.date } }
@@ -140,28 +148,51 @@ describe("useRentalDashboardPayload lifecycle (FR2 P1.3)", () => {
     }
   });
 
-  it("mounted persisted hydration: a fresh entry already on disk renders on the first paint with no network fetch", async () => {
+  it("mounted persisted hydration (FR3 P1.2): a disk entry never renders before the scope is established; after it is, a remount hydrates with no network fetch", async () => {
     const { store } = installLocalStorageStub();
     setCacheIdentity("user_1");
     const key = getRentalDashboardPayloadSwrKey();
     const pair = { rentalBody: { marker: "persisted-2026-12-02", financialAggregate: { referenceDate: "2026-12-02" } }, reports: { available: true, report: null, actingUserId: "user_1", canonicalOwnerId: "owner_1", error: "" } };
-    // A previous session persisted the pair to disk; this session's
-    // memory cache is empty (clearSWRCache in beforeEach) — the hook
-    // must hydrate from disk, not fetch.
+    // A previous session persisted the pair twice: under the OWNER
+    // namespace (the normal FR2+ case) and under the pre-establishment
+    // actor-only namespace (the legacy-format case — the namespace a cold
+    // boot reads while the owner is unknown, so the namespace alone
+    // would serve it). This session's memory cache is empty
+    // (clearSWRCache in beforeEach) and the scope is NOT established yet.
+    store.set(`forge.swr.v1:user_1~owner_1:${key}`, JSON.stringify({ data: pair, error: "", updatedAt: Date.now() }));
     store.set(`forge.swr.v1:user_1:${key}`, JSON.stringify({ data: pair, error: "", updatedAt: Date.now() }));
-    // (getCacheEntry would hydrate from disk itself, so there is no
-    // memory-only read to assert here — the proof is below: the mount
-    // renders the persisted pair with zero network fetches.)
+    // Record every render: the first paint (before the fetch resolves)
+    // must NOT show the persisted payload — not even for one paint.
+    const states = [];
     let latest = null;
-    const mounted = mount(<Probe onState={(state) => { latest = state; }} />);
+    const mounted = mount(<Probe onState={(state) => { states.push(state); latest = state; }} />);
     try {
+      // The mount render happens synchronously, before any fetch resolves.
+      expect(states.length).toBeGreaterThan(0);
+      expect(states[0].data).toBeNull();
+      expect(states[0].isLoading).toBe(true);
       await flushEffects();
-      expect(latest.data?.rentalBody.marker).toBe("persisted-2026-12-02");
+      // The mount fetched exactly once (the gate blocks hydration, never
+      // the fetch), and the validated response establishes the scope, so
+      // the fresh payload renders.
+      expect(mockState.calls).toBe(1);
+      expect(latest.data?.rentalBody.marker).toBe("aggregate-2026-12-02");
       expect(latest.isLoading).toBe(false);
-      // The entry was fresh (30 s TTL), so the mount fetched nothing.
-      expect(mockState.calls).toBe(0);
     } finally {
       unmount(mounted);
+    }
+    // Remount in the same session, scope established: the entry now
+    // hydrates from disk with zero additional network fetches.
+    mockState.calls = 0;
+    let latest2 = null;
+    const remounted = mount(<Probe onState={(state) => { latest2 = state; }} />);
+    try {
+      await flushEffects();
+      expect(latest2.data?.rentalBody.marker).toBe("aggregate-2026-12-02");
+      expect(latest2.isLoading).toBe(false);
+      expect(mockState.calls).toBe(0);
+    } finally {
+      unmount(remounted);
     }
   });
 });

@@ -190,9 +190,14 @@ export async function getSummaryProjection({ supabaseClient, effectiveOwnerId, u
       .eq("owner_id", effectiveOwnerId).order("property_id", { ascending: true }),
     // Slice 2B switch: exactly one event read runs — the aggregate RPC
     // when opted in, the legacy paginated fetch otherwise. No dual fetch.
+    // FR3 (P1.1): the legacy read is id-ordered — the Summary oracle's
+    // first-seen category order follows the fetched row order, and the SQL
+    // aggregate defines firstSeen as min(id), so the two agree only when
+    // the legacy read is itself ordered by id (PostgreSQL row order without
+    // ORDER BY is unspecified and page boundaries can move between reads).
     aggregatesEnabled
       ? fetchSummaryFinancialAggregates(supabaseClient, effectiveOwnerId)
-      : fetchAllOwnerFinancialEvents(supabaseClient, effectiveOwnerId, { columns: SUMMARY_FINANCIAL_EVENT_COLUMNS })
+      : fetchAllOwnerFinancialEvents(supabaseClient, effectiveOwnerId, { columns: SUMMARY_FINANCIAL_EVENT_COLUMNS, order: "id" })
         .then((data) => ({ data, error: null })).catch((caught) => ({ data: null, error: caught })),
   ]);
   throwIfError(unitsResult, leasesResult, paymentsResult, settlementsResult,

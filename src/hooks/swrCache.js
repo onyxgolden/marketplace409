@@ -39,40 +39,44 @@ let cacheIdentity = null;
 // (actor, owner) pair: an owner change for the same actor invalidates
 // exactly like an actor change, and a persisted entry can never hydrate
 // under the wrong owner.
+//
+// FR3 (P1.2): there is deliberately NO persisted owner hint. FR2 stored
+// the previous owner in localStorage and reloaded it on setCacheIdentity
+// so a reload could hydrate under the right owner without a fetch — but
+// that hint is client-controlled and stale after a revocation, a
+// workspace/default-owner change made elsewhere, or a membership change
+// between sessions, so it could hydrate (and render for one paint) the
+// old owner's financial payload before the current authority was
+// established. A persisted payload now hydrates only after a validated
+// server response binds the scope in-session; the first render after a
+// reload is unhydrated until that first authoritative response lands.
+// Any forge.swr.scope.v1:* keys left in a browser from FR2 are inert —
+// nothing reads them anymore.
 let effectiveOwnerId = null;
 
-// The scope hint persists the established (actor -> owner) pair in
-// localStorage so a page reload knows the owner BEFORE the first disk
-// read (otherwise every reload would fetch before hydrating, losing the
-// cold-boot instant render). It is only a HINT for the namespace: every
-// server response is still validated against the established owner, and
-// a mismatch fails closed and updates the hint. Kept under its own
-// prefix (never forge.swr.v1:) so entry management (prefix drops,
-// expiry pruning, sign-out wipe) never touches it; it is keyed per
-// actor, so one user's hint can never scope another user's cache.
-const SCOPE_HINT_PREFIX = "forge.swr.scope.v1:";
+// Owner-scoped disk gate (FR3 P1.2): key prefixes whose persisted entries
+// hold owner-scoped financial data (the rental dashboard payload). Disk
+// entries under a registered prefix hydrate and persist ONLY once an
+// effective owner is established in-session. This closes the hole the
+// namespace alone leaves: an entry planted under the pre-establishment
+// (actor-only) namespace would otherwise hydrate before any scope was
+// established, because the actor-only namespace IS the current namespace
+// while the owner is unknown. Registration is explicit — a module that
+// owns an owner-scoped key prefix calls registerOwnerScopedPrefix at
+// import time; the cache itself never names a consumer's keys.
+const ownerScopedPrefixes = new Set();
 
-function scopeHintKey(actorId) {
-  return `${SCOPE_HINT_PREFIX}${actorId}`;
+/** Register a key prefix whose disk entries require an established effective owner. */
+export function registerOwnerScopedPrefix(prefix) {
+  if (typeof prefix === "string" && prefix.length > 0) ownerScopedPrefixes.add(prefix);
 }
 
-function loadStoredScope(actorId) {
-  if (!storageAvailable() || actorId == null) return null;
-  try {
-    const stored = window.localStorage.getItem(scopeHintKey(actorId));
-    return typeof stored === "string" && stored.length > 0 ? stored : null;
-  } catch {
-    return null;
+function isOwnerScopedKey(key) {
+  if (key == null) return false;
+  for (const prefix of ownerScopedPrefixes) {
+    if (key.startsWith(prefix)) return true;
   }
-}
-
-function storeScope(actorId, ownerId) {
-  if (!storageAvailable() || actorId == null || ownerId == null) return;
-  try {
-    window.localStorage.setItem(scopeHintKey(actorId), ownerId);
-  } catch {
-    // Quota or private-mode failure: the in-memory scope keeps working.
-  }
+  return false;
 }
 
 // Invalidation channels (FR2 P1.3): a channel is a key prefix (e.g. the
@@ -127,11 +131,11 @@ export function getEffectiveOwnerId() {
  * Bind the effective owner for the current actor. Called by the fetch
  * client after a response's canonicalOwnerId is validated.
  *
- * First establishment (no owner yet): set it and persist the hint. No
- * epoch bump, no clear, no notify — nothing in memory can belong to a
- * different owner yet (no entry is ever written before the owner is
- * established), and the establishing fetch's own result must commit, not
- * be orphaned by an epoch move it caused.
+ * First establishment (no owner yet): set it. No epoch bump, no clear,
+ * no notify — nothing in memory can belong to a different owner yet (no
+ * entry is ever written before the owner is established), and the
+ * establishing fetch's own result must commit, not be orphaned by an
+ * epoch move it caused.
  *
  * Owner change (same actor, new owner — e.g. a workspace switch or a
  * revoked membership): this is an identity-level change. The epoch bumps,
@@ -147,7 +151,6 @@ export function setEffectiveOwnerId(ownerId) {
   if (next === effectiveOwnerId) return;
   const hadOwner = effectiveOwnerId != null;
   effectiveOwnerId = next;
-  if (next != null && cacheIdentity != null) storeScope(cacheIdentity, next);
   if (!hadOwner) return; // establishment, not a change — see above
   identityEpoch += 1;
   entries.clear();
@@ -188,11 +191,14 @@ export function setCacheIdentity(identityId) {
   const next = identityId ?? null;
   if (next === cacheIdentity) return;
   cacheIdentity = next;
-  // The new actor's owner is unknown until a response establishes it —
-  // except for a persisted scope hint (a previous session as this actor
-  // established it), which reloads so a page reload hydrates under the
-  // right owner without waiting for the first fetch.
-  effectiveOwnerId = loadStoredScope(next);
+  // The new actor's owner is unknown until a validated server response
+  // establishes it — FR3 (P1.2) removed the persisted scope hint, which
+  // could hydrate the previous owner's financial payload before the
+  // current authority was established. The first render after a sign-in
+  // or reload is unhydrated for owner-scoped keys until the first
+  // authoritative response binds the scope (see the owner-scoped disk
+  // gate); non-owner-scoped entries hydrate as before.
+  effectiveOwnerId = null;
   identityEpoch += 1; // orphan every in-flight resolution from the previous identity
   entries.clear();
   inflight.clear();
@@ -214,8 +220,10 @@ function storageAvailable() {
  * the owner is unknown so pre-establishment entries keep the old format.
  * An entry written under owner A is unreachable under owner B (different
  * namespace) and under "unscoped" — so a persisted financial payload can
- * never hydrate until the authoritative scope is established, and an
- * owner change invalidates the disk cache by construction.
+ * never hydrate until the authoritative scope is established. The
+ * owner-scoped disk gate (FR3 P1.2) covers the remaining hole: while the
+ * owner is unknown the current namespace IS the actor-only one, so a
+ * legacy entry planted there is blocked by the gate, not the namespace.
  */
 function identityPrefix() {
   if (cacheIdentity == null) return null;
@@ -230,6 +238,13 @@ function diskKey(key) {
 
 function persistEntry(key, entry) {
   if (!storageAvailable() || key == null || entry == null) return;
+  // FR3 (P1.2): never persist owner-scoped financial data before the
+  // scope is established — a disk entry written while the owner is
+  // unknown could hydrate under the wrong scope later. The fetch client
+  // establishes the owner during response validation, before the hook
+  // commits the entry, so this is defense in depth, not the primary
+  // barrier; a refused write stays memory-only for this session.
+  if (effectiveOwnerId == null && isOwnerScopedKey(key)) return;
   const name = diskKey(key);
   if (name == null) return; // no identity: memory-only
   // Never persist error states -- the disk keeps the last good copy, so a cold
@@ -252,6 +267,14 @@ function persistEntry(key, entry) {
 
 function readPersistedEntry(key) {
   if (!storageAvailable() || key == null) return undefined;
+  // FR3 (P1.2): an owner-scoped entry never hydrates before the scope is
+  // established — not even one paint. This covers entries planted under
+  // the pre-establishment (actor-only) namespace as well as the owner
+  // namespace: while the owner is unknown the current namespace IS the
+  // actor-only one, so a namespace check alone would serve a legacy
+  // entry. The entry is left on disk (not deleted): once a validated
+  // response establishes the owner, the owner-namespaced copy hydrates.
+  if (effectiveOwnerId == null && isOwnerScopedKey(key)) return undefined;
   const name = diskKey(key);
   if (name == null) return undefined; // no identity: never hydrate from disk
   try {
