@@ -819,7 +819,19 @@ pub fn acquire_presenter_lock_with_timeout(
     loop {
         match file.try_lock_exclusive() {
             Ok(()) => return Ok(PresenterLock { file }),
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            // Real-Windows evidence (2026-12-02 battery): fs2 0.4's
+            // Windows backend reports contention as a raw
+            // ERROR_LOCK_VIOLATION, which Rust does not classify as
+            // ErrorKind::WouldBlock (that mapping only exists for
+            // Unix's EWOULDBLOCK/EAGAIN). Checking fs2's own
+            // lock_contended_error() raw code — exactly how fs2's
+            // own test suite recognizes contention — makes the
+            // retry loop actually retry on Windows instead of
+            // failing hard on first contention.
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.raw_os_error() == fs2::lock_contended_error().raw_os_error() =>
+            {
                 if std::time::Instant::now() >= deadline {
                     return Err(format!(
                         "timed out waiting {timeout:?} for the narration lock \

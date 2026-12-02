@@ -118,11 +118,17 @@ def test_prepend_ffmpeg_to_path(monkeypatch):
     monkeypatch.setenv("PATH", os.pathsep.join(["/usr/bin", "/bin"]))
     runner.prepend_ffmpeg_to_path("/opt/ffmpeg/bin/ffmpeg")
     parts = os.environ["PATH"].split(os.pathsep)
-    assert parts[0] == "/opt/ffmpeg/bin"
+    # prepend_ffmpeg_to_path derives the dir via pathlib.Path, which is
+    # platform-aware: on real Windows str(Path("/opt/ffmpeg/bin")) is
+    # "\\opt\\ffmpeg\\bin", not the Unix literal. Compare against the
+    # same platform-normalized form rather than a Unix-only literal
+    # (real-Windows evidence, 2026-12-02 battery).
+    expected_dir = str(Path("/opt/ffmpeg/bin"))
+    assert parts[0] == expected_dir
     assert parts[1:] == ["/usr/bin", "/bin"]
     # Idempotent: a second call does not duplicate the dir.
     runner.prepend_ffmpeg_to_path("/opt/ffmpeg/bin/ffmpeg")
-    assert os.environ["PATH"].split(os.pathsep).count("/opt/ffmpeg/bin") == 1
+    assert os.environ["PATH"].split(os.pathsep).count(expected_dir) == 1
 
 
 def test_load_json_reads_utf8_bom_file(tmp_path):

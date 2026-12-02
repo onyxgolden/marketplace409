@@ -438,6 +438,11 @@ class TestRevokeDuringPublication:
 # --- R07: canonical owned paths, fences -----------------------------------------
 
 class TestOwnedPathsAndFences:
+    @pytest.mark.skipif(os.name == "nt",
+                         reason="on Windows the escape primitive is a "
+                         "junction, proven by the Rust #[cfg(windows)] "
+                         "junction_escape_rejected test (same precedent as "
+                         "test_case_alias_destination_rejected below)")
     def test_symlink_escape_rejected(self, root, auth):
         outside = root.parent / "outside"
         outside.mkdir()
@@ -752,6 +757,15 @@ class TestFR1DeletionCertification:
         assert len(outcome["uncertain"]) == 1
         assert outcome["uncertain"][0]["path"] == "../escape.mp4"
 
+    @pytest.mark.skipif(os.name == "nt",
+                         reason="this test's lock simulation is "
+                         "os.chmod(dir, 0o555), a Unix permission-bit "
+                         "mechanism that os.geteuid()/chmod do not have "
+                         "a Windows equivalent for; the real Windows "
+                         "file/directory-lock durability path is proven "
+                         "on the Rust side (real-Windows evidence, "
+                         "2026-12-02 battery) — unverified here, not "
+                         "claimed equivalent")
     def test_locked_file_quarantines_instead_of_certifying(self, root, auth):
         # A derivative exists but the destination never matched, so the
         # publication never completed and recovery must abort — but the
@@ -1656,13 +1670,32 @@ class TestFR2FenceFailClosed:
         assert store.load_intent(
             root, intent["transaction_id"])["state"] == "UNCERTAIN"
 
-    def test_symlink_fence_alias_holds(self, root, auth):
+    def test_symlink_fence_alias_holds(self, root, auth, tmp_path):
         fence_dir = root / "project-fences"
         fence_dir.mkdir(parents=True, exist_ok=True)
         other = root / "other.json"
         write_json(other, {"version": 1, "project_id": "proj-a",
                            "fenced_at": "2026-12-01T00:00:00Z",
                            "reason": "aliased"})
+        # Unlike the junction-based escape test above, this is-link
+        # branch has no unprivileged Windows equivalent: creating a
+        # real file symlink needs SeCreateSymbolicLinkPrivilege or
+        # Developer Mode. Probe for real and HOLD loudly rather than
+        # silently report a pass (real-Windows evidence, 2026-12-02
+        # battery; mirrors the Rust
+        # fr2_fence_state_symlink_is_malformed_hold privilege probe).
+        probe_target = tmp_path / "symlink-privilege-probe-target.json"
+        probe_link = tmp_path / "symlink-privilege-probe-link.json"
+        write_json(probe_target, {"probe": True})
+        try:
+            os.symlink(probe_target, probe_link)
+        except OSError as e:
+            pytest.skip(
+                "HOLD (environment): this session cannot create file "
+                f"symlinks ({e}) — the is_link fence branch is not "
+                "exercised here; re-verify under an elevated/Developer "
+                "Mode Windows session before this coverage counts as "
+                "closed")
         os.symlink(other, fence_dir / "proj-a.json")
         fenced, malformed, _reason = store._fence_state(root, "proj-a")
         assert fenced is True

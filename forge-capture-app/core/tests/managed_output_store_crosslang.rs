@@ -34,6 +34,25 @@ fn temp_dir(suffix: &str) -> PathBuf {
 fn python3() -> String {
     // The sidecar's venv python is not on PATH in CI; the system
     // python3 is stdlib-only and sufficient (the store is pure stdlib).
+    // Real-Windows evidence (2026-12-02 battery): "python3" is a
+    // Unix/macOS naming convention. On real Windows the working
+    // interpreter is invoked as "python" or via the "py" launcher,
+    // and "python3"/"python" on PATH are frequently the Microsoft
+    // Store's disabled execution-alias stubs, which exit with an
+    // install-from-Store message rather than running. Probe real
+    // candidates by actually invoking them, in the order a working
+    // machine is most likely to satisfy; still fail loudly (per this
+    // function's own contract) when nothing on PATH actually runs.
+    for candidate in ["python3", "python", "py"] {
+        let works = Command::new(candidate)
+            .arg("--version")
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false);
+        if works {
+            return candidate.to_string();
+        }
+    }
     "python3".to_string()
 }
 

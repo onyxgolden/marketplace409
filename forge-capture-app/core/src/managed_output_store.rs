@@ -197,7 +197,14 @@ pub fn acquire_registry_lock_with_timeout(
     loop {
         match file.try_lock_exclusive() {
             Ok(()) => return Ok(RegistryLock { file }),
-            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+            // Real-Windows evidence (2026-12-02 battery): see the
+            // matching note in narration.rs's presenter-lock retry
+            // loop — fs2's Windows backend signals contention via a
+            // raw ERROR_LOCK_VIOLATION, not ErrorKind::WouldBlock.
+            Err(e)
+                if e.kind() == ErrorKind::WouldBlock
+                    || e.raw_os_error() == fs2::lock_contended_error().raw_os_error() =>
+            {
                 if Instant::now() >= deadline {
                     return Err(format!(
                         "timed out waiting {timeout:?} for the managed-outputs \
@@ -1237,8 +1244,15 @@ fn open_dir_for_sync(dir: &Path) -> std::io::Result<std::fs::File> {
     // FILE_FLAG_BACKUP_SEMANTICS (0x02000000): required to open a
     // directory handle on Windows.
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    // Real-Windows evidence (2026-12-02 battery) proved the
+    // read-only open wrong: FlushFileBuffers on a directory handle
+    // fails with ERROR_ACCESS_DENIED unless the handle also carries
+    // write access, same as the file leg in `open_audit_log_for_sync`.
+    // The handle is still never written through — sync_all() commits
+    // entries, nothing else does.
     std::fs::OpenOptions::new()
         .read(true)
+        .write(true)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(dir)
 }
@@ -6731,6 +6745,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn fr2_fence_state_symlink_is_malformed_hold() {
         // A symlink at the fence path — even one pointing at another
         // project's valid fence — is malformed and holds this project.
@@ -6749,6 +6764,53 @@ mod tests {
         let link = root.join("project-fences").join("proj-a.json");
         fs::create_dir_all(link.parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(&foreign, &link).unwrap();
+        let (fenced, malformed, _) = fence_state(&root, Some("proj-a"));
+        assert!(malformed, "a symlink at the fence path is malformed");
+        assert!(fenced || malformed, "a symlink at the fence path must HOLD");
+        assert!(is_project_fenced(&root, "proj-a"));
+    }
+
+    // Windows has no unprivileged file-symlink primitive (unlike the
+    // directory junction `junction_escape_rejected` uses): creating one
+    // needs SeCreateSymbolicLinkPrivilege or Developer Mode. Probe for it
+    // for real instead of asserting from memory, and HOLD loudly — never
+    // silently report a pass — when the environment lacks the privilege.
+    #[cfg(windows)]
+    fn windows_can_create_file_symlinks(probe_dir: &Path) -> bool {
+        let target = probe_dir.join("symlink-privilege-probe-target.txt");
+        let link = probe_dir.join("symlink-privilege-probe-link.txt");
+        let _ = fs::write(&target, b"probe");
+        let ok = std::os::windows::fs::symlink_file(&target, &link).is_ok();
+        let _ = fs::remove_file(&link);
+        let _ = fs::remove_file(&target);
+        ok
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn fr2_fence_state_symlink_is_malformed_hold() {
+        let root = temp_dir();
+        if !windows_can_create_file_symlinks(&root) {
+            eprintln!(
+                "HOLD (environment): this Windows session cannot create file \
+                 symlinks (no SeCreateSymbolicLinkPrivilege / Developer Mode) \
+                 — the is_link-vs-is_file fence branch is not exercised here; \
+                 this is an environment constraint, not a demonstrated code \
+                 defect, and must be re-verified under an elevated/Developer \
+                 Mode Windows session before this coverage counts as closed."
+            );
+            return;
+        }
+        let foreign = root.join("foreign-fence.json");
+        write_json(
+            &foreign,
+            &serde_json::json!({"version": 1, "project_id": "proj-a",
+                                "fenced_at": "2026-12-01T00:00:00Z",
+                                "reason": "foreign"}),
+        );
+        let link = root.join("project-fences").join("proj-a.json");
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::windows::fs::symlink_file(&foreign, &link).unwrap();
         let (fenced, malformed, _) = fence_state(&root, Some("proj-a"));
         assert!(malformed, "a symlink at the fence path is malformed");
         assert!(fenced || malformed, "a symlink at the fence path must HOLD");
@@ -6776,7 +6838,15 @@ mod tests {
         let auth = make_presenter(&root, "tyler-welch");
         let _intent = committed_job_as(&root, "job-a", "tyler-welch", &auth);
         let path = preview_output_path(&root, "job", "job-a").unwrap();
-        assert_eq!(path, root.join("jobs").join("job-a").join("output.mp4"));
+        // The returned path is the canonicalized owned path (required
+        // to defeat symlink/junction escapes — see
+        // `validate_owned_destination`); on Windows that is the
+        // verbatim `\\?\`-prefixed form, which is the SAME file as
+        // the lexical join, so canonicalize the expectation too
+        // rather than relax the production canonicalization.
+        let expected = fs::canonicalize(root.join("jobs").join("job-a").join("output.mp4"))
+            .unwrap_or_else(|_| root.join("jobs").join("job-a").join("output.mp4"));
+        assert_eq!(path, expected);
         assert!(path.is_file());
         assert!(preview_output_path(&root, "job", "no-such-job").is_err());
         // Unpublish the row: the gate closes even though the bytes
@@ -7533,7 +7603,12 @@ mod tests {
         handle.join().unwrap();
         // Once the holder releases, the gate serves the path again.
         let path = preview_output_path(&root, "job", "job-a").unwrap();
-        assert_eq!(path, root.join("jobs").join("job-a").join("output.mp4"));
+        // See the comment in fr2_preview_output_path_gates_on_access:
+        // canonicalize the expectation to match the production
+        // verbatim-prefixed canonical form on Windows.
+        let expected = fs::canonicalize(root.join("jobs").join("job-a").join("output.mp4"))
+            .unwrap_or_else(|_| root.join("jobs").join("job-a").join("output.mp4"));
+        assert_eq!(path, expected);
     }
 
     // --- FR4: P1.1 acceptance commit protocol --------------------------
@@ -8372,6 +8447,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn fr5_accept_append_failure_absent_preserves_partial_state() {
         // FR5/P1.2: the audit append fails at open (the log path is
         // a dangling symlink whose target directory does not exist),
@@ -8389,6 +8465,66 @@ mod tests {
         let log_path = root.join("audit").join("audit-log.jsonl");
         let _ = fs::remove_file(&log_path);
         std::os::unix::fs::symlink("/nonexistent-dir-fr5/audit-log.jsonl", &log_path).unwrap();
+        let err = accept_managed_output(
+            &root,
+            "job",
+            "job-a",
+            "tyler-welch",
+            accept_callback_pure("approved", "approved", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("audit"),
+            "audit failure must fail the command, got {err}"
+        );
+        assert_eq!(accepted_events(&root).len(), 0);
+        assert_eq!(read_receipt(&root, "job-a").unwrap()["verdict"], "PASS");
+        assert_eq!(manifest_verdict(&root, "job-a").as_deref(), Some("PASS"));
+        assert!(
+            acceptance_intent_path(&root, "job", "job-a").is_file(),
+            "the intent must survive a proven-absent append failure"
+        );
+        let _ = fs::remove_file(&log_path);
+        let receipt = accept_managed_output(
+            &root,
+            "job",
+            "job-a",
+            "tyler-welch",
+            accept_callback_pure("approved", "approved", "Tyler Welch", "Muse", ""),
+        )
+        .unwrap();
+        assert_eq!(receipt["verdict"], "PASS");
+        assert_eq!(accepted_events(&root).len(), 1);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn fr5_accept_append_failure_absent_preserves_partial_state() {
+        let root = temp_dir();
+        if !windows_can_create_file_symlinks(&root) {
+            eprintln!(
+                "HOLD (environment): this Windows session cannot create file \
+                 symlinks (no SeCreateSymbolicLinkPrivilege / Developer Mode) \
+                 — the dangling-symlink audit-open-failure branch is not \
+                 exercised here; this is an environment constraint, not a \
+                 demonstrated code defect, and must be re-verified under an \
+                 elevated/Developer Mode Windows session before this \
+                 coverage counts as closed."
+            );
+            return;
+        }
+        let auth = make_presenter(&root, "tyler-welch");
+        let intent = committed_job_as(&root, "job-a", "tyler-welch", &auth);
+        let sha = intent["content_sha256"].as_str().unwrap().to_string();
+        let len = intent["content_bytes"].as_u64().unwrap();
+        write_accept_fixtures(&root, "job-a", "tyler-welch", &sha, len);
+        let log_path = root.join("audit").join("audit-log.jsonl");
+        let _ = fs::remove_file(&log_path);
+        std::os::windows::fs::symlink_file(
+            root.join("nonexistent-dir-fr5").join("audit-log.jsonl"),
+            &log_path,
+        )
+        .unwrap();
         let err = accept_managed_output(
             &root,
             "job",
