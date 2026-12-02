@@ -117,6 +117,20 @@ fn restored_registry() -> AttemptRegistry {
     registry
 }
 
+/// A fresh registry bound to the given record directory as its
+/// ONE canonical store (FR4 P1.2): the same directory the
+/// attempt's records go to, so permit, reconcile and release all
+/// read the one store. Synthesis tests that launch with a record
+/// dir must use this, not `restored_registry` (whose store is a
+/// different scratch dir).
+fn registry_for_store(dir: &Path) -> AttemptRegistry {
+    let registry = AttemptRegistry::new();
+    let (restored, warnings) = registry.restore_blocked(dir);
+    assert!(warnings.is_empty(), "fresh store must restore cleanly: {warnings:?}");
+    assert_eq!(restored, 0, "fresh store must restore nothing");
+    registry
+}
+
 /// Reserve an attempt in `registry`, configure its durable record
 /// dir, and issue its launch permit: the synthesis spawn flow, for
 /// W tests that need the attempt handle first (the same steps
@@ -126,13 +140,14 @@ fn synthesis_permit(
     registry: &AttemptRegistry,
     attempt: &Arc<OwnedAttempt>,
     record_dir: &Path,
+    expected: &ExpectedOutput,
 ) -> LaunchPermit {
     attempt.set_record_dir(record_dir.to_path_buf());
     registry
         .reserve(Arc::clone(attempt) as Arc<dyn AttemptControl>)
         .expect("reserve synthesis attempt");
     registry
-        .issue_launch_permit(attempt.identity())
+        .issue_launch_permit(attempt.identity(), expected)
         .expect("issue launch permit")
 }
 
@@ -1686,9 +1701,9 @@ fn fr2_finalize_without_expected_on_synthesis_is_uncertain() {
     // refuses (FR3 P1.1), and the test would pass for the wrong
     // reason. The child must actually spawn for this to test the
     // finalize-without-expected rule.
-    let registry = restored_registry();
     let record_dir =
         std::env::temp_dir().join(format!("owned-process-fr2-noexp-{}", unique("noexp")));
+    let registry = registry_for_store(&record_dir);
     let attempt = OwnedAttempt::launch_with(
         &registry,
         id.clone(),
@@ -1716,11 +1731,11 @@ fn fr2_launch_failure_with_unresolved_intent_is_uncertain() {
     let expected_file = temp_file("fr2-launchfail");
     std::fs::write(&expected_file, b"bytes").unwrap();
     let expected = expected_for(&expected_file);
-    let registry = restored_registry();
     let record_dir = std::env::temp_dir().join(format!(
         "owned-process-fr2-launchfail-{}",
         unique("launchfail")
     ));
+    let registry = registry_for_store(&record_dir);
     let id = identity("fr2launchfail");
     let attempt = OwnedAttempt::launch_with(
         &registry,
@@ -1777,12 +1792,12 @@ fn fr2_prelaunch_cancel_with_expected_reconciles() {
     let expected_file = temp_file("fr2-precan");
     std::fs::write(&expected_file, b"bytes").unwrap();
     let expected = expected_for(&expected_file);
-    let registry = restored_registry();
     let record_dir =
         std::env::temp_dir().join(format!("owned-process-fr2-precan-{}", unique("precan")));
+    let registry = registry_for_store(&record_dir);
     let attempt = OwnedAttempt::reserve(identity("fr2precan"), fast_deadlines());
     assert_eq!(attempt.request_cancel(), CancelRequest::Accepted);
-    let permit = synthesis_permit(&registry, &attempt, &record_dir);
+    let permit = synthesis_permit(&registry, &attempt, &record_dir, &expected);
     attempt.spawn_with(
         spec_for(attempt.identity(), "sleep", &["100"]),
         permit,
@@ -1800,7 +1815,7 @@ fn fr2_prelaunch_cancel_with_expected_reconciles() {
 
     let attempt = OwnedAttempt::reserve(identity("fr2precan2"), fast_deadlines());
     assert_eq!(attempt.request_cancel(), CancelRequest::Accepted);
-    let permit = synthesis_permit(&registry, &attempt, &record_dir);
+    let permit = synthesis_permit(&registry, &attempt, &record_dir, &expected);
     attempt.spawn_with(
         spec_for(attempt.identity(), "sleep", &["100"]),
         permit,
@@ -1970,11 +1985,11 @@ fn fr3_launch_failure_unproved_tree_stays_uncertain() {
     let expected_file = temp_file("fr3-unproved");
     std::fs::write(&expected_file, b"bytes").unwrap();
     let expected = expected_for(&expected_file);
-    let registry = restored_registry();
     let record_dir = std::env::temp_dir().join(format!(
         "owned-process-fr3-unproved-{}",
         unique("unproved")
     ));
+    let registry = registry_for_store(&record_dir);
     let id = identity("fr3unproved");
     let attempt = OwnedAttempt::launch_with(
         &registry,
@@ -2014,11 +2029,11 @@ fn fr3_finalize_mismatch_is_uncertain() {
     let file_b = temp_file("fr3-mismatch-b");
     std::fs::write(&file_a, b"bytes").unwrap();
     std::fs::write(&file_b, b"bytes").unwrap();
-    let registry = restored_registry();
     let record_dir = std::env::temp_dir().join(format!(
         "owned-process-fr3-mismatch-{}",
         unique("mismatch")
     ));
+    let registry = registry_for_store(&record_dir);
     let id = identity("fr3mismatch");
     let attempt = OwnedAttempt::launch_with(
         &registry,
@@ -2128,4 +2143,96 @@ fn fr3_clean_terminal_writes_pending_then_final() {
     let _ = std::fs::remove_file(&expected_file);
     let _ = std::fs::remove_dir_all(&record_dir);
     let _ = std::fs::remove_dir_all(&cache_root);
+}
+
+// FR4 P1.1 — a permit is bound to the exact control instance: a
+// second OwnedAttempt with the same identity (project, step,
+// attempt, request token) cannot launch with the first attempt's
+// permit. The spawn fails closed before any child exists — the
+// heartbeat file is never written — and the second attempt ends
+// Failed, Reconciled. Deterministic: the refusal happens in
+// `spawn_with` before the launch, not on a timing window.
+#[test]
+fn fr4_permit_bound_to_live_reservation() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let expected_file = temp_file("fr4-permit");
+    std::fs::write(&expected_file, b"bytes").unwrap();
+    let expected = expected_for(&expected_file);
+    let record_dir = std::env::temp_dir().join(format!(
+        "owned-process-fr4-permit-{}",
+        unique("permit")
+    ));
+    let registry = registry_for_store(&record_dir);
+    let id = identity("fr4permit");
+    let a = OwnedAttempt::reserve(id.clone(), fast_deadlines());
+    let permit = synthesis_permit(&registry, &a, &record_dir, &expected);
+    // B: a distinct control with the same identity.
+    let b = OwnedAttempt::reserve(id.clone(), fast_deadlines());
+    assert_ne!(a.instance_id(), b.instance_id(), "two controls must differ");
+    b.set_record_dir(record_dir.clone());
+    let hb = temp_file("fr4-permit-hb");
+    b.spawn_with(
+        spec_for(&id, "sleep-heartbeat", &[&hb.to_string_lossy(), "60000"]),
+        permit,
+        Arc::new(FileExistsReconciler),
+        Some(&expected),
+    );
+    assert!(
+        matches!(b.disposition(), Some(AttemptDisposition::Failed { reason })
+            if reason.contains("different attempt instance")),
+        "B spawning with A's permit must fail closed on the instance: {:?}",
+        b.disposition()
+    );
+    assert_eq!(b.phase(), AttemptPhase::Reconciled);
+    assert!(!b.spawned(), "B must never have spawned");
+    assert!(
+        !hb.exists(),
+        "no child may have run: the heartbeat file must not exist"
+    );
+    let _ = std::fs::remove_file(&expected_file);
+    let _ = std::fs::remove_dir_all(&record_dir);
+}
+
+// FR4 P1.1 — a permit issued before shutdown can never launch
+// after it: the shutdown invalidates the gate, and the reserved
+// attempt is terminalized to Cancelled, so the spawn refuses and
+// no child runs (the heartbeat file is never written). The
+// gate-level proof — that the permit itself is spent — is the
+// deterministic lib test `fr4_shutdown_invalidates_outstanding_permits`;
+// this test pins the end-to-end outcome on real Windows, that no
+// child process ever starts after the shutdown.
+#[test]
+fn fr4_shutdown_race_never_runs_child() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let expected_file = temp_file("fr4-shutdown");
+    std::fs::write(&expected_file, b"bytes").unwrap();
+    let expected = expected_for(&expected_file);
+    let record_dir = std::env::temp_dir().join(format!(
+        "owned-process-fr4-shutdown-{}",
+        unique("shutdown")
+    ));
+    let registry = registry_for_store(&record_dir);
+    let id = identity("fr4shutdown");
+    let attempt = OwnedAttempt::reserve(id.clone(), fast_deadlines());
+    let permit = synthesis_permit(&registry, &attempt, &record_dir, &expected);
+    let out = registry.request_shutdown_all(Duration::from_secs(5));
+    assert_eq!(out.len(), 1, "shutdown must report the attempt");
+    let hb = temp_file("fr4-shutdown-hb");
+    attempt.spawn_with(
+        spec_for(&id, "sleep-heartbeat", &[&hb.to_string_lossy(), "60000"]),
+        permit,
+        Arc::new(FileExistsReconciler),
+        Some(&expected),
+    );
+    assert!(
+        !attempt.spawned(),
+        "no child may run after shutdown: {:?}",
+        attempt.disposition()
+    );
+    assert!(
+        !hb.exists(),
+        "no child may have run: the heartbeat file must not exist"
+    );
+    let _ = std::fs::remove_file(&expected_file);
+    let _ = std::fs::remove_dir_all(&record_dir);
 }
