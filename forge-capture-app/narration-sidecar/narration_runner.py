@@ -52,6 +52,8 @@ from narration_lib import (  # noqa: E402
     verify_job_binding,
 )
 
+import managed_output_store as store  # noqa: E402
+
 # --- Pinned model identity (scope brief: pin exact code + weights) -------
 MODEL_ID = "openvoice-v2"
 MODEL_VERSION = "checkpoints_v2_0417"
@@ -355,12 +357,14 @@ def write_json(path: Path, data) -> None:
 
 
 def append_audit(root: Path, event: dict) -> None:
-    """Append one JSON line to audit/audit-log.jsonl (append-only)."""
-    audit_dir = root / "audit"
-    audit_dir.mkdir(parents=True, exist_ok=True)
-    line = {"at": utc_now(), **event}
-    with open(audit_dir / "audit-log.jsonl", "a", encoding="utf-8") as f:
-        f.write(json.dumps(line, ensure_ascii=False) + "\n")
+    """Append one JSON line to audit/audit-log.jsonl (append-only).
+
+    Delegates to the shared managed-output store's coordinated writer:
+    every audit append goes through the registry lock, so concurrent
+    processes cannot interleave bytes. Same signature and same line
+    format as before (``at`` + event fields).
+    """
+    store.append_audit_event(root, event)
 
 
 def weights_receipt_path(receipt_path: str | None = None) -> Path | None:
@@ -1461,18 +1465,40 @@ def process_job(root: Path, job_dir: Path, checkpoints_dir: Path,
         # re-check) — no second write here: a revocation that landed
         # after enrollment must not have its revoked enrollment
         # overwritten with an active one.
+        # Dispatch authorization snapshot (shared managed-output store):
+        # the exact consent/enrollment/embedding/model identity in
+        # force BEFORE any model work. Publication re-checks these SAME
+        # identities — a revoke/regrant or enrollment replacement
+        # during generation invalidates the work instead of publishing
+        # it under a changed identity.
+        try:
+            dispatch_authorization = store.capture_authorization(
+                root, presenter_id)
+        except store.RegistryError as exc:
+            return _fail(root, job_dir, job_id,
+                         f"authorization capture failed: {exc}",
+                         consent_receipt_version=consent_version, weights=weights)
 
+        # Write-ahead boundary (FR1): every derivative the job
+        # produces is rendered into a PRIVATE staging area
+        # (job_dir/.staging) and the managed-output intent is persisted
+        # BEFORE any final becomes visible at the job's public paths.
+        # A crash after render leaves the staged render as evidence
+        # and no visible final; publication moves the staged files to
+        # their destinations inside the store transaction.
+        staging_dir = job_dir / ".staging"
+        staging_dir.mkdir(parents=True, exist_ok=True)
         with ResourceMonitor() as monitor:
             segment_results, segment_wavs = _generate_segments(
-                root, job_dir, script, presenter_id, checkpoints_dir,
+                root, staging_dir, script, presenter_id, checkpoints_dir,
                 ffprobe_bin, melotts_dir)
-            captions_path = job_dir / "captions.vtt"
+            captions_path = staging_dir / "captions.vtt"
             captions_path.write_text(build_vtt(script["segments"]),
                                      encoding="utf-8")
             render, render_manifest = _render(
-                root, job_dir, manifest, script, capture_path, segment_wavs,
+                root, staging_dir, manifest, script, capture_path, segment_wavs,
                 captions_path, ffmpeg_bin, ffprobe_bin, weights,
-                verified_script_sha256)
+                verified_script_sha256, job_id=job_id)
 
         resources = {"peak_vram_mib": monitor.peak_vram_mib,
                      "peak_ram_mib": monitor.peak_ram_mib,
@@ -1488,12 +1514,24 @@ def process_job(root: Path, job_dir: Path, checkpoints_dir: Path,
         with presenter_lock(root, presenter_id):
             consent_ok, consent_reason, _ = check_consent(root, presenter_id)
             if not consent_ok:
-                for stale in [job_dir / "output.mp4",
-                              job_dir / "captions.vtt"]:
-                    stale.unlink(missing_ok=True)
-                shutil.rmtree(job_dir / "segments", ignore_errors=True)
+                # The render lives only in private staging (never a
+                # visible final); drop the staging area and fail the
+                # job closed. Nothing was published.
+                shutil.rmtree(staging_dir, ignore_errors=True)
                 return _fail(root, job_dir, job_id,
                              f"consent_revoked at completion ({consent_reason})",
+                             consent_receipt_version=consent_version, weights=weights)
+            # Exact-identity re-check: the SAME consent/enrollment/
+            # embedding/model identities captured at dispatch must still
+            # hold. A revoke/regrant or enrollment replacement during
+            # generation fails the job closed, like the consent check.
+            try:
+                store.verify_authorization(
+                    root, presenter_id, dispatch_authorization)
+            except store.RegistryError as exc:
+                shutil.rmtree(staging_dir, ignore_errors=True)
+                return _fail(root, job_dir, job_id,
+                             f"authorization changed during generation: {exc}",
                              consent_receipt_version=consent_version, weights=weights)
             result = make_result(job_id, "done", segments=segment_results,
                                  render=render, resources=resources,
@@ -1501,18 +1539,45 @@ def process_job(root: Path, job_dir: Path, checkpoints_dir: Path,
                                  weights=weights)
             errors = validate_result_dict(result)
             if errors:
+                shutil.rmtree(staging_dir, ignore_errors=True)
                 return _fail(root, job_dir, job_id,
                              "result validation failed: " + "; ".join(errors),
                              consent_receipt_version=consent_version, weights=weights)
-            write_json(job_dir / "result.json", result)
-            upsert_managed_output(root, presenter_id, job_id,
-                                  f"jobs/{job_id}/output.mp4",
-                                  render["output_sha256"])
-            marker_path(job_dir, "processing").unlink(missing_ok=True)
-            marker_path(job_dir, "done").touch(exist_ok=True)
-            append_audit(root, {"event": "job_completed", "job_id": job_id,
-                                "presenter_id": presenter_id,
-                                "output_sha256": render["output_sha256"]})
+            # Shared managed-output publication transaction
+            # (PREPARED -> FILES_PUBLISHED -> REGISTERED -> AUDITED ->
+            # COMMITTED, under presenter lock then registry lock).
+            # A failure here leaves the intent at its last durable state
+            # for recovery; the stale finals are deleted and the job
+            # fails closed, like the consent path.
+            try:
+                store.publish_job_output(
+                    root, job_dir=job_dir, job_id=job_id,
+                    presenter_id=presenter_id, result=result, render=render,
+                    authorization=dispatch_authorization,
+                    staged_dir=staging_dir)
+            except store.RegistryError as exc:
+                # The publication may have failed AFTER the intent (or
+                # the row, or the commit) became durable. Destroying
+                # the finals or overwriting the done result then would
+                # destroy recovery's evidence and could leave an active
+                # row with a failed job. When a durable intent exists,
+                # preserve everything and return 2 — startup recovery
+                # reconciles the intent. Only when no durable intent
+                # exists is ordinary failure cleanup safe. The state is
+                # typed: "present" OR "unknown" (lock unavailable or a
+                # malformed intent file) both preserve — an unproven
+                # absence never authorizes cleanup.
+                intent_state = store.durable_intent_state(
+                    root, kind="job", row_id=job_id)
+                if intent_state != "absent":
+                    log(f"job {job_id} publication failed with durable "
+                        f"intent state {intent_state} ({exc}) — preserving "
+                        "state for recovery")
+                    return 2
+                shutil.rmtree(staging_dir, ignore_errors=True)
+                return _fail(root, job_dir, job_id,
+                             f"managed-output publication failed: {exc}",
+                             consent_receipt_version=consent_version, weights=weights)
             log(f"job {job_id} done: {render['output_file']} "
                 f"({render['output_bytes']} bytes)")
             return 0
@@ -1618,49 +1683,21 @@ def _generate_segments(root, job_dir, script, presenter_id, checkpoints_dir,
     return segment_results, segment_wavs
 
 
-def upsert_managed_output(root: Path, presenter_id: str, job_id: str,
-                          output_file: str, output_sha256: str) -> None:
-    """Record a completed job's output in narration/managed-outputs.json.
-
-    The Tauri revocation transaction reads this file to unpublish
-    outputs. One entry per job_id (replaced on re-render); status
-    "active" until revoked. Written BEFORE the .done marker flips, so a
-    done job always has a managed record.
-    """
-    path = root / "managed-outputs.json"
-    doc = {"version": 1, "outputs": []}
-    if path.is_file():
-        try:
-            doc = load_json(path)
-        except Exception:
-            doc = {"version": 1, "outputs": []}
-    outputs = [o for o in doc.get("outputs", [])
-               if isinstance(o, dict) and o.get("job_id") != job_id]
-    outputs.append({
-        "job_id": job_id,
-        "presenter_id": presenter_id,
-        "output_file": output_file,
-        "output_sha256": output_sha256,
-        "status": "active",
-        "published_at": None,
-        "saved_to_forge": False,
-    })
-    doc["version"] = 1
-    doc["outputs"] = outputs
-    write_json(path, doc)
 
 
 def _render(root, job_dir, manifest, script, capture_path, segment_wavs,
             captions_path, ffmpeg_bin, ffprobe_bin, weights,
-            verified_script_sha256):
+            verified_script_sha256, job_id=None):
     """FFmpeg assembly + render manifest. Returns (render dict, manifest dict).
 
     ``verified_script_sha256`` is the recomputed canonical script hash
     that passed ``verify_job_binding`` in ``process_job`` — the render
     manifest records that verified value, never a copy of
-    ``manifest.script_sha256``.
+    ``manifest.script_sha256``. ``job_id`` defaults to
+    ``job_dir.name``; pass it explicitly when the render runs in a
+    staging directory whose name is not the job id.
     """
-    job_id = job_dir.name
+    job_id = job_id or job_dir.name
     output_path = job_dir / "output.mp4"
     capture_has_audio = probe_has_audio_stream(ffprobe_bin, capture_path)
     log(f"capture has audio stream: {capture_has_audio}")
@@ -1787,6 +1824,23 @@ def main(argv=None) -> int:
         return 2
     if not args.loop and not args.once:
         parser.error("one of --once, --loop, or --enroll-only is required")
+
+    # Startup recovery (shared managed-output store): resolve any
+    # publication intents left unresolved by a crash (finish, abort,
+    # revoke, or quarantine) BEFORE claiming a job. An unresolved
+    # intent left UNCERTAIN is reported and does not block the run —
+    # the affected identity refuses publication until it is resolved.
+    # A recovery that itself FAILS is fail-closed: the run stops with
+    # exit code 2 before any job is claimed, never processes a job
+    # against a broken inventory.
+    try:
+        recovery = store.recover_unresolved_intents(root)
+        if any(recovery.values()):
+            log(f"startup recovery: {recovery}")
+    except Exception as exc:
+        log(f"ERROR: startup recovery failed: {exc} "
+            "(refusing to claim jobs against a broken inventory)")
+        return 2
 
     if args.once:
         job_dir = find_queued_job(root)

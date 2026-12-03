@@ -25,6 +25,7 @@
 //! Job status resolution reuses [`crate::ai_edit::status_from_presence`];
 //! it is not reinvented here (see [`narration_status_from_presence`]).
 
+use crate::managed_output_store as store;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -282,6 +283,15 @@ pub struct AcceptanceReceipt {
     pub notes: String,
     /// `"PASS"` or `"FAIL"` (see [`acceptance_verdict`]).
     pub verdict: String,
+    /// The registry transaction this acceptance binds to (the exact
+    /// row the gate verified). `#[serde(default)]` so receipts
+    /// written before this binding still parse.
+    #[serde(default)]
+    pub transaction_id: String,
+    /// The authorization snapshot the gate verified live at
+    /// acceptance. `#[serde(default)]` so older receipts still parse.
+    #[serde(default)]
+    pub authorization: serde_json::Value,
 }
 
 /// The immutable receipt left by a consent revocation transaction.
@@ -295,11 +305,23 @@ pub struct RevocationReceipt {
     pub deleted_assets: Vec<String>,
     pub blocked_jobs: Vec<String>,
     pub unpublished_outputs: Vec<String>,
+    /// Unresolved publication intents revoked by this transaction
+    /// (transaction ids). `#[serde(default)]` so receipts written
+    /// before the shared store still parse.
+    #[serde(default)]
+    pub aborted_intents: Vec<String>,
     pub audit_events: Vec<ConsentAuditEvent>,
 }
 
 /// A managed generated output in the (opt-in) library, tracked so
 /// revocation can unpublish it.
+///
+/// This is the job-scoped record view. The authoritative registry
+/// (v2 rows) carries more fields — `kind`, `destination`,
+/// `content_sha256`, `transaction_id`, `authorization` — which the
+/// shared store preserves; this struct is only the projection the
+/// revocation plan consumes. `published_at` / `saved_to_forge` default
+/// when absent (v2 rows do not carry them).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ManagedOutputRecord {
     pub job_id: String,
@@ -308,7 +330,9 @@ pub struct ManagedOutputRecord {
     pub output_sha256: String,
     /// e.g. `"active"`, `"consent_revoked"`.
     pub status: String,
+    #[serde(default)]
     pub published_at: Option<String>,
+    #[serde(default)]
     pub saved_to_forge: bool,
 }
 
@@ -648,6 +672,7 @@ pub fn revocation_plan(
         deleted_assets,
         blocked_jobs,
         unpublished_outputs,
+        aborted_intents: Vec::new(),
         audit_events: vec![ConsentAuditEvent {
             event: "consent_revoked".to_string(),
             at: revoked_at.to_string(),
@@ -701,6 +726,11 @@ pub struct RevocationState {
     /// fix round 2 still parse.
     #[serde(default)]
     pub plan_ready: bool,
+    /// Publication intents revoked by this transaction (transaction
+    /// ids), confirmed. `#[serde(default)]` so pending states written
+    /// before the shared store still parse.
+    #[serde(default)]
+    pub confirmed_aborted_intents: Vec<String>,
 }
 
 /// Pending-state filename inside a presenter directory.
@@ -789,7 +819,19 @@ pub fn acquire_presenter_lock_with_timeout(
     loop {
         match file.try_lock_exclusive() {
             Ok(()) => return Ok(PresenterLock { file }),
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            // Real-Windows evidence (2026-12-02 battery): fs2 0.4's
+            // Windows backend reports contention as a raw
+            // ERROR_LOCK_VIOLATION, which Rust does not classify as
+            // ErrorKind::WouldBlock (that mapping only exists for
+            // Unix's EWOULDBLOCK/EAGAIN). Checking fs2's own
+            // lock_contended_error() raw code — exactly how fs2's
+            // own test suite recognizes contention — makes the
+            // retry loop actually retry on Windows instead of
+            // failing hard on first contention.
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.raw_os_error() == fs2::lock_contended_error().raw_os_error() =>
+            {
                 if std::time::Instant::now() >= deadline {
                     return Err(format!(
                         "timed out waiting {timeout:?} for the narration lock \
@@ -871,32 +913,13 @@ fn sha256_file_hex(path: &Path) -> Result<String, String> {
 
 /// Append one JSON line to the append-only audit log. The audit log is
 /// never rewritten or deleted — not even by revocation.
+///
+/// Delegates to the shared managed-output store's coordinated writer:
+/// every audit append goes through the registry lock, so concurrent
+/// processes cannot interleave bytes. Same line format as before
+/// (`at` + event fields).
 fn append_audit(root: &Path, event: serde_json::Value) -> Result<(), String> {
-    use std::io::Write;
-    let audit_dir = root.join("audit");
-    fs::create_dir_all(&audit_dir)
-        .map_err(|e| format!("cannot create audit dir: {e}"))?;
-    let mut line = serde_json::Map::new();
-    line.insert(
-        "at".to_string(),
-        serde_json::Value::String(crate::timestamp::now_utc_iso8601()),
-    );
-    if let serde_json::Value::Object(map) = event {
-        for (k, v) in map {
-            line.insert(k, v);
-        }
-    }
-    let text = serde_json::to_string(&serde_json::Value::Object(line))
-        .map_err(|e| format!("cannot encode audit event: {e}"))?;
-    let mut f = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(audit_dir.join("audit-log.jsonl"))
-        .map_err(|e| format!("cannot open audit log: {e}"))?;
-    f.write_all(text.as_bytes())
-        .and_then(|_| f.write_all(b"\n"))
-        .map_err(|e| format!("cannot append to audit log: {e}"))?;
-    Ok(())
+    store::append_audit_event(root, &event)
 }
 
 /// Job status from marker-file presence (`.done` > `.failed` >
@@ -970,33 +993,95 @@ fn scan_jobs(
     Ok((queued, processing))
 }
 
-/// Read the managed-outputs index. Missing means no managed outputs;
-/// present-but-corrupt is a hard error.
+/// Read the managed-outputs index as job records (the revocation
+/// plan's projection). Missing means no managed outputs;
+/// present-but-corrupt is a hard error. Strict validation lives in
+/// the shared store — this is only the job-row projection; PPTX rows
+/// are handled by the store directly (see `unpublish_presenter_outputs`
+/// / `active_rows_for_presenter`).
 fn read_managed_outputs(root: &Path) -> Result<Vec<ManagedOutputRecord>, String> {
-    let bytes = match fs::read(root.join("managed-outputs.json")) {
-        Ok(b) => b,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(format!("cannot read managed outputs: {e}")),
-    };
-    let doc: serde_json::Value = serde_json::from_slice(&bytes)
-        .map_err(|e| format!("managed outputs are corrupt: {e}"))?;
-    doc.get("outputs")
-        .cloned()
-        .map(|o| {
-            serde_json::from_value::<Vec<ManagedOutputRecord>>(o)
-                .map_err(|e| format!("managed outputs are corrupt: {e}"))
-        })
-        .transpose()?
-        .ok_or_else(|| "managed outputs are corrupt: missing \"outputs\"".to_string())
+    let doc = store::read_registry(root)?;
+    let version = doc.get("version").and_then(|v| v.as_u64()).unwrap_or(2);
+    let mut out = Vec::new();
+    if let Some(rows) = doc.get("outputs").and_then(|v| v.as_array()) {
+        for row in rows {
+            let kind = if version == 1 {
+                "job"
+            } else {
+                row.get("kind").and_then(|v| v.as_str()).unwrap_or("")
+            };
+            if kind != "job" {
+                continue;
+            }
+            let rec: ManagedOutputRecord = serde_json::from_value(row.clone())
+                .map_err(|e| format!("managed outputs are corrupt: {e}"))?;
+            out.push(rec);
+        }
+    }
+    Ok(out)
 }
 
-/// Write the managed-outputs index (two-phase).
+/// Write the managed-outputs index from job records (merge-preserving).
+/// The given records replace the job rows with the same `job_id` in
+/// place — every other field on an existing row (v2 `transaction_id`,
+/// `authorization`, …) is preserved, and non-job rows are never
+/// touched. New records are appended as v1-shaped rows. Nothing is
+/// ever deleted by this write.
 fn write_managed_outputs(
     root: &Path,
     outputs: &[ManagedOutputRecord],
 ) -> Result<(), String> {
-    let doc = serde_json::json!({ "version": 1, "outputs": outputs });
-    write_json_two_phase(&root.join("managed-outputs.json"), &doc)
+    let mut doc = store::read_registry(root)?;
+    let version = doc.get("version").and_then(|v| v.as_u64()).unwrap_or(2);
+    let mut rows = doc
+        .get("outputs")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    for rec in outputs {
+        let existing = rows.iter_mut().find(|row| {
+            let (k, i) = if version == 1 {
+                (
+                    Some("job".to_string()),
+                    row.get("job_id").and_then(|v| v.as_str()).map(str::to_string),
+                )
+            } else {
+                (
+                    row.get("kind").and_then(|v| v.as_str()).map(str::to_string),
+                    row.get("id").and_then(|v| v.as_str()).map(str::to_string),
+                )
+            };
+            k.as_deref() == Some("job") && i.as_deref() == Some(rec.job_id.as_str())
+        });
+        match existing {
+            Some(row) => {
+                // Update the record's fields in place; keep every
+                // other field (v2 identity/authorization included).
+                if let Some(obj) = row.as_object_mut() {
+                    obj.insert("job_id".to_string(), serde_json::Value::String(rec.job_id.clone()));
+                    obj.insert("presenter_id".to_string(), serde_json::Value::String(rec.presenter_id.clone()));
+                    obj.insert("output_file".to_string(), serde_json::Value::String(rec.output_file.clone()));
+                    obj.insert("output_sha256".to_string(), serde_json::Value::String(rec.output_sha256.clone()));
+                    obj.insert("status".to_string(), serde_json::Value::String(rec.status.clone()));
+                    obj.insert("published_at".to_string(), serde_json::to_value(&rec.published_at).unwrap());
+                    obj.insert("saved_to_forge".to_string(), serde_json::Value::Bool(rec.saved_to_forge));
+                }
+            }
+            None => {
+                rows.push(serde_json::json!({
+                    "job_id": rec.job_id,
+                    "presenter_id": rec.presenter_id,
+                    "output_file": rec.output_file,
+                    "output_sha256": rec.output_sha256,
+                    "status": rec.status,
+                    "published_at": rec.published_at,
+                    "saved_to_forge": rec.saved_to_forge,
+                }));
+            }
+        }
+    }
+    doc["outputs"] = serde_json::Value::Array(rows);
+    store::write_registry(root, &doc)
 }
 
 /// Record a failure in the pending state (with `last_error`) and return
@@ -1200,6 +1285,7 @@ pub fn execute_revocation(
             last_error: None,
             receipt_published: false,
             plan_ready: false,
+            confirmed_aborted_intents: Vec::new(),
         };
         write_json_two_phase(&pending_path, &fresh)
             .map_err(|e| format!("cannot record revocation pending state: {e}"))?;
@@ -1534,6 +1620,65 @@ pub fn execute_revocation(
         }
     }
 
+    // (f2) Revoke unresolved publication intents and unpublish PPTX
+    // outputs. The job-row plan in step (f) covers job outputs only;
+    // the shared store's inventory covers the rest: intents for this
+    // presenter (including final-without-registry and stage-only
+    // cases) are revoked with their owned finals deleted, and PPTX
+    // registry rows are unpublished. Both are idempotent, so a resume
+    // re-runs them safely; the confirmed lists accumulate into the
+    // receipt.
+    {
+        let (revoked, uncertain) = match store::revoke_presenter_intents(
+            root,
+            presenter_id,
+            &revoked_at,
+            &reason_owned,
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                return Err(fail(
+                    &mut state,
+                    format!("cannot revoke publication intents: {e}"),
+                ));
+            }
+        };
+        if !uncertain.is_empty() {
+            return Err(fail(
+                &mut state,
+                format!(
+                    "publication intents left UNCERTAIN by revocation: {}",
+                    uncertain.join(", ")
+                ),
+            ));
+        }
+        for tx in revoked {
+            if !state.confirmed_aborted_intents.contains(&tx) {
+                state.confirmed_aborted_intents.push(tx);
+            }
+        }
+        let pptx_unpublished = match store::unpublish_presenter_outputs(root, presenter_id) {
+            Ok(u) => u,
+            Err(e) => {
+                return Err(fail(
+                    &mut state,
+                    format!("cannot unpublish PPTX outputs: {e}"),
+                ));
+            }
+        };
+        for (_kind, id) in pptx_unpublished {
+            if !state.confirmed_unpublished_outputs.contains(&id) {
+                state.confirmed_unpublished_outputs.push(id);
+            }
+        }
+        if let Err(e) = write_json_two_phase(&pending_path, &state) {
+            return Err(fail(
+                &mut state,
+                format!("cannot save revocation pending state: {e}"),
+            ));
+        }
+    }
+
     // (g) Final verification sweep, still under the lock: re-read the
     // jobs spool and the managed-outputs index and prove that no
     // queued job and no active managed output for this presenter
@@ -1558,14 +1703,15 @@ pub fn execute_revocation(
                 ),
             ));
         }
-        let outputs_now = match read_managed_outputs(root) {
+        // Both kinds: a PPTX row the job-scoped step (f) does not
+        // cover must also be gone.
+        let outputs_now = match store::active_rows_for_presenter(root, presenter_id) {
             Ok(o) => o,
             Err(e) => return Err(fail(&mut state, e)),
         };
-        let still_active: Vec<&str> = outputs_now
+        let still_active: Vec<String> = outputs_now
             .iter()
-            .filter(|o| o.presenter_id == presenter_id && o.status == "active")
-            .map(|o| o.job_id.as_str())
+            .map(|(k, i)| format!("{k}:{i}"))
             .collect();
         if !still_active.is_empty() {
             return Err(fail(
@@ -1589,6 +1735,7 @@ pub fn execute_revocation(
         deleted_assets: state.confirmed_deleted_assets.clone(),
         blocked_jobs: state.confirmed_blocked_jobs.clone(),
         unpublished_outputs: state.confirmed_unpublished_outputs.clone(),
+        aborted_intents: state.confirmed_aborted_intents.clone(),
         audit_events: vec![ConsentAuditEvent {
             event: "consent_revoked".to_string(),
             at: revoked_at.clone(),
@@ -1836,6 +1983,8 @@ mod tests {
             reviewer_at: "2026-11-12T09:05:00Z".to_string(),
             notes: "Recognizably me, acceptable for this SOP.".to_string(),
             verdict: "PASS".to_string(),
+            transaction_id: "tx-test".to_string(),
+            authorization: serde_json::json!({}),
         }
     }
 
@@ -3008,6 +3157,7 @@ mod tests {
                 last_error: None,
                 receipt_published: false,
                 plan_ready: false,
+                confirmed_aborted_intents: Vec::new(),
             },
         );
         let receipt = execute_revocation(&fx.root, "tyler-welch", "A different reason.").unwrap();

@@ -5342,31 +5342,11 @@ fn narration_append_audit(
     root: &std::path::Path,
     event: serde_json::Value,
 ) -> Result<(), String> {
-    use std::io::Write;
-    let audit_dir = root.join("audit");
-    std::fs::create_dir_all(&audit_dir)
-        .map_err(|e| format!("cannot create audit dir: {e}"))?;
-    let mut line = serde_json::Map::new();
-    line.insert(
-        "at".to_string(),
-        serde_json::Value::String(forge_capture_core::timestamp::now_utc_iso8601()),
-    );
-    if let serde_json::Value::Object(map) = event {
-        for (k, v) in map {
-            line.insert(k, v);
-        }
-    }
-    let text = serde_json::to_string(&serde_json::Value::Object(line))
-        .map_err(|e| format!("cannot encode audit event: {e}"))?;
-    let mut f = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(audit_dir.join("audit-log.jsonl"))
-        .map_err(|e| format!("cannot open audit log: {e}"))?;
-    f.write_all(text.as_bytes())
-        .and_then(|_| f.write_all(b"\n"))
-        .map_err(|e| format!("cannot append to audit log: {e}"))?;
-    Ok(())
+    // Delegates to the shared managed-output store's coordinated
+    // writer: every audit append goes through the registry lock, so
+    // concurrent processes cannot interleave bytes. Same line format
+    // as before (`at` + event fields).
+    forge_capture_core::managed_output_store::append_audit_event(root, &event)
 }
 
 fn narration_sha256_file_hex(path: &std::path::Path) -> Result<String, String> {
@@ -6315,51 +6295,95 @@ fn narration_accept_output(
         }
         None => return Err(format!("unknown narration job: {}", dto.job_id)),
     }
-    let bytes = std::fs::read(job_dir.join("result.json"))
-        .map_err(|e| format!("job {} has no result.json: {e}", dto.job_id))?;
-    let result: narr::NarrationResult = serde_json::from_slice(&bytes)
-        .map_err(|e| format!("job {} result.json is corrupt: {e}", dto.job_id))?;
-    // Bind the decision to the bytes actually reviewed: hash the live
-    // output now and require it to equal BOTH the result and the render
-    // manifest. A done job without a readable, valid render manifest
-    // fails closed. The manifest comes back parsed for the receipt
-    // attachment below.
-    let (output_sha256, mut manifest) =
-        narr::verify_acceptance_output(&job_dir, &result)?;
+    // The job's presenter is needed only as the LOCK HINT (which
+    // presenter lock to take): the store re-reads job.json under the
+    // locks and re-validates the presenter + job identity against the
+    // verified row before the callback runs. Nothing else is read
+    // outside the locks — result.json and render-manifest.json are
+    // reloaded and hash-checked by the store under the held locks,
+    // so a stale manifest can never reach the receipt.
+    let manifest_bytes = std::fs::read(job_dir.join("job.json"))
+        .map_err(|e| format!("job {} has no job.json: {e}", dto.job_id))?;
+    let job_manifest: narr::NarrationJobManifest =
+        serde_json::from_slice(&manifest_bytes)
+            .map_err(|e| format!("job {} job.json is corrupt: {e}", dto.job_id))?;
+    let presenter_id = job_manifest.presenter_id.clone();
     let now = forge_capture_core::timestamp::now_utc_iso8601();
-    let mut receipt = narr::AcceptanceReceipt {
-        version: 1,
-        job_id: dto.job_id.clone(),
-        output_sha256,
-        presenter_decision: dto.presenter_decision.clone(),
-        presenter_by: dto.presenter_by.clone(),
-        presenter_at: now.clone(),
-        reviewer_decision: dto.reviewer_decision.clone(),
-        reviewer_by: dto.reviewer_by.clone(),
-        reviewer_at: now.clone(),
-        notes: dto.notes.clone(),
-        verdict: String::new(),
-    };
-    let verdict = narr::acceptance_verdict(&receipt);
-    receipt.verdict = verdict.to_string();
-    narration_write_json_two_phase(&job_dir.join("acceptance.json"), &receipt)?;
-    // Attach the verdict AND the receipt artifact reference to the
-    // render manifest. This write is checked: a failed manifest update
-    // fails the command rather than silently dropping the linkage.
-    manifest.acceptance_receipt = Some(verdict.to_string());
-    manifest.acceptance_receipt_path = Some("acceptance.json".to_string());
-    narration_write_json_two_phase(&job_dir.join("render-manifest.json"), &manifest)?;
-    narration_append_audit(
-        &root,
-        serde_json::json!({
-            "event": "output_accepted",
-            "job_id": dto.job_id,
-            "verdict": verdict,
-            "presenter_by": dto.presenter_by,
-            "reviewer_by": dto.reviewer_by,
-        }),
-    )?;
+    // The gate, the receipt construction, the render-manifest
+    // attachment, AND the output_accepted audit run under ONE held
+    // transaction (presenter lock, then registry lock): a revocation
+    // cannot interleave between the gate check and the receipt, the
+    // gate is re-verified after the callback and before the audit,
+    // and a failed audit fails the command — no success on partial.
+    // The callback is PURE construction: it builds the receipt
+    // value and returns it, and writes NOTHING. The store owns
+    // every write (acceptance intent, receipt, manifest, audit)
+    // after the immutable decision comparison — a callback that
+    // wrote before the comparison was the FR3 defect. The receipt
+    // binds the exact verified row (transaction_id, output hash,
+    // authorization snapshot) from the context the store hands the
+    // callback.
+    let receipt_value =
+        forge_capture_core::managed_output_store::accept_managed_output(
+            &root,
+            "job",
+            &dto.job_id,
+            &presenter_id,
+            |ctx| {
+                let mut receipt = narr::AcceptanceReceipt {
+                    version: 1,
+                    job_id: dto.job_id.clone(),
+                    output_sha256: ctx.output_sha256.clone(),
+                    presenter_decision: dto.presenter_decision.clone(),
+                    presenter_by: dto.presenter_by.clone(),
+                    presenter_at: now.clone(),
+                    reviewer_decision: dto.reviewer_decision.clone(),
+                    reviewer_by: dto.reviewer_by.clone(),
+                    reviewer_at: now.clone(),
+                    notes: dto.notes.clone(),
+                    verdict: String::new(),
+                    transaction_id: ctx
+                        .row
+                        .get("transaction_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    authorization: ctx
+                        .row
+                        .get("authorization")
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null),
+                };
+                let verdict = narr::acceptance_verdict(&receipt);
+                receipt.verdict = verdict.to_string();
+                serde_json::to_value(&receipt)
+                    .map_err(|e| format!("cannot encode acceptance receipt: {e}"))
+            },
+        )?;
+    let receipt: narr::AcceptanceReceipt = serde_json::from_value(receipt_value)
+        .map_err(|e| format!("cannot decode acceptance receipt: {e}"))?;
     Ok(receipt)
+}
+
+/// Preview gate (FR2/P1.3, FR3/P1.2): return the absolute output path
+/// for a job ONLY when the managed-output gate allows access (active
+/// row, COMMITTED intent, live authorization, live bytes — resolved
+/// from the verified row under the presenter lock THEN the registry
+/// lock, with the row, presenter binding, destination, and live file
+/// revalidated under both locks). The UI must never feed a result
+/// record's stale path to convertFileSrc directly. Returns Err on
+/// any denial — the UI shows the path as text instead.
+#[tauri::command]
+fn narration_preview_output(jobId: String) -> Result<String, String> {
+    let root = narration_root_dir()?;
+    let path = forge_capture_core::managed_output_store::preview_output_path_with_timeouts(
+        &root,
+        "job",
+        &jobId,
+        std::time::Duration::from_secs(forge_capture_core::narration::PRESENTER_LOCK_TIMEOUT_SECS),
+        forge_capture_core::managed_output_store::REGISTRY_LOCK_TIMEOUT,
+    )?;
+    Ok(path.to_string_lossy().into_owned())
 }
 
 #[cfg(test)]
@@ -7195,6 +7219,31 @@ fn main() {
             register_recording_shortcuts(app.handle());
             Ok(())
         })
+        // Real-WebView evidence (2026-12-03) confirmed `document.visibilitychange`
+        // never fires on this platform for a real minimize/restore or Alt+Tab
+        // away-and-back — WebView2 does not forward OS visibility to the DOM
+        // here, so the FR7/FR8 preview-invalidation gate in narration.js was
+        // never actually reachable by those real user actions. `Focused(bool)`
+        // is the real, always-delivered Tauri/Windows signal that does fire for
+        // both of those real actions (losing focus on minimize, and on
+        // switching away via Alt+Tab); forward it into the DOM as a real custom
+        // event so the existing JS-side invalidation path has a real trigger.
+        // This is a genuine OS-sourced signal forwarded through, not a
+        // synthetic/manufactured test event.
+        .on_window_event(|window, event| {
+            if window.label() != "main" {
+                return;
+            }
+            if let tauri::WindowEvent::Focused(focused) = event {
+                if let Some(webview) = window.get_webview_window(window.label()) {
+                    let js = format!(
+                        "document.dispatchEvent(new CustomEvent('forge-window-focus-changed', {{ detail: {{ focused: {} }} }}));",
+                        focused
+                    );
+                    let _ = webview.eval(js);
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             app_version,
             list_monitors,
@@ -7239,6 +7288,7 @@ fn main() {
             narration_list_jobs,
             narration_revoke_consent,
             narration_accept_output,
+            narration_preview_output,
             test_audio_save,
             start_scroll_capture,
             stop_scroll_capture,

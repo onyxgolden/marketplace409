@@ -20,6 +20,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import narration_lib as lib
 import narration_runner as runner
+import managed_output_store as store
+from managed_output_test_support import _drive_to_state, fake_final, publish_job
 
 FFMPEG = shutil.which("ffmpeg")
 FFPROBE = shutil.which("ffprobe")
@@ -116,11 +118,17 @@ def test_prepend_ffmpeg_to_path(monkeypatch):
     monkeypatch.setenv("PATH", os.pathsep.join(["/usr/bin", "/bin"]))
     runner.prepend_ffmpeg_to_path("/opt/ffmpeg/bin/ffmpeg")
     parts = os.environ["PATH"].split(os.pathsep)
-    assert parts[0] == "/opt/ffmpeg/bin"
+    # prepend_ffmpeg_to_path derives the dir via pathlib.Path, which is
+    # platform-aware: on real Windows str(Path("/opt/ffmpeg/bin")) is
+    # "\\opt\\ffmpeg\\bin", not the Unix literal. Compare against the
+    # same platform-normalized form rather than a Unix-only literal
+    # (real-Windows evidence, 2026-12-02 battery).
+    expected_dir = str(Path("/opt/ffmpeg/bin"))
+    assert parts[0] == expected_dir
     assert parts[1:] == ["/usr/bin", "/bin"]
     # Idempotent: a second call does not duplicate the dir.
     runner.prepend_ffmpeg_to_path("/opt/ffmpeg/bin/ffmpeg")
-    assert os.environ["PATH"].split(os.pathsep).count("/opt/ffmpeg/bin") == 1
+    assert os.environ["PATH"].split(os.pathsep).count(expected_dir) == 1
 
 
 def test_load_json_reads_utf8_bom_file(tmp_path):
@@ -1010,11 +1018,31 @@ def _completion_spool(tmp_path, monkeypatch):
     pdir.mkdir(parents=True)
     artifact = pdir / "consent-artifact.mp4"
     artifact.write_bytes(b"fake video bytes")
+    artifact_sha = lib.sha256_bytes(b"fake video bytes")
     (pdir / "consent.json").write_text(json.dumps({
         "version": 1, "presenter_id": "tyler-welch", "status": "active",
         "scope": ["voice"],
-        "artifact_sha256": lib.sha256_bytes(b"fake video bytes"),
+        "artifact_sha256": artifact_sha,
         "consent_artifact_path": "consent-artifact.mp4"}))
+    # The shared managed-output store captures the exact dispatch
+    # authorization (consent + enrollment + model identity) after
+    # enrollment and re-checks it at publication, so the spool needs a
+    # real enrollment file — the stubbed enroll_presenter does not
+    # write one.
+    (pdir / "enrollment.json").write_text(json.dumps({
+        "version": 1, "presenter_id": "tyler-welch",
+        "consent_receipt_version": 1,
+        "consent_artifact_sha256": artifact_sha,
+        "model_id": "openvoice-v2",
+        "model_version": "checkpoints_v2_0417",
+        "model_code_commit": "74a1d147b17a8c3092dd5430504bd83ef6c7eb23",
+        "weights_sha256": runner.WEIGHTS_SHA256_PINNED,
+        "reference_audio_sha256": "a" * 64,
+        "preprocessing_version": "1",
+        "speaker_embedding_path": "speaker_embedding.json",
+        "reference_clip_path": "reference.wav",
+        "created_at": "2026-12-01T00:00:00Z", "last_used_at": None,
+        "status": "active"}))
     capture = tmp_path / "capture.mp4"
     capture.write_bytes(b"fake capture bytes")
     capture_sha = lib.sha256_file(capture)
@@ -1045,18 +1073,30 @@ def _stub_heavy_runner(monkeypatch, revoke_during_render=False):
                                          "status": "active"})
 
     def fake_segments(*a, **k):
-        return ([{"step_id": "s1", "audio_file": "segments/s1.wav",
-                   "audio_sha256": "a" * 64, "duration_sec": 4.2,
-                   "real_time_factor": 0.5},
-                 {"step_id": "s2", "audio_file": "segments/s2.wav",
-                   "audio_sha256": "b" * 64, "duration_sec": 8.3,
-                   "real_time_factor": 0.5}], [])
+        # The real generator writes the segment wavs into the dir it is
+        # given (the staging dir once process_job stages renders): the
+        # stub must do the same, with hashes that match the bytes, or
+        # the store's staged-derivative verification would refuse every
+        # stubbed publication for the wrong reason.
+        job_dir = Path(a[1])
+        seg_dir = job_dir / "segments"
+        seg_dir.mkdir(parents=True, exist_ok=True)
+        results = []
+        for step_id, dur in (("s1", 4.2), ("s2", 8.3)):
+            data = f"fake wav {step_id}".encode()
+            (seg_dir / f"{step_id}.wav").write_bytes(data)
+            results.append({"step_id": step_id,
+                            "audio_file": f"segments/{step_id}.wav",
+                            "audio_sha256": lib.sha256_bytes(data),
+                            "duration_sec": dur,
+                            "real_time_factor": 0.5})
+        return results, []
 
     monkeypatch.setattr(runner, "_generate_segments", fake_segments)
 
     def fake_render(root, job_dir, manifest, script, capture_path,
                     segment_wavs, captions_path, ffmpeg_bin, ffprobe_bin,
-                    weights, verified_script_sha256):
+                    weights, verified_script_sha256, job_id=None):
         if revoke_during_render:
             consent_path = (root / "presenters" / "tyler-welch"
                             / "consent.json")
@@ -1073,7 +1113,8 @@ def _stub_heavy_runner(monkeypatch, revoke_during_render=False):
                   "ffmpeg_version": "test", "ffmpeg_command": ["ffmpeg"],
                   "captions_file": "captions.vtt", "render_sec": 0.1}
         (job_dir / "render-manifest.json").write_text(json.dumps({
-            "version": 1, "job_id": job_dir.name, "output_hash": sha}))
+            "version": 1, "job_id": manifest.get("job_id", job_dir.name),
+            "output_hash": sha}))
         return render, {"version": 1}
 
     monkeypatch.setattr(runner, "_render", fake_render)
@@ -1123,26 +1164,139 @@ def test_runner_completion_holds_presenter_lock(tmp_path, monkeypatch):
     """Publication happens UNDER the presenter lock: a nested lock
     acquisition attempted while result.json is being written must
     time out — proving the completion critical section is serialized
-    against revocation, not merely checked before it."""
+    against revocation, not merely checked before it. (The store
+    writes result.json through its own atomic writer now, so the spy
+    hooks that writer instead of the runner's write_json.)"""
     root, job_dir, job_id, receipt_path = _completion_spool(tmp_path, monkeypatch)
     _stub_heavy_runner(monkeypatch)
-    real_write_json = runner.write_json
+    real_atomic_write = runner.store._atomic_write_json
     lock_seen_held = []
 
-    def spying_write_json(path, data):
+    def spying_atomic_write(path, data):
         if Path(path).name == "result.json" and Path(path).parent == job_dir:
             try:
                 with lib.presenter_lock(root, "tyler-welch", timeout=0.3):
                     lock_seen_held.append(False)
             except TimeoutError:
                 lock_seen_held.append(True)
-        return real_write_json(path, data)
+        return real_atomic_write(path, data)
 
-    monkeypatch.setattr(runner, "write_json", spying_write_json)
+    monkeypatch.setattr(runner.store, "_atomic_write_json", spying_atomic_write)
     rc = runner.process_job(root, job_dir, tmp_path / "ckpt",
                             "ffmpeg", "ffprobe", receipt_path)
     assert rc == 0
     assert lock_seen_held == [True]
+
+
+# --- FR1: runner write-ahead boundary + uncertain-state preservation -----
+# P1.1: the runner must render into private staging and persist the
+# intent BEFORE any final is visible; a RegistryError after publication
+# must preserve the durable state, never delete finals or overwrite the
+# done result. P1.2: a startup recovery failure must fail closed.
+
+
+def _stub_heavy_runner_crashing_render(monkeypatch):
+    """Like _stub_heavy_runner, but the fake render writes its files
+    then raises — a crash after render, before any publication."""
+    _stub_heavy_runner(monkeypatch)
+
+    def crashing_render(root, job_dir, manifest, script, capture_path,
+                        segment_wavs, captions_path, ffmpeg_bin, ffprobe_bin,
+                        weights, verified_script_sha256, job_id=None):
+        out = job_dir / "output.mp4"
+        out.write_bytes(b"fake narrated mp4")
+        sha = lib.sha256_file(out)
+        (job_dir / "render-manifest.json").write_text(json.dumps({
+            "version": 1, "job_id": manifest.get("job_id", job_dir.name),
+            "output_hash": sha}))
+        raise RuntimeError("simulated crash after render")
+
+    monkeypatch.setattr(runner, "_render", crashing_render)
+
+
+def test_runner_crash_after_render_leaves_no_visible_final(tmp_path, monkeypatch):
+    """The render finished but the process crashed before publication:
+    no final may be visible at the job's public paths. The render went
+    to private staging and stays there as evidence."""
+    root, job_dir, job_id, receipt_path = _completion_spool(tmp_path, monkeypatch)
+    _stub_heavy_runner_crashing_render(monkeypatch)
+    rc = runner.process_job(root, job_dir, tmp_path / "ckpt",
+                            "ffmpeg", "ffprobe", receipt_path)
+    assert rc == 2
+    assert not (job_dir / "output.mp4").exists()
+    assert not (job_dir / "captions.vtt").exists()
+    assert not (job_dir / "render-manifest.json").exists()
+    assert not (job_dir / "segments").exists()
+    assert not (job_dir / ".done").exists()
+    assert (job_dir / ".failed").exists()
+    result = json.loads((job_dir / "result.json").read_text())
+    assert result["status"] == "failed"
+    # The staged render is preserved as evidence, not deleted.
+    staging = job_dir / ".staging"
+    assert (staging / "output.mp4").exists()
+    assert (staging / "captions.vtt").exists()
+    assert (staging / "render-manifest.json").exists()
+    assert (staging / "segments" / "s1.wav").exists()
+    # Nothing was published: no intent, no registry row.
+    assert store.list_intents(root)[0] == []
+    assert not (root / "managed-outputs.json").exists()
+
+
+def test_runner_registry_error_after_publication_preserves_state(tmp_path, monkeypatch):
+    """A RegistryError raised by publication AFTER the durable intent
+    exists must not destroy the committed publication: the finals, the
+    done result, the .done marker and the intent all survive, and no
+    failure marker overwrites them."""
+    root, job_dir, job_id, receipt_path = _completion_spool(tmp_path, monkeypatch)
+    _stub_heavy_runner(monkeypatch)
+    # Pre-publish the job through the real store path so it is
+    # COMMITTED with a done result, a .done marker and a registry row.
+    auth = store.capture_authorization(root, "tyler-welch")
+    render = fake_final(root, job_id)
+    publish_job(root, job_id, auth, render)
+    assert (job_dir / ".done").exists()
+    assert store.check_access(root, kind="job", row_id=job_id)["allowed"]
+
+    def failing_publish(*a, **k):
+        raise store.RegistryError("simulated failure after registry write")
+
+    monkeypatch.setattr(runner.store, "publish_job_output", failing_publish)
+    rc = runner.process_job(root, job_dir, tmp_path / "ckpt",
+                            "ffmpeg", "ffprobe", receipt_path)
+    assert rc == 2
+    assert (job_dir / "output.mp4").exists()
+    result = json.loads((job_dir / "result.json").read_text())
+    assert result["status"] == "done"
+    assert (job_dir / ".done").exists()
+    assert not (job_dir / ".failed").exists()
+    intents, _ = store.list_intents(root)
+    assert len(intents) == 1 and intents[0]["state"] == "COMMITTED"
+    assert store.check_access(root, kind="job", row_id=job_id)["allowed"]
+
+
+def test_runner_startup_recovery_failure_is_fail_closed(tmp_path, monkeypatch):
+    """A registry that startup recovery cannot read must stop the run
+    before any job is claimed — not log a warning and process the job
+    against a broken inventory."""
+    root, job_dir, job_id, receipt_path = _completion_spool(tmp_path, monkeypatch)
+    _stub_heavy_runner(monkeypatch)
+    # Leave an unresolved intent whose recovery must read the registry,
+    # then corrupt the registry itself.
+    auth = store.capture_authorization(root, "tyler-welch")
+    _drive_to_state(root, job_id, auth, "FILES_PUBLISHED")
+    (root / "managed-outputs.json").write_text("{not json")
+    # Queue the job for main() to claim.
+    (job_dir / ".processing").unlink()
+    (job_dir / ".queued").touch()
+    rc = runner.main(["--once", "--narration-root", str(root),
+                      "--checkpoints-dir", str(tmp_path / "ckpt"),
+                      "--receipt-path", receipt_path])
+    assert rc == 2
+    # The job was never claimed: still queued, no failure recorded.
+    assert (job_dir / ".queued").exists()
+    assert not (job_dir / ".failed").exists()
+    assert not (job_dir / "result.json").exists() or \
+        json.loads((job_dir / "result.json").read_text())["status"] == "done"
 
 
 # --- Weights receipt validation (moved-head re-review P1) ----------------
