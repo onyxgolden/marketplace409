@@ -18,7 +18,7 @@
 
 **Last Synchronization:** Not yet generated
 **Session ID:** Not recorded
-**Evidence Snapshot:** governance/snapshots/forge-session-20260826-183744688.json
+**Evidence Snapshot:** governance/snapshots/forge-session-20261203-083051281.json
 **Renderer Version:** Not recorded
 **Mode:** shadow
 
@@ -65,17 +65,17 @@ None recorded.
 | Check            | Result |
 | ---------------- | ------ |
 | Branch           | main |
-| HEAD             | edcfa93b4877f9be9e5e06f622dbd6f989a96c67 |
-| origin/main      | edcfa93b4877f9be9e5e06f622dbd6f989a96c67 |
+| HEAD             | 958bced3ac992d3acaaca0b5443467c42eb39b6a |
+| origin/main      | 958bced3ac992d3acaaca0b5443467c42eb39b6a |
 | Working tree     | clean |
 | Focused tests    | passing — RUN  v4.1.9 /home/runner/work/marketplace409/marketplace409
 
- ✓ scripts/governance/__tests__/collectSessionEvidence.test.mjs (11 tests) 1408ms
+ ✓ scripts/governance/__tests__/collectSessionEvidence.test.mjs (11 tests) 899ms
 
  Test Files  1 passed (1)
       Tests  11 passed (11)
-   Start at  18:37:42
-   Duration  1.61s (transform 30ms, setup 0ms, import 46ms, tests 1.41s, environment 0ms) |
+   Start at  08:30:49
+   Duration  1.05s (transform 27ms, setup 19ms, import 22ms, tests 899ms, environment 0ms) |
 | Full tests       | not-run |
 | Production build | not-run |
 
