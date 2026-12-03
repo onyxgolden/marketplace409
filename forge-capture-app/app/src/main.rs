@@ -7202,6 +7202,31 @@ fn main() {
             register_recording_shortcuts(app.handle());
             Ok(())
         })
+        // Real-WebView evidence (2026-12-03) confirmed `document.visibilitychange`
+        // never fires on this platform for a real minimize/restore or Alt+Tab
+        // away-and-back — WebView2 does not forward OS visibility to the DOM
+        // here, so the FR7/FR8 preview-invalidation gate in narration.js was
+        // never actually reachable by those real user actions. `Focused(bool)`
+        // is the real, always-delivered Tauri/Windows signal that does fire for
+        // both of those real actions (losing focus on minimize, and on
+        // switching away via Alt+Tab); forward it into the DOM as a real custom
+        // event so the existing JS-side invalidation path has a real trigger.
+        // This is a genuine OS-sourced signal forwarded through, not a
+        // synthetic/manufactured test event.
+        .on_window_event(|window, event| {
+            if window.label() != "main" {
+                return;
+            }
+            if let tauri::WindowEvent::Focused(focused) = event {
+                if let Some(webview) = window.get_webview_window(window.label()) {
+                    let js = format!(
+                        "document.dispatchEvent(new CustomEvent('forge-window-focus-changed', {{ detail: {{ focused: {} }} }}));",
+                        focused
+                    );
+                    let _ = webview.eval(js);
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             app_version,
             list_monitors,

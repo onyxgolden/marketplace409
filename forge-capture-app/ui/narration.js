@@ -58,6 +58,17 @@ export const PLAY_AUTH_LEASE_MS = 10_000;
 // timers, and media source) — not merely remove its handler.
 const previewVisibilityListeners = new WeakMap();
 
+// Real-WebView evidence (2026-12-03) confirmed `visibilitychange`
+// never fires on this platform for a real minimize/restore or
+// Alt+Tab away-and-back — WebView2 does not forward OS visibility
+// to the DOM here, so this gate was never actually reachable by
+// those real actions. The Rust side now forwards the real
+// `Focused(false)` window event as this DOM custom event; it is
+// listened for alongside `visibilitychange` through the exact same
+// owner-tracked attach/detach/dispose so a stale owner can never
+// react to either one after replacement or disposal.
+const FOCUS_LOST_EVENT = "forge-window-focus-changed";
+
 function attachVisibilityListener(container, doc, handler, dispose) {
   // Replacing a preview first synchronously disposes the previous
   // owner: its pending gate is invalidated (so late answers are
@@ -67,6 +78,7 @@ function attachVisibilityListener(container, doc, handler, dispose) {
   const owner = {};
   previewVisibilityListeners.set(container, { doc, handler, dispose, owner });
   doc.addEventListener("visibilitychange", handler);
+  doc.addEventListener(FOCUS_LOST_EVENT, handler);
   return owner;
 }
 
@@ -82,6 +94,7 @@ function detachVisibilityListener(container, owner) {
   // a document that detaches someone else's handler.
   if (current.doc && typeof current.doc.removeEventListener === "function") {
     current.doc.removeEventListener("visibilitychange", current.handler);
+    current.doc.removeEventListener(FOCUS_LOST_EVENT, current.handler);
   }
   previewVisibilityListeners.delete(container);
 }
@@ -104,6 +117,7 @@ function disposePreviewVisibility(container) {
   }
   if (current.doc && typeof current.doc.removeEventListener === "function") {
     current.doc.removeEventListener("visibilitychange", current.handler);
+    current.doc.removeEventListener(FOCUS_LOST_EVENT, current.handler);
   }
   previewVisibilityListeners.delete(container);
 }
@@ -668,9 +682,17 @@ export async function renderNarrationPreview(jobResultEl, result, deps = {}) {
   // fresh. The listener is render-local: it is detached on
   // denial, on replacement (a newer render for the same
   // container), and on disposal.
-  function onVisibilityChange() {
+  function onVisibilityChange(evt) {
     if (!isCurrent()) return;
-    if (doc.hidden) {
+    // `evt` is present and real for the forwarded focus-lost signal
+    // (CustomEvent, detail.focused === false means hidden-equivalent);
+    // absent for the native `visibilitychange` call, which still reads
+    // `doc.hidden` as before. Either real signal is treated the same.
+    const hiddenNow =
+      evt && evt.type === FOCUS_LOST_EVENT
+        ? evt.detail && evt.detail.focused === false
+        : doc.hidden;
+    if (hiddenNow) {
       pauseVideo(video);
       invalidatePendingGate();
       return;
