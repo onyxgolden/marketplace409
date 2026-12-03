@@ -42,6 +42,12 @@ use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager, State};
 use tauri_plugin_global_shortcut::GlobalShortcutExt;
 
+use forge_capture_app::owned_process::AttemptIdentity;
+/// Owned-process registry (process-lifecycle dependency): the
+/// collection of live owned attempts, so the exit path can cancel
+/// every live tree before the process exits.
+use forge_capture_app::owned_process::AttemptRegistry;
+
 mod session_store;
 mod sop_review;
 mod sop_workspace;
@@ -210,6 +216,12 @@ struct AppState {
             >,
         >,
     >,
+    /// Live owned process attempts (process-lifecycle dependency).
+    /// Every synthesis attempt registers here at launch and removes
+    /// itself at its terminal disposition; the `ExitRequested` hook
+    /// cancels whatever is still live before the process exits, so
+    /// no child tree can outlive the app.
+    attempts: Arc<AttemptRegistry>,
 }
 
 /// Size estimate for one `PipelineMessage`, for
@@ -7135,7 +7147,11 @@ fn main() {
         .ring()
         .log("exe_identity", exe_identity_string(&exe_path));
 
-    tauri::Builder::default()
+    // Owned-process registry (process-lifecycle dependency): empty
+    // at startup; synthesis attempts register here at launch.
+    let attempts = Arc::new(AttemptRegistry::new());
+
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(AppState {
@@ -7162,6 +7178,7 @@ fn main() {
                     pipeline_message_size,
                 ),
             )),
+            attempts: attempts.clone(),
         })
         .setup(|app| {
             // Best-effort capture shortcuts: register the four PrintScreen
@@ -7256,8 +7273,32 @@ fn main() {
             copy_text_to_clipboard,
             open_external_url,
         ])
-        .run(tauri::generate_context!())
-        .expect("failed to run FORGE Capture");
+        .build(tauri::generate_context!())
+        .expect("failed to build FORGE Capture");
+    app.run(|app, event| {
+        if let tauri::RunEvent::ExitRequested { .. } = event {
+            // Graceful shutdown (process-lifecycle dependency): cancel
+            // every live owned attempt and wait, bounded, for each
+            // tree to be proved dead before the process exits. Any
+            // attempt still unproved when the budget expires is
+            // reported, not silently abandoned — the exit still
+            // proceeds, but the uncertainty is on the record.
+            let state = app.state::<AppState>();
+            let outcomes = state.attempts.request_shutdown_all(Duration::from_secs(10));
+            let unterminated: Vec<&AttemptIdentity> = outcomes
+                .iter()
+                .filter(|(_, d)| d.is_uncertain())
+                .map(|(id, _)| id)
+                .collect();
+            if !unterminated.is_empty() {
+                eprintln!(
+                    "owned_process: exit requested with {} unterminated attempt(s): {:?}; cleanup NOT proved",
+                    unterminated.len(),
+                    unterminated
+                );
+            }
+        }
+    });
 }
 
 #[cfg(test)]
