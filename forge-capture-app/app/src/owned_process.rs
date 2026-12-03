@@ -8880,20 +8880,34 @@ impl OwnedAttempt {
     }
 
     /// Time one reconcile call inside the bounded post-run
-    /// teardown window (FR12): the budget is the smaller of
-    /// [`RECONCILE_BUDGET`] and what is left of the teardown
-    /// allowance. The reconcile is terminal-proof work — it
-    /// establishes whether the expected output published — so
-    /// it draws from the same shared window as the drain, the
-    /// reap, and the reader join. FR11 floored those three but
-    /// left this call on the dispatch budget: at zero dispatch
+    /// teardown window (FR12, FR14): the budget is the shared
+    /// [`Self::teardown_budget`] of [`RECONCILE_BUDGET`] —
+    /// capped by the dispatch budget that remains, floored by
+    /// the teardown window, zero once the window is exhausted.
+    /// The reconcile is terminal-proof work — it establishes
+    /// whether the expected output published — so it draws
+    /// from the same shared window as the drain, the reap,
+    /// and the reader join. FR11 floored those three but left
+    /// this call on the dispatch budget: at zero dispatch
     /// budget it got 0ns and answered "reconciler did not
     /// answer within 0ns" before the reconciler could run, so
     /// both FR11 DirectExit tests went `Uncertain` on real
     /// Windows despite the tree/reader proof succeeding. The
-    /// absolute trust bound is unchanged: a `Confirmed` that
-    /// arrives after [`RECONCILE_BUDGET`] is still downgraded
-    /// to `Uncertain`.
+    /// FR12 fix went too far the other way — it took the
+    /// budget from the teardown window alone
+    /// (`RECONCILE_BUDGET.min(remaining_teardown)`), so a
+    /// finalize that starts late in the dispatch let the
+    /// reconciler run the full 10 s even when only ~5 s of
+    /// dispatch budget remained, and the delayed finalize took
+    /// ~37 s against its 33 s ceiling (FR13-battery
+    /// regression, FR14). The dispatch cap is restored here
+    /// without losing the floor: a late finalize is cut off by
+    /// the dispatch budget that remains, a zero-dispatch
+    /// DirectExit still gets its floor from the window, and a
+    /// stage that starts after the window expired gets ZERO.
+    /// The absolute trust bound is unchanged: a `Confirmed`
+    /// that arrives after [`RECONCILE_BUDGET`] is still
+    /// downgraded to `Uncertain`.
     fn reconcile_bounded_teardown(
         &self,
         reconciler: &Arc<dyn PublicationReconciler>,
@@ -8902,7 +8916,7 @@ impl OwnedAttempt {
         self.reconcile_bounded_with_budget(
             reconciler,
             expected,
-            RECONCILE_BUDGET.min(self.remaining_teardown_budget()),
+            self.teardown_budget(RECONCILE_BUDGET),
         )
     }
 
@@ -12129,6 +12143,60 @@ mod tests {
         assert!(
             matches!(&delayed, ReconcileOutcome::Uncertain { reason } if reason.contains("did not answer within") && !reason.contains("10s")),
             "a reconciler answering after the window must time out on the remaining window, not a fresh budget: {delayed:?}"
+        );
+    }
+
+    /// A reconciler that answers only after a fixed 11 s delay —
+    /// for the FR14 delayed-finalize regression test: mirrors
+    /// the Windows integration test's `SlowReconciler`.
+    struct Fr14SlowReconciler;
+    impl PublicationReconciler for Fr14SlowReconciler {
+        fn reconcile(
+            &self,
+            _attempt: &AttemptIdentity,
+            _expected: &ExpectedOutput,
+        ) -> ReconcileOutcome {
+            std::thread::sleep(Duration::from_secs(11));
+            ReconcileOutcome::Confirmed {
+                publication_proof: "test:late".to_string(),
+            }
+        }
+    }
+
+    // FR14 — the FR13-battery regression: a reconcile that
+    // starts late in the dispatch (25 s into a 30 s deadline,
+    // as in `fr2_delayed_finalize_uses_remaining_budget`)
+    // must be cut off by the ~5 s of dispatch budget that
+    // remain, not by the 10 s `RECONCILE_BUDGET` the teardown
+    // window alone would allow. The FR12 formula
+    // (`RECONCILE_BUDGET.min(remaining_teardown)`) gave 10 s
+    // here, so the delayed finalize took ~37 s against the
+    // test's 33 s ceiling; the shared `teardown_budget`
+    // formula caps it at the remaining dispatch budget (with
+    // the teardown floor preserved for the zero-dispatch
+    // DirectExit case). Red-before: on FR13 code this test
+    // times out at 10 s, not 5 s.
+    #[test]
+    fn fr14_delayed_reconcile_uses_remaining_dispatch_budget() {
+        let attempt = OwnedAttempt::reserve(test_identity(), Deadlines::for_tests());
+        // Simulate the child run: the finalize (and its
+        // reconcile) starts 25 s into the 30 s dispatch.
+        std::thread::sleep(Duration::from_secs(25));
+        assert!(
+            attempt.remaining_dispatch_budget() < Duration::from_secs(6),
+            "the reconcile must start with ~5 s of dispatch budget left"
+        );
+        let start = Instant::now();
+        let slow_reconciler: Arc<dyn PublicationReconciler> = Arc::new(Fr14SlowReconciler);
+        let outcome = attempt.reconcile_bounded_teardown(&slow_reconciler, &fr2_expected());
+        let elapsed = start.elapsed();
+        assert!(
+            matches!(&outcome, ReconcileOutcome::Uncertain { .. }),
+            "a reconciler that cannot answer inside the remaining dispatch budget must go Uncertain: {outcome:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(8),
+            "the delayed reconcile must be cut off by the remaining dispatch budget (~5 s), not the 10 s reconcile budget: took {elapsed:?}"
         );
     }
 
