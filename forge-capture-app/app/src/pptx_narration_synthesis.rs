@@ -111,8 +111,36 @@
 // shared contract's meaning (true = proved no tree remains, false =
 // uncertain). Dropping a Job Object (kill-on-job-close) remains a
 // crash backstop only — never proof the tree is already empty.
+//
+// --- Fix round 14 (blocking finalization + durable uncertainty;
+// verdict on the FR13 head 524f435e — two P1 residuals) -------------
+// P1 #1: the worker released the key BEFORE proof. On normal exit and
+// timeout it removed the `Running` slot, then ran tree/reader proof in
+// `finish_synthesis` with the key empty — a concurrent request could
+// reserve the same project/step mid-proof, and a failed proof then
+// hit `install_uncertain`'s refusal to replace a newer attempt's
+// slot, dropping the old evidence/owner. This round transfers
+// `Running` ownership under the mutex into a `SlotState::Finalizing`
+// marker (never an empty key) that stays in place throughout proof
+// and is atomically settled to retained uncertainty on failure or
+// removed only after proof. `remove_slot` cannot remove the marker;
+// cancel, shutdown, and reconciliation all treat it as worker-owned.
+// P1 #2: uncertainty was session-scoped — the jobs map cleared on
+// restart, so an unproved launch or shutdown followed by a restart
+// could permit retry without any proof of old-tree death. This round
+// persists every uncertain install as a framed `AttemptRecord`
+// (disposition "uncertain") in a synthesis-owned canonical record
+// store via the shared #874 record-store layer
+// (`append_attempt_record` / `load_attempt_records`), restores
+// blocked keys at startup (fail closed: a malformed store poisons
+// all reservations until an operator clears it), and releases a
+// blocking record only on proof (a "released_proved" record) or
+// typed operator recovery (an "operator_released" record carrying
+// the operator's confirmation and reason). Kill-on-close remains a
+// crash backstop only — never proof, especially for an unassigned
+// suspended child.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -124,7 +152,8 @@ use serde_json::Value;
 use tauri::Emitter;
 
 use forge_capture_app::owned_process::{
-    AttemptIdentity, Deadlines, LaunchFailure, LaunchSpec, OwnedProcess,
+    append_attempt_record, load_attempt_records, AttemptDisposition, AttemptIdentity,
+    AttemptPhase, AttemptRecord, Deadlines, LaunchFailure, LaunchSpec, OwnedProcess,
 };
 use forge_capture_core::narration::{ConsentReceipt, VoiceEnrollment};
 
@@ -205,6 +234,16 @@ enum SlotState {
     /// terminate this same owned tree (never just the named child)
     /// and prove it dead before a result is published.
     Running(OwnedProcess),
+    /// The worker took the owned process out of `Running` and is
+    /// proving the tree dead / draining readers in
+    /// `finish_synthesis` (fix round 14). BLOCKING: the key stays
+    /// reserved — no retry may start, and no cancel, shutdown, or
+    /// reconciliation may take the owner — until the worker settles
+    /// it: removal only after proof, or an atomic transition to
+    /// `UncertainCleanup` (owner retained) on failure. The marker
+    /// holds no owner itself; the worker holds the `OwnedProcess`
+    /// outside the slot while finalizing.
+    Finalizing,
     /// A cancel arrived after the child started. The worker polls
     /// this state and stops; the cancel call itself owns the
     /// termination of the tree it took out of the slot.
@@ -254,6 +293,12 @@ enum Observed {
     /// attempt (the `Cancelling` marker). The worker waits for
     /// the marker to settle — never reports over it.
     Cancelling,
+    /// The worker itself owns finalization for this exact attempt
+    /// (the `Finalizing` marker, fix round 14). Unreachable in the
+    /// worker's own poll loop — the worker installs the marker and
+    /// leaves the loop — but handled like `Cancelling` so no path
+    /// ever reports over a finalization still in flight.
+    Finalizing,
     /// The attempt is in the blocking uncertain state: tree
     /// cleanup could not be proved. The worker must not emit a
     /// terminal result over it.
@@ -294,8 +339,633 @@ type JobKey = (String, String);
 /// child process. `Arc`-wrapped so the blocking synthesis task (run on
 /// `tauri::async_runtime::spawn_blocking`) can share it with the async
 /// command handler that services concurrent cancel requests.
-#[derive(Default, Clone)]
-pub struct SynthesisJobs(pub Arc<Mutex<HashMap<JobKey, Slot>>>);
+#[derive(Clone)]
+pub struct SynthesisJobs(
+    pub Arc<Mutex<HashMap<JobKey, Slot>>>,
+    pub Arc<Mutex<SynthesisDurableStore>>,
+);
+
+impl Default for SynthesisJobs {
+    fn default() -> Self {
+        let jobs = Arc::new(Mutex::new(HashMap::new()));
+        let store = Arc::new(Mutex::new(SynthesisDurableStore::default()));
+        // Startup restore (fix round 14): fail-closed loading of
+        // the durable uncertainty store, so a restart re-blocks
+        // every key whose old tree was never proved dead. Warnings
+        // poison the store; they are logged here and surface on
+        // reservation as a store-unavailable refusal.
+        let (restored, warnings) = restore_durable_uncertainty(&jobs, &store);
+        for warning in warnings {
+            eprintln!("pptx narration: durable restore warning: {warning}");
+        }
+        if restored > 0 {
+            eprintln!("pptx narration: durable restore re-blocked {restored} key(s)");
+        }
+        Self(jobs, store)
+    }
+}
+
+impl SynthesisJobs {
+    /// Test-only: jobs bound to an explicit durable store
+    /// directory, so tests never touch the real `%LOCALAPPDATA%`
+    /// store. No restore runs here — the first reservation (or
+    /// reconcile / operator release) restores lazily.
+    #[cfg(test)]
+    pub fn with_store_dir(dir: PathBuf) -> Self {
+        Self(
+            Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(Mutex::new(SynthesisDurableStore::for_dir(dir))),
+        )
+    }
+}
+
+/// Canonical directory of the synthesis attempt-record store (fix
+/// round 14): `%LOCALAPPDATA%\FORGE Capture\narration\synthesis-attempt-records`,
+/// a sibling of the managed-outputs registry
+/// (`narration_managed_outputs_path`). Synthesis-owned — the #874
+/// registry's store (if one is ever bound in production) is a
+/// different directory with a different lifecycle, so the two
+/// writers can never interfere.
+fn synthesis_attempt_records_dir() -> Result<PathBuf, String> {
+    let base = std::env::var("LOCALAPPDATA").map_err(|_| "LOCALAPPDATA is not set".to_string())?;
+    Ok(PathBuf::from(base)
+        .join("FORGE Capture")
+        .join("narration")
+        .join("synthesis-attempt-records"))
+}
+
+/// Durable uncertainty for synthesis attempts (fix round 14, FR13
+/// P1 #2). The in-memory `UncertainCleanup` slot does not survive a
+/// restart, so every uncertain install also appends a framed
+/// `AttemptRecord` (disposition "uncertain") to the synthesis
+/// record store via the shared #874 record-store layer
+/// (`append_attempt_record` / `load_attempt_records` — framed,
+/// digest-certified, commit-paired records under the shared
+/// record-store lock, one `<attempt_id>.jsonl` file per attempt).
+/// Startup restore re-blocks every key whose latest record is
+/// uncertain; a malformed/unreadable store poisons all reservations
+/// until an operator clears it. A blocking record is released only
+/// by a proved reconciliation (a "released_proved" record) or by
+/// typed operator recovery (an "operator_released" record carrying
+/// the operator's confirmation and reason). The two release
+/// dispositions are synthesis-local: they carry no serialized
+/// `ReconciliationEvidence` (the #874 `verified` constructor is
+/// test-only by design — production code must not manufacture
+/// evidence), so they are never consumed by the #874 registry, only
+/// by this module's own restore. Records are append-only; the
+/// latest record per attempt is the highest generation, stamped one
+/// above the previous maximum on every append, so a stale
+/// lower-generation record can never supersede a newer decision.
+struct SynthesisDurableStore {
+    dir: Option<PathBuf>,
+    /// True once startup (or lazy) restore has run, including the
+    /// fresh-store case. Reservations before restore would let a
+    /// retry run under a key a crashed attempt still blocks.
+    restore_done: bool,
+    /// Set when restore found loader warnings (malformed /
+    /// unreadable store): every reservation fails closed until an
+    /// operator repairs the store and clears it with
+    /// `pptx_video_clear_synthesis_store_block`. Mirrors the #874
+    /// registry's `records_unavailable` poison.
+    unavailable: Option<String>,
+    /// Keys with more than one unresolved uncertain attempt: fail
+    /// closed per-key until an operator releases attempts and
+    /// clears the poison. Re-running restore never clears a
+    /// poison; only the explicit clear does.
+    poisoned_keys: HashMap<JobKey, String>,
+    /// Attempts whose latest durable record is uncertain, kept in
+    /// sync with the store on every append so reservation can
+    /// check it without re-reading the directory.
+    durable_blocked: HashMap<JobKey, HashSet<String>>,
+    /// Last durable-append failure, if any. Loud and visible; the
+    /// in-memory block still holds for the session.
+    last_write_error: Option<String>,
+}
+
+impl Default for SynthesisDurableStore {
+    fn default() -> Self {
+        Self {
+            dir: synthesis_attempt_records_dir().ok(),
+            restore_done: false,
+            unavailable: None,
+            poisoned_keys: HashMap::new(),
+            durable_blocked: HashMap::new(),
+            last_write_error: None,
+        }
+    }
+}
+
+impl SynthesisDurableStore {
+    /// A store bound to an explicit directory. The directory is
+    /// created on first append; a missing directory at restore
+    /// time is the fresh-store case.
+    fn for_dir(dir: PathBuf) -> Self {
+        Self {
+            dir: Some(dir),
+            ..Self::default()
+        }
+    }
+}
+
+/// The latest durable record for one exact identity (project, step,
+/// attempt, request token): the highest generation wins, with the
+/// last line in file order breaking a same-generation tie. The
+/// shared loader already warns (and restore already poisons) on a
+/// conflicting terminal tie, so a clean load never reaches here
+/// ambiguous.
+fn latest_durable_record<'a>(
+    records: &'a [AttemptRecord],
+    identity: &AttemptIdentity,
+) -> Option<&'a AttemptRecord> {
+    records
+        .iter()
+        .filter(|r| {
+            r.project_id == identity.project_id
+                && r.step_id == identity.step_id
+                && r.attempt_id == identity.attempt_id
+                && r.request_token == identity.request_token
+        })
+        .max_by_key(|r| r.generation)
+}
+
+/// Next authority generation for one attempt: one above the current
+/// maximum in the store (0 when the attempt has no records yet).
+fn next_record_generation(records: &[AttemptRecord], identity: &AttemptIdentity) -> u64 {
+    records
+        .iter()
+        .filter(|r| {
+            r.project_id == identity.project_id
+                && r.step_id == identity.step_id
+                && r.attempt_id == identity.attempt_id
+                && r.request_token == identity.request_token
+        })
+        .map(|r| r.generation)
+        .max()
+        .map(|g| g + 1)
+        .unwrap_or(0)
+}
+
+/// A synthesis-local release record: disposition "released_proved"
+/// (this module proved the tree dead) or "operator_released"
+/// (typed operator recovery). Built as a literal — the shared
+/// `AttemptRecord::reconciled` constructor requires typed verified
+/// evidence, which production code cannot manufacture by design —
+/// so the release carries the operator/proof reference as its
+/// reason instead, and only this module's restore consumes it.
+fn release_record(
+    identity: &AttemptIdentity,
+    disposition: &str,
+    reason: &str,
+    generation: u64,
+) -> AttemptRecord {
+    let recorded_unix_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    AttemptRecord {
+        project_id: identity.project_id.clone(),
+        step_id: identity.step_id.clone(),
+        attempt_id: identity.attempt_id.clone(),
+        request_token: identity.request_token.clone(),
+        phase: "Released".to_string(),
+        disposition: disposition.to_string(),
+        reason: reason.to_string(),
+        publication_proof: None,
+        late_commit: false,
+        recorded_unix_secs,
+        generation,
+        reconciliation_evidence: None,
+    }
+}
+
+/// Append a durable "uncertain" record for this exact attempt (fix
+/// round 14). Called FIRST whenever an uncertain record is
+/// installed in memory — the durable record survives even when the
+/// in-memory install is refused (a newer attempt owns the key) or
+/// the process restarts. The store mutex is held across the
+/// load-generation-append sequence, so two concurrent persists for
+/// the same attempt can never allocate the same generation. On
+/// failure the caller logs loudly and keeps the in-memory block;
+/// the failure is recorded in `last_write_error`.
+fn persist_uncertain_record(
+    store: &Arc<Mutex<SynthesisDurableStore>>,
+    identity: &AttemptIdentity,
+    reason: &str,
+) -> Result<(), String> {
+    let mut guard = store.lock().unwrap();
+    let Some(dir) = guard.dir.clone() else {
+        let e =
+            "synthesis attempt record store is not bound (LOCALAPPDATA is not set)".to_string();
+        guard.last_write_error = Some(e.clone());
+        return Err(e);
+    };
+    let (records, warnings) = load_attempt_records(&dir);
+    if !warnings.is_empty() {
+        let e = format!(
+            "synthesis attempt record store {} is not clean ({} warning(s); first: {})",
+            dir.display(),
+            warnings.len(),
+            warnings[0]
+        );
+        guard.unavailable = Some(e.clone());
+        guard.last_write_error = Some(e.clone());
+        return Err(e);
+    }
+    let generation = next_record_generation(&records, identity);
+    let record = AttemptRecord::from_disposition(
+        identity,
+        AttemptPhase::UncertainCleanup,
+        &AttemptDisposition::Uncertain {
+            reason: reason.to_string(),
+            proof_reference: format!("synthesis-uncertain:{}", identity.attempt_id),
+        },
+    )
+    .with_generation(generation);
+    if let Err(e) = append_attempt_record(&dir, &record) {
+        guard.last_write_error = Some(e.clone());
+        return Err(e);
+    }
+    guard
+        .durable_blocked
+        .entry(identity.key())
+        .or_default()
+        .insert(identity.attempt_id.clone());
+    Ok(())
+}
+
+/// Release a durable uncertain record (fix round 14): append a
+/// release record — "released_proved" when this module proved the
+/// tree dead, "operator_released" on typed operator recovery — but
+/// ONLY when the latest durable record for the attempt is
+/// "uncertain". Returns `Ok(true)` when a release record was
+/// appended, `Ok(false)` when there was nothing uncertain to
+/// release (already released, or never uncertain). The store mutex
+/// is held across the load-generation-append sequence.
+fn release_durable_record(
+    store: &Arc<Mutex<SynthesisDurableStore>>,
+    identity: &AttemptIdentity,
+    disposition: &str,
+    reason: &str,
+) -> Result<bool, String> {
+    debug_assert!(disposition == "released_proved" || disposition == "operator_released");
+    let mut guard = store.lock().unwrap();
+    let Some(dir) = guard.dir.clone() else {
+        return Err(
+            "synthesis attempt record store is not bound (LOCALAPPDATA is not set)".to_string(),
+        );
+    };
+    let (records, warnings) = load_attempt_records(&dir);
+    if !warnings.is_empty() {
+        let e = format!(
+            "synthesis attempt record store {} is not clean ({} warning(s); first: {})",
+            dir.display(),
+            warnings.len(),
+            warnings[0]
+        );
+        guard.unavailable = Some(e.clone());
+        return Err(e);
+    }
+    match latest_durable_record(&records, identity) {
+        Some(record) if record.disposition == "uncertain" => {}
+        _ => return Ok(false),
+    }
+    let generation = next_record_generation(&records, identity);
+    let record = release_record(identity, disposition, reason, generation);
+    if let Err(e) = append_attempt_record(&dir, &record) {
+        guard.last_write_error = Some(e.clone());
+        return Err(e);
+    }
+    if let Some(attempts) = guard.durable_blocked.get_mut(&identity.key()) {
+        attempts.remove(&identity.attempt_id);
+        if attempts.is_empty() {
+            guard.durable_blocked.remove(&identity.key());
+        }
+    }
+    Ok(true)
+}
+
+/// Restart gate (fix round 14): load the durable record store and
+/// block every key whose latest record is unresolved — an
+/// "uncertain" latest record. A key already governed by a live
+/// in-memory attempt is left alone. Returns `(restored, warnings)`:
+/// how many keys were blocked and the loader's warnings (plus one
+/// conflict note per poisoned key).
+///
+/// A key with MORE THAN ONE unresolved uncertain attempt is NOT
+/// restored: releasing one would permit a retry despite the other.
+/// The key is poisoned instead and the conflict is reported — the
+/// poison is per-key, other keys restore normally, and re-running
+/// restore never clears a poison; only the explicit operator clear
+/// does. Any loader warning poisons the store globally: the record
+/// store is unreadable or malformed, so no new reservation may
+/// proceed until an operator repairs the store and clears the
+/// block. A missing record directory is the fresh-store case:
+/// nothing is restored and no warning is raised. `restore_done` is
+/// set on every call, including the fresh-store case: startup
+/// restore is mandatory before reservation.
+fn restore_durable_uncertainty(
+    jobs: &Arc<Mutex<HashMap<JobKey, Slot>>>,
+    store: &Arc<Mutex<SynthesisDurableStore>>,
+) -> (usize, Vec<String>) {
+    let mut guard = store.lock().unwrap();
+    if guard.restore_done {
+        return (0, Vec::new());
+    }
+    guard.restore_done = true;
+    let Some(dir) = guard.dir.clone() else {
+        let warning = "synthesis attempt record store is not bound (LOCALAPPDATA is not set); \
+                        no records restored"
+            .to_string();
+        guard.unavailable = Some(warning.clone());
+        return (0, vec![warning]);
+    };
+    let (records, mut warnings) = load_attempt_records(&dir);
+    if !warnings.is_empty() {
+        let e = format!(
+            "synthesis attempt record store {} is unreadable or malformed ({} warning(s); first: {})",
+            dir.display(),
+            warnings.len(),
+            warnings[0]
+        );
+        guard.unavailable = Some(e);
+        return (0, warnings);
+    }
+    // Group unresolved ("uncertain" latest) attempts by key. The
+    // shared `AttemptRecord` carries no presenter id, so a restored
+    // slot records an empty presenter — it only ever blocks and
+    // carries the identity an operator release needs; publication
+    // reconciliation never runs on an ownerless restored record.
+    let mut by_key: HashMap<JobKey, Vec<AttemptRecord>> = HashMap::new();
+    let mut seen: HashSet<(String, String, String, String)> = HashSet::new();
+    for r in &records {
+        let id = (
+            r.project_id.clone(),
+            r.step_id.clone(),
+            r.attempt_id.clone(),
+            r.request_token.clone(),
+        );
+        if !seen.insert(id) {
+            continue;
+        }
+        let identity =
+            AttemptIdentity::new(&r.project_id, &r.step_id, &r.attempt_id, &r.request_token);
+        if let Some(latest) = latest_durable_record(&records, &identity) {
+            match latest.disposition.as_str() {
+                "uncertain" => {
+                    by_key
+                        .entry((r.project_id.clone(), r.step_id.clone()))
+                        .or_default()
+                        .push(latest.clone());
+                }
+                "released_proved" | "operator_released" | "succeeded" | "failed"
+                | "cancelled" | "reconciled" => {}
+                other => {
+                    let key = (r.project_id.clone(), r.step_id.clone());
+                    let reason = format!(
+                        "key {:?} has an unrecognized latest durable disposition {other:?} for \
+                         attempt {}; failing closed",
+                        key, r.attempt_id
+                    );
+                    guard.poisoned_keys.insert(key, reason.clone());
+                    warnings.push(format!("conflict: {reason}"));
+                }
+            }
+        }
+    }
+    // Populate the durable-blocked index and collect the
+    // in-memory installs first (under the store lock), then
+    // install them after dropping it — reservations already fail
+    // closed on the index before the slots land.
+    let mut to_install: Vec<(JobKey, AttemptRecord)> = Vec::new();
+    let mut restored = 0;
+    for (key, attempts) in by_key {
+        for attempt in &attempts {
+            guard
+                .durable_blocked
+                .entry(key.clone())
+                .or_default()
+                .insert(attempt.attempt_id.clone());
+        }
+        if attempts.len() > 1 {
+            let reason = format!(
+                "key {key:?} has {} unresolved uncertain attempts; release all but one before retry",
+                attempts.len()
+            );
+            guard.poisoned_keys.insert(key, reason.clone());
+            warnings.push(format!("conflict: {reason}"));
+            continue;
+        }
+        to_install.push((key, attempts[0].clone()));
+    }
+    drop(guard);
+    {
+        let mut jobs_guard = jobs.lock().unwrap();
+        for (key, record) in to_install {
+            if jobs_guard.contains_key(&key) {
+                // A live attempt governs this key — leave it alone.
+                continue;
+            }
+            jobs_guard.insert(
+                key,
+                Slot {
+                    attempt_id: record.attempt_id.clone(),
+                    presenter_id: String::new(),
+                    request_token: record.request_token.clone(),
+                    state: SlotState::UncertainCleanup(UncertainEvidence {
+                        owner: None,
+                        reason: record.reason.clone(),
+                        presenter_id: String::new(),
+                        request_token: record.request_token.clone(),
+                    }),
+                },
+            );
+            restored += 1;
+        }
+    }
+    (restored, warnings)
+}
+
+/// Run the restart restore if it has not run yet (fix round 14).
+/// The `Default` construction already restores at startup; this is
+/// the backstop for jobs built without it (tests, and any future
+/// construction path) — the first reservation, reconcile, or
+/// operator release restores before acting.
+fn ensure_durable_restored(
+    jobs: &Arc<Mutex<HashMap<JobKey, Slot>>>,
+    store: &Arc<Mutex<SynthesisDurableStore>>,
+) {
+    let done = store.lock().unwrap().restore_done;
+    if !done {
+        let (restored, warnings) = restore_durable_uncertainty(jobs, store);
+        for warning in warnings {
+            eprintln!("pptx narration: durable restore warning: {warning}");
+        }
+        if restored > 0 {
+            eprintln!("pptx narration: durable restore re-blocked {restored} key(s)");
+        }
+    }
+}
+
+/// Install an ownerless blocking slot for a durable-blocked
+/// attempt that has no in-memory slot (fix round 14) — a restart
+/// cleared the map, or a poisoned key was never restored. Loads
+/// the latest durable record for the exact attempt and installs
+/// it as an ownerless `UncertainCleanup` record. Returns `Ok(true)`
+/// when a slot was installed, `Ok(false)` when the attempt has no
+/// durable uncertain record (nothing to install).
+fn install_restored_slot(
+    jobs: &Arc<Mutex<HashMap<JobKey, Slot>>>,
+    store: &Arc<Mutex<SynthesisDurableStore>>,
+    key: &JobKey,
+    attempt_id: &str,
+) -> Result<bool, String> {
+    let record = {
+        let guard = store.lock().unwrap();
+        let Some(dir) = guard.dir.clone() else {
+            return Err(
+                "synthesis attempt record store is not bound (LOCALAPPDATA is not set)"
+                    .to_string(),
+            );
+        };
+        let (records, warnings) = load_attempt_records(&dir);
+        if !warnings.is_empty() {
+            return Err(format!(
+                "synthesis attempt record store {} is not clean ({} warning(s); first: {})",
+                dir.display(),
+                warnings.len(),
+                warnings[0]
+            ));
+        }
+        let Some(record) = records.iter().find(|r| {
+            r.project_id == key.0 && r.step_id == key.1 && r.attempt_id == attempt_id
+        }) else {
+            return Ok(false);
+        };
+        // The latest record for the attempt must be uncertain —
+        // a released attempt has nothing to install.
+        let identity = AttemptIdentity::new(
+            &record.project_id,
+            &record.step_id,
+            &record.attempt_id,
+            &record.request_token,
+        );
+        match latest_durable_record(&records, &identity) {
+            Some(latest) if latest.disposition == "uncertain" => latest.clone(),
+            _ => return Ok(false),
+        }
+    };
+    let mut jobs_guard = jobs.lock().unwrap();
+    if let Some(slot) = jobs_guard.get(key) {
+        // A slot already governs this key — never clobber it, even
+        // with a restored record for the same attempt.
+        return Ok(slot.attempt_id == attempt_id
+            && matches!(slot.state, SlotState::UncertainCleanup(_)));
+    }
+    jobs_guard.insert(
+        key.clone(),
+        Slot {
+            attempt_id: record.attempt_id.clone(),
+            presenter_id: String::new(),
+            request_token: record.request_token.clone(),
+            state: SlotState::UncertainCleanup(UncertainEvidence {
+                owner: None,
+                reason: record.reason.clone(),
+                presenter_id: String::new(),
+                request_token: record.request_token.clone(),
+            }),
+        },
+    );
+    Ok(true)
+}
+
+/// The durable-blocked reason for a key, if any — the blocking
+/// attempt id, for the reservation refusal message. Worded like
+/// the in-memory uncertain refusal, so the caller cannot tell (and
+/// need not care) whether the block is in memory or on disk.
+fn durable_blocked_reason(
+    store: &Arc<Mutex<SynthesisDurableStore>>,
+    key: &JobKey,
+) -> Option<String> {
+    let guard = store.lock().unwrap();
+    guard.durable_blocked.get(key).and_then(|attempts| {
+        attempts.iter().next().map(|attempt_id| {
+            format!(
+                "a previous synthesis attempt for step {:?} in project \
+                 {:?} ended with unproved process-tree cleanup \
+                 (attempt {:?}); the step is blocked for retry pending \
+                 reconciliation — see the app log",
+                key.1, key.0, attempt_id
+            )
+        })
+    })
+}
+
+/// Reserve a key for a new attempt (fix round 14: extracted from
+/// `pptx_video_synthesize_step` so tests can drive the exact
+/// reservation a concurrent request performs). Fails closed, in
+/// order: the durable store must have restored and be available;
+/// the key must not be poisoned; the key must have no durable
+/// uncertain record; and no in-memory slot may exist. A previous
+/// attempt in the blocking uncertain state rejects a retry with a
+/// distinguishable message — the step is blocked pending
+/// reconciliation, not merely busy. On success the slot is
+/// `Reserved` and the caller owns the attempt.
+fn try_reserve(
+    jobs: &Arc<Mutex<HashMap<JobKey, Slot>>>,
+    store: &Arc<Mutex<SynthesisDurableStore>>,
+    key: &JobKey,
+    attempt_id: &str,
+    presenter_id: &str,
+    request_token: &str,
+) -> Result<(), String> {
+    ensure_durable_restored(jobs, store);
+    {
+        let guard = store.lock().unwrap();
+        if let Some(reason) = &guard.unavailable {
+            return Err(format!(
+                "synthesis is unavailable: the attempt record store is blocked ({reason}); \
+                 an operator must repair the store and clear the block"
+            ));
+        }
+        if let Some(reason) = guard.poisoned_keys.get(key) {
+            return Err(format!("step {:?} in project {:?} is blocked: {reason}", key.1, key.0));
+        }
+    }
+    if let Some(reason) = durable_blocked_reason(store, key) {
+        return Err(reason);
+    }
+    let mut guard = jobs.lock().unwrap();
+    if let Some(slot) = guard.get(key) {
+        // Fix round 13: a previous attempt in the blocking
+        // uncertain state rejects a retry with a distinguishable
+        // message — the step is blocked pending reconciliation,
+        // not merely busy.
+        if matches!(slot.state, SlotState::UncertainCleanup(_)) {
+            return Err(format!(
+                "a previous synthesis attempt for step {:?} in project \
+                 {:?} ended with unproved process-tree cleanup \
+                 (attempt {:?}); the step is blocked for retry pending \
+                 reconciliation — see the app log",
+                key.1, key.0, slot.attempt_id
+            ));
+        }
+        return Err(format!(
+            "a synthesis attempt is already running for step {:?} \
+             in project {:?}; cancel it before starting another",
+            key.1, key.0
+        ));
+    }
+    guard.insert(
+        key.clone(),
+        Slot {
+            attempt_id: attempt_id.to_string(),
+            presenter_id: presenter_id.to_string(),
+            request_token: request_token.to_string(),
+            state: SlotState::Reserved,
+        },
+    );
+    Ok(())
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -881,37 +1551,15 @@ pub async fn pptx_video_synthesize_step(
     let key: JobKey = (project_id.clone(), step_id.clone());
 
     let jobs_arc = jobs.0.clone();
-    {
-        let mut guard = jobs_arc.lock().unwrap();
-        if let Some(slot) = guard.get(&key) {
-            // Fix round 13: a previous attempt in the blocking
-            // uncertain state rejects a retry with a distinguishable
-            // message — the step is blocked pending reconciliation,
-            // not merely busy.
-            if matches!(slot.state, SlotState::UncertainCleanup(_)) {
-                return Err(format!(
-                    "a previous synthesis attempt for step {step_id:?} in project \
-                     {project_id:?} ended with unproved process-tree cleanup \
-                     (attempt {:?}); the step is blocked for retry pending \
-                     reconciliation — see the app log",
-                    slot.attempt_id
-                ));
-            }
-            return Err(format!(
-                "a synthesis attempt is already running for step {step_id:?} \
-                 in project {project_id:?}; cancel it before starting another"
-            ));
-        }
-        guard.insert(
-            key.clone(),
-            Slot {
-                attempt_id: attempt_id.clone(),
-                presenter_id: presenter_id.clone(),
-                request_token: dto.request_token.clone(),
-                state: SlotState::Reserved,
-            },
-        );
-    }
+    let store_arc = jobs.1.clone();
+    try_reserve(
+        &jobs_arc,
+        &store_arc,
+        &key,
+        &attempt_id,
+        &presenter_id,
+        &dto.request_token,
+    )?;
     // Emitted BEFORE spawning the child: even a slow spawn (unlikely, but
     // never assumed) cannot delay the UI learning the id it needs to
     // cancel precisely.
@@ -934,6 +1582,7 @@ pub async fn pptx_video_synthesize_step(
     let join = tauri::async_runtime::spawn_blocking(move || {
         run_synthesis_blocking(
             jobs_arc,
+            store_arc,
             key_for_task,
             attempt_id_for_task,
             request_token_for_task,
@@ -960,11 +1609,15 @@ pub async fn pptx_video_synthesize_step(
 
 /// The actual spawn/drain/poll/reap/parse sequence, run on a blocking
 /// worker thread so the async command above can stay responsive to a
-/// concurrent cancel. Always removes this attempt's own slot from
-/// `jobs` before returning, on every path (success, failure, timeout, or
-/// cancellation) — no exit path ever leaves a stale entry behind.
+/// concurrent cancel. Always settles this attempt's own slot before
+/// returning, on every path (success, failure, timeout, or
+/// cancellation) — the worker transfers `Running` into a
+/// `Finalizing` marker before proof and `finish_synthesis` removes
+/// it only after proof (or transitions it to retained uncertainty on
+/// failure); no exit path ever leaves a stale entry behind.
 fn run_synthesis_blocking(
     jobs: Arc<Mutex<HashMap<JobKey, Slot>>>,
+    store: Arc<Mutex<SynthesisDurableStore>>,
     key: JobKey,
     attempt_id: String,
     request_token: String,
@@ -1034,6 +1687,7 @@ fn run_synthesis_blocking(
         Err(failure) => {
             return handle_launch_failure(
                 &jobs,
+                &store,
                 &key,
                 &attempt_id,
                 &presenter_id,
@@ -1054,6 +1708,7 @@ fn run_synthesis_blocking(
     // through the slot.
     if let InstallOutcome::Terminal(result) = install_launched(
         &jobs,
+        &store,
         &key,
         &attempt_id,
         &presenter_id,
@@ -1096,30 +1751,31 @@ fn run_synthesis_blocking(
                 SlotState::CancelRequested => Observed::Cancelled,
                 SlotState::Reserved => Observed::Reserved,
                 SlotState::Cancelling => Observed::Cancelling,
+                SlotState::Finalizing => Observed::Finalizing,
                 SlotState::UncertainCleanup(_) => Observed::Uncertain,
             },
             _ => Observed::Gone,
         };
         match observed {
             Observed::Exited(code) => {
-                // Take the owned process out in THIS SAME lock
-                // acquisition (the mutex is still held), so a
-                // concurrent cancel can never take it from under us
-                // after we observed the exit.
-                owned = guard.remove(&key).and_then(|slot| match slot.state {
-                    SlotState::Running(process) => Some(process),
-                    _ => None,
-                });
+                // Fix round 14: transfer the `Running` ownership
+                // under the mutex into a `Finalizing` marker in
+                // THIS SAME lock acquisition, so a concurrent
+                // cancel can never take it from under us after we
+                // observed the exit — and a concurrent request can
+                // never reserve the key while proof runs. The
+                // marker is settled by `finish_synthesis` below.
+                owned = take_for_finalizing(&mut guard, &key, &attempt_id);
                 drop(guard);
                 break Some(Ok(code));
             }
             Observed::Running => {
                 cancelling_since = None;
                 if start.elapsed() > SYNTHESIS_TIMEOUT {
-                    let taken = guard.remove(&key).and_then(|slot| match slot.state {
-                        SlotState::Running(process) => Some(process),
-                        _ => None,
-                    });
+                    // Fix round 14: same handoff as the exit path —
+                    // the key stays blocked in `Finalizing` while
+                    // the timeout termination and proof run.
+                    let taken = take_for_finalizing(&mut guard, &key, &attempt_id);
                     drop(guard);
                     // Terminate the owned tree OUTSIDE the lock.
                     // The late-publish reconciliation for a timeout
@@ -1153,15 +1809,45 @@ fn run_synthesis_blocking(
                 // rather than waiting forever.
                 let since = *cancelling_since.get_or_insert_with(Instant::now);
                 if since.elapsed() > CANCELLING_SETTLE_BOUND {
-                    transition_marker_to_uncertain(
-                        &mut guard,
+                    drop(guard);
+                    // Fix round 14: the transition also persists
+                    // the uncertainty durably. When it reports the
+                    // marker already settled under us, the canceller
+                    // proved the tree dead — do not claim uncertainty.
+                    if transition_marker_to_uncertain(
+                        &jobs,
+                        &store,
                         &key,
                         &attempt_id,
                         "cancellation did not settle within the termination bound; \
                          the cancelling caller still holds the tree",
-                    );
-                    blocked_uncertain = true;
+                    ) {
+                        blocked_uncertain = true;
+                    }
+                    break None;
+                }
+                drop(guard);
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            Observed::Finalizing => {
+                // Defensive (fix round 14): the worker installs the
+                // `Finalizing` marker and leaves the loop, so it
+                // never observes its own marker — but no path ever
+                // reports over a finalization still in flight.
+                // Bounded wait, then keep the key blocked.
+                let since = *cancelling_since.get_or_insert_with(Instant::now);
+                if since.elapsed() > CANCELLING_SETTLE_BOUND {
                     drop(guard);
+                    if transition_marker_to_uncertain(
+                        &jobs,
+                        &store,
+                        &key,
+                        &attempt_id,
+                        "finalization did not settle within the termination bound; \
+                         the worker still holds the tree",
+                    ) {
+                        blocked_uncertain = true;
+                    }
                     break None;
                 }
                 drop(guard);
@@ -1191,9 +1877,11 @@ fn run_synthesis_blocking(
     // Any removal that still needed to happen (the `None` breaks above,
     // where ownership was already someone else's) is a safe no-op here:
     // `remove_slot` only removes a slot whose attempt_id still matches
-    // ours, and the Ok/Err paths above already removed their own
-    // slot inline. It never removes a `Cancelling` marker or a blocking
-    // `UncertainCleanup` record (fix round 13).
+    // ours, and the Ok/Err paths above already transferred their own
+    // slot to `Finalizing` inline (settled by `finish_synthesis`
+    // below). It never removes a `Cancelling` marker, a `Finalizing`
+    // marker, or a blocking `UncertainCleanup` record (fix rounds
+    // 13–14).
     remove_slot(&jobs, &key, &attempt_id);
 
     // The worker owns the readers only when it took the owned process
@@ -1205,6 +1893,7 @@ fn run_synthesis_blocking(
     // an unproved tree (fix round 13).
     finish_synthesis(
         &jobs,
+        &store,
         &key,
         &attempt_id,
         &presenter_id,
@@ -1219,14 +1908,17 @@ fn run_synthesis_blocking(
 fn remove_slot(jobs: &Arc<Mutex<HashMap<JobKey, Slot>>>, key: &JobKey, attempt_id: &str) {
     let mut guard = jobs.lock().unwrap();
     if let Some(slot) = guard.get(key) {
-        // Fix round 13: never remove a `Cancelling` marker or a
-        // blocking `UncertainCleanup` record — those belong to a
-        // canceller's in-flight termination or a blocked key, and
-        // only their owner may settle them.
+        // Fix rounds 13–14: never remove a `Cancelling` marker, a
+        // `Finalizing` marker, or a blocking `UncertainCleanup`
+        // record — those belong to a canceller's in-flight
+        // termination, the worker's in-flight proof, or a blocked
+        // key, and only their owner may settle them.
         if slot.attempt_id == attempt_id
             && !matches!(
                 slot.state,
-                SlotState::Cancelling | SlotState::UncertainCleanup(_)
+                SlotState::Cancelling
+                    | SlotState::Finalizing
+                    | SlotState::UncertainCleanup(_)
             )
         {
             guard.remove(key);
@@ -1241,8 +1933,41 @@ fn remove_slot(jobs: &Arc<Mutex<HashMap<JobKey, Slot>>>, key: &JobKey, attempt_i
 /// owns (matching attempt_id) or an empty key; a different (newer)
 /// attempt's slot is never clobbered — in that case the evidence's
 /// owner drops here, and its Job Object kill-on-close is the crash
-/// backstop (not proof).
+/// backstop (not proof). Fix round 14: the uncertainty is persisted
+/// durably FIRST, so the refusal branch no longer loses the record
+/// — the durable record survives and blocks the key on restart (and
+/// via the durable-blocked index) until proof or typed operator
+/// recovery.
 fn install_uncertain(
+    jobs: &Arc<Mutex<HashMap<JobKey, Slot>>>,
+    store: &Arc<Mutex<SynthesisDurableStore>>,
+    key: &JobKey,
+    attempt_id: &str,
+    evidence: UncertainEvidence,
+) {
+    if let Err(e) = persist_uncertain_record(
+        store,
+        &AttemptIdentity::new(
+            key.0.clone(),
+            key.1.clone(),
+            attempt_id,
+            evidence.request_token.clone(),
+        ),
+        &evidence.reason,
+    ) {
+        eprintln!(
+            "pptx narration: could not persist uncertain-cleanup record for attempt \
+             {attempt_id}: {e}; the key stays blocked in memory for this session"
+        );
+    }
+    install_uncertain_in_memory(jobs, key, attempt_id, evidence);
+}
+
+/// The in-memory half of `install_uncertain` (fix round 14): the
+/// durable persist above already ran. Only called through
+/// `install_uncertain`, except by `settle_finalizing_uncertain`,
+/// which persists once itself and then installs here.
+fn install_uncertain_in_memory(
     jobs: &Arc<Mutex<HashMap<JobKey, Slot>>>,
     key: &JobKey,
     attempt_id: &str,
@@ -1282,6 +2007,193 @@ fn install_uncertain(
     }
 }
 
+/// Transfer `Running` ownership under the mutex into a
+/// `Finalizing` marker (fix round 14): the worker's exit/timeout
+/// handoff. The caller holds the jobs-map lock across this call;
+/// the observation and the transfer happen in the same acquisition,
+/// so no concurrent cancel can take the owner between them and no
+/// concurrent request can reserve the key while proof runs. The
+/// marker keeps the attempt's presenter/request token. Returns the
+/// taken owner, or `None` when the slot is not `Running` for this
+/// exact attempt (defensive — the caller observed `Running` under
+/// the same lock, so this only fires if the state moved
+/// unexpectedly).
+fn take_for_finalizing(
+    guard: &mut std::sync::MutexGuard<'_, HashMap<JobKey, Slot>>,
+    key: &JobKey,
+    attempt_id: &str,
+) -> Option<OwnedProcess> {
+    let Some(slot) = guard.get(key) else {
+        return None;
+    };
+    if slot.attempt_id != attempt_id || !matches!(slot.state, SlotState::Running(_)) {
+        return None;
+    }
+    let presenter_id = slot.presenter_id.clone();
+    let request_token = slot.request_token.clone();
+    // The state was just observed under this same lock, so the
+    // remove below must yield the `Running` slot — anything else
+    // is re-inserted untouched (defensive; unreachable in practice).
+    match guard.remove(key) {
+        Some(Slot {
+            state: SlotState::Running(process),
+            ..
+        }) => {
+            guard.insert(
+                key.clone(),
+                Slot {
+                    attempt_id: attempt_id.to_string(),
+                    presenter_id,
+                    request_token,
+                    state: SlotState::Finalizing,
+                },
+            );
+            Some(process)
+        }
+        Some(other) => {
+            guard.insert(key.clone(), other);
+            None
+        }
+        None => None,
+    }
+}
+
+/// Settle the worker's `Finalizing` marker after proof (fix round
+/// 14): remove it when it is still ours. When shutdown (or a
+/// timed-out canceller wait) already replaced it with an ownerless
+/// uncertain record for this same attempt, the worker's proof
+/// settles that record too — remove it and release the durable
+/// record, because the tree has now been proved dead by the worker
+/// holding it. An uncertain record WITH a retained owner is never
+/// removed here: someone else owns that proof. A no-op when the
+/// slot is gone or belongs to another attempt.
+fn settle_finalizing_proved(
+    jobs: &Arc<Mutex<HashMap<JobKey, Slot>>>,
+    store: &Arc<Mutex<SynthesisDurableStore>>,
+    key: &JobKey,
+    attempt_id: &str,
+    proof_reference: &str,
+) {
+    // Decide and act under one lock acquisition: a second
+    // acquisition could race a newer attempt in.
+    let release_token: Option<String> = {
+        let mut guard = jobs.lock().unwrap();
+        let settle: Option<Option<String>> = match guard.get(key) {
+            Some(slot) if slot.attempt_id == attempt_id => match &slot.state {
+                SlotState::Finalizing => Some(None),
+                SlotState::UncertainCleanup(evidence) if evidence.owner.is_none() => {
+                    Some(Some(slot.request_token.clone()))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        match settle {
+            Some(token) => {
+                guard.remove(key);
+                token
+            }
+            None => None,
+        }
+    };
+    if let Some(request_token) = release_token {
+        if let Err(e) = release_durable_record(
+            store,
+            &AttemptIdentity::new(
+                key.0.clone(),
+                key.1.clone(),
+                attempt_id,
+                request_token,
+            ),
+            "released_proved",
+            proof_reference,
+        ) {
+            eprintln!(
+                "pptx narration: proved finalization for attempt {attempt_id} could not release \
+                 its durable uncertain record: {e}; the key stays durable-blocked until an \
+                 operator releases it"
+            );
+        }
+    }
+}
+
+/// Settle the worker's `Finalizing` marker on failed proof (fix
+/// round 14): atomically transition it to retained uncertainty with
+/// the owner, never releasing the key over an unproved tree. The
+/// uncertainty is persisted durably FIRST (so the record survives
+/// even when the in-memory slot is gone or owned by a newer
+/// attempt). When the marker was already replaced by an ownerless
+/// uncertain record for this same attempt (shutdown recorded it
+/// while the worker was proving), the record is upgraded with the
+/// retained owner. Otherwise — slot gone, or a newer attempt owns
+/// the key — the in-memory install falls back to
+/// `install_uncertain_in_memory`, which refuses to clobber a newer
+/// attempt; the durable record is what blocks the key then.
+#[allow(clippy::too_many_arguments)]
+fn settle_finalizing_uncertain(
+    jobs: &Arc<Mutex<HashMap<JobKey, Slot>>>,
+    store: &Arc<Mutex<SynthesisDurableStore>>,
+    key: &JobKey,
+    attempt_id: &str,
+    owner: OwnedProcess,
+    reason: String,
+    presenter_id: &str,
+    request_token: &str,
+) {
+    if let Err(e) = persist_uncertain_record(
+        store,
+        &AttemptIdentity::new(
+            key.0.clone(),
+            key.1.clone(),
+            attempt_id,
+            request_token,
+        ),
+        &reason,
+    ) {
+        eprintln!(
+            "pptx narration: could not persist uncertain-cleanup record for attempt \
+             {attempt_id}: {e}; the key stays blocked in memory for this session"
+        );
+    }
+    let mut guard = jobs.lock().unwrap();
+    let install = match guard.get(key) {
+        Some(slot) if slot.attempt_id == attempt_id => matches!(
+            slot.state,
+            SlotState::Finalizing | SlotState::UncertainCleanup(_)
+        ),
+        _ => false,
+    };
+    if install {
+        guard.insert(
+            key.clone(),
+            Slot {
+                attempt_id: attempt_id.to_string(),
+                presenter_id: presenter_id.to_string(),
+                request_token: request_token.to_string(),
+                state: SlotState::UncertainCleanup(UncertainEvidence {
+                    owner: Some(owner),
+                    reason,
+                    presenter_id: presenter_id.to_string(),
+                    request_token: request_token.to_string(),
+                }),
+            },
+        );
+        return;
+    }
+    drop(guard);
+    install_uncertain_in_memory(
+        jobs,
+        key,
+        attempt_id,
+        UncertainEvidence {
+            owner: Some(owner),
+            reason,
+            presenter_id: presenter_id.to_string(),
+            request_token: request_token.to_string(),
+        },
+    );
+}
+
 /// True only when this exact attempt is in the blocking uncertain
 /// state for this key.
 fn slot_is_uncertain_for(
@@ -1295,6 +2207,36 @@ fn slot_is_uncertain_for(
         Some(slot) if slot.attempt_id == attempt_id
             && matches!(slot.state, SlotState::UncertainCleanup(_))
     )
+}
+
+/// Test-only proof gate (fix round 14): lets a test pause
+/// `finish_synthesis` at the exact point where tree/reader proof
+/// is about to start, assert the key stays blocked DURING proof,
+/// and then release it. The gate tests take `GATE_TEST_LOCK` for
+/// their whole body, so two gate tests can never arm it
+/// concurrently (tests run in parallel in one process). Never
+/// compiled into the shipped binary.
+#[cfg(test)]
+static PROOF_GATE: Mutex<Option<ProofGate>> = Mutex::new(None);
+
+#[cfg(test)]
+struct ProofGate {
+    started: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+/// Test-only hook (fix round 14): when the proof gate is armed,
+/// signal that proof is about to start and wait for the test to
+/// release it. A test that arms the gate and never releases it
+/// hangs this call for at most 60s (bounded, so a test bug cannot
+/// hang the suite forever); on timeout proof proceeds.
+#[cfg(test)]
+fn wait_for_proof_gate() {
+    let gate = PROOF_GATE.lock().unwrap().take();
+    if let Some(gate) = gate {
+        let _ = gate.started.send(());
+        let _ = gate.release.recv_timeout(Duration::from_secs(60));
+    }
 }
 
 /// Test-only: clear the injected proof fault on the owner retained
@@ -1321,39 +2263,105 @@ fn clear_retained_proof_fault(
     }
 }
 
-/// Transition a `Cancelling` marker this worker observed into a
-/// blocking ownerless uncertain record (fix round 13): the
-/// cancelling caller did not settle the marker within the bound,
-/// so the key stays blocked with the reason on record. The caller
-/// still holds the tree; when it eventually settles, its own
-/// remove-or-uncertain step must not disturb this record. The
-/// caller holds the jobs-map lock across this call.
+/// Transition a `Cancelling` (or `Finalizing`) marker this worker
+/// observed into a blocking ownerless uncertain record (fix round
+/// 13, extended in fix round 14 to `Finalizing`): the owning caller
+/// did not settle the marker within the bound, so the key stays
+/// blocked with the reason on record. The caller still holds the
+/// tree; when it eventually settles, its own remove-or-uncertain
+/// step must not disturb this record. The uncertainty is persisted
+/// durably first. Returns `true` when a marker was transitioned,
+/// `false` when no marker for this attempt was present (the owner
+/// settled it under us — the caller must not claim uncertainty).
+/// When the marker vanished between the persist and the transition
+/// because the owner settled with proof, the just-persisted record
+/// is released again, so the key does not stay blocked over a
+/// proved-dead tree; when it vanished into an uncertain record
+/// (the owner settled unproved), the durable record is left in
+/// place — it agrees with the in-memory record.
 fn transition_marker_to_uncertain(
-    guard: &mut std::sync::MutexGuard<'_, HashMap<JobKey, Slot>>,
+    jobs: &Arc<Mutex<HashMap<JobKey, Slot>>>,
+    store: &Arc<Mutex<SynthesisDurableStore>>,
     key: &JobKey,
     attempt_id: &str,
     reason: &str,
-) {
-    if let Some(slot) = guard.get(key) {
-        if slot.attempt_id == attempt_id && matches!(slot.state, SlotState::Cancelling) {
-            let presenter_id = slot.presenter_id.clone();
-            let request_token = slot.request_token.clone();
-            guard.insert(
-                key.clone(),
-                Slot {
-                    attempt_id: attempt_id.to_string(),
-                    presenter_id,
-                    request_token: request_token.clone(),
-                    state: SlotState::UncertainCleanup(UncertainEvidence {
-                        owner: None,
-                        reason: reason.to_string(),
-                        presenter_id: slot.presenter_id.clone(),
-                        request_token,
-                    }),
-                },
-            );
+) -> bool {
+    let request_token = {
+        let guard = jobs.lock().unwrap();
+        match guard.get(key) {
+            Some(slot)
+                if slot.attempt_id == attempt_id
+                    && matches!(
+                        slot.state,
+                        SlotState::Cancelling | SlotState::Finalizing
+                    ) =>
+            {
+                slot.request_token.clone()
+            }
+            _ => return false,
+        }
+    };
+    let identity = AttemptIdentity::new(
+        key.0.clone(),
+        key.1.clone(),
+        attempt_id,
+        request_token,
+    );
+    if let Err(e) = persist_uncertain_record(store, &identity, reason) {
+        eprintln!(
+            "pptx narration: could not persist uncertain-cleanup record for attempt \
+             {attempt_id}: {e}; the key stays blocked in memory for this session"
+        );
+    }
+    {
+        let mut guard = jobs.lock().unwrap();
+        if let Some(slot) = guard.get(key) {
+            if slot.attempt_id == attempt_id
+                && matches!(
+                    slot.state,
+                    SlotState::Cancelling | SlotState::Finalizing
+                )
+            {
+                let presenter_id = slot.presenter_id.clone();
+                let request_token = slot.request_token.clone();
+                guard.insert(
+                    key.clone(),
+                    Slot {
+                        attempt_id: attempt_id.to_string(),
+                        presenter_id,
+                        request_token: request_token.clone(),
+                        state: SlotState::UncertainCleanup(UncertainEvidence {
+                            owner: None,
+                            reason: reason.to_string(),
+                            presenter_id: slot.presenter_id.clone(),
+                            request_token,
+                        }),
+                    },
+                );
+                return true;
+            }
+            if slot.attempt_id == attempt_id
+                && matches!(slot.state, SlotState::UncertainCleanup(_))
+            {
+                // The owner settled unproved under us — the key is
+                // already blocked with the owner's record, and the
+                // durable record just persisted agrees with it.
+                return false;
+            }
         }
     }
+    // The marker is gone and no uncertain record replaced it: the
+    // owner settled with proof under us. Release the durable
+    // record this call just persisted, so the key does not stay
+    // blocked over a proved-dead tree.
+    let _ = release_durable_record(
+        store,
+        &identity,
+        "released_proved",
+        "marker settled with proof while the uncertainty was being recorded; \
+         releasing the just-written record",
+    );
+    false
 }
 
 /// The launch error arm of `run_synthesis_blocking` (fix round 13).
@@ -1367,6 +2375,7 @@ fn transition_marker_to_uncertain(
 /// no silent fallback to single-process cancellation.
 fn handle_launch_failure(
     jobs: &Arc<Mutex<HashMap<JobKey, Slot>>>,
+    store: &Arc<Mutex<SynthesisDurableStore>>,
     key: &JobKey,
     attempt_id: &str,
     presenter_id: &str,
@@ -1387,6 +2396,7 @@ fn handle_launch_failure(
     );
     install_uncertain(
         jobs,
+        store,
         key,
         attempt_id,
         UncertainEvidence {
@@ -1424,6 +2434,7 @@ enum InstallOutcome {
 /// uncertainty — never a clean cancel.
 fn install_launched(
     jobs: &Arc<Mutex<HashMap<JobKey, Slot>>>,
+    store: &Arc<Mutex<SynthesisDurableStore>>,
     key: &JobKey,
     attempt_id: &str,
     presenter_id: &str,
@@ -1457,11 +2468,15 @@ fn install_launched(
         }
         Install::CancelRequested => {
             drop(guard);
-            install_cancel_termination(jobs, key, attempt_id, presenter_id, request_token, launched)
+            install_cancel_termination(
+                jobs, store, key, attempt_id, presenter_id, request_token, launched,
+            )
         }
         Install::Gone => {
             drop(guard);
-            install_gone_termination(jobs, key, attempt_id, presenter_id, request_token, launched)
+            install_gone_termination(
+                jobs, store, key, attempt_id, presenter_id, request_token, launched,
+            )
         }
     }
 }
@@ -1472,6 +2487,7 @@ fn install_launched(
 /// with the owner retained and report the uncertainty.
 fn install_cancel_termination(
     jobs: &Arc<Mutex<HashMap<JobKey, Slot>>>,
+    store: &Arc<Mutex<SynthesisDurableStore>>,
     key: &JobKey,
     attempt_id: &str,
     presenter_id: &str,
@@ -1492,6 +2508,7 @@ fn install_cancel_termination(
             );
             install_uncertain(
                 jobs,
+                store,
                 key,
                 attempt_id,
                 UncertainEvidence {
@@ -1520,6 +2537,7 @@ fn install_cancel_termination(
 /// assume.
 fn install_gone_termination(
     jobs: &Arc<Mutex<HashMap<JobKey, Slot>>>,
+    store: &Arc<Mutex<SynthesisDurableStore>>,
     key: &JobKey,
     attempt_id: &str,
     presenter_id: &str,
@@ -1541,6 +2559,7 @@ fn install_gone_termination(
             );
             install_uncertain(
                 jobs,
+                store,
                 key,
                 attempt_id,
                 UncertainEvidence {
@@ -1575,6 +2594,7 @@ fn install_gone_termination(
 #[allow(clippy::too_many_arguments)]
 fn finish_synthesis(
     jobs: &Arc<Mutex<HashMap<JobKey, Slot>>>,
+    store: &Arc<Mutex<SynthesisDurableStore>>,
     key: &JobKey,
     attempt_id: &str,
     presenter_id: &str,
@@ -1594,6 +2614,13 @@ fn finish_synthesis(
                 .to_string(),
         );
     }
+
+    // Test-only proof gate (fix round 14): when armed, signal that
+    // proof is about to start and wait for the test to release it,
+    // so a test can assert the key stays blocked DURING proof.
+    // Never compiled into the shipped binary.
+    #[cfg(test)]
+    wait_for_proof_gate();
 
     let mut owned = owned;
     let mut tree_uncertain = false;
@@ -1652,16 +2679,15 @@ fn finish_synthesis(
     // and fail — never consume a late publication over it.
     if let Some(join_err) = reader_failure {
         if let Some(process) = owned.take() {
-            install_uncertain(
+            settle_finalizing_uncertain(
                 jobs,
+                store,
                 key,
                 attempt_id,
-                UncertainEvidence {
-                    owner: Some(process),
-                    reason: format!("reader drain unproved: {join_err}"),
-                    presenter_id: presenter_id.to_string(),
-                    request_token: request_token.to_string(),
-                },
+                process,
+                format!("reader drain unproved: {join_err}"),
+                presenter_id,
+                request_token,
             );
         }
         return failed_result(format!(
@@ -1698,18 +2724,17 @@ fn finish_synthesis(
             // over it — block the key and fail instead.
             if tree_uncertain {
                 if let Some(process) = owned.take() {
-                    install_uncertain(
+                    settle_finalizing_uncertain(
                         jobs,
+                        store,
                         key,
                         attempt_id,
-                        UncertainEvidence {
-                            owner: Some(process),
-                            reason: format!(
-                                "timeout: tree cleanup unproved after termination attempt: {e}"
-                            ),
-                            presenter_id: presenter_id.to_string(),
-                            request_token: request_token.to_string(),
-                        },
+                        process,
+                        format!(
+                            "timeout: tree cleanup unproved after termination attempt: {e}"
+                        ),
+                        presenter_id,
+                        request_token,
                     );
                 }
                 return failed_result(format!(
@@ -1722,17 +2747,28 @@ fn finish_synthesis(
             // and could have completed that rename an instant before
             // the termination landed. Never report a timeout over a
             // take that is actually sitting on disk, durably
-            // published (fix round 3, P1.3 residual).
-            if out_wav.is_file() {
-                return reconciled_late_publish_result(
+            // published (fix round 3, P1.3 residual). Fix round 14:
+            // the `Finalizing` marker is settled only now, after
+            // proof — never before it.
+            let result = if out_wav.is_file() {
+                reconciled_late_publish_result(
                     out_wav,
                     attempt_id,
                     presenter_id,
                     &key.0,
                     &key.1,
-                );
-            }
-            failed_result(e)
+                )
+            } else {
+                failed_result(e)
+            };
+            settle_finalizing_proved(
+                jobs,
+                store,
+                key,
+                attempt_id,
+                "timeout: worker finalization proved the tree dead",
+            );
+            result
         }
         Some(Ok(code)) => {
             if tree_uncertain {
@@ -1742,17 +2778,16 @@ fn finish_synthesis(
                 // publication override that uncertainty with an
                 // `ok` result — block the key and fail instead.
                 if let Some(process) = owned.take() {
-                    install_uncertain(
+                    settle_finalizing_uncertain(
                         jobs,
+                        store,
                         key,
                         attempt_id,
-                        UncertainEvidence {
-                            owner: Some(process),
-                            reason: "sidecar exited but its process tree could not be proved dead"
-                                .to_string(),
-                            presenter_id: presenter_id.to_string(),
-                            request_token: request_token.to_string(),
-                        },
+                        process,
+                        "sidecar exited but its process tree could not be proved dead"
+                            .to_string(),
+                        presenter_id,
+                        request_token,
                     );
                 }
                 return failed_result(
@@ -1762,14 +2797,24 @@ fn finish_synthesis(
                         .to_string(),
                 );
             }
-            parse_sidecar_result(
+            // Fix round 14: the `Finalizing` marker is settled
+            // only now, after proof — never before it.
+            let result = parse_sidecar_result(
                 code == 0,
                 &stdout_bytes,
                 &stderr_bytes,
                 attempt_id,
                 presenter_id,
                 out_wav,
-            )
+            );
+            settle_finalizing_proved(
+                jobs,
+                store,
+                key,
+                attempt_id,
+                "direct exit: worker finalization proved the tree dead",
+            );
+            result
         }
     }
 }
@@ -2308,6 +3353,11 @@ enum CancelStep {
     /// in flight for this exact attempt and the worker is waiting
     /// on it (fix round 13).
     Cancelling,
+    /// A `Finalizing` marker is in place — the worker owns
+    /// finalization for this exact attempt and its terminal result
+    /// is imminent (fix round 14). There is nothing for a cancel
+    /// to take; the marker is left untouched.
+    Finalizing,
     /// No slot for this exact attempt (already finished, never
     /// started, or superseded), or the attempt is already in the
     /// blocking uncertain state (already terminal).
@@ -2351,20 +3401,54 @@ fn terminate_taken(taken: Option<OwnedProcess>, attempt_id: &str) -> TerminateTa
 /// once the tree has been proved dead (fix round 13). A no-op when
 /// the slot is gone or belongs to another attempt. Only called with
 /// proof in hand; never used to free a key over an unproved tree.
+/// Fix round 14: removing an uncertain record also releases its
+/// durable record, so a restart does not re-block a key whose tree
+/// was proved dead. Removing a `Cancelling` marker releases a
+/// durable record too when one exists (shutdown, or a timed-out
+/// worker wait, may have persisted uncertainty while the canceller
+/// was still proving the tree).
 fn remove_marker_or_uncertain(
     jobs: &Arc<Mutex<HashMap<JobKey, Slot>>>,
+    store: &Arc<Mutex<SynthesisDurableStore>>,
     key: &JobKey,
     attempt_id: &str,
 ) {
-    let mut guard = jobs.lock().unwrap();
-    if let Some(slot) = guard.get(key) {
-        if slot.attempt_id == attempt_id
-            && matches!(
-                slot.state,
-                SlotState::Cancelling | SlotState::UncertainCleanup(_)
-            )
-        {
-            guard.remove(key);
+    let release_token: Option<String> = {
+        let mut guard = jobs.lock().unwrap();
+        if let Some(slot) = guard.get(key) {
+            if slot.attempt_id == attempt_id
+                && matches!(
+                    slot.state,
+                    SlotState::Cancelling | SlotState::UncertainCleanup(_)
+                )
+            {
+                let request_token = slot.request_token.clone();
+                guard.remove(key);
+                Some(request_token)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    if let Some(request_token) = release_token {
+        if let Err(e) = release_durable_record(
+            store,
+            &AttemptIdentity::new(
+                key.0.clone(),
+                key.1.clone(),
+                attempt_id,
+                request_token,
+            ),
+            "released_proved",
+            "canceller termination proved the tree dead",
+        ) {
+            eprintln!(
+                "pptx narration: proved termination for attempt {attempt_id} could not release \
+                 its durable uncertain record: {e}; the key stays durable-blocked until an \
+                 operator releases it"
+            );
         }
     }
 }
@@ -2377,6 +3461,7 @@ fn remove_marker_or_uncertain(
 /// `UncertainCleanup` record.
 fn settle_taken_termination(
     jobs: &Arc<Mutex<HashMap<JobKey, Slot>>>,
+    store: &Arc<Mutex<SynthesisDurableStore>>,
     key: &JobKey,
     attempt_id: &str,
     presenter_id: &str,
@@ -2385,7 +3470,7 @@ fn settle_taken_termination(
 ) -> Result<(), String> {
     match outcome {
         TerminateTaken::Proved => {
-            remove_marker_or_uncertain(jobs, key, attempt_id);
+            remove_marker_or_uncertain(jobs, store, key, attempt_id);
             Ok(())
         }
         TerminateTaken::Unproved(process, e) => {
@@ -2394,6 +3479,7 @@ fn settle_taken_termination(
             );
             install_uncertain(
                 jobs,
+                store,
                 key,
                 attempt_id,
                 UncertainEvidence {
@@ -2414,6 +3500,7 @@ fn settle_taken_termination(
 /// report the uncertainty as an error.
 fn terminate_and_settle(
     jobs: &Arc<Mutex<HashMap<JobKey, Slot>>>,
+    store: &Arc<Mutex<SynthesisDurableStore>>,
     key: &JobKey,
     attempt_id: &str,
     presenter_id: &str,
@@ -2421,7 +3508,7 @@ fn terminate_and_settle(
     taken: Option<OwnedProcess>,
 ) -> Result<bool, String> {
     let outcome = terminate_taken(taken, attempt_id);
-    settle_taken_termination(jobs, key, attempt_id, presenter_id, request_token, outcome)?;
+    settle_taken_termination(jobs, store, key, attempt_id, presenter_id, request_token, outcome)?;
     Ok(true)
 }
 
@@ -2445,6 +3532,7 @@ fn terminate_and_settle(
 /// so the UI is unaffected, but the uncertainty is on the record.
 fn cancel_synthesis_step(
     jobs: &Arc<Mutex<HashMap<JobKey, Slot>>>,
+    store: &Arc<Mutex<SynthesisDurableStore>>,
     key: &JobKey,
     attempt_id: &str,
 ) -> Result<bool, String> {
@@ -2465,12 +3553,17 @@ fn cancel_synthesis_step(
             SlotState::Reserved => CancelStep::MarkRequested,
             SlotState::CancelRequested => CancelStep::AlreadyRequested,
             SlotState::Cancelling => CancelStep::Cancelling,
+            SlotState::Finalizing => CancelStep::Finalizing,
             SlotState::UncertainCleanup(_) => CancelStep::Stale,
         },
         _ => CancelStep::Stale,
     };
     match step {
         CancelStep::Stale => Ok(false),
+        // Fix round 14: finalizing is worker-owned — the terminal
+        // result is imminent and there is no owner to take. Report
+        // nothing to cancel and leave the marker untouched.
+        CancelStep::Finalizing => Ok(false),
         CancelStep::AlreadyRequested | CancelStep::Cancelling => Ok(true),
         CancelStep::MarkRequested => {
             // The mutex was held throughout, so the state cannot have
@@ -2507,7 +3600,7 @@ fn cancel_synthesis_step(
                 );
             }
             drop(guard);
-            terminate_and_settle(jobs, key, attempt_id, &presenter_id, &request_token, taken)
+            terminate_and_settle(jobs, store, key, attempt_id, &presenter_id, &request_token, taken)
         }
         CancelStep::Take => {
             let presenter_id = guard
@@ -2532,7 +3625,7 @@ fn cancel_synthesis_step(
                 },
             );
             drop(guard);
-            terminate_and_settle(jobs, key, attempt_id, &presenter_id, &request_token, taken)
+            terminate_and_settle(jobs, store, key, attempt_id, &presenter_id, &request_token, taken)
         }
     }
 }
@@ -2560,7 +3653,7 @@ pub fn pptx_video_cancel_synthesis_step(
     attempt_id: String,
     jobs: tauri::State<'_, SynthesisJobs>,
 ) -> Result<bool, String> {
-    cancel_synthesis_step(&jobs.0, &(project_id, step_id), &attempt_id)
+    cancel_synthesis_step(&jobs.0, &jobs.1, &(project_id, step_id), &attempt_id)
 }
 
 /// Which way the shutdown sweep goes for one slot.
@@ -2571,8 +3664,8 @@ enum ShutdownStep {
     /// The slot is still `Reserved` — record the request so its
     /// worker refuses the launch / terminates at install.
     MarkRequested,
-    /// Already requested, already cancelling, already uncertain, or
-    /// no slot — nothing to do.
+    /// Already requested, already cancelling, already uncertain,
+    /// already finalizing, or no slot — nothing to do.
     Skip,
 }
 
@@ -2609,6 +3702,7 @@ pub fn shutdown_all_synthesis_jobs(
                     SlotState::Reserved => ShutdownStep::MarkRequested,
                     SlotState::CancelRequested
                     | SlotState::Cancelling
+                    | SlotState::Finalizing
                     | SlotState::UncertainCleanup(_) => ShutdownStep::Skip,
                 },
                 None => ShutdownStep::Skip,
@@ -2668,6 +3762,7 @@ pub fn shutdown_all_synthesis_jobs(
         };
         if settle_taken_termination(
             &jobs.0,
+            &jobs.1,
             &key,
             &attempt_id,
             &presenter_id,
@@ -2679,7 +3774,69 @@ pub fn shutdown_all_synthesis_jobs(
             unproved.push((project_id, step_id, attempt_id));
         }
     }
+    // Fix round 14: markers left by others — a `Cancelling` marker
+    // whose canceller is still terminating, or a `Finalizing`
+    // marker whose worker is still proving the tree — are waited
+    // on (bounded by the remaining budget) and then transitioned
+    // to ownerless uncertainty, persisted durably, when they do
+    // not settle. Without this the process would exit with the
+    // marker lost from memory and no record of the unproved tree.
+    settle_leftover_markers_at_shutdown(&jobs.0, &jobs.1, deadline, &mut unproved);
     unproved
+}
+
+/// Wait for leftover `Cancelling` / `Finalizing` markers to settle
+/// at shutdown, then block the unsettled ones (fix round 14).
+/// The markers' owners (a canceller, or the worker finalizing)
+/// settle them when their termination/proof completes; this sweep
+/// only acts when they do not settle within the remaining budget.
+/// Each unsettled marker is transitioned to an ownerless uncertain
+/// record (persisted durably) and reported as unproved. Markers
+/// that settle while this sweep waits are left alone — their owner
+/// already removed them or installed uncertainty.
+fn settle_leftover_markers_at_shutdown(
+    jobs: &Arc<Mutex<HashMap<JobKey, Slot>>>,
+    store: &Arc<Mutex<SynthesisDurableStore>>,
+    deadline: Instant,
+    unproved: &mut Vec<(String, String, String)>,
+) {
+    loop {
+        let leftover: Vec<(JobKey, String)> = {
+            let guard = jobs.lock().unwrap();
+            guard
+                .iter()
+                .filter_map(|(key, slot)| {
+                    if matches!(
+                        slot.state,
+                        SlotState::Cancelling | SlotState::Finalizing
+                    ) {
+                        Some((key.clone(), slot.attempt_id.clone()))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        if leftover.is_empty() {
+            return;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            for (key, attempt_id) in leftover {
+                if transition_marker_to_uncertain(
+                    jobs,
+                    store,
+                    &key,
+                    &attempt_id,
+                    "shutdown: termination/finalization did not settle within the shutdown budget",
+                ) {
+                    unproved.push((key.0, key.1, attempt_id));
+                }
+            }
+            return;
+        }
+        std::thread::sleep(std::cmp::min(remaining, Duration::from_millis(150)));
+    }
 }
 
 /// Re-attempt tree proof on a retained uncertain attempt (fix round
@@ -2696,9 +3853,18 @@ pub fn shutdown_all_synthesis_jobs(
 ///   stays blocked pending operator recovery — never silently freed.
 fn reconcile_synthesis_step(
     jobs: &Arc<Mutex<HashMap<JobKey, Slot>>>,
+    store: &Arc<Mutex<SynthesisDurableStore>>,
     key: &JobKey,
     attempt_id: &str,
 ) -> Result<bool, String> {
+    // Fix round 14: restore first, so a durable-only record (the
+    // process restarted since the uncertainty was recorded) is
+    // visible here; and install the restored slot when the key is
+    // durable-blocked for this attempt but has no in-memory slot.
+    ensure_durable_restored(jobs, store);
+    if !jobs.lock().unwrap().contains_key(key) {
+        install_restored_slot(jobs, store, key, attempt_id)?;
+    }
     // Take the owner out of the uncertain slot under the lock (the
     // slot stays as an ownerless uncertain record while the proof
     // runs, so a concurrent retry still fails closed); re-attempt
@@ -2754,14 +3920,44 @@ fn reconcile_synthesis_step(
             }
         },
     }
-    // Proof succeeded: remove the blocking record.
-    let mut guard = jobs.lock().unwrap();
-    if let Some(slot) = guard.get(key) {
-        if slot.attempt_id == attempt_id && matches!(slot.state, SlotState::UncertainCleanup(_)) {
-            guard.remove(key);
+    // Proof succeeded: remove the blocking record — and release
+    // its durable record, so a restart does not re-block the key.
+    // Fix round 14: when the durable release cannot be appended,
+    // the key stays blocked and the in-memory record is retained,
+    // so a later reconcile can re-attempt the release.
+    let request_token = {
+        let guard = jobs.lock().unwrap();
+        match guard.get(key) {
+            Some(slot)
+                if slot.attempt_id == attempt_id
+                    && matches!(slot.state, SlotState::UncertainCleanup(_)) =>
+            {
+                Some(slot.request_token.clone())
+            }
+            _ => None,
         }
+    };
+    let Some(request_token) = request_token else {
+        // The record vanished under us (an operator or a
+        // concurrent settle removed it) — the proof still holds,
+        // so this is a success.
+        return Ok(true);
+    };
+    match release_durable_record(
+        store,
+        &AttemptIdentity::new(key.0.clone(), key.1.clone(), attempt_id, request_token),
+        "released_proved",
+        "reconciliation proved the tree dead",
+    ) {
+        Ok(_) => {
+            jobs.lock().unwrap().remove(key);
+            Ok(true)
+        }
+        Err(e) => Err(format!(
+            "reconciliation proved the tree dead for attempt {attempt_id}, but its durable \
+             uncertain record could not be released ({e}); the step stays blocked"
+        )),
     }
-    Ok(true)
 }
 
 /// Reconcile a step whose synthesis cleanup could not be proved
@@ -2771,7 +3967,12 @@ fn reconcile_synthesis_step(
 /// in a blocking uncertain state for this attempt (nothing to
 /// reconcile). `Err` means the tree is still unproved and the key
 /// stays blocked. Called by the UI after a failed-uncertain result,
-/// or by an operator recovery flow.
+/// or by an operator recovery flow. Fix round 14: restores the
+/// durable store first (a restart since the uncertainty was
+/// recorded), installs the restored slot when the key is
+/// durable-blocked but has no in-memory slot, and releases the
+/// durable record on a proved reconciliation — so a restart does
+/// not re-block a key whose tree was proved dead.
 #[tauri::command]
 pub fn pptx_video_reconcile_synthesis_step(
     project_id: String,
@@ -2779,7 +3980,311 @@ pub fn pptx_video_reconcile_synthesis_step(
     attempt_id: String,
     jobs: tauri::State<'_, SynthesisJobs>,
 ) -> Result<bool, String> {
-    reconcile_synthesis_step(&jobs.0, &(project_id, step_id), &attempt_id)
+    reconcile_synthesis_step(&jobs.0, &jobs.1, &(project_id, step_id), &attempt_id)
+}
+
+/// Typed operator authorization for a blocked-step recovery (fix
+/// round 14): a bare boolean would be too easy to pass by accident
+/// and would leave no record of why. The operator must explicitly
+/// confirm (and say why) — the confirmation and reason are written
+/// into the durable release record, so the recovery is auditable
+/// after the fact.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorRecoveryAuthorization {
+    /// The operator verified out of band that the old tree is dead
+    /// (release) or that the store is repaired / the key is
+    /// reconciled (clear). Must be true — `false` is a refusal,
+    /// never a silent no-op.
+    pub operator_confirmed: bool,
+    /// Why the operator is satisfied (free text, recorded in the
+    /// durable record). Never a path, hash, or narration text.
+    pub reason: String,
+}
+
+/// Release a step blocked by an unproved tree cleanup whose owner
+/// is gone (fix round 14) — a launch failure that could not prove
+/// the tree empty, or a shutdown/cancellation whose termination
+/// outlived the process. The tree cannot be re-proved from a
+/// retained owner (there is none), so the release rests entirely on
+/// the operator's typed authorization: the exact attempt identity
+/// (project, step, attempt, request token) must match the durable
+/// record, the latest durable record must be "uncertain", and the
+/// operator must confirm out of band that the old tree is dead.
+/// On success an "operator_released" record is appended (the
+/// release is itself durable) and the key is free for retry.
+/// Returns `Ok(false)` when the attempt has no blocking record
+/// (nothing to release). A live attempt is never released — cancel
+/// or finish it first. No JS caller wires this yet — the UI
+/// reconciliation flow gains it in a later slice; it is callable
+/// via `invoke` today.
+#[tauri::command]
+pub fn pptx_video_release_blocked_synthesis_step(
+    project_id: String,
+    step_id: String,
+    attempt_id: String,
+    request_token: String,
+    authorization: OperatorRecoveryAuthorization,
+    jobs: tauri::State<'_, SynthesisJobs>,
+) -> Result<bool, String> {
+    let project_id = validate_id_component("project_id", &project_id)?;
+    let step_id = validate_id_component("step_id", &step_id)?;
+    let attempt_id = validate_id_component("attempt_id", &attempt_id)?;
+    release_blocked_synthesis_step(
+        &jobs.0,
+        &jobs.1,
+        &(project_id, step_id),
+        &attempt_id,
+        &request_token,
+        &authorization,
+    )
+}
+
+fn release_blocked_synthesis_step(
+    jobs: &Arc<Mutex<HashMap<JobKey, Slot>>>,
+    store: &Arc<Mutex<SynthesisDurableStore>>,
+    key: &JobKey,
+    attempt_id: &str,
+    request_token: &str,
+    authorization: &OperatorRecoveryAuthorization,
+) -> Result<bool, String> {
+    if !authorization.operator_confirmed {
+        return Err(
+            "operator recovery refused: the operator did not confirm the old tree is dead"
+                .to_string(),
+        );
+    }
+    if authorization.reason.trim().is_empty() {
+        return Err(
+            "operator recovery refused: a reason is required (it is recorded in the durable record)"
+                .to_string(),
+        );
+    }
+    ensure_durable_restored(jobs, store);
+    // A live attempt is never released — cancel or finish it first.
+    {
+        let guard = jobs.lock().unwrap();
+        if let Some(slot) = guard.get(key) {
+            if slot.attempt_id == attempt_id
+                && !matches!(slot.state, SlotState::UncertainCleanup(_))
+            {
+                return Err(format!(
+                    "attempt {attempt_id} is still live; cancel or finish it first"
+                ));
+            }
+        }
+    }
+    let identity = AttemptIdentity::new(
+        key.0.clone(),
+        key.1.clone(),
+        attempt_id,
+        request_token,
+    );
+    // Distinguish "no blocking record" from "wrong token": the
+    // token binds the release to the exact dispatch, and a token
+    // mismatch is an error, not a silent no-op.
+    {
+        let guard = store.lock().unwrap();
+        let Some(dir) = guard.dir.clone() else {
+            return Err(
+                "synthesis attempt record store is not bound (LOCALAPPDATA is not set)"
+                    .to_string(),
+            );
+        };
+        let (records, warnings) = load_attempt_records(&dir);
+        if !warnings.is_empty() {
+            return Err(format!(
+                "synthesis attempt record store {} is not clean ({} warning(s); first: {})",
+                dir.display(),
+                warnings.len(),
+                warnings[0]
+            ));
+        }
+        match latest_durable_record_for_attempt(&records, key, attempt_id) {
+            None => return Ok(false),
+            Some(latest) if latest.request_token != request_token => {
+                return Err(format!(
+                    "request token does not match the blocked attempt {attempt_id}; refusing the release"
+                ));
+            }
+            Some(latest) if latest.disposition != "uncertain" => return Ok(false),
+            Some(_) => {}
+        }
+    }
+    let released = release_durable_record(
+        store,
+        &identity,
+        "operator_released",
+        &format!("operator recovery: {}", authorization.reason.trim()),
+    )?;
+    if !released {
+        return Ok(false);
+    }
+    // Drop the in-memory record for this exact attempt, if any.
+    {
+        let mut guard = jobs.lock().unwrap();
+        if let Some(slot) = guard.get(key) {
+            if slot.attempt_id == attempt_id
+                && matches!(slot.state, SlotState::UncertainCleanup(_))
+            {
+                guard.remove(key);
+            }
+        }
+    }
+    eprintln!(
+        "pptx narration: operator released blocked step {:?} attempt {attempt_id}: {}",
+        key,
+        authorization.reason.trim()
+    );
+    Ok(true)
+}
+
+/// The latest durable record for one (project, step, attempt),
+/// ignoring the request token: the highest generation wins, with
+/// the last line in file order breaking a same-generation tie.
+/// Used where the caller must distinguish a token mismatch from
+/// "no record at all" (the operator release).
+fn latest_durable_record_for_attempt<'a>(
+    records: &'a [AttemptRecord],
+    key: &JobKey,
+    attempt_id: &str,
+) -> Option<&'a AttemptRecord> {
+    records
+        .iter()
+        .filter(|r| r.project_id == key.0 && r.step_id == key.1 && r.attempt_id == attempt_id)
+        .max_by_key(|r| r.generation)
+}
+
+/// Attempts for one key whose latest durable record is uncertain.
+fn unresolved_durable_attempts<'a>(
+    records: &'a [AttemptRecord],
+    key: &JobKey,
+) -> Vec<&'a AttemptRecord> {
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut out = Vec::new();
+    for r in records {
+        if r.project_id != key.0 || r.step_id != key.1 {
+            continue;
+        }
+        if !seen.insert((r.attempt_id.clone(), r.request_token.clone())) {
+            continue;
+        }
+        let identity =
+            AttemptIdentity::new(&r.project_id, &r.step_id, &r.attempt_id, &r.request_token);
+        if let Some(latest) = latest_durable_record(records, &identity) {
+            if latest.disposition == "uncertain" {
+                out.push(latest);
+            }
+        }
+    }
+    out
+}
+
+/// Clear a durable-store block (fix round 14): the global
+/// store-unavailable poison (malformed/unreadable store) or one
+/// key's poison (more than one unresolved uncertain attempt).
+/// Pass no project/step to clear the global block, or both to
+/// clear one key's poison — never one without the other. The store
+/// is re-read before clearing: a global clear is refused while the
+/// store still loads with warnings (repair it first), and a key
+/// clear is refused while the key still has more than one
+/// unresolved uncertain attempt (release attempts first). A global
+/// clear re-runs the restore afterwards, so a repaired store's
+/// uncertain records block again at once instead of waiting for
+/// the next restart. Typed operator authorization is required, as
+/// for the release. No JS caller wires this yet — callable via
+/// `invoke` today.
+#[tauri::command]
+pub fn pptx_video_clear_synthesis_store_block(
+    project_id: Option<String>,
+    step_id: Option<String>,
+    authorization: OperatorRecoveryAuthorization,
+    jobs: tauri::State<'_, SynthesisJobs>,
+) -> Result<bool, String> {
+    let key = match (project_id, step_id) {
+        (None, None) => None,
+        (Some(project_id), Some(step_id)) => Some((
+            validate_id_component("project_id", &project_id)?,
+            validate_id_component("step_id", &step_id)?,
+        )),
+        _ => {
+            return Err(
+                "clear requires both a project id and a step id (one key), or neither (the whole store)"
+                    .to_string(),
+            );
+        }
+    };
+    clear_synthesis_store_block(&jobs.0, &jobs.1, key.as_ref(), &authorization)
+}
+
+fn clear_synthesis_store_block(
+    jobs: &Arc<Mutex<HashMap<JobKey, Slot>>>,
+    store: &Arc<Mutex<SynthesisDurableStore>>,
+    key: Option<&JobKey>,
+    authorization: &OperatorRecoveryAuthorization,
+) -> Result<bool, String> {
+    if !authorization.operator_confirmed {
+        return Err(
+            "operator clear refused: the operator did not confirm the store is repaired / the key is reconciled"
+                .to_string(),
+        );
+    }
+    if authorization.reason.trim().is_empty() {
+        return Err(
+            "operator clear refused: a reason is required (it is recorded in the app log)"
+                .to_string(),
+        );
+    }
+    ensure_durable_restored(jobs, store);
+    let mut guard = store.lock().unwrap();
+    let Some(dir) = guard.dir.clone() else {
+        return Err(
+            "synthesis attempt record store is not bound (LOCALAPPDATA is not set)".to_string(),
+        );
+    };
+    let (records, warnings) = load_attempt_records(&dir);
+    match key {
+        None => {
+            // Global clear: refused while the store still warns.
+            if !warnings.is_empty() {
+                return Err(format!(
+                    "store block cannot be cleared: the record store {} still loads with {} warning(s); first: {}; repair the store first",
+                    dir.display(),
+                    warnings.len(),
+                    warnings[0]
+                ));
+            }
+            let had_block = guard.unavailable.take().is_some();
+            // Re-run the restore, so a repaired store's uncertain
+            // records block again at once instead of waiting for
+            // the next restart.
+            guard.restore_done = false;
+            drop(guard);
+            ensure_durable_restored(jobs, store);
+            eprintln!(
+                "pptx narration: operator cleared the synthesis store block: {}",
+                authorization.reason.trim()
+            );
+            Ok(had_block)
+        }
+        Some(key) => {
+            // Per-key clear: refused while the key still has more
+            // than one unresolved uncertain attempt.
+            let unresolved = unresolved_durable_attempts(&records, key);
+            if unresolved.len() > 1 {
+                return Err(format!(
+                    "key {key:?} still has {} unresolved uncertain attempts; release all but one before clearing the block",
+                    unresolved.len()
+                ));
+            }
+            let had_poison = guard.poisoned_keys.remove(key).is_some();
+            eprintln!(
+                "pptx narration: operator cleared the synthesis store block for key {key:?}: {}",
+                authorization.reason.trim()
+            );
+            Ok(had_poison)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3503,7 +5008,7 @@ mod tests {
 
     #[test]
     fn cancel_with_the_wrong_attempt_id_never_touches_a_newer_attempts_child() {
-        let jobs = Arc::new(Mutex::new(HashMap::<JobKey, Slot>::new()));
+        let (jobs, store) = test_jobs();
         let key: JobKey = ("proj-1".to_string(), "step-shared".to_string());
         let old_attempt = "att-old".to_string();
         let new_attempt = "att-new".to_string();
@@ -3520,7 +5025,7 @@ mod tests {
 
         // A stale cancel for the OLD (already-finished) attempt arrives
         // after a NEW attempt has already taken over the same key.
-        let jobs_state = SynthesisJobs(jobs.clone());
+        let jobs_state = SynthesisJobs(jobs.clone(), store.clone());
         let cancelled = {
             let guard = jobs_state.0.lock().unwrap();
             guard.get(&key).map(|s| s.attempt_id == old_attempt).unwrap_or(false)
@@ -4562,7 +6067,7 @@ mod tests {
 
     #[test]
     fn shutdown_terminates_live_trees() {
-        let jobs = SynthesisJobs(Arc::new(Mutex::new(HashMap::<JobKey, Slot>::new())));
+        let jobs = test_synthesis_jobs();
         let key: JobKey = ("proj-1".to_string(), "step-shutdown".to_string());
         let attempt_id = "att-shutdown".to_string();
         let owned = spawn_sleeper(30);
@@ -4638,9 +6143,91 @@ mod tests {
         out_wav
     }
 
+    /// A fresh jobs map bound to a fresh temporary durable store
+    /// (fix round 14): one isolated store per test, so no test
+    /// reads another test's records and no test touches the real
+    /// `%LOCALAPPDATA%` store. The directory is left under the
+    /// system temp dir (same class of test litter as the real
+    /// project dirs these tests already leave behind).
+    static TEST_STORE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn test_jobs() -> (
+        Arc<Mutex<HashMap<JobKey, Slot>>>,
+        Arc<Mutex<SynthesisDurableStore>>,
+    ) {
+        let n = TEST_STORE_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "forge-synthesis-records-test-{}-{n}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        (
+            Arc::new(Mutex::new(HashMap::<JobKey, Slot>::new())),
+            Arc::new(Mutex::new(SynthesisDurableStore::for_dir(dir))),
+        )
+    }
+
+    /// A `SynthesisJobs` bound to a fresh temporary durable store
+    /// (fix round 14), for tests that drive the `SynthesisJobs`
+    /// struct itself (shutdown, cancel commands).
+    fn test_synthesis_jobs() -> SynthesisJobs {
+        let (jobs, store) = test_jobs();
+        SynthesisJobs(jobs, store)
+    }
+
+    /// The durable store directory behind a test jobs pair, so a
+    /// test can simulate a restart (a fresh jobs map + fresh store
+    /// handle over the same directory) or inspect the records.
+    fn test_store_dir(store: &Arc<Mutex<SynthesisDurableStore>>) -> PathBuf {
+        store
+            .lock()
+            .unwrap()
+            .dir
+            .clone()
+            .expect("a test store always has a directory")
+    }
+
+    /// The latest durable record for one exact identity in a test
+    /// store, or `None` when the attempt has no records.
+    fn latest_test_record(
+        store: &Arc<Mutex<SynthesisDurableStore>>,
+        identity: &AttemptIdentity,
+    ) -> Option<AttemptRecord> {
+        let dir = test_store_dir(store);
+        let (records, warnings) = load_attempt_records(&dir);
+        assert!(
+            warnings.is_empty(),
+            "the test store must load cleanly: {warnings:?}"
+        );
+        latest_durable_record(&records, identity).cloned()
+    }
+
+    /// Serializes the proof-gate tests (fix round 14): the gate is
+    /// process-wide and tests run in parallel, so each gate test
+    /// holds this lock for its whole body.
+    static GATE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Arm the proof gate. Returns `(started, release)`: the test
+    /// waits on `started` until `finish_synthesis` reaches proof,
+    /// asserts while proof is paused, then sends on `release` to
+    /// let proof run.
+    fn arm_proof_gate() -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *PROOF_GATE.lock().unwrap() = Some(ProofGate {
+            started: started_tx,
+            release: release_rx,
+        });
+        (started_rx, release_tx)
+    }
+
+    fn disarm_proof_gate() {
+        *PROOF_GATE.lock().unwrap() = None;
+    }
+
     #[test]
     fn explicit_cancel_with_terminate_failure_blocks_the_key_until_reconciled() {
-        let jobs = Arc::new(Mutex::new(HashMap::<JobKey, Slot>::new()));
+        let (jobs, store) = test_jobs();
         let key: JobKey = ("proj-fr13-cancel".to_string(), "step-cancel".to_string());
         let attempt_id = unique_attempt("att-fr13-cancel");
         let owned = spawn_sleeper(30);
@@ -4657,7 +6244,7 @@ mod tests {
 
         // The cancel must NOT report success: the tree could not be
         // proved dead, so the key stays blocked.
-        let err = cancel_synthesis_step(&jobs, &key, &attempt_id)
+        let err = cancel_synthesis_step(&jobs, &store, &key, &attempt_id)
             .expect_err("an unproved termination must be an error, never Ok(true)");
         assert!(
             err.contains("could not prove"),
@@ -4684,7 +6271,7 @@ mod tests {
         }
 
         // Reconciliation while the fault is still set stays blocked.
-        let reconciled = reconcile_synthesis_step(&jobs, &key, &attempt_id);
+        let reconciled = reconcile_synthesis_step(&jobs, &store, &key, &attempt_id);
         assert!(
             reconciled.is_err(),
             "reconcile must fail while the tree is still unproved: {reconciled:?}"
@@ -4695,18 +6282,33 @@ mod tests {
         // and frees the key.
         clear_retained_proof_fault(&jobs, &key, &attempt_id);
         assert!(
-            reconcile_synthesis_step(&jobs, &key, &attempt_id).unwrap(),
+            reconcile_synthesis_step(&jobs, &store, &key, &attempt_id).unwrap(),
             "reconcile must release the key once the tree can be proved dead"
         );
         assert!(
             !jobs.lock().unwrap().contains_key(&key),
             "the key must be free after reconciliation"
         );
+        // Fix round 14: the reconcile also releases the durable
+        // record, so a restart after the release does not re-block.
+        let identity = AttemptIdentity::new(
+            key.0.clone(),
+            key.1.clone(),
+            &attempt_id,
+            "req-fr13-cancel",
+        );
+        let record = latest_test_record(&store, &identity)
+            .expect("the reconcile must release the durable record");
+        assert_eq!(
+            record.disposition, "released_proved",
+            "the durable record must say released_proved, got: {}",
+            record.disposition
+        );
     }
 
     #[test]
     fn install_time_cancel_with_terminate_failure_blocks_the_key_until_reconciled() {
-        let jobs = Arc::new(Mutex::new(HashMap::<JobKey, Slot>::new()));
+        let (jobs, store) = test_jobs();
         let key: JobKey = ("proj-fr13-install".to_string(), "step-install".to_string());
         let attempt_id = unique_attempt("att-fr13-install");
         jobs.lock().unwrap().insert(
@@ -4729,6 +6331,7 @@ mod tests {
         owned.set_fail_proof(true);
         let outcome = install_launched(
             &jobs,
+            &store,
             &key,
             &attempt_id,
             PRESENTER,
@@ -4759,9 +6362,9 @@ mod tests {
             "the key must be blocked after an unproved install-time cancel"
         );
 
-        assert!(reconcile_synthesis_step(&jobs, &key, &attempt_id).is_err());
+        assert!(reconcile_synthesis_step(&jobs, &store, &key, &attempt_id).is_err());
         clear_retained_proof_fault(&jobs, &key, &attempt_id);
-        assert!(reconcile_synthesis_step(&jobs, &key, &attempt_id).unwrap());
+        assert!(reconcile_synthesis_step(&jobs, &store, &key, &attempt_id).unwrap());
         assert!(!jobs.lock().unwrap().contains_key(&key));
     }
 
@@ -4771,12 +6374,13 @@ mod tests {
         let step_id = "step-timeout";
         let attempt_id = unique_attempt("att-fr13-timeout");
         let out_wav = write_valid_late_publication(project_id, step_id, &attempt_id);
-        let jobs = Arc::new(Mutex::new(HashMap::<JobKey, Slot>::new()));
+        let (jobs, store) = test_jobs();
         let key: JobKey = (project_id.to_string(), step_id.to_string());
         let owned = spawn_sleeper(30);
         owned.set_fail_proof(true);
         let result = finish_synthesis(
             &jobs,
+            &store,
             &key,
             &attempt_id,
             PRESENTER,
@@ -4795,9 +6399,9 @@ mod tests {
             slot_is_uncertain_for(&jobs, &key, &attempt_id),
             "the key must be blocked after an unproved timeout"
         );
-        assert!(reconcile_synthesis_step(&jobs, &key, &attempt_id).is_err());
+        assert!(reconcile_synthesis_step(&jobs, &store, &key, &attempt_id).is_err());
         clear_retained_proof_fault(&jobs, &key, &attempt_id);
-        assert!(reconcile_synthesis_step(&jobs, &key, &attempt_id).unwrap());
+        assert!(reconcile_synthesis_step(&jobs, &store, &key, &attempt_id).unwrap());
         assert!(!jobs.lock().unwrap().contains_key(&key));
         remove_registry_entry(&attempt_id);
     }
@@ -4813,11 +6417,12 @@ mod tests {
         let step_id = "step-timeout-ok";
         let attempt_id = unique_attempt("att-fr13-timeout-ok");
         let out_wav = write_valid_late_publication(project_id, step_id, &attempt_id);
-        let jobs = Arc::new(Mutex::new(HashMap::<JobKey, Slot>::new()));
+        let (jobs, store) = test_jobs();
         let key: JobKey = (project_id.to_string(), step_id.to_string());
         let owned = spawn_sleeper(30);
         let result = finish_synthesis(
             &jobs,
+            &store,
             &key,
             &attempt_id,
             PRESENTER,
@@ -4842,12 +6447,13 @@ mod tests {
         let step_id = "step-direct";
         let attempt_id = unique_attempt("att-fr13-direct");
         let out_wav = write_valid_late_publication(project_id, step_id, &attempt_id);
-        let jobs = Arc::new(Mutex::new(HashMap::<JobKey, Slot>::new()));
+        let (jobs, store) = test_jobs();
         let key: JobKey = (project_id.to_string(), step_id.to_string());
         let owned = spawn_sleeper(30);
         owned.set_fail_proof(true);
         let result = finish_synthesis(
             &jobs,
+            &store,
             &key,
             &attempt_id,
             PRESENTER,
@@ -4866,9 +6472,9 @@ mod tests {
             slot_is_uncertain_for(&jobs, &key, &attempt_id),
             "the key must be blocked after an unproved direct exit"
         );
-        assert!(reconcile_synthesis_step(&jobs, &key, &attempt_id).is_err());
+        assert!(reconcile_synthesis_step(&jobs, &store, &key, &attempt_id).is_err());
         clear_retained_proof_fault(&jobs, &key, &attempt_id);
-        assert!(reconcile_synthesis_step(&jobs, &key, &attempt_id).unwrap());
+        assert!(reconcile_synthesis_step(&jobs, &store, &key, &attempt_id).unwrap());
         assert!(!jobs.lock().unwrap().contains_key(&key));
         remove_registry_entry(&attempt_id);
     }
@@ -4885,11 +6491,12 @@ mod tests {
         let attempt_id = unique_attempt("att-fr13-direct-ok");
         ensure_project_dir(project_id);
         let out_wav = resolve_attempt_wav_path(project_id, step_id, &attempt_id).unwrap();
-        let jobs = Arc::new(Mutex::new(HashMap::<JobKey, Slot>::new()));
+        let (jobs, store) = test_jobs();
         let key: JobKey = (project_id.to_string(), step_id.to_string());
         let owned = spawn_sleeper(30);
         let result = finish_synthesis(
             &jobs,
+            &store,
             &key,
             &attempt_id,
             PRESENTER,
@@ -4909,7 +6516,7 @@ mod tests {
 
     #[test]
     fn shutdown_with_terminate_failure_blocks_the_key_until_reconciled() {
-        let jobs = SynthesisJobs(Arc::new(Mutex::new(HashMap::<JobKey, Slot>::new())));
+        let jobs = test_synthesis_jobs();
         let key: JobKey = (
             "proj-fr13-shutdown".to_string(),
             "step-shutdown".to_string(),
@@ -4937,15 +6544,30 @@ mod tests {
             slot_is_uncertain_for(&jobs.0, &key, &attempt_id),
             "shutdown must retain the unproved attempt as a blocking record, not just log its identity"
         );
-        assert!(reconcile_synthesis_step(&jobs.0, &key, &attempt_id).is_err());
+        assert!(reconcile_synthesis_step(&jobs.0, &jobs.1, &key, &attempt_id).is_err());
         clear_retained_proof_fault(&jobs.0, &key, &attempt_id);
-        assert!(reconcile_synthesis_step(&jobs.0, &key, &attempt_id).unwrap());
+        assert!(reconcile_synthesis_step(&jobs.0, &jobs.1, &key, &attempt_id).unwrap());
         assert!(!jobs.0.lock().unwrap().contains_key(&key));
+        // Fix round 14: the reconcile also releases the durable
+        // record, so a restart after the release does not re-block.
+        let identity = AttemptIdentity::new(
+            key.0.clone(),
+            key.1.clone(),
+            &attempt_id,
+            "req-fr13-shutdown",
+        );
+        let record = latest_test_record(&jobs.1, &identity)
+            .expect("the reconcile must release the durable record");
+        assert_eq!(
+            record.disposition, "released_proved",
+            "the durable record must say released_proved, got: {}",
+            record.disposition
+        );
     }
 
     #[test]
     fn launch_failure_polarity_proved_empty_frees_the_key_and_uncertain_blocks_it() {
-        let jobs = Arc::new(Mutex::new(HashMap::<JobKey, Slot>::new()));
+        let (jobs, store) = test_jobs();
         let key: JobKey = ("proj-fr13-launch".to_string(), "step-launch".to_string());
         let attempt_id = unique_attempt("att-fr13-launch");
 
@@ -4962,6 +6584,7 @@ mod tests {
         );
         let proved = handle_launch_failure(
             &jobs,
+            &store,
             &key,
             &attempt_id,
             PRESENTER,
@@ -4990,6 +6613,7 @@ mod tests {
         );
         let uncertain = handle_launch_failure(
             &jobs,
+            &store,
             &key,
             &attempt_id,
             PRESENTER,
@@ -5015,11 +6639,26 @@ mod tests {
             slot_is_uncertain_for(&jobs, &key, &attempt_id),
             "an uncertain launch failure must block the key"
         );
+        // Fix round 14: the ownerless uncertainty is persisted
+        // durably, so a restart cannot retry without proof.
+        let identity = AttemptIdentity::new(
+            key.0.clone(),
+            key.1.clone(),
+            &attempt_id,
+            "req-fr13-launch",
+        );
+        let record = latest_test_record(&store, &identity)
+            .expect("an uncertain launch failure must persist its record durably");
+        assert_eq!(
+            record.disposition, "uncertain",
+            "the durable record must be uncertain, got: {}",
+            record.disposition
+        );
 
         // An ownerless uncertain record has no tree handle to
         // re-prove, so reconcile keeps it blocked rather than
         // silently freeing it.
-        let reconciled = reconcile_synthesis_step(&jobs, &key, &attempt_id);
+        let reconciled = reconcile_synthesis_step(&jobs, &store, &key, &attempt_id);
         assert!(
             reconciled.is_err(),
             "an ownerless uncertain record must stay blocked: {reconciled:?}"
@@ -5039,12 +6678,13 @@ mod tests {
         let step_id = "step-reader";
         let attempt_id = unique_attempt("att-fr13-reader");
         let out_wav = write_valid_late_publication(project_id, step_id, &attempt_id);
-        let jobs = Arc::new(Mutex::new(HashMap::<JobKey, Slot>::new()));
+        let (jobs, store) = test_jobs();
         let key: JobKey = (project_id.to_string(), step_id.to_string());
         let owned = spawn_sleeper(30);
         owned.set_fail_proof(true);
         let result = finish_synthesis(
             &jobs,
+            &store,
             &key,
             &attempt_id,
             PRESENTER,
@@ -5063,23 +6703,23 @@ mod tests {
             slot_is_uncertain_for(&jobs, &key, &attempt_id),
             "the key must be blocked after an unproved reader drain"
         );
-        assert!(reconcile_synthesis_step(&jobs, &key, &attempt_id).is_err());
+        assert!(reconcile_synthesis_step(&jobs, &store, &key, &attempt_id).is_err());
         clear_retained_proof_fault(&jobs, &key, &attempt_id);
-        assert!(reconcile_synthesis_step(&jobs, &key, &attempt_id).unwrap());
+        assert!(reconcile_synthesis_step(&jobs, &store, &key, &attempt_id).unwrap());
         assert!(!jobs.lock().unwrap().contains_key(&key));
         remove_registry_entry(&attempt_id);
     }
 
     #[test]
     fn reconcile_returns_false_for_a_non_uncertain_slot() {
-        let jobs = Arc::new(Mutex::new(HashMap::<JobKey, Slot>::new()));
+        let (jobs, store) = test_jobs();
         let key: JobKey = (
             "proj-fr13-reconcile".to_string(),
             "step-reconcile".to_string(),
         );
         let attempt_id = unique_attempt("att-fr13-reconcile");
         // No slot at all: nothing to reconcile.
-        assert!(!reconcile_synthesis_step(&jobs, &key, &attempt_id).unwrap());
+        assert!(!reconcile_synthesis_step(&jobs, &store, &key, &attempt_id).unwrap());
         // A live Reserved slot is not uncertain: nothing to reconcile.
         jobs.lock().unwrap().insert(
             key.clone(),
@@ -5090,7 +6730,7 @@ mod tests {
                 state: SlotState::Reserved,
             },
         );
-        assert!(!reconcile_synthesis_step(&jobs, &key, &attempt_id).unwrap());
+        assert!(!reconcile_synthesis_step(&jobs, &store, &key, &attempt_id).unwrap());
         assert!(
             jobs.lock().unwrap().contains_key(&key),
             "reconcile must not disturb a live slot"
@@ -5134,6 +6774,441 @@ mod tests {
         assert!(
             jobs.lock().unwrap().contains_key(&key),
             "remove_slot must never remove a blocking uncertain record"
+        );
+        // Fix round 14: the worker-owned Finalizing marker is
+        // equally untouchable — a generic remove must never drop
+        // it mid-proof and free the key over a live tree.
+        jobs.lock().unwrap().insert(
+            key.clone(),
+            Slot {
+                attempt_id: attempt_id.clone(),
+                presenter_id: PRESENTER.to_string(),
+                request_token: "req-fr13-remove".to_string(),
+                state: SlotState::Finalizing,
+            },
+        );
+        remove_slot(&jobs, &key, &attempt_id);
+        assert!(
+            jobs.lock().unwrap().contains_key(&key),
+            "remove_slot must never remove a Finalizing marker"
+        );
+    }
+
+    /// Fix round 14, P1 #1: while the worker owns finalization
+    /// (proof paused at the gate), a concurrent reservation for
+    /// the same key must fail — the key is never empty mid-proof —
+    /// and when proof then fails, the ownership is retained as a
+    /// blocking uncertain record (in memory and durably, so a
+    /// restart still blocks).
+    #[test]
+    fn finalizing_blocks_concurrent_reservation_and_retains_ownership_on_failed_proof() {
+        let _gate_lock = GATE_TEST_LOCK.lock().unwrap();
+        let project_id = "test-fr14-gate";
+        let step_id = "step-gate";
+        let attempt_id = unique_attempt("att-fr14-gate");
+        let out_wav = write_valid_late_publication(project_id, step_id, &attempt_id);
+        let (jobs, store) = test_jobs();
+        let key: JobKey = (project_id.to_string(), step_id.to_string());
+        let owned = spawn_sleeper(30);
+        owned.set_fail_proof(true);
+        jobs.lock().unwrap().insert(
+            key.clone(),
+            Slot {
+                attempt_id: attempt_id.clone(),
+                presenter_id: PRESENTER.to_string(),
+                request_token: "req-fr14-gate".to_string(),
+                state: SlotState::Running(owned),
+            },
+        );
+        // Drive the Running -> Finalizing handoff, exactly as the
+        // worker's direct-exit path does, then pause proof at the
+        // gate in a worker thread.
+        let (started, release) = arm_proof_gate();
+        let jobs2 = jobs.clone();
+        let store2 = store.clone();
+        let key2 = key.clone();
+        let attempt2 = attempt_id.clone();
+        let handle = std::thread::spawn(move || {
+            let taken = take_for_finalizing(&mut jobs2.lock().unwrap(), &key2, &attempt2)
+                .expect("the Running slot must transfer into a Finalizing marker");
+            finish_synthesis(
+                &jobs2,
+                &store2,
+                &key2,
+                &attempt2,
+                PRESENTER,
+                "req-fr14-gate",
+                &out_wav,
+                Some(Ok(0)),
+                false,
+                Some(taken),
+            )
+        });
+        // Proof is now paused at the gate: the key must be blocked.
+        started
+            .recv_timeout(Duration::from_secs(30))
+            .expect("finish_synthesis must reach the proof gate");
+        {
+            let guard = jobs.lock().unwrap();
+            let slot = guard
+                .get(&key)
+                .expect("the Finalizing marker must be present during proof");
+            assert_eq!(slot.attempt_id, attempt_id);
+            assert!(
+                matches!(slot.state, SlotState::Finalizing),
+                "the key must carry a Finalizing marker during proof"
+            );
+        }
+        let reserve_err = try_reserve(
+            &jobs,
+            &store,
+            &key,
+            &unique_attempt("att-fr14-gate-rival"),
+            PRESENTER,
+            "req-fr14-gate-rival",
+        )
+        .expect_err("a concurrent reservation during finalization must fail");
+        assert!(
+            reserve_err.contains("already running"),
+            "expected an already-running reservation error during finalization, got: {reserve_err}"
+        );
+        // Let proof run: it fails (injected fault), so the marker
+        // must become retained uncertainty with the owner — and the
+        // valid late publication must never turn into an `ok`.
+        let _ = release.send(());
+        let result = handle.join().expect("the worker thread must not panic");
+        assert_eq!(
+            result.status, "failed",
+            "failed proof must fail, never consume the late publication as ok"
+        );
+        assert!(
+            slot_is_uncertain_for(&jobs, &key, &attempt_id),
+            "failed proof must retain the owner as a blocking uncertain record"
+        );
+        // The durable record survives: a restart still blocks.
+        let dir = test_store_dir(&store);
+        let jobs3 = Arc::new(Mutex::new(HashMap::<JobKey, Slot>::new()));
+        let store3 = Arc::new(Mutex::new(SynthesisDurableStore::for_dir(dir)));
+        let reserve_err = try_reserve(
+            &jobs3,
+            &store3,
+            &key,
+            &unique_attempt("att-fr14-gate-after-restart"),
+            PRESENTER,
+            "req-fr14-gate-restart",
+        )
+        .expect_err("the key must stay blocked after a restart");
+        assert!(
+            reserve_err.contains("blocked for retry"),
+            "expected a blocked-retry error after restart, got: {reserve_err}"
+        );
+        remove_registry_entry(&attempt_id);
+        disarm_proof_gate();
+    }
+
+    /// Fix round 14, P1 #1 (proved-success control): when proof
+    /// succeeds, the `Finalizing` marker is released only after
+    /// proof and the key frees for a new attempt. (The result
+    /// itself is `failed` here — the unit test feeds no sidecar
+    /// RESULT sentinel — but the key state is what this control
+    /// proves.)
+    #[test]
+    fn finalizing_with_proved_tree_frees_the_key_after_proof() {
+        let _gate_lock = GATE_TEST_LOCK.lock().unwrap();
+        let (jobs, store) = test_jobs();
+        let key: JobKey = ("proj-fr14-gate-ok".to_string(), "step-gate-ok".to_string());
+        let attempt_id = unique_attempt("att-fr14-gate-ok");
+        let mut owned = spawn_sleeper(30);
+        // No fault: proof must succeed. Pre-kill the sleeper so
+        // `wait_tree_empty` returns at once instead of waiting out
+        // the drain budget on a live child.
+        owned
+            .terminate_and_reap(Duration::from_secs(5))
+            .expect("pre-kill the sleeper for the control");
+        jobs.lock().unwrap().insert(
+            key.clone(),
+            Slot {
+                attempt_id: attempt_id.clone(),
+                presenter_id: PRESENTER.to_string(),
+                request_token: "req-fr14-gate-ok".to_string(),
+                state: SlotState::Running(owned),
+            },
+        );
+        let out_wav = resolve_attempt_wav_path(&key.0, &key.1, &attempt_id).unwrap();
+        let (started, release) = arm_proof_gate();
+        let jobs2 = jobs.clone();
+        let store2 = store.clone();
+        let key2 = key.clone();
+        let attempt2 = attempt_id.clone();
+        let handle = std::thread::spawn(move || {
+            let taken = take_for_finalizing(&mut jobs2.lock().unwrap(), &key2, &attempt2)
+                .expect("the Running slot must transfer into a Finalizing marker");
+            finish_synthesis(
+                &jobs2,
+                &store2,
+                &key2,
+                &attempt2,
+                PRESENTER,
+                "req-fr14-gate-ok",
+                &out_wav,
+                Some(Ok(0)),
+                false,
+                Some(taken),
+            )
+        });
+        started
+            .recv_timeout(Duration::from_secs(30))
+            .expect("finish_synthesis must reach the proof gate");
+        {
+            let guard = jobs.lock().unwrap();
+            let slot = guard
+                .get(&key)
+                .expect("the Finalizing marker must be present during proof");
+            assert!(matches!(slot.state, SlotState::Finalizing));
+        }
+        let reserve_err = try_reserve(
+            &jobs,
+            &store,
+            &key,
+            &unique_attempt("att-fr14-gate-ok-rival"),
+            PRESENTER,
+            "req-fr14-gate-ok-rival",
+        )
+        .expect_err("a concurrent reservation during finalization must fail");
+        assert!(reserve_err.contains("already running"));
+        let _ = release.send(());
+        let _result = handle.join().expect("the worker thread must not panic");
+        assert!(
+            !jobs.lock().unwrap().contains_key(&key),
+            "proved finalization must free the key"
+        );
+        assert!(
+            try_reserve(
+                &jobs,
+                &store,
+                &key,
+                &unique_attempt("att-fr14-gate-ok-next"),
+                PRESENTER,
+                "req-fr14-gate-ok-next",
+            )
+            .is_ok(),
+            "a new attempt must be able to reserve the freed key"
+        );
+        disarm_proof_gate();
+    }
+
+    /// Fix round 14, P1 #1: a cancel arriving while the worker
+    /// owns finalization must not touch the marker — the worker
+    /// settles it once proof completes.
+    #[test]
+    fn cancel_while_finalizing_leaves_the_marker_untouched() {
+        let (jobs, store) = test_jobs();
+        let key: JobKey = ("proj-fr14-cancel-fin".to_string(), "step-cancel-fin".to_string());
+        let attempt_id = unique_attempt("att-fr14-cancel-fin");
+        jobs.lock().unwrap().insert(
+            key.clone(),
+            Slot {
+                attempt_id: attempt_id.clone(),
+                presenter_id: PRESENTER.to_string(),
+                request_token: "req-fr14-cancel-fin".to_string(),
+                state: SlotState::Finalizing,
+            },
+        );
+        assert!(
+            !cancel_synthesis_step(&jobs, &store, &key, &attempt_id).unwrap(),
+            "a cancel during finalization must report no action, never remove the marker"
+        );
+        let guard = jobs.lock().unwrap();
+        let slot = guard
+            .get(&key)
+            .expect("the Finalizing marker must survive a cancel");
+        assert!(
+            matches!(slot.state, SlotState::Finalizing),
+            "the marker must still be Finalizing after the cancel"
+        );
+    }
+
+    /// Fix round 14, P1 #1 + P1 #2: shutdown waits for a
+    /// `Finalizing` marker to settle, and when it does not settle
+    /// within the budget the marker becomes ownerless uncertainty
+    /// — in memory and durably, so a restart still blocks.
+    #[test]
+    fn shutdown_blocks_an_unsettled_finalizing_marker() {
+        let jobs = test_synthesis_jobs();
+        let key: JobKey = (
+            "proj-fr14-shutdown-fin".to_string(),
+            "step-shutdown-fin".to_string(),
+        );
+        let attempt_id = unique_attempt("att-fr14-shutdown-fin");
+        jobs.0.lock().unwrap().insert(
+            key.clone(),
+            Slot {
+                attempt_id: attempt_id.clone(),
+                presenter_id: PRESENTER.to_string(),
+                request_token: "req-fr14-shutdown-fin".to_string(),
+                state: SlotState::Finalizing,
+            },
+        );
+        let unproved = shutdown_all_synthesis_jobs(&jobs, Duration::from_secs(1));
+        assert_eq!(
+            unproved.len(),
+            1,
+            "the unsettled Finalizing marker must be reported as unproved: {unproved:?}"
+        );
+        assert_eq!(unproved[0].2, attempt_id);
+        assert!(
+            slot_is_uncertain_for(&jobs.0, &key, &attempt_id),
+            "shutdown must retain the unsettled marker as a blocking record"
+        );
+        let identity = AttemptIdentity::new(
+            key.0.clone(),
+            key.1.clone(),
+            &attempt_id,
+            "req-fr14-shutdown-fin",
+        );
+        let record = latest_test_record(&jobs.1, &identity)
+            .expect("shutdown must persist the uncertainty durably");
+        assert_eq!(
+            record.disposition, "uncertain",
+            "the durable record must be uncertain, got: {}",
+            record.disposition
+        );
+    }
+
+    /// Fix round 14, P1 #2: ownerless uncertainty (as an unproved
+    /// launch failure would leave it) survives a restart — a fresh
+    /// jobs map + fresh store handle over the same directory still
+    /// refuses the key — until an operator release with the exact
+    /// request token, which frees the key and records the release
+    /// durably. A wrong token is an error, never a silent no-op.
+    #[test]
+    fn durable_uncertainty_survives_restart_until_operator_release() {
+        let (jobs, store) = test_jobs();
+        let key: JobKey = ("proj-fr14-restart".to_string(), "step-restart".to_string());
+        let attempt_id = unique_attempt("att-fr14-restart");
+        let token = "req-fr14-restart";
+        install_uncertain(
+            &jobs,
+            &store,
+            &key,
+            &attempt_id,
+            UncertainEvidence {
+                owner: None,
+                reason: "test: unproved launch".to_string(),
+                presenter_id: PRESENTER.to_string(),
+                request_token: token.to_string(),
+            },
+        );
+        assert!(
+            slot_is_uncertain_for(&jobs, &key, &attempt_id),
+            "the key must be blocked in memory after the uncertain install"
+        );
+        // Simulate a restart: a fresh jobs map + fresh store handle
+        // over the same directory.
+        let dir = test_store_dir(&store);
+        let jobs2 = Arc::new(Mutex::new(HashMap::<JobKey, Slot>::new()));
+        let store2 = Arc::new(Mutex::new(SynthesisDurableStore::for_dir(dir)));
+        let reserve_err = try_reserve(
+            &jobs2,
+            &store2,
+            &key,
+            &unique_attempt("att-fr14-restart-rival"),
+            PRESENTER,
+            "req-fr14-restart-rival",
+        )
+        .expect_err("a restarted app must still refuse the blocked key");
+        assert!(
+            reserve_err.contains("blocked for retry"),
+            "expected a blocked-retry error after restart, got: {reserve_err}"
+        );
+        let auth = OperatorRecoveryAuthorization {
+            operator_confirmed: true,
+            reason: "test recovery".to_string(),
+        };
+        let err = release_blocked_synthesis_step(
+            &jobs2,
+            &store2,
+            &key,
+            &attempt_id,
+            "req-wrong-token",
+            &auth,
+        )
+        .expect_err("a token mismatch must be an error, never a silent no-op");
+        assert!(
+            err.contains("does not match"),
+            "expected a token-mismatch error, got: {err}"
+        );
+        assert!(
+            release_blocked_synthesis_step(&jobs2, &store2, &key, &attempt_id, token, &auth)
+                .unwrap(),
+            "the exact-token release must succeed"
+        );
+        assert!(
+            try_reserve(
+                &jobs2,
+                &store2,
+                &key,
+                &unique_attempt("att-fr14-restart-after"),
+                PRESENTER,
+                "req-fr14-restart-after",
+            )
+            .is_ok(),
+            "the key must free for a new attempt after the operator release"
+        );
+        let identity = AttemptIdentity::new(key.0.clone(), key.1.clone(), &attempt_id, token);
+        let record = latest_test_record(&store2, &identity)
+            .expect("the operator release must be recorded durably");
+        assert_eq!(
+            record.disposition, "operator_released",
+            "the durable record must say operator_released, got: {}",
+            record.disposition
+        );
+    }
+
+    /// Fix round 14, P1 #2: a malformed durable store fails
+    /// closed — no new reservation may proceed — until an operator
+    /// repairs the store and clears the block, after which
+    /// reservation works again.
+    #[test]
+    fn malformed_durable_store_fails_closed_until_repaired() {
+        let (jobs, store) = test_jobs();
+        let dir = test_store_dir(&store);
+        std::fs::write(dir.join("garbage.jsonl"), "this is not a framed record\n").unwrap();
+        let key: JobKey = ("proj-fr14-malformed".to_string(), "step-malformed".to_string());
+        let err = try_reserve(
+            &jobs,
+            &store,
+            &key,
+            &unique_attempt("att-fr14-malformed"),
+            PRESENTER,
+            "req-fr14-malformed",
+        )
+        .expect_err("a malformed store must fail closed, never reserve");
+        assert!(
+            err.contains("unavailable") || err.contains("blocked"),
+            "expected a store-blocked error, got: {err}"
+        );
+        // Repair the store, then clear the block: reservation works.
+        std::fs::remove_file(dir.join("garbage.jsonl")).unwrap();
+        let auth = OperatorRecoveryAuthorization {
+            operator_confirmed: true,
+            reason: "test repair".to_string(),
+        };
+        assert!(
+            clear_synthesis_store_block(&jobs, &store, None, &auth).unwrap(),
+            "clearing the block after repair must report that a block was held"
+        );
+        assert!(
+            try_reserve(
+                &jobs,
+                &store,
+                &key,
+                &unique_attempt("att-fr14-malformed-2"),
+                PRESENTER,
+                "req-fr14-malformed-2",
+            )
+            .is_ok(),
+            "reservation must work again once the store is repaired and the block cleared"
         );
     }
 }

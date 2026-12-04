@@ -7316,6 +7316,8 @@ fn main() {
             pptx_narration_synthesis::pptx_video_synthesize_step,
             pptx_narration_synthesis::pptx_video_cancel_synthesis_step,
             pptx_narration_synthesis::pptx_video_reconcile_synthesis_step,
+            pptx_narration_synthesis::pptx_video_release_blocked_synthesis_step,
+            pptx_narration_synthesis::pptx_video_clear_synthesis_store_block,
             session_store::forge_session_get,
             session_store::forge_session_set,
             session_store::forge_session_clear,
