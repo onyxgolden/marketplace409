@@ -771,6 +771,13 @@ describe("createPptxSynthesisHandler", () => {
     // registration resolves. A later resolution re-runs the
     // post-readiness gate as a second line of defense and must not
     // double-settle or overwrite the dispose-time outcome.
+    // Fix round 11 (FR10 review, P2 suspended synthesize promise):
+    // disposal must ALSO settle the original synthesize() promise
+    // itself — the caller must not stay suspended forever when the
+    // registration never resolves. The promise is therefore awaited
+    // BEFORE the listener is ever resolved, raced against a short
+    // timer so a regression fails fast and loudly instead of hanging
+    // the suite on a vitest timeout.
     const h = makeDeferredHarness();
     const promise = h.handler.synthesize(h.stepId, PRESENTER);
     const token = findStep(h.manifest, h.stepId).synthesisRequestToken;
@@ -794,10 +801,24 @@ describe("createPptxSynthesisHandler", () => {
     expect(h.abandoned).toEqual([]);
     expect(h.handler.cancel(h.stepId)).toBe(false);
     const settledManifest = h.manifest;
-    // The registration resolves only AFTER disposal: the suspended
-    // synthesize wakes, the gate re-runs, and its settlement must be
-    // a no-op — same manifest object (no second publish), same error,
-    // still no invoke.
+    // Fix round 11: the original promise settles at dispose time —
+    // WITHOUT the listener ever resolving. If the abandonment signal
+    // regressed, this race reports TIMEOUT instead of hanging.
+    let timer;
+    const settledByDispose = await Promise.race([
+      promise.then(() => "settled"),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve("TIMEOUT"), 1000);
+      }),
+    ]);
+    clearTimeout(timer);
+    expect(settledByDispose).toBe("settled");
+    expect(h.invokeCalls).toEqual([]);
+    expect(h.manifest).toBe(settledManifest);
+    // The registration resolves only AFTER disposal (and after the
+    // promise already settled): the suspended synthesize has already
+    // returned, so there is no second wake — same manifest object,
+    // same error, still no invoke.
     h.resolveListen(() => {});
     await promise;
     expect(h.invokeCalls).toEqual([]);
@@ -805,6 +826,51 @@ describe("createPptxSynthesisHandler", () => {
     expect(findStep(h.manifest, h.stepId).synthesisError).toBe(
       "Narration synthesis was not started: the narration view was closed before the event listener was ready.",
     );
+  });
+
+  it("dispose unblocks a superseded pending request too — no suspended synthesize is left behind", async () => {
+    // Fix round 11: two synthesizes for the same step can both be
+    // awaiting registration (the second supersedes the first). The
+    // stepId-keyed pendingDispatch map holds only the newest entry,
+    // so disposal must unblock the superseded call through its own
+    // per-call abandonment signal, not through the map — otherwise
+    // the first promise stays suspended forever when registration
+    // never settles, even though its manifest outcome is already a
+    // no-op on the stale token.
+    const h = makeDeferredHarness();
+    const first = h.handler.synthesize(h.stepId, PRESENTER);
+    await flushTicks();
+    const second = h.handler.synthesize(h.stepId, PRESENTER);
+    await flushTicks();
+    expect(h.invokeCalls).toEqual([]);
+    const secondToken = findStep(h.manifest, h.stepId).synthesisRequestToken;
+    expect(secondToken).toBeTruthy();
+    // Dispose while registration is STILL pending — no resolve.
+    h.handler.dispose();
+    // Both promises settle at dispose time, without the listener ever
+    // resolving; nothing was invoked; the step is settled under the
+    // current (second) token.
+    let timer;
+    const bothSettled = await Promise.race([
+      Promise.all([first, second]).then(() => "settled"),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve("TIMEOUT"), 1000);
+      }),
+    ]);
+    clearTimeout(timer);
+    expect(bothSettled).toBe("settled");
+    expect(h.invokeCalls).toEqual([]);
+    const step = findStep(h.manifest, h.stepId);
+    expect(step.synthesisRequestToken).toBeNull();
+    expect(step.needsSynthesis).toBe(false);
+    expect(step.synthesisError).toBe(
+      "Narration synthesis was not started: the narration view was closed before the event listener was ready.",
+    );
+    expect(step.audio).toBeNull();
+    // A late registration resolution still cannot dispatch anything.
+    h.resolveListen(() => {});
+    await flushTicks();
+    expect(h.invokeCalls).toEqual([]);
   });
 
   it("a late listener rejection after dispose cannot double-settle", async () => {

@@ -81,6 +81,24 @@
 // registration promise re-runs the gate, and the token-conditional
 // settlement no-ops there, so it can never double-settle or touch a
 // newer token minted after the panel re-opens.
+//
+// Fix round 11 (FR10 review, P2 suspended synthesize promise): the
+// FR10 settlement fixed the manifest but NOT the suspended caller —
+// `synthesize()` still awaited `listenerReady` with nothing to wake
+// it, so the original promise stayed pending forever when registration
+// never settled, contradicting the documented contract that the
+// promise resolves once its terminal outcome has been applied.
+// `dispose()` therefore also resolves a per-request abandonment
+// signal (`pendingAbandonment`) that each `synthesize()` races
+// against the registration promise. The signal is tracked per
+// synthesize CALL, not per step: a superseded request shares its
+// stepId with the request that replaced it, so the stepId-keyed
+// `pendingDispatch` map holds only the newest entry — a per-call set
+// is what lets disposal unblock every suspended caller, including a
+// superseded one whose manifest settlement is already a no-op on the
+// stale token. The post-readiness gate is retained unchanged: when
+// the signal wins the race it re-runs and returns without invoking,
+// and when registration wins it runs as before.
 
 import {
   applySynthesisStarted,
@@ -217,6 +235,19 @@ export function createPptxSynthesisHandler(options) {
   // so a superseding request never inherits a cancel meant for the
   // request it replaced.
   const pendingCancel = new Map();
+  // Per-synthesize-CALL abandonment resolvers for requests currently
+  // awaiting `listenerReady`. Fix round 11 (FR10 review, P2 suspended
+  // synthesize promise): `dispose()` resolves every resolver in this
+  // set, so each suspended `synthesize()` returns without waiting for
+  // listener registration. Tracked per call — NOT keyed by stepId —
+  // because a superseded request shares its stepId with the request
+  // that replaced it and the stepId-keyed `pendingDispatch` map holds
+  // only the newest entry; a per-call set is the only way disposal
+  // unblocks a superseded caller too. Each resolver is removed when
+  // its call leaves the readiness wait (dispatch, abandonment, or
+  // registration failure), so the set holds exactly the calls that
+  // are still suspended on the wait.
+  const pendingAbandonment = new Set();
 
   let unlisten = null;
   let disposeRequested = false;
@@ -439,7 +470,11 @@ export function createPptxSynthesisHandler(options) {
    * itself settles a still-pending request first (see `dispose`), so
    * this gate is the second line of defense for a registration
    * promise that resolves or rejects only after disposal — its
-   * settlement then no-ops on the already-cleared token. Once the
+   * settlement then no-ops on the already-cleared token. Fix round
+   * 11: the wait itself races the registration promise against a
+   * per-request abandonment signal resolved by `dispose()`, so the
+   * suspended call RETURNS at disposal even when registration never
+   * settles — the promise no longer stays pending forever. Once the
    * invoke has started, the request is dispatched and disposal no
    * longer stops it; its outcome still settles through the
    * token-conditional helpers.
@@ -455,10 +490,31 @@ export function createPptxSynthesisHandler(options) {
     publish(getManifest(), owningManifest);
     inFlight.set(stepId, requestToken);
     pendingDispatch.set(stepId, { requestToken, owningManifest });
+    // Fix round 11 (FR10 review, P2 suspended synthesize promise):
+    // the per-call abandonment signal this request races against
+    // listener registration. `dispose()` resolves it when it settles
+    // this request, so the suspended call returns even when the
+    // registration promise never settles. The resolver is tracked in
+    // `pendingAbandonment` (per call, not per step) and removed when
+    // this call leaves the wait.
+    let resolveAbandoned;
+    const abandoned = new Promise((resolve) => {
+      resolveAbandoned = resolve;
+    });
     const snapshot = findStep(owningManifest, stepId).synthesisRequestSnapshot;
     if (!listenerEstablished) {
+      pendingAbandonment.add(resolveAbandoned);
       try {
-        await listenerReady;
+        // Fix round 11: race registration against this request's
+        // abandonment signal. When disposal wins, the post-readiness
+        // gate below re-runs and returns without invoking (disposal
+        // already settled the manifest); when registration wins, the
+        // gate runs as before. A registration rejection still rejects
+        // the race and fails the step closed through the catch below.
+        // A superseded request's signal is resolved by disposal too,
+        // so it returns rather than staying suspended on a wait its
+        // replacement no longer needs.
+        await Promise.race([listenerReady, abandoned]);
       } catch {
         settlePreDispatch(
           stepId,
@@ -468,6 +524,8 @@ export function createPptxSynthesisHandler(options) {
         );
         cleanupPreDispatch(stepId, requestToken);
         return;
+      } finally {
+        pendingAbandonment.delete(resolveAbandoned);
       }
     }
     // Pre-dispatch gate (fix round 9, FR8 review P1
@@ -586,12 +644,19 @@ export function createPptxSynthesisHandler(options) {
    * manifest (live path when this project is still live, abandoned
    * path when the panel moved on), so it persists through the panel's
    * normal save queue and the step is not stuck "in flight" when the
-   * view re-opens. The post-readiness gate in `synthesize` is retained
-   * as a second line of defense: when the registration promise later
-   * resolves or rejects, the gate re-runs and its settlement no-ops
-   * on the already-cleared token, so it can never double-settle or
-   * touch a newer token. A request already DISPATCHED keeps its
-   * existing semantics — disposal after the invoke does not stop it. */
+   * view re-opens. Fix round 11 (FR10 review, P2 suspended synthesize
+   * promise): disposal ALSO resolves every pending abandonment
+   * signal, so each suspended `synthesize()` call returns at dispose
+   * time instead of staying pending forever on a registration promise
+   * that never settles — including a superseded request, whose
+   * manifest settlement is already a no-op on the stale token but
+   * whose promise must still return. The post-readiness gate in
+   * `synthesize` is retained as a second line of defense: when the
+   * registration promise later resolves or rejects, the gate re-runs
+   * and its settlement no-ops on the already-cleared token, so it can
+   * never double-settle or touch a newer token. A request already
+   * DISPATCHED keeps its existing semantics — disposal after the
+   * invoke does not stop it. */
   function dispose() {
     disposeRequested = true;
     pendingCancel.clear();
@@ -615,6 +680,18 @@ export function createPptxSynthesisHandler(options) {
         /* the token stays unsettled only if the step is gone; keep going */
       }
       cleanupPreDispatch(stepId, entry.requestToken);
+    }
+    // Fix round 11: unblock every suspended `synthesize()` — each call
+    // is racing its own abandonment signal against the registration
+    // promise, which may never settle. Resolving after the settlements
+    // above (and while this synchronous dispose still runs) means a
+    // woken continuation can only re-run the post-readiness gate once
+    // disposal has finished, so the manifest outcome is already
+    // applied when it returns. A superseded request's signal is
+    // resolved too: its gate settlement no-ops on the stale token,
+    // but its promise must still return.
+    for (const resolveAbandoned of [...pendingAbandonment]) {
+      resolveAbandoned();
     }
     if (unlisten) {
       const u = unlisten;
