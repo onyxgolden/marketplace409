@@ -925,6 +925,54 @@ def test_presenter_lock_released_on_exception(tmp_path):
         pass
 
 
+# --- output_authority_lock: fix round 5, P1.1 residual #3 -----------------
+# (keyed by destination, not presenter, so two DIFFERENT presenters racing
+# on the SAME final path genuinely exclude each other).
+
+def test_output_authority_lock_times_out_when_held_for_the_same_destination(tmp_path):
+    import threading
+
+    dest = str(tmp_path / "out" / "att-1.wav")
+    acquired = threading.Event()
+    release = threading.Event()
+
+    def holder():
+        with lib.output_authority_lock(tmp_path, dest):
+            acquired.set()
+            release.wait(timeout=10)
+
+    t = threading.Thread(target=holder, daemon=True)
+    t.start()
+    try:
+        assert acquired.wait(timeout=5)
+        with pytest.raises(TimeoutError, match="timed out"):
+            with lib.output_authority_lock(tmp_path, dest, timeout=0.3):
+                pass
+    finally:
+        release.set()
+        t.join(timeout=5)
+
+
+def test_output_authority_lock_is_per_destination_not_per_presenter(tmp_path):
+    # The whole point of this lock (fix round 5, P1.1 residual #3): two
+    # callers racing on DIFFERENT destinations must never contend on it,
+    # even though `presenter_lock` alone cannot tell two presenters
+    # targeting the SAME destination apart from two presenters targeting
+    # different ones.
+    with lib.output_authority_lock(tmp_path, str(tmp_path / "out" / "att-1.wav")):
+        with lib.output_authority_lock(tmp_path, str(tmp_path / "out" / "att-2.wav")):
+            pass
+
+
+def test_output_authority_lock_released_on_exception(tmp_path):
+    dest = str(tmp_path / "out" / "att-1.wav")
+    with pytest.raises(RuntimeError, match="boom"):
+        with lib.output_authority_lock(tmp_path, dest):
+            raise RuntimeError("boom")
+    with lib.output_authority_lock(tmp_path, dest, timeout=1):
+        pass
+
+
 def test_presenter_lock_cross_process_contention(tmp_path):
     """A second PROCESS holding the lock must block this process.
 

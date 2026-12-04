@@ -45,6 +45,7 @@ from narration_lib import (  # noqa: E402
     build_vtt,
     canonical_script_sha256,
     marker_path,
+    output_authority_lock,
     presenter_id_valid,
     presenter_lock,
     resolve_contained_path,
@@ -53,6 +54,7 @@ from narration_lib import (  # noqa: E402
     validate_result_dict,
     validate_script_dict,
     verify_job_binding,
+    verify_project_owns_step,
 )
 
 import managed_output_store as store  # noqa: E402
@@ -1686,18 +1688,7 @@ def _generate_segments(root, job_dir, script, presenter_id, checkpoints_dir,
     return segment_results, segment_wavs
 
 
-def upsert_pptx_managed_output(root: Path, presenter_id: str, attempt_id: str,
-                               output_file: str, output_sha256: str) -> None:
-    """Record a completed PPTX step-synthesis take in the SAME
-    ``managed-outputs.json`` registry ``upsert_managed_output`` writes for
-    job renders (fix round 2, P1 consent lifecycle: "ensure the revocation
-    inventory offers explicit deletion of project-owned derivatives" --
-    the revocation transaction must see PPTX takes in the one place it
-    already reads, not a second untracked registry). Keyed by
-    ``attempt_id`` (the PPTX equivalent of ``job_id`` -- there is no job
-    for an ad-hoc text synthesis), tagged ``kind: "pptx_step"`` so a
-    consumer can tell the two shapes apart without guessing from the
-    output path."""
+def _load_managed_outputs_registry(root: Path) -> dict:
     path = root / "managed-outputs.json"
     doc = {"version": 1, "outputs": []}
     if path.is_file():
@@ -1714,13 +1705,58 @@ def upsert_pptx_managed_output(root: Path, presenter_id: str, attempt_id: str,
         # under no shared lock at all -- is broader than this fix round;
         # not attempted here.)
         doc = load_json(path)
-    # Fix round 4 (P1.1 residual): dedup was keyed on `job_id` alone, so a
-    # colliding attempt_id across two DIFFERENT destinations (a real risk
-    # for a direct/manual CLI caller that does not get the Rust layer's
-    # own per-call uniqueness guarantee) would silently drop the OTHER
-    # destination's entry when upserting this one. A row is now only ever
-    # replaced when it is genuinely the SAME take (same attempt_id AND
-    # same output_file), never merely the same attempt_id string.
+    return doc
+
+
+def conflicting_pptx_managed_output(doc: dict, attempt_id: str, output_file: str) -> dict | None:
+    """Fix round 5 (P1.1 residual #2, direction-reversal from fix round
+    4): round 4 keyed registry dedup on `(job_id, output_file)`
+    specifically so a colliding attempt_id across two DIFFERENT
+    destinations would no longer drop the other destination's row -- but
+    the reviewer was explicit that this "converts an identity collision
+    into two active rows instead of refusing it." Attempt identity must
+    be globally unambiguous within this managed-output authority domain:
+    the SAME attempt_id is only ever allowed to refer to the SAME
+    output_file (an idempotent re-publish of the same take); the same
+    attempt_id appearing with a DIFFERENT output_file is a genuine
+    conflict. Returns the conflicting existing row, or ``None`` if there
+    is none. Extracted as its own function (fix round 5) so
+    ``_publish_synthesis_output`` can run this check BEFORE the
+    irreversible ``os.replace``, not only inside the registry write that
+    follows it -- raising only after the file was already renamed into
+    place would both leave an unregistered orphan final file on disk and
+    break ``synthesize_text``'s documented "never raises" contract."""
+    existing = [o for o in doc.get("outputs", [])
+                if isinstance(o, dict) and o.get("job_id") == attempt_id]
+    conflicting = [o for o in existing if o.get("output_file") != output_file]
+    return conflicting[0] if conflicting else None
+
+
+def upsert_pptx_managed_output(root: Path, presenter_id: str, attempt_id: str,
+                               output_file: str, output_sha256: str) -> None:
+    """Record a completed PPTX step-synthesis take in the SAME
+    ``managed-outputs.json`` registry ``upsert_managed_output`` writes for
+    job renders (fix round 2, P1 consent lifecycle: "ensure the revocation
+    inventory offers explicit deletion of project-owned derivatives" --
+    the revocation transaction must see PPTX takes in the one place it
+    already reads, not a second untracked registry). Keyed by
+    ``attempt_id`` (the PPTX equivalent of ``job_id`` -- there is no job
+    for an ad-hoc text synthesis), tagged ``kind: "pptx_step"`` so a
+    consumer can tell the two shapes apart without guessing from the
+    output path. Raises ``RuntimeError`` if `attempt_id` already names a
+    different destination (see ``conflicting_pptx_managed_output``) --
+    callers that must not raise past a well-defined boundary (e.g.
+    ``_publish_synthesis_output``) check that function themselves first,
+    before taking any irreversible action, rather than relying on this
+    raise as their only guard."""
+    doc = _load_managed_outputs_registry(root)
+    conflicting = conflicting_pptx_managed_output(doc, attempt_id, output_file)
+    if conflicting:
+        raise RuntimeError(
+            f"attempt_id {attempt_id!r} is already registered against a "
+            f"different output_file ({conflicting.get('output_file')!r}); "
+            f"refusing to register it again against {output_file!r}"
+        )
     outputs = [o for o in doc.get("outputs", [])
                if not (isinstance(o, dict) and o.get("job_id") == attempt_id
                        and o.get("output_file") == output_file)]
@@ -1736,7 +1772,7 @@ def upsert_pptx_managed_output(root: Path, presenter_id: str, attempt_id: str,
     })
     doc["version"] = 1
     doc["outputs"] = outputs
-    write_json(path, doc)
+    write_json(root / "managed-outputs.json", doc)
 
 
 def _publish_synthesis_output(root: Path, presenter_id: str, attempt_id: str,
@@ -1787,27 +1823,47 @@ def _publish_synthesis_output(root: Path, presenter_id: str, attempt_id: str,
         # Fix round 4 (P1.1 residual): the existence check callers run
         # before invoking synthesis at all is preflight-only and races
         # against a second concurrent caller targeting the same
-        # destination. This is the one check that actually matters --
-        # taken under the SAME presenter_lock as the rename itself, so
-        # nothing can land between this check and `os.replace` below.
-        # Fail closed rather than let a second attempt silently clobber
-        # an already-published take.
-        if final_wav.is_file():
-            partial_wav.unlink(missing_ok=True)
-            return False, "final_already_published", None, None
-        audio_sha256 = sha256_file(partial_wav)
-        # Atomic publish: same filesystem rename, never a copy -- the
-        # take is either fully absent or fully present at final_wav,
-        # never partially written there.
-        os.replace(partial_wav, final_wav)
-        upsert_pptx_managed_output(root, presenter_id, attempt_id,
-                                   str(final_wav), audio_sha256)
-        append_audit(root, {"event": "pptx_step_synthesized",
-                            "presenter_id": presenter_id,
-                            "attempt_id": attempt_id,
-                            "audio_sha256": audio_sha256,
-                            "duration_sec": round(duration_sec, 3)})
-        return True, None, audio_sha256, round(duration_sec, 3)
+        # destination.
+        #
+        # Fix round 5 (P1.1 residual #3): `presenter_lock` alone does NOT
+        # make this section race-free -- it is keyed by `presenter_id`,
+        # so two DIFFERENT presenters racing to publish to the exact same
+        # `final_wav` each hold a DIFFERENT lock and neither excludes the
+        # other; both could observe "absent" and both `os.replace`, the
+        # second silently clobbering the first. `output_authority_lock`
+        # is keyed by the destination path itself, so it genuinely
+        # serializes this check-then-replace against ANY other caller
+        # racing on the SAME destination, regardless of presenter.
+        with output_authority_lock(root, str(final_wav)):
+            if final_wav.is_file():
+                partial_wav.unlink(missing_ok=True)
+                return False, "final_already_published", None, None
+            # Fix round 5 (P1.1 residual #2): check the registry for a
+            # conflicting attempt_id BEFORE the irreversible os.replace
+            # below, not only inside the write that follows it -- raising
+            # only after the rename would leave an unregistered orphan
+            # final file on disk AND break this function's/`synthesize_
+            # text`'s documented never-raises contract. A real conflict
+            # is reported as a normal failure tuple, exactly like every
+            # other check in this gated section.
+            registry_doc = _load_managed_outputs_registry(root)
+            conflict = conflicting_pptx_managed_output(registry_doc, attempt_id, str(final_wav))
+            if conflict:
+                partial_wav.unlink(missing_ok=True)
+                return False, "attempt_id_conflicts_with_different_destination", None, None
+            audio_sha256 = sha256_file(partial_wav)
+            # Atomic publish: same filesystem rename, never a copy -- the
+            # take is either fully absent or fully present at final_wav,
+            # never partially written there.
+            os.replace(partial_wav, final_wav)
+            upsert_pptx_managed_output(root, presenter_id, attempt_id,
+                                       str(final_wav), audio_sha256)
+            append_audit(root, {"event": "pptx_step_synthesized",
+                                "presenter_id": presenter_id,
+                                "attempt_id": attempt_id,
+                                "audio_sha256": audio_sha256,
+                                "duration_sec": round(duration_sec, 3)})
+            return True, None, audio_sha256, round(duration_sec, 3)
 
 
 def synthesize_text(root: Path, presenter_id: str, text: str, out_wav: Path,
@@ -1915,6 +1971,19 @@ def synthesize_text(root: Path, presenter_id: str, text: str, out_wav: Path,
     if not attempt_id_valid(project_id) or not attempt_id_valid(step_id):
         return {"status": "failed",
                 "failure_reason": "out_wav_hierarchy_shape_invalid"}
+    # Fix round 5, P1.1 residual #1: the two checks above only prove
+    # project_id/step_id are syntactically VALID identity strings -- they
+    # never proved either one is REAL. A direct (non-Rust-mediated) CLI
+    # call pointing --out-wav at
+    # "<cache>/made-up-project/made-up-step/<attempt>.wav" passed every
+    # prior check in this function even though neither the project nor
+    # the step exists. Mirror the Rust side's actual ownership proof here
+    # (same on-disk project.json, same structural/membership rules -- see
+    # narration_lib.verify_project_owns_step) rather than trusting path
+    # shape as a stand-in for real membership.
+    if not verify_project_owns_step(cache_root_env, project_id, step_id):
+        return {"status": "failed",
+                "failure_reason": "out_wav_hierarchy_not_owned"}
     # No-clobber: an existing FINAL take at this exact path is never
     # silently overwritten, even by a caller that (incorrectly) reused an
     # attempt id -- the Rust layer already guarantees uniqueness via its

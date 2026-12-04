@@ -203,6 +203,120 @@ def test_publish_fails_closed_when_final_wav_already_exists(tmp_path, monkeypatc
     assert not partial.exists(), "the losing attempt's own partial must still be cleaned up"
 
 
+# --- _publish_synthesis_output: fix round 5, P1.1 residual #3 -- a lock
+# shared across presenters, not scoped to one, must serialize the
+# existence-check-then-replace for the SAME destination.
+
+def test_publish_serializes_two_different_presenters_racing_the_same_destination(tmp_path, monkeypatch):
+    # FR4 finding: presenter_lock(root, presenter_id) is keyed by
+    # PRESENTER, so two DIFFERENT presenters racing to publish to the
+    # SAME final path each took a DIFFERENT lock and neither excluded
+    # the other -- both could see "absent" and both os.replace, the
+    # second silently clobbering the first. Forces a genuine overlap:
+    # presenter A is paused (via a patched sha256_file) WHILE HOLDING
+    # output_authority_lock, so presenter B's publish attempt for the
+    # SAME destination must really block on the lock, not merely run
+    # sequentially by test-code coincidence.
+    import threading
+
+    root = tmp_path
+    for presenter_id in ("tyler-welch", "jordan-lee"):
+        pdir = root / "presenters" / presenter_id
+        _write_consent(pdir)
+        _write_active_enrollment(pdir)
+    _stub_duration(monkeypatch)
+
+    final = root / "out.wav"
+    partial_a = root / "out.wav.attempt-a.partial"
+    partial_a.write_bytes(b"RIFF....WAVE-presenter-A-take")
+    partial_b = root / "out.wav.attempt-b.partial"
+    partial_b.write_bytes(b"RIFF....WAVE-presenter-B-take")
+
+    a_entered_lock = threading.Event()
+    b_may_proceed = threading.Event()
+    real_sha256_file = runner.sha256_file
+
+    def paced_sha256_file(path):
+        # Only presenter A's call (identifiable by its partial file) pauses
+        # here, deliberately holding output_authority_lock open long enough
+        # for presenter B's concurrent call to actually reach (and block
+        # on) the same lock -- not just "run after" by accident.
+        if path == partial_a:
+            a_entered_lock.set()
+            b_may_proceed.wait(timeout=5)
+        return real_sha256_file(path)
+
+    monkeypatch.setattr(runner, "sha256_file", paced_sha256_file)
+
+    results = {}
+
+    def run_a():
+        results["a"] = runner._publish_synthesis_output(
+            root, "tyler-welch", "attempt-a", partial_a, final, "ffprobe")
+
+    def run_b():
+        assert a_entered_lock.wait(timeout=5), "presenter A never reached the locked section"
+        results["b"] = runner._publish_synthesis_output(
+            root, "jordan-lee", "attempt-b", partial_b, final, "ffprobe")
+
+    t_a = threading.Thread(target=run_a)
+    t_b = threading.Thread(target=run_b)
+    t_a.start()
+    t_b.start()
+    # Give B a real chance to attempt (and block on) the lock before A
+    # is allowed to finish and release it.
+    import time as _time
+    _time.sleep(0.3)
+    b_may_proceed.set()
+    t_a.join(timeout=10)
+    t_b.join(timeout=10)
+
+    published_a, reason_a, _sha_a, _dur_a = results["a"]
+    published_b, reason_b, _sha_b, _dur_b = results["b"]
+    assert published_a is True, reason_a
+    assert published_b is False
+    assert reason_b == "final_already_published"
+    assert final.read_bytes() == b"RIFF....WAVE-presenter-A-take", \
+        "presenter A's take must not have been clobbered by presenter B"
+    assert not partial_b.exists(), "the losing presenter's own partial must still be cleaned up"
+
+
+def test_publish_rejects_a_second_destination_for_an_already_registered_attempt_id(tmp_path, monkeypatch):
+    # Fix round 5, P1.1 residual #2 enforced at the actual publish boundary
+    # (not only inside upsert_pptx_managed_output directly): the SAME
+    # attempt_id publishing to a SECOND, different destination must be
+    # refused BEFORE os.replace runs, so no orphan (unregistered) final
+    # file is ever created at the second destination.
+    root = tmp_path
+    pdir = root / "presenters" / "tyler-welch"
+    _write_consent(pdir)
+    _write_active_enrollment(pdir)
+    _stub_duration(monkeypatch)
+
+    final_1 = root / "project-a" / "step-1" / "out.wav"
+    final_1.parent.mkdir(parents=True)
+    partial_1 = root / "project-a" / "step-1" / "out.wav.attempt-x.partial"
+    partial_1.write_bytes(b"RIFF....WAVE-first-destination")
+    published_1, reason_1, _sha_1, _dur_1 = runner._publish_synthesis_output(
+        root, "tyler-welch", "attempt-x", partial_1, final_1, "ffprobe")
+    assert published_1 is True, reason_1
+
+    final_2 = root / "project-b" / "step-9" / "out.wav"
+    final_2.parent.mkdir(parents=True)
+    partial_2 = root / "project-b" / "step-9" / "out.wav.attempt-x.partial"
+    partial_2.write_bytes(b"RIFF....WAVE-second-destination")
+    published_2, reason_2, sha_2, dur_2 = runner._publish_synthesis_output(
+        root, "tyler-welch", "attempt-x", partial_2, final_2, "ffprobe")
+
+    assert published_2 is False
+    assert reason_2 == "attempt_id_conflicts_with_different_destination"
+    assert sha_2 is None and dur_2 is None
+    assert not final_2.exists(), "a rejected conflict must never create an orphan final file"
+    assert not partial_2.exists(), "the rejected attempt's own partial must still be cleaned up"
+    assert final_1.read_bytes() == b"RIFF....WAVE-first-destination", \
+        "the first, genuinely-registered destination must be completely unaffected"
+
+
 def test_upsert_pptx_managed_output_raises_rather_than_silently_resetting_a_malformed_registry(tmp_path):
     # Fix round 4 (P1.2 residual): a malformed registry file used to be
     # silently treated as empty, which would durably delete every other
@@ -289,6 +403,26 @@ def _active_voice(root: Path, presenter_id="tyler-welch"):
     return pdir
 
 
+def _owned_project_step(local_app_data: Path, project_id="project-a", step_id="step-1",
+                        slide_id="1"):
+    """Fix round 5 (P1.1 residual #1): writes a real, well-formed
+    ``project.json`` at the exact location/shape
+    ``verify_project_owns_step`` reads (see ``narration_lib.py``), so a
+    test exercising ``synthesize_text`` past the ownership check can use
+    a project/step pair that is genuinely owned, not merely syntactically
+    valid. ``step_id`` must be ``step-cover``, ``step-ending``, or
+    ``f"step-{slide_id}"`` to actually be owned by the written manifest."""
+    project_dir = local_app_data / "FORGE Capture" / "PptxVideos" / project_id
+    project_dir.mkdir(parents=True, exist_ok=True)
+    (project_dir / "project.json").write_text(json.dumps({
+        "schemaVersion": "PptxVideoProjectV1",
+        "id": project_id,
+        "source": {"sha256": "a" * 64},
+        "slides": [{"id": slide_id, "selected": True}],
+    }))
+    return project_dir
+
+
 def test_synthesize_text_rejects_an_invalid_attempt_id(tmp_path, monkeypatch):
     root = tmp_path
     _active_voice(root)
@@ -372,8 +506,10 @@ def test_synthesize_text_rejects_a_concurrent_duplicate_attempt_sharing_a_tmp_di
     # there first).
     root = tmp_path
     _active_voice(root)
-    cache_root = tmp_path / "AppData" / "Local" / "FORGE Capture" / "pptx-narration-audio"
-    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "AppData" / "Local"))
+    local_app_data = tmp_path / "AppData" / "Local"
+    cache_root = local_app_data / "FORGE Capture" / "pptx-narration-audio"
+    monkeypatch.setenv("LOCALAPPDATA", str(local_app_data))
+    _owned_project_step(local_app_data, project_id="project-a", step_id="step-1", slide_id="1")
     out_dir = cache_root / "project-a" / "step-1"
     out_wav = out_dir / "att-1.wav"
     (out_dir / ".tmp-att-1").mkdir(parents=True)
@@ -388,8 +524,10 @@ def test_synthesize_text_rejects_a_concurrent_duplicate_attempt_sharing_a_tmp_di
 def test_synthesize_text_refuses_to_clobber_an_existing_final_take(tmp_path, monkeypatch):
     root = tmp_path
     _active_voice(root)
-    cache_root = tmp_path / "AppData" / "Local" / "FORGE Capture" / "pptx-narration-audio"
-    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "AppData" / "Local"))
+    local_app_data = tmp_path / "AppData" / "Local"
+    cache_root = local_app_data / "FORGE Capture" / "pptx-narration-audio"
+    monkeypatch.setenv("LOCALAPPDATA", str(local_app_data))
+    _owned_project_step(local_app_data, project_id="project-a", step_id="step-1", slide_id="1")
     out_dir = cache_root / "project-a" / "step-1"
     out_dir.mkdir(parents=True)
     out_wav = out_dir / "att-1.wav"
@@ -449,25 +587,116 @@ def test_synthesize_text_rejects_an_out_wav_hierarchy_with_a_reserved_device_nam
     assert not out_wav.exists()
 
 
-def test_upsert_pptx_managed_output_does_not_clobber_a_different_destination_sharing_the_same_attempt_id(tmp_path):
-    # Fix round 4 (P1.1 residual): dedup used to be keyed on attempt_id
-    # (job_id) alone -- a direct CLI caller that (incorrectly, or
-    # maliciously) reused the same attempt_id for a second, DIFFERENT
-    # out_wav destination would silently erase the first destination's
-    # registry row. The two rows must now coexist since they are genuinely
-    # different takes (different output_file), even though their job_id
-    # collides.
+# --- synthesize_text: fix round 5, P1.1 residual #1 -- real project/step --
+# ownership, not merely syntactically-valid path shape.
+
+def test_synthesize_text_rejects_an_out_wav_under_a_project_that_does_not_exist_at_all(tmp_path, monkeypatch):
+    # FR4 finding: "<cache>/made-up-project/made-up-step/<attempt>.wav"
+    # passed every prior check even though neither the project nor the
+    # step exists -- no project.json is written at all here.
+    root = tmp_path
+    _active_voice(root)
+    local_app_data = tmp_path / "AppData" / "Local"
+    cache_root = local_app_data / "FORGE Capture" / "pptx-narration-audio"
+    monkeypatch.setenv("LOCALAPPDATA", str(local_app_data))
+    out_wav = cache_root / "made-up-project" / "made-up-step" / "att-1.wav"
+    result = runner.synthesize_text(root, "tyler-welch", "hello world",
+                                    out_wav, root / "checkpoints", "ffprobe",
+                                    attempt_id="att-1")
+    assert result == {"status": "failed", "failure_reason": "out_wav_hierarchy_not_owned"}
+    assert not out_wav.exists()
+
+
+def test_synthesize_text_rejects_an_out_wav_whose_manifest_id_does_not_match_the_project_dir(tmp_path, monkeypatch):
+    # A project.json exists, but its own embedded "id" does not match the
+    # project_id directory it was found under (e.g. a copied/renamed
+    # project on disk) -- must still be refused, not trusted on path
+    # location alone.
+    root = tmp_path
+    _active_voice(root)
+    local_app_data = tmp_path / "AppData" / "Local"
+    cache_root = local_app_data / "FORGE Capture" / "pptx-narration-audio"
+    monkeypatch.setenv("LOCALAPPDATA", str(local_app_data))
+    project_dir = local_app_data / "FORGE Capture" / "PptxVideos" / "project-a"
+    project_dir.mkdir(parents=True)
+    (project_dir / "project.json").write_text(json.dumps({
+        "schemaVersion": "PptxVideoProjectV1",
+        "id": "a-completely-different-project-id",
+        "source": {"sha256": "a" * 64},
+        "slides": [{"id": "1", "selected": True}],
+    }))
+    out_wav = cache_root / "project-a" / "step-1" / "att-1.wav"
+    result = runner.synthesize_text(root, "tyler-welch", "hello world",
+                                    out_wav, root / "checkpoints", "ffprobe",
+                                    attempt_id="att-1")
+    assert result == {"status": "failed", "failure_reason": "out_wav_hierarchy_not_owned"}
+    assert not out_wav.exists()
+
+
+def test_synthesize_text_rejects_a_syntactically_valid_step_not_owned_by_the_real_project(tmp_path, monkeypatch):
+    # The project is real, but the step_id does not correspond to any
+    # slide, cover, or ending step actually in its manifest.
+    root = tmp_path
+    _active_voice(root)
+    local_app_data = tmp_path / "AppData" / "Local"
+    cache_root = local_app_data / "FORGE Capture" / "pptx-narration-audio"
+    monkeypatch.setenv("LOCALAPPDATA", str(local_app_data))
+    _owned_project_step(local_app_data, project_id="project-a", step_id="step-1", slide_id="1")
+    out_wav = cache_root / "project-a" / "step-99" / "att-1.wav"
+    result = runner.synthesize_text(root, "tyler-welch", "hello world",
+                                    out_wav, root / "checkpoints", "ffprobe",
+                                    attempt_id="att-1")
+    assert result == {"status": "failed", "failure_reason": "out_wav_hierarchy_not_owned"}
+    assert not out_wav.exists()
+
+
+def test_synthesize_text_accepts_cover_and_ending_steps_for_any_real_project(tmp_path, monkeypatch):
+    # step-cover/step-ending are always owned by any real project
+    # (mirrors the Rust side's verify_project_owns_step) -- this must
+    # pass the ownership gate and reach the next (no-clobber) check,
+    # not be refused as unowned.
+    root = tmp_path
+    _active_voice(root)
+    local_app_data = tmp_path / "AppData" / "Local"
+    cache_root = local_app_data / "FORGE Capture" / "pptx-narration-audio"
+    monkeypatch.setenv("LOCALAPPDATA", str(local_app_data))
+    _owned_project_step(local_app_data, project_id="project-a", step_id="step-cover", slide_id="1")
+    out_dir = cache_root / "project-a" / "step-cover"
+    out_dir.mkdir(parents=True)
+    out_wav = out_dir / "att-1.wav"
+    out_wav.write_bytes(b"an existing published take")
+    result = runner.synthesize_text(root, "tyler-welch", "hello world",
+                                    out_wav, root / "checkpoints", "ffprobe",
+                                    attempt_id="att-1")
+    # Ownership passed; the next real check (no-clobber) is what actually
+    # refuses this call -- proves the ownership gate did not itself block
+    # a legitimately-owned step-cover.
+    assert result == {"status": "failed", "failure_reason": "out_wav_already_exists"}
+
+
+def test_upsert_pptx_managed_output_rejects_the_same_attempt_id_at_a_different_destination(tmp_path):
+    # Fix round 4 (P1.1 residual, WRONG DIRECTION) keyed dedup on
+    # (job_id, output_file) specifically SO THAT a colliding attempt_id
+    # across two different destinations would coexist as two active
+    # rows, reasoning that was explicitly rejected by the FR4 review:
+    # "That converts an identity collision into two active rows instead
+    # of refusing it." Fix round 5 reverses that direction entirely --
+    # attempt identity must be globally unambiguous: the SAME attempt_id
+    # claiming a SECOND, different destination is a genuine conflict and
+    # must now be REFUSED (raise), not silently accepted as two
+    # coexisting rows. This is the exact test FR4 asked to be rewritten
+    # from an assert-coexistence shape to an assert-reject shape.
     root = tmp_path
     runner.upsert_pptx_managed_output(root, "tyler-welch", "att-1",
                                       str(root / "project-a" / "step-1" / "att-1.wav"), "a" * 64)
-    runner.upsert_pptx_managed_output(root, "tyler-welch", "att-1",
-                                      str(root / "project-b" / "step-9" / "att-1.wav"), "b" * 64)
+    with pytest.raises(RuntimeError):
+        runner.upsert_pptx_managed_output(root, "tyler-welch", "att-1",
+                                          str(root / "project-b" / "step-9" / "att-1.wav"), "b" * 64)
+    # The first, genuinely-registered destination must be completely
+    # unaffected by the rejected second call.
     doc = json.loads((root / "managed-outputs.json").read_text())
     output_files = {o["output_file"] for o in doc["outputs"]}
-    assert output_files == {
-        str(root / "project-a" / "step-1" / "att-1.wav"),
-        str(root / "project-b" / "step-9" / "att-1.wav"),
-    }, "both destinations must be preserved, not clobbered by the colliding attempt_id"
+    assert output_files == {str(root / "project-a" / "step-1" / "att-1.wav")}
 
 
 def test_upsert_pptx_managed_output_replaces_the_same_destination_on_re_publish(tmp_path):

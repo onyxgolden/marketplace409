@@ -372,6 +372,39 @@ export function requestSynthesis(manifest, stepId, presenterId) {
   };
 }
 
+/** Fix round 5 (P1.1 residual #4): binds the backend-minted `attemptId`
+ * into the step's dispatch-time snapshot, as soon as it is known — the
+ * Rust side (`pptx_video_synthesize_step`) emits a `pptx-synthesis-started`
+ * event carrying the real `attempt_id` SYNCHRONOUSLY, before it ever
+ * spawns the model-work child process (see
+ * `app/src/pptx_narration_synthesis.rs`'s `pptx_video_synthesize_step`) —
+ * fix round 4's comment claiming "the Tauri command never returns that id
+ * synchronously at dispatch time" was wrong about this specific event;
+ * the handler layer just was not yet listening for it to feed it here.
+ * `requestSynthesis` cannot set this itself (it runs before the Tauri
+ * call exists at all), so the eventual event-handler layer calls this
+ * once the started event for this request arrives, then
+ * `applySynthesizedAudio` can require EXACT equality against it rather
+ * than merely checking the completion result's `attemptId` is a
+ * non-empty string. Only applies if `requestToken` still matches the
+ * step's CURRENT request — a started-event for an already-superseded
+ * request is silently ignored, same discipline as every other handler
+ * in this module. */
+export function applySynthesisStarted(manifest, stepId, requestToken, attemptId) {
+  const step = findStep(manifest, stepId);
+  if (!isCurrentSynthesisRequest(step, requestToken)) {
+    return manifest;
+  }
+  if (typeof attemptId !== "string" || attemptId.length === 0) {
+    return manifest;
+  }
+  const next = updateStep(manifest, stepId, (s) => ({
+    ...s,
+    synthesisRequestSnapshot: { ...s.synthesisRequestSnapshot, attemptId },
+  }));
+  return touchManifest(next, "narration-synthesis-started", `Narration audio synthesis started for “${step.title}.”`);
+}
+
 /** True when `requestToken` matches the step's CURRENT
  * `synthesisRequestToken` — the step has not since been superseded by a
  * newer `requestSynthesis` call (a regenerate, a retry, or a second
@@ -444,13 +477,18 @@ export function applySynthesizedAudio(manifest, stepId, result, requestToken) {
   // a missing/empty attempt id through silently (it was only ever read
   // back out, never required), and `typeof durationSec !== "number"` alone
   // accepted `NaN`, `Infinity`, `0`, or a negative value, none of which is
-  // a real recorded take's duration. Exact binding of `attemptId` to the
-  // Rust-minted id this dispatch-time request actually expected is a
-  // separate, larger wire-protocol gap -- the Tauri command never returns
-  // that id synchronously at dispatch time, so there is nothing in
-  // `snapshot` yet to compare it against (same shape of cross-layer
-  // dependency as the already-escalated P1.2/P1.3 groups, not something
-  // this file alone can close).
+  // a real recorded take's duration.
+  //
+  // Fix round 5 (P1.1 residual #4): exact attemptId binding IS available
+  // now via `applySynthesisStarted` (see above) -- round 4's claim that
+  // nothing exists to compare against was about a different, real gap
+  // (the Tauri `invoke` call itself is still deferred UI wiring, per the
+  // file-header comment), not about the backend-minted id itself, which
+  // the Rust side already emits synchronously before spawning the model
+  // work. Once a snapshot has a bound `attemptId`, the completion result
+  // MUST match it exactly -- a mismatch (not merely "missing") is now a
+  // rejected, token-consuming failure, the same way a voice mismatch
+  // already was.
   const invalidReason =
     !snapshot || !snapshot.presenterId
       ? "the pending request has no dispatch-time snapshot to verify against"
@@ -460,7 +498,9 @@ export function applySynthesizedAudio(manifest, stepId, result, requestToken) {
           ? `the synthesis result's voice “${presenterId}” does not match the requested voice “${snapshot.presenterId}”`
           : typeof attemptId !== "string" || attemptId.length === 0
             ? "the synthesis result is missing a valid attemptId"
-            : typeof audioPath !== "string" || audioPath.length === 0
+            : snapshot.attemptId && attemptId !== snapshot.attemptId
+              ? `the synthesis result's attemptId “${attemptId}” does not match the dispatched attemptId “${snapshot.attemptId}”`
+              : typeof audioPath !== "string" || audioPath.length === 0
               ? "the synthesis result is missing a valid audioPath"
               : typeof audioSha256 !== "string" || audioSha256.length === 0
                 ? "the synthesis result is missing a valid audioSha256"

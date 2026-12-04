@@ -6,6 +6,7 @@ import {
   STEP_KIND,
   allStepsHaveText,
   applyGeneratedDraft,
+  applySynthesisStarted,
   applySynthesizedAudio,
   buildInitialSteps,
   canRevertStep,
@@ -611,6 +612,71 @@ describe("applySynthesizedAudio", () => {
     const step = findStep(manifest, "step-slide-2");
     expect(step.synthesisError).toMatch(/audioSha256/);
     expect(step.audio).toBeNull();
+  });
+});
+
+// --- applySynthesisStarted / completion attemptId binding: fix round 5,
+// P1.1 residual #4 -- the FR4 verdict's own words: "Carry the backend-
+// minted attempt identity into the dispatch snapshot/wire receipt and
+// require equality." The Rust side emits a real attempt_id synchronously
+// (pptx-synthesis-started), BEFORE this dispatch snapshot's own
+// completion ever arrives -- applySynthesisStarted is how that id gets
+// bound into the snapshot once the event-handler layer receives it.
+
+describe("applySynthesisStarted", () => {
+  it("binds the backend-minted attemptId into the current request's dispatch snapshot", () => {
+    let manifest = setInitialSteps(fourSlideManifest(), buildInitialSteps(fourSlideManifest()));
+    const req = requestSynthesis(manifest, "step-slide-2", "tyler-welch");
+    manifest = applySynthesisStarted(req.manifest, "step-slide-2", req.requestToken, "att-real-1");
+    const step = findStep(manifest, "step-slide-2");
+    expect(step.synthesisRequestSnapshot.attemptId).toBe("att-real-1");
+    // The rest of the snapshot (minted at dispatch time) must survive untouched.
+    expect(step.synthesisRequestSnapshot.presenterId).toBe("tyler-welch");
+  });
+
+  it("ignores a started event for a request that has since been superseded", () => {
+    let manifest = setInitialSteps(fourSlideManifest(), buildInitialSteps(fourSlideManifest()));
+    const firstReq = requestSynthesis(manifest, "step-slide-2", "tyler-welch");
+    const secondReq = requestSynthesis(firstReq.manifest, "step-slide-2", "tyler-welch");
+    const result = applySynthesisStarted(secondReq.manifest, "step-slide-2", firstReq.requestToken, "att-stale");
+    expect(result).toBe(secondReq.manifest);
+    expect(findStep(result, "step-slide-2").synthesisRequestSnapshot.attemptId).toBeUndefined();
+  });
+
+  it("a completion whose attemptId matches the bound dispatch-time id is accepted", () => {
+    let manifest = setInitialSteps(fourSlideManifest(), buildInitialSteps(fourSlideManifest()));
+    const req = requestSynthesis(manifest, "step-slide-2", "tyler-welch");
+    manifest = applySynthesisStarted(req.manifest, "step-slide-2", req.requestToken, "att-real-1");
+    manifest = applySynthesizedAudio(manifest, "step-slide-2", {
+      presenterId: "tyler-welch",
+      attemptId: "att-real-1",
+      audioPath: "take.wav",
+      audioSha256: "a".repeat(64),
+      durationSec: 2.0,
+    }, req.requestToken);
+    const step = findStep(manifest, "step-slide-2");
+    expect(step.synthesisError).toBeNull();
+    expect(step.audio.attemptId).toBe("att-real-1");
+  });
+
+  it("fix round 5 (P1.1 residual #4): rejects a completion whose attemptId does NOT match the bound dispatch-time id", () => {
+    let manifest = setInitialSteps(fourSlideManifest(), buildInitialSteps(fourSlideManifest()));
+    const req = requestSynthesis(manifest, "step-slide-2", "tyler-welch");
+    manifest = applySynthesisStarted(req.manifest, "step-slide-2", req.requestToken, "att-real-1");
+    // A completion claiming a DIFFERENT attemptId than the one this
+    // dispatch was actually bound to -- round 4 accepted this as long as
+    // attemptId was merely a nonempty string; round 5 requires equality.
+    manifest = applySynthesizedAudio(manifest, "step-slide-2", {
+      presenterId: "tyler-welch",
+      attemptId: "att-wrong-attempt",
+      audioPath: "take.wav",
+      audioSha256: "a".repeat(64),
+      durationSec: 2.0,
+    }, req.requestToken);
+    const step = findStep(manifest, "step-slide-2");
+    expect(step.synthesisError).toMatch(/does not match the dispatched attemptId/);
+    expect(step.audio).toBeNull();
+    expect(step.synthesisRequestToken).toBeNull(); // consumed, not left dangling
   });
 });
 

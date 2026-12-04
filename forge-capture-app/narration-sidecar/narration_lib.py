@@ -450,6 +450,58 @@ def attempt_id_valid(attempt_id) -> bool:
     return stem.lower() not in WINDOWS_RESERVED_NAMES
 
 
+def verify_project_owns_step(local_app_data: str, project_id: str, step_id: str) -> bool:
+    """Fix round 5, P1.1 residual #1: mirrors the Rust side's
+    ``verify_project_owns_step``/``check_manifest_shape`` (see
+    ``app/src/pptx_narration_synthesis.rs``/``app/src/pptx_video.rs``) so a
+    *direct* sidecar CLI invocation -- one that never goes through the Rust
+    layer at all -- cannot be pointed at a made-up project/step pair just
+    because the two path components happen to be syntactically valid
+    identity strings. Reads the SAME on-disk ``project.json`` the Rust side
+    reads (there is no cross-language function call possible here, so this
+    re-implements the identical structural checks against the identical
+    file, rather than trusting a caller-supplied path shape alone).
+
+    Returns ``False`` for ANY failure -- missing/unreadable file, malformed
+    JSON, wrong schema, mismatched embedded ``id``, no/empty ``slides``, or
+    a ``step_id`` that is not ``step-cover``/``step-ending`` and does not
+    match ``step-<slide id>`` for any real slide in the manifest. Never
+    raises -- a verification failure is reported back as a normal refusal,
+    the same way every other check in this module behaves.
+    """
+    if not local_app_data:
+        return False
+    manifest_path = (
+        Path(local_app_data) / "FORGE Capture" / "PptxVideos" / project_id / "project.json"
+    )
+    try:
+        # utf-8-sig, not plain utf-8: same reasoning as narration_runner's
+        # own load_json -- tolerate a BOM if one is ever present, read a
+        # BOM-free file (what the Rust side actually writes) identically.
+        with open(manifest_path, "r", encoding="utf-8-sig") as f:
+            manifest = json.load(f)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(manifest, dict):
+        return False
+    if manifest.get("schemaVersion") != "PptxVideoProjectV1":
+        return False
+    if manifest.get("id") != project_id:
+        return False
+    sha = ((manifest.get("source") or {}).get("sha256") if isinstance(manifest.get("source"), dict) else None)
+    if not isinstance(sha, str) or len(sha) != 64 or not all(c in "0123456789abcdefABCDEF" for c in sha):
+        return False
+    slides = manifest.get("slides")
+    if not isinstance(slides, list) or len(slides) == 0:
+        return False
+    if step_id in ("step-cover", "step-ending"):
+        return True
+    for slide in slides:
+        if isinstance(slide, dict) and f"step-{slide.get('id')}" == step_id:
+            return True
+    return False
+
+
 def resolve_contained_path(candidate: Path, root: Path) -> Path | None:
     """Resolves ``candidate`` and confirms it is contained under
     ``root`` (both resolved) -- defense in depth against a crafted
@@ -539,6 +591,45 @@ def presenter_lock(root, presenter_id, timeout=PRESENTER_LOCK_TIMEOUT_SECONDS):
     fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
     try:
         _acquire_lock_fd(fd, timeout, presenter_id)
+        try:
+            yield
+        finally:
+            _release_lock_fd(fd)
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def output_authority_lock(root, output_file, timeout=PRESENTER_LOCK_TIMEOUT_SECONDS):
+    """Fix round 5, P1.1 residual #3: hold a lock keyed by the FINAL
+    DESTINATION PATH itself, shared across every presenter, for the
+    ``with`` block.
+
+    ``_publish_synthesis_output``'s existence-check-then-``os.replace``
+    was previously serialized only by ``presenter_lock(root,
+    presenter_id)`` -- which means two DIFFERENT presenters racing to
+    publish to the SAME final destination each take a DIFFERENT lock (one
+    keyed to each presenter), so neither one actually excludes the other:
+    both can observe "the file doesn't exist yet" and then both run
+    ``os.replace``, with whichever one runs second silently overwriting
+    the first's bytes. This lock is keyed by the destination identity
+    instead of the presenter, so any two callers racing on the SAME
+    output path genuinely serialize against each other regardless of
+    which presenter each one claims to be, while two callers targeting
+    genuinely DIFFERENT destinations do not contend on this lock at all.
+
+    ``output_file`` is hashed (not used as a literal filename) because an
+    OS path can be long enough, or contain characters, that make an
+    unmodified copy of it an unsafe/invalid lock filename on some
+    platforms.
+    """
+    locks_dir = Path(root) / "locks"
+    locks_dir.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(str(output_file).encode("utf-8")).hexdigest()
+    lock_path = locks_dir / f"{digest}.output-lock"
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        _acquire_lock_fd(fd, timeout, f"output:{output_file}")
         try:
             yield
         finally:
