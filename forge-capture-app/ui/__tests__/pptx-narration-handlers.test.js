@@ -40,9 +40,9 @@ function slide({ index, title, text, speakerNotes, selected = true }) {
   };
 }
 
-function fixtureManifest() {
+function fixtureManifest(projectId = PROJECT_ID) {
   const manifest = createProjectManifest({
-    id: PROJECT_ID,
+    id: projectId,
     title: "Q3 Deck",
     source: { fileName: "q3.pptx", sha256: "a".repeat(64), sizeBytes: 100, slideCount: 1 },
     slides: [slide({ index: 0, title: "Cover slide", text: ["Welcome"], speakerNotes: "Say hello warmly." })],
@@ -139,6 +139,69 @@ function synthesizeDeferred(h, presenterId = PRESENTER) {
   const call = h.transport.invokeCalls.find((c) => c.cmd === "pptx_video_synthesize_step");
   const token = h.step().synthesisRequestToken;
   return { promise, call, token };
+}
+
+/** A harness with an ASYNC (deferred) listener registration, for the
+ * fix-round-9 disposal-during-wait races: the test holds the
+ * registration promise pending while it disposes / switches projects /
+ * cancels, then resolves it and asserts on what (didn't) dispatch.
+ * `liveManifest` plays the panel's mutable manifest: `switchProject`
+ * models the panel opening another project, and `onAbandonedManifest`
+ * records settlements for a project that is no longer live. */
+function makeDeferredHarness() {
+  let liveManifest = fixtureManifest();
+  const stepId = liveManifest.steps.find((s) => s.kind === "slide").id;
+  let resolveListen;
+  let startedHandler = null;
+  const invokeCalls = [];
+  const deferred = [];
+  const abandoned = [];
+  const listen = (event, handler) => {
+    startedHandler = handler;
+    return new Promise((resolve) => {
+      resolveListen = resolve;
+    });
+  };
+  const invoke = (cmd, args) => {
+    invokeCalls.push({ cmd, args });
+    let resolve;
+    let reject;
+    const promise = new Promise((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    deferred.push({ cmd, args, resolve, reject });
+    return promise;
+  };
+  const handler = createPptxSynthesisHandler({
+    projectId: PROJECT_ID,
+    listen,
+    invoke,
+    getManifest: () => liveManifest,
+    onManifest: (next) => {
+      liveManifest = next;
+    },
+    onAbandonedManifest: (settled) => {
+      abandoned.push(settled);
+    },
+  });
+  return {
+    handler,
+    stepId,
+    invokeCalls,
+    deferred,
+    abandoned,
+    get manifest() {
+      return liveManifest;
+    },
+    resolveListen,
+    switchProject(nextManifest) {
+      liveManifest = nextManifest;
+    },
+    emitStarted(payload, raw = false) {
+      startedHandler(raw ? payload : { event: "pptx-synthesis-started", id: 1, payload });
+    },
+  };
 }
 
 /** Let queued microtasks run (listener-registration continuations,
@@ -664,6 +727,168 @@ describe("createPptxSynthesisHandler", () => {
     expect(unlistenCalls).toEqual(["pptx-synthesis-started"]);
     handler.dispose();
     expect(unlistenCalls).toEqual(["pptx-synthesis-started"]);
+  });
+
+  it("does not dispatch after dispose during the readiness wait; the abandoned request settles safely", async () => {
+    // Fix round 9 (FR8 review, P1 disposal-during-readiness-wait):
+    // synthesize -> dispose -> registration resolves. The suspended
+    // synthesize must NOT invoke: the job would start with no listener
+    // to bind its started event and no queued cancel to stop it. The
+    // abandoned request settles in its owning manifest instead, so the
+    // step is not left stuck "in flight" when the view re-opens.
+    const h = makeDeferredHarness();
+    const promise = h.handler.synthesize(h.stepId, PRESENTER);
+    const token = findStep(h.manifest, h.stepId).synthesisRequestToken;
+    expect(token).toBeTruthy();
+    await flushTicks();
+    expect(h.invokeCalls).toEqual([]);
+    h.handler.dispose();
+    // Registration resolves after disposal: adoptUnlisten unlistens
+    // immediately and resolves readiness — the gate must still block.
+    h.resolveListen(() => {});
+    await promise;
+    expect(h.invokeCalls).toEqual([]);
+    const step = findStep(h.manifest, h.stepId);
+    expect(step.synthesisRequestToken).toBeNull();
+    expect(step.needsSynthesis).toBe(false);
+    expect(step.synthesisError).toMatch(/not started/);
+    expect(step.audio).toBeNull();
+    // The owning project was still live, so the settlement went
+    // through the normal onManifest path — no abandoned-manifest
+    // callback was needed.
+    expect(h.abandoned).toEqual([]);
+  });
+
+  it("abandons dispatch on project switch and settles in the owning manifest without touching the new project", async () => {
+    // Fix round 9: the panel opens another project while registration
+    // is pending. The suspended synthesize must NOT invoke for the old
+    // project, and its settlement must land in the OWNING manifest
+    // (via onAbandonedManifest) — never adopted as live, never
+    // applied to the project now open.
+    const h = makeDeferredHarness();
+    const promise = h.handler.synthesize(h.stepId, PRESENTER);
+    await flushTicks();
+    expect(h.invokeCalls).toEqual([]);
+    const manifestB = fixtureManifest("proj-2");
+    h.switchProject(manifestB);
+    h.resolveListen(() => {});
+    await promise;
+    expect(h.invokeCalls).toEqual([]);
+    expect(h.abandoned).toHaveLength(1);
+    const settledA = h.abandoned[0];
+    expect(settledA.id).toBe(PROJECT_ID);
+    const stepA = findStep(settledA, h.stepId);
+    expect(stepA.synthesisRequestToken).toBeNull();
+    expect(stepA.synthesisError).toMatch(/not started/);
+    // The live manifest is still project B, untouched.
+    expect(h.manifest).toBe(manifestB);
+    const stepB = findStep(manifestB, h.stepId);
+    expect(stepB.synthesisRequestToken).toBeNull();
+    expect(stepB.synthesisError).toBeNull();
+  });
+
+  it("cancel while waiting, then dispose: no dispatch, no cancel invoke, token settles", async () => {
+    // Fix round 9: a cancel queued while the request is still pending
+    // dispatch must not fire (nothing was ever dispatched to cancel),
+    // and the abandonment must drop it rather than let it linger.
+    const h = makeDeferredHarness();
+    const promise = h.handler.synthesize(h.stepId, PRESENTER);
+    await flushTicks();
+    expect(h.invokeCalls).toEqual([]);
+    expect(h.handler.cancel(h.stepId)).toBe(true);
+    expect(h.invokeCalls).toEqual([]);
+    h.handler.dispose();
+    h.resolveListen(() => {});
+    await promise;
+    expect(h.invokeCalls).toEqual([]);
+    const step = findStep(h.manifest, h.stepId);
+    expect(step.synthesisRequestToken).toBeNull();
+    expect(step.synthesisError).toMatch(/not started/);
+    expect(h.handler.cancel(h.stepId)).toBe(false);
+  });
+
+  it("abandoning a superseded request leaves the newer request dispatchable and cancellable", async () => {
+    // Fix round 9: cleanup is token-conditional — the abandoned
+    // first request must not clear the second request's in-flight /
+    // pending / queued-cancel records.
+    const h = makeDeferredHarness();
+    const first = h.handler.synthesize(h.stepId, PRESENTER);
+    const firstToken = findStep(h.manifest, h.stepId).synthesisRequestToken;
+    await flushTicks();
+    const second = h.handler.synthesize(h.stepId, PRESENTER);
+    const secondToken = findStep(h.manifest, h.stepId).synthesisRequestToken;
+    expect(secondToken).not.toBe(firstToken);
+    h.resolveListen(() => {});
+    await flushTicks();
+    // Exactly one dispatch — the current request's.
+    expect(h.invokeCalls).toHaveLength(1);
+    expect(h.invokeCalls[0]).toEqual({
+      cmd: "pptx_video_synthesize_step",
+      args: {
+        dto: {
+          projectId: PROJECT_ID,
+          stepId: h.stepId,
+          presenterId: PRESENTER,
+          text: "Say hello warmly.",
+          requestToken: secondToken,
+        },
+      },
+    });
+    // The newer request is still tracked as in flight, so it can
+    // still be cancelled (queued: no attemptId bound yet).
+    expect(h.handler.cancel(h.stepId)).toBe(true);
+    expect(
+      h.invokeCalls.filter((c) => c.cmd === "pptx_video_cancel_synthesis_step"),
+    ).toEqual([]);
+    // Its start arrives: the queued cancel fires with the bound id.
+    h.emitStarted({
+      projectId: PROJECT_ID,
+      stepId: h.stepId,
+      attemptId: "att-2",
+      requestToken: secondToken,
+    });
+    await Promise.resolve();
+    expect(h.invokeCalls).toContainEqual({
+      cmd: "pptx_video_cancel_synthesis_step",
+      args: { projectId: PROJECT_ID, stepId: h.stepId, attemptId: "att-2" },
+    });
+    h.deferred[0].resolve({
+      status: "cancelled",
+      attemptId: "att-2",
+      presenterId: PRESENTER,
+      audioPath: null,
+      audioSha256: null,
+      durationSec: null,
+      realTimeFactor: null,
+      failureReason: null,
+    });
+    await second;
+    await first;
+    const step = findStep(h.manifest, h.stepId);
+    expect(step.needsSynthesis).toBe(false);
+    expect(step.synthesisRequestToken).toBeNull();
+    expect(step.synthesisError).toBeNull();
+  });
+
+  it("already-dispatched work still settles after dispose", async () => {
+    // Fix round 9: the gate is pre-dispatch ONLY. A request whose
+    // invoke already started keeps its existing semantics when the
+    // handler is disposed — its outcome still settles through the
+    // token-conditional helpers.
+    const h = makeHarness();
+    const { promise, token } = synthesizeDeferred(h);
+    h.transport.emitStarted({
+      projectId: PROJECT_ID,
+      stepId: h.stepId,
+      attemptId: "att-1",
+      requestToken: token,
+    });
+    expect(h.step().synthesisRequestSnapshot.attemptId).toBe("att-1");
+    h.handler.dispose();
+    h.transport.deferred[0].resolve(okResult("att-1"));
+    await promise;
+    expect(h.step().audio.attemptId).toBe("att-1");
+    expect(h.step().synthesisRequestToken).toBeNull();
   });
 
   it("rejects dispatch for an unknown step and a missing voice", async () => {

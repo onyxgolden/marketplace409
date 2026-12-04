@@ -48,6 +48,26 @@
 // alone. A new handler created when the panel re-opens supersedes the
 // old one: `requestSynthesis` mints a fresh token, so the old
 // in-flight result is stale-token ignored, never double-applied.
+//
+// Fix round 9 (FR8 review, P1 disposal-during-readiness-wait):
+// `synthesize` distinguishes a request still PENDING DISPATCH (minted,
+// awaiting `listenerReady`) from one already DISPATCHED (the backend
+// invoke has started). The readiness wait is a real suspension point
+// — the panel can dispose this handler (narration-back) or open
+// another project while registration is pending — so after the wait,
+// `synthesize` re-checks disposal, project identity, and token
+// currency immediately before invoking, and never dispatches after
+// disposal. An abandoned pre-dispatch request is settled in its OWNING
+// manifest (the one it was minted in, captured at dispatch time) via
+// the token-conditional `markSynthesisFailed`: when the owning project
+// is still live the settlement goes through the normal `onManifest`
+// path; when the panel has moved on it goes to `onAbandonedManifest`
+// so the panel can persist it without adopting it as live.
+// Already-dispatched work keeps its existing semantics: disposal after
+// the invoke does not stop it — the promise still settles and its
+// outcome is still applied through the token-conditional helpers (a
+// result whose start was never bound still fails closed through the
+// core's missing-binding rule).
 
 import {
   applySynthesisStarted,
@@ -128,6 +148,14 @@ function describeInvokeError(error) {
  *   for every event and result.
  * @param {function} options.onManifest — `(nextManifest) => void`,
  *   called only when a helper returned a new manifest object.
+ * @param {function} [options.onAbandonedManifest] — `(settledManifest)
+ *   => void`; called (instead of `onManifest`) when a request that
+ *   never reached the backend is settled AND its owning project is no
+ *   longer the panel's live manifest — the panel must persist the
+ *   settled manifest without adopting it as live, so the abandoned
+ *   token is cleared in the project it belongs to and never clobbers
+ *   the project now open. When the owning project is still live the
+ *   settlement goes through `onManifest` as usual.
  * @returns {{ synthesize(stepId, presenterId): Promise<void>,
  *   cancel(stepId): boolean, dispose(): void,
  *   ready: Promise<void> }} — `ready` resolves when the
@@ -147,12 +175,23 @@ export function createPptxSynthesisHandler(options) {
   }
   const listen = options.listen || defaultListen;
   const invoke = options.invoke || defaultInvoke;
+  const onAbandonedManifest =
+    typeof options.onAbandonedManifest === "function" ? options.onAbandonedManifest : null;
 
   // stepId -> requestToken for requests whose invoke promise is still
   // pending. The manifest is the authority for currency (the token may
   // have been superseded since dispatch); this map only tells `cancel`
   // whether a request is in flight at all.
   const inFlight = new Map();
+  // stepId -> requestToken for requests minted but NOT yet invoked —
+  // still pending dispatch, awaiting `listenerReady`. Fix round 9
+  // (FR8 review, P1 disposal-during-readiness-wait): this is the
+  // distinction the pre-dispatch gate needs — a request in this map
+  // has started no backend job, so abandoning it costs nothing and
+  // must never invoke; once the entry is deleted and the invoke has
+  // started, the request is dispatched and disposal no longer stops
+  // it (see `dispose`).
+  const pendingDispatch = new Map();
   // stepId -> requestToken for cancels requested before any attemptId
   // was bound (no started event yet). Fired with the bound attemptId as
   // soon as the started event for THAT request arrives — keyed by token
@@ -220,6 +259,67 @@ export function createPptxSynthesisHandler(options) {
    * no-op). */
   function publish(current, next) {
     if (next !== current) onManifest(next);
+  }
+
+  /** True when a dispatch for `stepId`/`requestToken` is still valid
+   * RIGHT NOW: the handler has not been disposed, the panel's live
+   * manifest is still this handler's project, and the token is still
+   * the step's current request there. Fix round 9: checked
+   * immediately before every invoke, because the readiness wait is a
+   * suspension point across which the panel may have disposed this
+   * handler or opened another project. A missing step (foreign step,
+   * or a live manifest that is not this project at all) is "not
+   * current", never an error. */
+  function isDispatchCurrent(stepId, requestToken) {
+    if (disposeRequested) return false;
+    const live = getManifest();
+    if (!live || live.id !== projectId) return false;
+    try {
+      return findStep(live, stepId).synthesisRequestToken === requestToken;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Settles a request that never reached the backend — listener
+   * registration failed, or the request was abandoned after disposal /
+   * project switch / token supersede (fix round 9). The settlement is
+   * token-conditional (`markSynthesisFailed` no-ops on a superseded
+   * token) and is applied to the manifest that OWNS the request:
+   * when the owning project is still the panel's live one, the CURRENT
+   * live revision is settled (the live manifest may be a newer object
+   * than the captured one — an edit while waiting creates a new
+   * revision — and settling the stale capture would overwrite it);
+   * when the panel has moved on, the CAPTURED owning manifest is
+   * settled and handed to `onAbandonedManifest` so the panel can
+   * persist it without adopting it as live. Never routes a settled
+   * old-project manifest through `onManifest` — that would clobber
+   * the project now open.
+   */
+  function settlePreDispatch(stepId, requestToken, owningManifest, message) {
+    const live = getManifest();
+    if (live && live.id === projectId) {
+      const settled = markSynthesisFailed(live, stepId, message, requestToken);
+      if (settled !== live) publish(live, settled);
+      return;
+    }
+    const settled = markSynthesisFailed(owningManifest, stepId, message, requestToken);
+    if (settled !== owningManifest && onAbandonedManifest) {
+      onAbandonedManifest(settled);
+    }
+  }
+
+  /**
+   * Drops a pre-dispatch request's handler-side records — fix round 9.
+   * Every delete is token-conditional: a newer request for the same
+   * step (a supersede) must never lose its in-flight / pending /
+   * queued-cancel record to the abandoned request's cleanup.
+   */
+  function cleanupPreDispatch(stepId, requestToken) {
+    if (inFlight.get(stepId) === requestToken) inFlight.delete(stepId);
+    if (pendingDispatch.get(stepId) === requestToken) pendingDispatch.delete(stepId);
+    if (pendingCancel.get(stepId) === requestToken) pendingCancel.delete(stepId);
   }
 
   /** Fire the backend cancel for a bound attempt. A rejection (the slot
@@ -309,32 +409,68 @@ export function createPptxSynthesisHandler(options) {
    * awaits `listenerReady`, so no started event can precede the
    * listener. A failed registration fails the step closed here, with
    * no invoke at all.
+   *
+   * Disposal-during-wait (fix round 9): the readiness wait is a
+   * suspension point — after it, disposal, project identity, and
+   * token currency are re-checked immediately before the invoke, and
+   * a request abandoned there is settled in its owning manifest
+   * (token-conditional) with no invoke at all. Once the invoke has
+   * started, the request is dispatched and disposal no longer stops
+   * it; its outcome still settles through the token-conditional
+   * helpers.
    */
   async function synthesize(stepId, presenterId) {
     const dispatched = requestSynthesis(getManifest(), stepId, presenterId);
     const requestToken = dispatched.requestToken;
-    publish(getManifest(), dispatched.manifest);
+    // The owning manifest — the one this request was minted in. The
+    // panel's live manifest may move on (another project) while this
+    // request waits for registration; the abandonment settlement must
+    // still land in THIS manifest (fix round 9).
+    const owningManifest = dispatched.manifest;
+    publish(getManifest(), owningManifest);
     inFlight.set(stepId, requestToken);
-    const snapshot = findStep(dispatched.manifest, stepId).synthesisRequestSnapshot;
+    pendingDispatch.set(stepId, requestToken);
+    const snapshot = findStep(owningManifest, stepId).synthesisRequestSnapshot;
     if (!listenerEstablished) {
       try {
         await listenerReady;
       } catch {
-        const manifest = getManifest();
-        publish(
-          manifest,
-          markSynthesisFailed(
-            manifest,
-            stepId,
-            "Narration event listener could not be registered, so synthesis was not started.",
-            requestToken,
-          ),
+        settlePreDispatch(
+          stepId,
+          requestToken,
+          owningManifest,
+          "Narration event listener could not be registered, so synthesis was not started.",
         );
-        inFlight.delete(stepId);
-        if (pendingCancel.get(stepId) === requestToken) pendingCancel.delete(stepId);
+        cleanupPreDispatch(stepId, requestToken);
         return;
       }
     }
+    // Pre-dispatch gate (fix round 9, FR8 review P1
+    // disposal-during-readiness-wait): the readiness wait above is a
+    // real suspension point — the panel may have disposed this handler
+    // (narration-back) or opened another project while registration
+    // was pending, and `adoptUnlisten` resolves readiness even when
+    // disposal already unlistened. Check disposal, project identity,
+    // and token currency immediately before invoking, and never
+    // dispatch after disposal: a backend job started here would have
+    // no listener to bind its started event and no queued cancel to
+    // stop it, and could only fail closed after a wasted
+    // synthesis/publication. An abandoned request is settled in its
+    // owning manifest (token-conditional) instead.
+    if (!isDispatchCurrent(stepId, requestToken)) {
+      settlePreDispatch(
+        stepId,
+        requestToken,
+        owningManifest,
+        "Narration synthesis was not started: the narration view was closed (or the project changed) before the event listener was ready.",
+      );
+      cleanupPreDispatch(stepId, requestToken);
+      return;
+    }
+    // Dispatched from here on: the invoke below starts the backend
+    // job, and disposal after this point no longer stops it — its
+    // outcome still settles through the token-conditional helpers.
+    if (pendingDispatch.get(stepId) === requestToken) pendingDispatch.delete(stepId);
     let result;
     try {
       result = await invoke("pptx_video_synthesize_step", {
@@ -413,7 +549,12 @@ export function createPptxSynthesisHandler(options) {
 
   /** Unregisters the started-event listener and drops any queued
    * cancel. An in-flight `synthesize` promise still settles and applies
-   * its result through `onManifest` (see the module header). */
+   * its result through `onManifest` (see the module header). A request
+   * still PENDING DISPATCH (minted, awaiting `listenerReady`) is
+   * abandoned by the pre-dispatch gate instead: it never invokes, and
+   * its token is settled in its owning manifest. A request already
+   * DISPATCHED keeps its existing semantics — disposal after the invoke
+   * does not stop it. */
   function dispose() {
     disposeRequested = true;
     pendingCancel.clear();

@@ -515,18 +515,28 @@ export function mountPptxCreateVideo(deps = {}) {
     $("pptx-selection-count").textContent = `${selected} of ${manifest.slides.length} slides selected for the video.`;
   }
 
-  async function saveManifest(statusText) {
+  /** Persists one manifest object — the live `manifest` by default,
+   * or an explicit object for a settlement that belongs to a project
+   * the panel has already left (fix round 9: `onAbandonedManifest`
+   * below). The live `manifest` variable is never touched here, so
+   * saving a settled old-project manifest can never clobber the
+   * project now open. */
+  async function saveManifestObject(manifestObject, statusText) {
     try {
-      const errors = validateProjectManifest(manifest);
+      const errors = validateProjectManifest(manifestObject);
       if (errors.length > 0) throw new Error(errors.join(" "));
       await invoke("pptx_video_save_project", {
-        projectId: manifest.id,
-        manifestJson: JSON.stringify(manifest),
+        projectId: manifestObject.id,
+        manifestJson: JSON.stringify(manifestObject),
       });
       setStatus(statusText, "ok");
     } catch (e) {
       setStatus(`Could not save: ${describePptxFailure(e)}`, "error");
     }
+  }
+
+  async function saveManifest(statusText) {
+    await saveManifestObject(manifest, statusText);
   }
 
   async function onToggleSlide(slideId, checked) {
@@ -797,6 +807,17 @@ export function mountPptxCreateVideo(deps = {}) {
     return saveQueue;
   }
 
+  /** Queued save for a settled manifest that is NOT the live one
+   * (fix round 9) — same queue as the live saves, so an abandoned
+   * settlement for a left project is persisted in order and never
+   * races a live save. */
+  function saveManifestObjectSoon(manifestObject, statusText) {
+    saveQueue = saveQueue.then(() => saveManifestObject(manifestObject, statusText)).catch(() => {
+      /* saveManifestObject never rejects; this only keeps the queue alive */
+    });
+    return saveQueue;
+  }
+
   /** The voice currently picked in the narration-view select, or "" when
    * none is available/selected. Read at click time (not cached), so a
    * voice that becomes unavailable is never synthesized with. */
@@ -901,6 +922,14 @@ export function mountPptxCreateVideo(deps = {}) {
         manifest = next;
         renderNarrationSteps();
         void saveManifestSoon("Narration saved.");
+      },
+      // Fix round 9 (FR8 review, P1 disposal-during-readiness-wait):
+      // a request abandoned before dispatch whose project is no longer
+      // live arrives here as a settled manifest object — persist it (so
+      // its token is cleared in the project it belongs to) but never
+      // adopt it as the live manifest.
+      onAbandonedManifest: (settled) => {
+        void saveManifestObjectSoon(settled, "Narration saved.");
       },
     });
     await loadNarrationVoices();
