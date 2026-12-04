@@ -44,6 +44,7 @@ from narration_lib import (  # noqa: E402
     build_vtt,
     canonical_script_sha256,
     marker_path,
+    presenter_id_valid,
     presenter_lock,
     resolve_marker,
     sha256_file,
@@ -1683,23 +1684,111 @@ def _generate_segments(root, job_dir, script, presenter_id, checkpoints_dir,
     return segment_results, segment_wavs
 
 
+def upsert_pptx_managed_output(root: Path, presenter_id: str, attempt_id: str,
+                               output_file: str, output_sha256: str) -> None:
+    """Record a completed PPTX step-synthesis take in the SAME
+    ``managed-outputs.json`` registry ``upsert_managed_output`` writes for
+    job renders (fix round 2, P1 consent lifecycle: "ensure the revocation
+    inventory offers explicit deletion of project-owned derivatives" --
+    the revocation transaction must see PPTX takes in the one place it
+    already reads, not a second untracked registry). Keyed by
+    ``attempt_id`` (the PPTX equivalent of ``job_id`` -- there is no job
+    for an ad-hoc text synthesis), tagged ``kind: "pptx_step"`` so a
+    consumer can tell the two shapes apart without guessing from the
+    output path."""
+    path = root / "managed-outputs.json"
+    doc = {"version": 1, "outputs": []}
+    if path.is_file():
+        try:
+            doc = load_json(path)
+        except Exception:
+            doc = {"version": 1, "outputs": []}
+    outputs = [o for o in doc.get("outputs", [])
+               if isinstance(o, dict) and o.get("job_id") != attempt_id]
+    outputs.append({
+        "job_id": attempt_id,
+        "kind": "pptx_step",
+        "presenter_id": presenter_id,
+        "output_file": output_file,
+        "output_sha256": output_sha256,
+        "status": "active",
+        "published_at": utc_now(),
+        "saved_to_forge": False,
+    })
+    doc["version"] = 1
+    doc["outputs"] = outputs
+    write_json(path, doc)
+
+
+def _publish_synthesis_output(root: Path, presenter_id: str, attempt_id: str,
+                              partial_wav: Path, final_wav: Path,
+                              ffprobe_bin: str) -> tuple[bool, str | None, str | None, float | None]:
+    """Fix round 2, P1 consent lifecycle: stage-then-publish under the
+    SAME presenter lock ``process_job`` uses for its own completion gate,
+    with a LIVE consent re-check inside that lock -- a revocation that
+    lands during the (unlocked, seconds-long) model work above must still
+    close the gate before anything reaches ``final_wav`` or the managed
+    inventory. Returns ``(published, failure_reason, audio_sha256,
+    duration_sec)``. On any failure this deletes only ``partial_wav``
+    (this attempt's own private file) and never touches ``final_wav`` or
+    any other attempt's bytes -- a revoked/failed publish leaves the
+    cache exactly as it was before this call, never a half-written take.
+    """
+    if not presenter_id_valid(presenter_id):
+        partial_wav.unlink(missing_ok=True)
+        return False, "invalid_presenter_id", None, None
+    with presenter_lock(root, presenter_id):
+        consent_ok, reason, _c = check_consent(root, presenter_id)
+        if not consent_ok:
+            partial_wav.unlink(missing_ok=True)
+            return False, f"consent_revoked_at_publish:{reason}", None, None
+        if not partial_wav.is_file():
+            return False, "synthesis_output_missing", None, None
+        duration_sec = probe_audio_duration_sec(ffprobe_bin, partial_wav) \
+            if ffprobe_bin else None
+        if duration_sec is None or duration_sec <= 0:
+            partial_wav.unlink(missing_ok=True)
+            return False, f"could not measure duration of {partial_wav}", None, None
+        audio_sha256 = sha256_file(partial_wav)
+        # Atomic publish: same filesystem rename, never a copy -- the
+        # take is either fully absent or fully present at final_wav,
+        # never partially written there.
+        os.replace(partial_wav, final_wav)
+        upsert_pptx_managed_output(root, presenter_id, attempt_id,
+                                   str(final_wav), audio_sha256)
+        append_audit(root, {"event": "pptx_step_synthesized",
+                            "presenter_id": presenter_id,
+                            "attempt_id": attempt_id,
+                            "audio_sha256": audio_sha256,
+                            "duration_sec": round(duration_sec, 3)})
+        return True, None, audio_sha256, round(duration_sec, 3)
+
+
 def synthesize_text(root: Path, presenter_id: str, text: str, out_wav: Path,
                     checkpoints_dir: Path, ffprobe_bin: str,
                     receipt_path: str | None = None,
                     melotts_dir: Path | None = None,
-                    silero_dir: Path | None = None) -> dict:
+                    silero_dir: Path | None = None,
+                    attempt_id: str | None = None) -> dict:
     """Phase 3 Slice 3 (PPTX-to-video per-step narration): synthesize one
     ad-hoc text string in the presenter's cloned voice. There is no
-    capture video for a PPTX step, so this writes straight to ``out_wav``
-    with no job-spool directory and no FFmpeg render -- the per-segment
-    TTS + tone-color-conversion path is otherwise identical to
-    ``_generate_segments``, and every preflight/model-provenance gate
-    ``process_job`` enforces (consent, weights, MeloTTS, BERT) runs here
-    too, before any model work. Reuses the presenter's existing
-    enrollment if active; lazily enrolls (same gate ``--enroll-only``
-    uses) if not. Never raises -- always returns a dict with
-    ``status: "ok"`` or ``status: "failed"`` + ``failure_reason``, so the
-    CLI entry point can print it as JSON unconditionally."""
+    capture video for a PPTX step, so this writes to a private ``.partial``
+    sibling of ``out_wav`` with no job-spool directory and no FFmpeg
+    render -- the per-segment TTS + tone-color-conversion path is
+    otherwise identical to ``_generate_segments``, and every
+    preflight/model-provenance gate ``process_job`` enforces (consent,
+    weights, MeloTTS, BERT) runs here too, before any model work. Reuses
+    the presenter's existing enrollment if active; lazily enrolls (same
+    gate ``--enroll-only`` uses) if not. The synthesized audio is
+    published to ``out_wav`` only via ``_publish_synthesis_output``, which
+    re-checks consent live under the presenter lock immediately before
+    publication (fix round 2, P1 consent lifecycle) -- a mid-synthesis
+    revocation discards the private take instead of publishing it. Never
+    raises -- always returns a dict with ``status: "ok"`` or
+    ``status: "failed"`` + ``failure_reason``, so the CLI entry point can
+    print it as JSON unconditionally."""
+    if not presenter_id_valid(presenter_id):
+        return {"status": "failed", "failure_reason": "invalid_presenter_id"}
     consent_ok, reason, _consent = check_consent(root, presenter_id)
     if not consent_ok:
         return {"status": "failed", "failure_reason": reason}
@@ -1738,7 +1827,15 @@ def synthesize_text(root: Path, presenter_id: str, text: str, out_wav: Path,
     from openvoice.api import ToneColorConverter
 
     device = "cuda:0" if torch.cuda.is_available() else "cpu"
-    tmp_dir = out_wav.parent / f".tmp-{out_wav.stem}"
+    # Private working area, keyed by attempt_id (falls back to the output
+    # stem for a manual/no-attempt-id CLI run): a concurrent attempt for
+    # the SAME step/out_wav never shares a tmp dir or partial file, so a
+    # failed/cancelled attempt's cleanup can never touch a sibling
+    # attempt's bytes (fix round 2, P1 ownership carried over from the
+    # Rust side's unique attempt paths).
+    attempt_key = attempt_id or out_wav.stem
+    tmp_dir = out_wav.parent / f".tmp-{attempt_key}"
+    partial_wav = out_wav.parent / f"{out_wav.name}.{attempt_key}.partial"
     tmp_dir.mkdir(parents=True, exist_ok=True)
     try:
         converter = ToneColorConverter(
@@ -1759,24 +1856,30 @@ def synthesize_text(root: Path, presenter_id: str, text: str, out_wav: Path,
         tmp_src = tmp_dir / "src.wav"
         gen_start = time.monotonic()
         tts.tts_to_file(text, speaker_id, str(tmp_src), speed=1.0)
-        converter.convert(str(tmp_src), src_se, tgt_se, str(out_wav), message="@MyShell")
+        # Written to the PRIVATE partial path -- never out_wav directly.
+        # out_wav only exists once _publish_synthesis_output has
+        # re-checked consent under the presenter lock and atomically
+        # renamed this file into place.
+        converter.convert(str(tmp_src), src_se, tgt_se, str(partial_wav), message="@MyShell")
         gen_sec = time.monotonic() - gen_start
     except Exception as exc:
+        partial_wav.unlink(missing_ok=True)
         return {"status": "failed", "failure_reason": f"synthesis_failed: {exc}"}
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    audio_sec = probe_audio_duration_sec(ffprobe_bin, out_wav) if ffprobe_bin else None
-    if audio_sec is None or audio_sec <= 0:
-        return {"status": "failed",
-                "failure_reason": f"could not measure duration of {out_wav}"}
-    rtf = gen_sec / audio_sec
+    published, pub_reason, audio_sha256, duration_sec = _publish_synthesis_output(
+        root, presenter_id, attempt_key, partial_wav, out_wav, ffprobe_bin)
+    if not published:
+        return {"status": "failed", "failure_reason": pub_reason}
+    rtf = gen_sec / duration_sec
     result = {
         "status": "ok",
         "presenter_id": presenter_id,
+        "attempt_id": attempt_id,
         "audio_file": str(out_wav),
-        "audio_sha256": sha256_file(out_wav),
-        "duration_sec": round(audio_sec, 3),
+        "audio_sha256": audio_sha256,
+        "duration_sec": duration_sec,
         "real_time_factor": round(rtf, 3),
         "outbound_requests": [],
         "model": {
@@ -1785,10 +1888,6 @@ def synthesize_text(root: Path, presenter_id: str, text: str, out_wav: Path,
             "base_tts": "melotts",
         },
     }
-    append_audit(root, {"event": "pptx_step_synthesized",
-                        "presenter_id": presenter_id,
-                        "audio_sha256": result["audio_sha256"],
-                        "duration_sec": result["duration_sec"]})
     return result
 
 
@@ -1891,6 +1990,11 @@ def main(argv=None) -> int:
                         help="text to synthesize for --synthesize-text")
     parser.add_argument("--out-wav", default=None,
                         help="output WAV path for --synthesize-text")
+    parser.add_argument("--attempt-id", default=None,
+                        help="caller-assigned attempt id for --synthesize-text; "
+                             "echoed back in the result and used as the "
+                             "RESULT:: sentinel binding so the caller can "
+                             "trust exactly one result frame per attempt")
     args = parser.parse_args(argv)
 
     root = Path(args.narration_root) if args.narration_root else default_narration_root()
@@ -1949,8 +2053,20 @@ def main(argv=None) -> int:
         out_wav.parent.mkdir(parents=True, exist_ok=True)
         result = synthesize_text(root, args.presenter_id, args.text, out_wav,
                                  checkpoints_dir, ffprobe_bin, args.receipt_path,
-                                 melotts_dir, silero_dir)
-        print(json.dumps(result))
+                                 melotts_dir, silero_dir, args.attempt_id)
+        # Result-protocol binding (fix round 2, P1 result protocol): when
+        # the caller supplied --attempt-id, the trustworthy result line is
+        # prefixed with it so the Rust side can require an EXACT
+        # attempt-bound sentinel instead of trusting "the last parseable
+        # JSON line" -- stray stdout noise from lazily-imported libraries
+        # can never collide with this prefix by accident, and a second,
+        # mismatched, or missing sentinel is a hard failure on the Rust
+        # side, not silently accepted. No --attempt-id (manual/local CLI
+        # debugging only) keeps the old plain-JSON-line behavior.
+        if args.attempt_id:
+            print(f"RESULT::{args.attempt_id}::{json.dumps(result)}")
+        else:
+            print(json.dumps(result))
         return 0 if result.get("status") == "ok" else 2
 
     if args.loop and args.once:
