@@ -209,7 +209,16 @@
 // live while that process is alive — a stale claim (crashed
 // claimant, or one that exited normally after the shutdown sweep
 // converted its marker) is releasable by the operator, or a normal
-// shutdown would brick the key forever. A file lock held only
+// shutdown would brick the key forever. Fix round 17: the
+// prelaunch ("reserved") and "cleanup_pending" records likewise
+// name their writing process, and an operator release of either
+// refuses while that process is alive (or its liveness cannot be
+// established) — so a failed durable proof claim can never leave
+// the attempt releasable over a live owner in another process.
+// Liveness is tri-state (`ProcessLiveness`): only a positively
+// observed non-STILL_ACTIVE exit state, or an open failure that
+// positively means "no such process", is Dead; any inconclusive
+// query is Unknown and refuses release. A file lock held only
 // around the append is no longer anywhere in this module's paths —
 // every persist/release helper acquires the guard first and calls
 // the `_locked` variants while holding it.
@@ -231,9 +240,9 @@ use tauri::Emitter;
 
 use forge_capture_app::owned_process::{
     acquire_record_store_guard, append_attempt_record, append_attempt_record_locked,
-    is_process_alive, is_unresolved_disposition, load_attempt_records, load_attempt_records_locked,
-    truncate_reason, AttemptDisposition, AttemptIdentity, AttemptPhase, AttemptRecord, Deadlines,
-    LaunchFailure, LaunchSpec, OwnedProcess,
+    is_unresolved_disposition, load_attempt_records, load_attempt_records_locked,
+    process_liveness, truncate_reason, AttemptDisposition, AttemptIdentity, AttemptPhase,
+    AttemptRecord, Deadlines, LaunchFailure, LaunchSpec, OwnedProcess, ProcessLiveness,
 };
 use forge_capture_core::narration::{ConsentReceipt, VoiceEnrollment};
 
@@ -815,6 +824,17 @@ fn proof_claim_pid(reason: &str) -> Option<u32> {
     rest[..end].parse().ok()
 }
 
+/// The writing process id embedded in a pre-claim record's reason
+/// (fix round 17): `AttemptRecord::prelaunch` and
+/// `AttemptRecord::cleanup_pending` carry "(pid N)" — the same
+/// convention as the FR16 proof claim, parsed by the same suffix
+/// search. Returns `None` when the reason carries no PID (a
+/// record written before this convention, or hand-built) — the
+/// release path fails closed on that (refuses), never open.
+fn record_reserver_pid(reason: &str) -> Option<u32> {
+    proof_claim_pid(reason)
+}
+
 /// True for a durable disposition that leaves its key unresolved
 /// (fix round 15; "proof_claimed" added in fix round 16 — see the
 /// shared `is_unresolved_disposition` in owned_process.rs, which
@@ -833,8 +853,9 @@ fn is_unresolved_durable_disposition(disposition: &str) -> bool {
 /// The blocking reason for a record restored at startup (fix round
 /// 15): an "uncertain" record carries its own reason, but a
 /// "reserved" prelaunch record and a "cleanup_pending" record carry
-/// an empty one — the interruption itself is the reason, so name
-/// the disposition instead of restoring an empty string.
+/// only their reserver's PID (fix round 17) — the interruption
+/// itself is the reason, so name the disposition instead of
+/// restoring the raw reason string.
 fn restored_block_reason(record: &AttemptRecord) -> String {
     match record.disposition.as_str() {
         "reserved" => format!(
@@ -1246,7 +1267,16 @@ fn clear_release_claim(
 /// must wait for it to settle. When false (reconciliation and
 /// stale-release paths), a "proof_claimed" latest is releasable:
 /// the caller itself holds the proof (its own claim) or proved the
-/// tree dead.
+/// tree dead. Fix round 17 (P1.1/P1.3): a latest "reserved" or
+/// "cleanup_pending" record refuses in BOTH modes while the
+/// process that wrote it is alive, or its liveness cannot be
+/// established — only a positively dead reserver may be released,
+/// so a failed durable proof claim can never leave the attempt
+/// releasable over a live owner in another process. Liveness is
+/// tri-state (`ProcessLiveness`): only a positively observed
+/// non-STILL_ACTIVE exit state, or an open failure that positively
+/// means "no such process", is Dead; any inconclusive query is
+/// Unknown and refuses.
 fn release_durable_record_inner(
     store: &Arc<Mutex<SynthesisDurableStore>>,
     identity: &AttemptIdentity,
@@ -1295,14 +1325,33 @@ fn release_durable_record_inner(
                 // claimant crashed, or exited normally after the
                 // shutdown sweep converted its marker) is
                 // releasable — otherwise a normal shutdown would
-                // brick the key forever. A claim with no parseable
-                // PID fails closed (refused).
+                // brick the key forever. Fix round 17 (P1.3):
+                // liveness is tri-state — only a positively dead
+                // claimant releases; an inconclusive query, or a
+                // claim with no parseable PID, fails closed.
                 match proof_claim_pid(&latest.reason) {
-                    Some(pid) if !is_process_alive(pid) => {}
-                    _ => {
+                    Some(pid) => match process_liveness(pid) {
+                        ProcessLiveness::Dead => {}
+                        ProcessLiveness::Alive => {
+                            return Err(format!(
+                                "attempt {} still has a live proof owner (a finalizer or reconciler \
+                                 in another process holds its tree); wait for it to settle",
+                                identity.attempt_id
+                            ));
+                        }
+                        ProcessLiveness::Unknown => {
+                            return Err(format!(
+                                "attempt {} still has a proof owner whose liveness cannot be \
+                                 established (process {pid}); refusing the release — wait for it \
+                                 to settle",
+                                identity.attempt_id
+                            ));
+                        }
+                    },
+                    None => {
                         return Err(format!(
-                            "attempt {} still has a live proof owner (a finalizer or reconciler \
-                             in another process holds its tree); wait for it to settle",
+                            "attempt {} has a proof claim with no claimant process recorded; \
+                             refusing the release",
                             identity.attempt_id
                         ));
                     }
@@ -1310,6 +1359,51 @@ fn release_durable_record_inner(
             }
             // A proof claim the caller itself holds (its own claim,
             // or a tree it just proved dead) — releasable.
+        }
+        Some(latest)
+            if latest.disposition == "reserved" || latest.disposition == "cleanup_pending" =>
+        {
+            // Fix round 17 (P1.1): a pre-claim record names the
+            // process that reserved it. While that process is
+            // alive it may still hold the live proof owner — the
+            // marker transition refuses to convert on a failed
+            // proof claim precisely so this record stays the
+            // fence. Only a positively dead reserver may be
+            // released; an inconclusive liveness query, or a
+            // record with no parseable PID, fails closed. (This
+            // holds for the reconciliation and stale-release
+            // paths too: a live reserver means a live owner may
+            // exist, whatever the caller.)
+            match record_reserver_pid(&latest.reason) {
+                Some(pid) => match process_liveness(pid) {
+                    ProcessLiveness::Dead => {}
+                    ProcessLiveness::Alive => {
+                        return Err(format!(
+                            "attempt {} is still owned by live process {pid} (pre-claim record {:?}); \
+                             the owner may still hold the tree — wait for it to settle or for the \
+                             process to exit",
+                            identity.attempt_id, latest.disposition
+                        ));
+                    }
+                    ProcessLiveness::Unknown => {
+                        return Err(format!(
+                            "attempt {} has a pre-claim record {:?} whose owning process {pid} \
+                             cannot be shown dead; refusing the release",
+                            identity.attempt_id, latest.disposition
+                        ));
+                    }
+                },
+                None => {
+                    return Err(format!(
+                        "attempt {} has a pre-claim record {:?} with no owning process recorded \
+                         (written before the reserver PID was recorded); refusing the release — \
+                         confirm no Capture process holds this tree, remove the stale \
+                         {{attempt_id}}.jsonl record file from the synthesis record store, and \
+                         clear the store block",
+                        identity.attempt_id, latest.disposition
+                    ));
+                }
+            }
         }
         Some(latest) if is_unresolved_durable_disposition(&latest.disposition) => {}
         Some(_) => return Ok(false),
@@ -2628,7 +2722,10 @@ fn run_synthesis_blocking(
                     // the uncertainty durably. When it reports the
                     // marker already settled under us, the canceller
                     // proved the tree dead — do not claim uncertainty.
-                    if transition_marker_to_uncertain(
+                    // Fix round 17: a failed proof claim also
+                    // keeps the key blocked — the marker stays in
+                    // place and its owner is still live.
+                    match transition_marker_to_uncertain(
                         &jobs,
                         &store,
                         &key,
@@ -2636,7 +2733,10 @@ fn run_synthesis_blocking(
                         "cancellation did not settle within the termination bound; \
                          the cancelling caller still holds the tree",
                     ) {
-                        blocked_uncertain = true;
+                        MarkerTransition::Converted | MarkerTransition::ClaimFailed => {
+                            blocked_uncertain = true;
+                        }
+                        MarkerTransition::AlreadySettled => {}
                     }
                     break None;
                 }
@@ -2652,7 +2752,10 @@ fn run_synthesis_blocking(
                 let since = *cancelling_since.get_or_insert_with(Instant::now);
                 if since.elapsed() > CANCELLING_SETTLE_BOUND {
                     drop(guard);
-                    if transition_marker_to_uncertain(
+                    // Fix round 17: a failed proof claim also
+                    // keeps the key blocked — the marker stays in
+                    // place and its owner is still live.
+                    match transition_marker_to_uncertain(
                         &jobs,
                         &store,
                         &key,
@@ -2660,7 +2763,10 @@ fn run_synthesis_blocking(
                         "finalization did not settle within the termination bound; \
                          the worker still holds the tree",
                     ) {
-                        blocked_uncertain = true;
+                        MarkerTransition::Converted | MarkerTransition::ClaimFailed => {
+                            blocked_uncertain = true;
+                        }
+                        MarkerTransition::AlreadySettled => {}
                     }
                     break None;
                 }
@@ -3256,7 +3362,28 @@ fn clear_retained_proof_fault(
 /// decided (a terminal record is the latest), nothing is persisted
 /// or converted at all: the owner already committed its
 /// disposition, and no stale uncertainty may be written over it.
-/// Returns `true` when a marker was transitioned, `false` when no
+/// Outcome of `transition_marker_to_uncertain` (fix round 17):
+/// the callers must treat `ClaimFailed` exactly like
+/// `Converted` — the key stays blocked — because the marker is
+/// still in place and its owner is still live; only
+/// `AlreadySettled` means the owner settled the marker itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MarkerTransition {
+    /// The marker was converted to an ownerless uncertain record
+    /// (the durable proof claim landed first).
+    Converted,
+    /// The marker was already settled under us (proved, or
+    /// unproved into an uncertain record) — nothing to convert.
+    AlreadySettled,
+    /// The durable proof claim could not be certified, so the
+    /// marker was left in place (still locally owned and
+    /// blocking) — fail closed. The caller must treat the key as
+    /// blocked; a second process cannot release the attempt
+    /// while this process is alive (the prelaunch record names
+    /// the reserver — see `release_durable_record_inner`).
+    ClaimFailed,
+}
+
 /// marker for this attempt was present (the owner settled it under
 /// us — the caller must not claim uncertainty) or when the attempt
 /// is already terminally decided. When the marker vanished between
@@ -3265,14 +3392,26 @@ fn clear_retained_proof_fault(
 /// does not stay blocked over a proved-dead tree; when it vanished
 /// into an uncertain record (the owner settled unproved), the
 /// durable record is left in place — it agrees with the in-memory
-/// record.
+/// record. Fix round 17 (P1.1): when the durable proof claim
+/// cannot be certified, the marker is NOT converted — converting
+/// it would leave the attempt releasable as ownerless (the
+/// durable latest is still the prelaunch "reserved" record) while
+/// this process still holds the live proof owner. The marker
+/// stays, the owner settles it through its normal path, and the
+/// caller is told the claim failed so it keeps the key blocked.
+/// Returns a `MarkerTransition`: `Converted` when a marker was
+/// transitioned, `AlreadySettled` when the owner settled it under
+/// us (or the attempt was already terminally decided), and
+/// `ClaimFailed` when the durable proof claim could not be
+/// certified — the marker is left in place and the key stays
+/// blocked.
 fn transition_marker_to_uncertain(
     jobs: &Arc<Mutex<HashMap<JobKey, Slot>>>,
     store: &Arc<Mutex<SynthesisDurableStore>>,
     key: &JobKey,
     attempt_id: &str,
     reason: &str,
-) -> bool {
+) -> MarkerTransition {
     let request_token = {
         let guard = jobs.lock().unwrap();
         match guard.get(key) {
@@ -3285,7 +3424,7 @@ fn transition_marker_to_uncertain(
             {
                 slot.request_token.clone()
             }
-            _ => return false,
+            _ => return MarkerTransition::AlreadySettled,
         }
     };
     let identity = AttemptIdentity::new(
@@ -3300,19 +3439,23 @@ fn transition_marker_to_uncertain(
     // a second Capture process restoring the store sees the claim
     // and refuses operator release while this process still holds
     // the live owner outside the slot. When the attempt was already
-    // terminally decided, do NOT convert — return false, the marker
-    // stays, and the owner settles it. On a failed claim append,
-    // fall through to the in-memory install below (the prelaunch
-    // record still blocks the key durably on restart).
+    // terminally decided, do NOT convert — return, the marker
+    // stays, and the owner settles it. Fix round 17 (P1.1): on a
+    // failed claim append, do NOT fall through to the in-memory
+    // install below — the prelaunch record still blocks the key
+    // durably on restart, but converting the marker would make
+    // the attempt releasable as ownerless in another process
+    // while this process still holds the live owner. Keep the
+    // marker (a locally owned blocking state) and fail closed.
     match persist_proof_claim_record(store, &identity, reason) {
-        Ok(false) => return false,
+        Ok(false) => return MarkerTransition::AlreadySettled,
         Ok(true) => {}
         Err(e) => {
             eprintln!(
                 "pptx narration: could not persist proof-claim record for attempt \
-                 {attempt_id}: {e}; the prelaunch record still blocks the key durably, \
-                 and it stays blocked in memory for this session"
+                 {attempt_id}: {e}; the marker stays in place and the key stays blocked"
             );
+            return MarkerTransition::ClaimFailed;
         }
     }
     {
@@ -3347,7 +3490,7 @@ fn transition_marker_to_uncertain(
                         }),
                     },
                 );
-                return true;
+                return MarkerTransition::Converted;
             }
             if slot.attempt_id == attempt_id
                 && matches!(slot.state, SlotState::UncertainCleanup(_))
@@ -3355,7 +3498,7 @@ fn transition_marker_to_uncertain(
                 // The owner settled unproved under us — the key is
                 // already blocked with the owner's record, and the
                 // durable record just persisted agrees with it.
-                return false;
+                return MarkerTransition::AlreadySettled;
             }
         }
     }
@@ -3370,7 +3513,7 @@ fn transition_marker_to_uncertain(
         "marker settled with proof while the uncertainty was being recorded; \
          releasing the just-written record",
     );
-    false
+    MarkerTransition::AlreadySettled
 }
 
 /// The launch error arm of `run_synthesis_blocking` (fix round 13).
@@ -5139,14 +5282,20 @@ fn settle_leftover_markers_at_shutdown(
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             for (key, attempt_id) in leftover {
-                if transition_marker_to_uncertain(
+                // Fix round 17: a failed proof claim also reports
+                // the attempt unproved — the marker stays in place
+                // and its owner is still live at shutdown.
+                match transition_marker_to_uncertain(
                     jobs,
                     store,
                     &key,
                     &attempt_id,
                     "shutdown: termination/finalization did not settle within the shutdown budget",
                 ) {
-                    unproved.push((key.0, key.1, attempt_id));
+                    MarkerTransition::Converted | MarkerTransition::ClaimFailed => {
+                        unproved.push((key.0, key.1, attempt_id));
+                    }
+                    MarkerTransition::AlreadySettled => {}
                 }
             }
             return;
@@ -5900,6 +6049,16 @@ fn clear_synthesis_store_block(
 mod tests {
     use super::*;
     use forge_capture_app::owned_process::OwnedProcessError;
+    // Fix round 17: the fault-injection setters and the liveness
+    // override (all `#[cfg(test)] pub` in the library crate, the
+    // same pattern as `OwnedProcess::set_fail_proof`) let the
+    // real-process helper arm a fault in its own address space
+    // and let the release-decision tests freeze `Unknown`.
+    use forge_capture_app::owned_process::{
+        test_append_fault_set, test_append_fault_set_sync,
+        test_process_liveness_override_clear, test_process_liveness_override_set,
+        test_store_lock_fault_set_lock, test_store_lock_fault_set_open,
+    };
 
     /// A header-only, no-data "WAV" -- valid RIFF/WAVE magic bytes, no
     /// `fmt `/`data` chunks at all. Fix round 3, P1.4 residual: this must
@@ -7874,6 +8033,534 @@ mod tests {
         *RECONCILE_GATE.lock().unwrap() = None;
     }
 
+    // --- fix round 17, P1.2: real-process helper harness --------
+    // The FR16 "cross-process" battery ran two instances in ONE
+    // process (two `SynthesisJobs` over one directory, racing two
+    // `std::thread::spawn` calls) — they serialized on the static
+    // process mutex even if the OS file lock were absent, and every
+    // proof claim named the same PID. That cannot prove the OS
+    // interprocess fence or independent PID behavior. These tests
+    // spawn the test binary itself as a separate helper process
+    // (independent address space, its own PID, its own process
+    // mutex) against the same record directory, exercising the
+    // production OS lock and the production PID-liveness path.
+    //
+    // The helper is the test `synthesis_test_helper_process`
+    // below, run `#[ignore]`d so the normal suite never runs it
+    // as an ordinary test; the parent spawns
+    // `std::env::current_exe()` with that test's full name plus
+    // `--exact --ignored --nocapture` and drives it through
+    // `FORGE_SYNTHESIS_HELPER_*` env vars. Rendezvous is files in
+    // a per-spawn temp dir: the helper writes its result file,
+    // then its ready file; the parent asserts, then writes the go
+    // file (or lets the `HelperChild` drop-kill it). A wrong test
+    // name makes the harness exit 0 with "0 tests ran" and no
+    // ready file — every parent asserts the ready file exists
+    // (and reads the result file) before asserting anything else,
+    // so a silent no-op can never pass.
+    const HELPER_TEST_NAME: &str = "pptx_narration_synthesis::tests::synthesis_test_helper_process";
+
+    /// A spawned helper process. Drop-kills the child, so a
+    /// parent test that fails (or panics) before writing the go
+    // file never leaves a helper holding a key.
+    struct HelperChild {
+        child: std::process::Child,
+        result_file: PathBuf,
+        ready_file: PathBuf,
+        go_file: PathBuf,
+        stderr_file: PathBuf,
+    }
+
+    impl Drop for HelperChild {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    impl HelperChild {
+        /// Wait for the helper's ready file, or panic naming the
+        /// result and stderr files so a helper failure is
+        /// diagnosable instead of a bare timeout.
+        fn wait_ready(&mut self, timeout: Duration) {
+            let deadline = Instant::now() + timeout;
+            while Instant::now() < deadline {
+                if self.ready_file.exists() {
+                    return;
+                }
+                if let Ok(Some(_)) = self.child.try_wait() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let result = std::fs::read_to_string(&self.result_file)
+                .unwrap_or_else(|_| "(no result file)".to_string());
+            let stderr = std::fs::read_to_string(&self.stderr_file)
+                .unwrap_or_else(|_| "(no stderr file)".to_string());
+            panic!(
+                "the helper process did not become ready within {timeout:?}; result file: {result}; stderr: {stderr}"
+            );
+        }
+
+        /// Let the helper proceed past its hold point.
+        fn go(&self) {
+            std::fs::write(&self.go_file, "go").expect("the go file must be writable");
+        }
+
+        /// Wait for the helper to exit after `go`, or panic
+        /// naming the result and stderr files.
+        fn wait_exit(&mut self, timeout: Duration) {
+            let deadline = Instant::now() + timeout;
+            loop {
+                match self.child.try_wait() {
+                    Ok(Some(status)) => {
+                        assert!(
+                            status.success(),
+                            "the helper process must exit successfully, got: {status}; result file: {}; stderr: {}",
+                            std::fs::read_to_string(&self.result_file)
+                                .unwrap_or_else(|_| "(no result file)".to_string()),
+                            std::fs::read_to_string(&self.stderr_file)
+                                .unwrap_or_else(|_| "(no stderr file)".to_string()),
+                        );
+                        return;
+                    }
+                    Ok(None) => {
+                        if Instant::now() > deadline {
+                            panic!(
+                                "the helper process did not exit within {timeout:?}; result file: {}",
+                                std::fs::read_to_string(&self.result_file)
+                                    .unwrap_or_else(|_| "(no result file)".to_string()),
+                            );
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    Err(e) => panic!("could not wait on the helper process: {e}"),
+                }
+            }
+        }
+
+        /// The helper's result file contents (empty when the
+        /// helper never wrote one).
+        fn result(&self) -> String {
+            std::fs::read_to_string(&self.result_file).unwrap_or_default()
+        }
+
+        /// The helper process id, from its result file.
+        fn pid(&self) -> u32 {
+            self.result()
+                .lines()
+                .find_map(|line| line.strip_prefix("pid=")?.parse().ok())
+                .expect("the helper must report its pid")
+        }
+    }
+
+    /// Spawn the helper for one action against one record
+    /// directory. `fault` selects the fault the helper arms for
+    /// `transition_with_fault` (ignored by the other actions):
+    /// `lock_open` | `lock` | `dirty` | `append` | `sync` |
+    /// `none`. The parent must call `wait_ready` before asserting
+    /// anything about the helper.
+    fn spawn_helper(
+        action: &str,
+        fault: &str,
+        dir: &Path,
+        key: &JobKey,
+        attempt: &str,
+        token: &str,
+        tag: &str,
+    ) -> HelperChild {
+        let base = std::env::temp_dir().join(format!(
+            "forge-synthesis-helper-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let ready_file = base.join("ready");
+        let go_file = base.join("go");
+        let result_file = base.join("result");
+        let stderr_file = base.join("stderr");
+        let stderr_handle = std::fs::File::create(&stderr_file).unwrap();
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.arg(HELPER_TEST_NAME)
+            .arg("--exact")
+            .arg("--ignored")
+            .arg("--nocapture")
+            .env("FORGE_SYNTHESIS_HELPER_ACTION", action)
+            .env("FORGE_SYNTHESIS_HELPER_FAULT", fault)
+            .env("FORGE_SYNTHESIS_HELPER_DIR", dir)
+            .env("FORGE_SYNTHESIS_HELPER_PROJECT", &key.0)
+            .env("FORGE_SYNTHESIS_HELPER_STEP", &key.1)
+            .env("FORGE_SYNTHESIS_HELPER_ATTEMPT", attempt)
+            .env("FORGE_SYNTHESIS_HELPER_TOKEN", token)
+            .env("FORGE_SYNTHESIS_HELPER_READY_FILE", &ready_file)
+            .env("FORGE_SYNTHESIS_HELPER_GO_FILE", &go_file)
+            .env("FORGE_SYNTHESIS_HELPER_RESULT_FILE", &result_file)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::from(stderr_handle));
+        let child = cmd.spawn().expect("the helper process must spawn");
+        HelperChild {
+            child,
+            result_file,
+            ready_file,
+            go_file,
+            stderr_file,
+        }
+    }
+
+    /// One env var for the helper, or a panic naming it — a
+    /// missing var is a harness bug, never a test outcome.
+    fn helper_env(name: &str) -> String {
+        std::env::var(name).unwrap_or_else(|_| panic!("the helper needs env {name}"))
+    }
+
+    /// The real-process helper (fix round 17, P1.2). `#[ignore]`d
+    /// so the normal suite skips it; the parent spawns this test
+    /// binary with this test's name. With no action env var it is
+    /// a no-op pass, so running it directly can never fail the
+    /// suite — but the parent asserts the result file, so a
+    /// silent no-op can never pass a real-process test either.
+    #[test]
+    #[ignore]
+    fn synthesis_test_helper_process() {
+        let Ok(action) = std::env::var("FORGE_SYNTHESIS_HELPER_ACTION") else {
+            return;
+        };
+        helper_main(&action);
+    }
+
+    /// The helper's work, by action. Every action writes its
+    /// result file before its ready file (hold actions) or before
+    /// exiting (exit actions), so the parent can assert on the
+    /// result even when the helper dies.
+    fn helper_main(action: &str) {
+        let dir = PathBuf::from(helper_env("FORGE_SYNTHESIS_HELPER_DIR"));
+        let project = helper_env("FORGE_SYNTHESIS_HELPER_PROJECT");
+        let step = helper_env("FORGE_SYNTHESIS_HELPER_STEP");
+        let attempt = helper_env("FORGE_SYNTHESIS_HELPER_ATTEMPT");
+        let token = helper_env("FORGE_SYNTHESIS_HELPER_TOKEN");
+        let ready_file = PathBuf::from(helper_env("FORGE_SYNTHESIS_HELPER_READY_FILE"));
+        let go_file = PathBuf::from(helper_env("FORGE_SYNTHESIS_HELPER_GO_FILE"));
+        let result_file = PathBuf::from(helper_env("FORGE_SYNTHESIS_HELPER_RESULT_FILE"));
+        let key: JobKey = (project.clone(), step.clone());
+        let (jobs, store) = test_jobs_on_dir(&dir);
+        let mut result = vec![format!("pid={}", std::process::id())];
+        let write_result = |lines: &[String]| {
+            std::fs::write(&result_file, lines.join("\n"))
+                .expect("the result file must be writable");
+        };
+        match action {
+            // Reserve once and exit: the reservation race (two
+            // helpers, one key) and the restart tests.
+            "reserve_and_exit" => {
+                match try_reserve(&jobs, &store, &key, &attempt, PRESENTER, &token) {
+                    Ok(()) => result.push("reserve=ok".to_string()),
+                    Err(e) => result.push(format!("reserve=err:{e}")),
+                }
+                write_result(&result);
+            }
+            // Reserve, claim the live proof owner durably, and
+            // hold: the parent asserts a second process cannot
+            // release or reserve while this process is alive.
+            "claim_and_hold" => {
+                match try_reserve(&jobs, &store, &key, &attempt, PRESENTER, &token) {
+                    Ok(()) => result.push("reserve=ok".to_string()),
+                    Err(e) => {
+                        result.push(format!("reserve=err:{e}"));
+                        write_result(&result);
+                        return;
+                    }
+                }
+                jobs.lock().unwrap().insert(
+                    key.clone(),
+                    Slot {
+                        attempt_id: attempt.clone(),
+                        presenter_id: PRESENTER.to_string(),
+                        request_token: token.clone(),
+                        state: SlotState::Finalizing,
+                    },
+                );
+                let transition = transition_marker_to_uncertain(
+                    &jobs,
+                    &store,
+                    &key,
+                    &attempt,
+                    "helper: claim the live proof owner",
+                );
+                result.push(format!("transition={transition:?}"));
+                write_result(&result);
+                std::fs::write(&ready_file, "ready").expect("the ready file must be writable");
+                wait_for_go_file(&go_file);
+            }
+            // Reserve, claim the live proof owner durably, and
+            // exit at once — a crash while holding the claim. The
+            // parent asserts the claim is stale (releasable) once
+            // this process is gone.
+            "claim_and_exit" => {
+                match try_reserve(&jobs, &store, &key, &attempt, PRESENTER, &token) {
+                    Ok(()) => result.push("reserve=ok".to_string()),
+                    Err(e) => {
+                        result.push(format!("reserve=err:{e}"));
+                        write_result(&result);
+                        return;
+                    }
+                }
+                jobs.lock().unwrap().insert(
+                    key.clone(),
+                    Slot {
+                        attempt_id: attempt.clone(),
+                        presenter_id: PRESENTER.to_string(),
+                        request_token: token.clone(),
+                        state: SlotState::Finalizing,
+                    },
+                );
+                let transition = transition_marker_to_uncertain(
+                    &jobs,
+                    &store,
+                    &key,
+                    &attempt,
+                    "helper: claim the live proof owner, then exit",
+                );
+                result.push(format!("transition={transition:?}"));
+                write_result(&result);
+            }
+            // Reserve, install a Finalizing marker, arm one fault,
+            // and transition: the proof claim must fail and the
+            // marker must stay. Holds so the parent can assert a
+            // second process cannot release or reserve while this
+            // process is alive — then exits on `go`, so the parent
+            // can assert the release is allowed once the reserver
+            // is dead (except the dirty mode, where the store
+            // itself stays unclean).
+            "transition_with_fault" => {
+                match try_reserve(&jobs, &store, &key, &attempt, PRESENTER, &token) {
+                    Ok(()) => result.push("reserve=ok".to_string()),
+                    Err(e) => {
+                        result.push(format!("reserve=err:{e}"));
+                        write_result(&result);
+                        return;
+                    }
+                }
+                jobs.lock().unwrap().insert(
+                    key.clone(),
+                    Slot {
+                        attempt_id: attempt.clone(),
+                        presenter_id: PRESENTER.to_string(),
+                        request_token: token.clone(),
+                        state: SlotState::Finalizing,
+                    },
+                );
+                let fault = helper_env("FORGE_SYNTHESIS_HELPER_FAULT");
+                match fault.as_str() {
+                    "lock_open" => test_store_lock_fault_set_open(&dir, true),
+                    "lock" => test_store_lock_fault_set_lock(&dir, true),
+                    "dirty" => {
+                        use std::io::Write;
+                        let path = dir.join(format!("{attempt}.jsonl"));
+                        let mut file = std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(&path)
+                            .expect("the record file must open for append");
+                        file.write_all(b"{not json\n")
+                            .expect("the garbage line must append");
+                    }
+                    "append" => test_append_fault_set(&dir, 0, true),
+                    "sync" => test_append_fault_set_sync(&dir, true),
+                    "none" => {}
+                    other => panic!("unknown helper fault: {other}"),
+                }
+                let transition = transition_marker_to_uncertain(
+                    &jobs,
+                    &store,
+                    &key,
+                    &attempt,
+                    "helper: transition with a fault armed",
+                );
+                result.push(format!("transition={transition:?}"));
+                let marker = {
+                    let guard = jobs.lock().unwrap();
+                    match guard.get(&key) {
+                        Some(slot) if slot.attempt_id == attempt => match &slot.state {
+                            SlotState::Finalizing => "Finalizing",
+                            SlotState::Cancelling => "Cancelling",
+                            SlotState::UncertainCleanup(_) => "UncertainCleanup",
+                            _ => "other",
+                        },
+                        _ => "gone",
+                    }
+                    .to_string()
+                };
+                result.push(format!("marker={marker}"));
+                write_result(&result);
+                std::fs::write(&ready_file, "ready").expect("the ready file must be writable");
+                wait_for_go_file(&go_file);
+            }
+            // Install uncertainty with a live sleeper owner, then
+            // reconcile paused at the gate (the durable proof
+            // claim has committed): the parent asserts a second
+            // process cannot release while this reconciler holds
+            // the claim. On `go` the reconcile runs to completion
+            // and proves the tree dead.
+            "reconcile_and_hold" => {
+                let _gate_lock = GATE_TEST_LOCK.lock().unwrap();
+                match try_reserve(&jobs, &store, &key, &attempt, PRESENTER, &token) {
+                    Ok(()) => result.push("reserve=ok".to_string()),
+                    Err(e) => {
+                        result.push(format!("reserve=err:{e}"));
+                        write_result(&result);
+                        return;
+                    }
+                }
+                let owned = spawn_sleeper(30);
+                install_uncertain(
+                    &jobs,
+                    &store,
+                    &key,
+                    &attempt,
+                    UncertainEvidence {
+                        owner: Some(owned),
+                        reason: "helper: unproved tree".to_string(),
+                        presenter_id: PRESENTER.to_string(),
+                        request_token: token.clone(),
+                        proof_owner_live: false,
+                        release_claimed: false,
+                    },
+                );
+                let (started, release) = arm_reconcile_gate();
+                let jobs2 = jobs.clone();
+                let store2 = store.clone();
+                let key2 = key.clone();
+                let attempt2 = attempt.clone();
+                let handle = std::thread::spawn(move || {
+                    reconcile_synthesis_step(&jobs2, &store2, &key2, &attempt2)
+                });
+                match started.recv_timeout(Duration::from_secs(30)) {
+                    Ok(()) => result.push("reconcile=started".to_string()),
+                    Err(e) => {
+                        result.push(format!("reconcile=gate_timeout:{e}"));
+                        write_result(&result);
+                        return;
+                    }
+                }
+                write_result(&result);
+                std::fs::write(&ready_file, "ready").expect("the ready file must be writable");
+                wait_for_go_file(&go_file);
+                let _ = release.send(());
+                match join_bounded(handle, Duration::from_secs(60)) {
+                    Ok(Ok(reconciled)) => {
+                        result.push(format!("reconciled={reconciled}"));
+                    }
+                    Ok(Err(e)) => result.push(format!("reconcile=err:{e}")),
+                    Err(e) => result.push(format!("reconcile=join_timeout:{e}")),
+                }
+                write_result(&result);
+                disarm_reconcile_gate();
+            }
+            // Reserve, launch, and finalize paused at the proof
+            // gate: the parent asserts a second process cannot
+            // release or reserve while this finalizer is live.
+            // On `go` the finalizer settles — its terminal commit
+            // must stand (or stand down as AlreadyDecided when
+            // another party already decided).
+            "finalize_and_hold" => {
+                let _gate_lock = GATE_TEST_LOCK.lock().unwrap();
+                match try_reserve(&jobs, &store, &key, &attempt, PRESENTER, &token) {
+                    Ok(()) => result.push("reserve=ok".to_string()),
+                    Err(e) => {
+                        result.push(format!("reserve=err:{e}"));
+                        write_result(&result);
+                        return;
+                    }
+                }
+                let mut owned = spawn_sleeper(30);
+                // Pre-kill the sleeper (the FR14 control pattern):
+                // proof then returns at once instead of waiting
+                // out the drain budget on a live child. The gate
+                // — not the tree — is what this helper pauses on.
+                owned
+                    .terminate_and_reap(Duration::from_secs(5))
+                    .expect("pre-kill the sleeper for the control");
+                owned.mark_finalized();
+                let outcome =
+                    install_launched(&jobs, &store, &key, &attempt, PRESENTER, &token, owned);
+                if !matches!(outcome, InstallOutcome::Proceed) {
+                    result.push("install=not-proceed".to_string());
+                    write_result(&result);
+                    return;
+                }
+                result.push("install=Proceed".to_string());
+                let out_wav = write_valid_late_publication(&project, &step, &attempt);
+                let (started, release) = arm_proof_gate();
+                let jobs2 = jobs.clone();
+                let store2 = store.clone();
+                let key2 = key.clone();
+                let attempt2 = attempt.clone();
+                let token2 = token.clone();
+                let handle = std::thread::spawn(move || {
+                    let taken = take_for_finalizing(&mut jobs2.lock().unwrap(), &key2, &attempt2)
+                        .expect("the Running slot must transfer into a Finalizing marker");
+                    finish_synthesis(
+                        &jobs2,
+                        &store2,
+                        &key2,
+                        &attempt2,
+                        PRESENTER,
+                        &token2,
+                        &out_wav,
+                        None,
+                        false,
+                        Some(taken),
+                    )
+                });
+                match started.recv_timeout(Duration::from_secs(30)) {
+                    Ok(()) => result.push("finish=started".to_string()),
+                    Err(e) => {
+                        result.push(format!("finish=gate_timeout:{e}"));
+                        write_result(&result);
+                        return;
+                    }
+                }
+                write_result(&result);
+                std::fs::write(&ready_file, "ready").expect("the ready file must be writable");
+                wait_for_go_file(&go_file);
+                let _ = release.send(());
+                match join_bounded(handle, Duration::from_secs(60)) {
+                    Ok(finished) => {
+                        result.push(format!("finish_status={}", finished.status));
+                    }
+                    Err(e) => result.push(format!("finish=join_timeout:{e}")),
+                }
+                let identity =
+                    AttemptIdentity::new(project.clone(), step.clone(), &attempt, &token);
+                if let Some(record) = latest_test_record(&store, &identity) {
+                    result.push(format!("durable={}", record.disposition));
+                }
+                write_result(&result);
+                remove_registry_entry(&attempt);
+                disarm_proof_gate();
+            }
+            other => {
+                result.push(format!("action=unknown:{other}"));
+                write_result(&result);
+            }
+        }
+    }
+
+    /// The helper's hold loop: poll for the parent's go file.
+    /// Bounded at 120s, so a forgotten helper never lingers
+    /// forever — the parent normally writes `go` (or drop-kills
+    /// the child) long before that.
+    fn wait_for_go_file(go_file: &Path) {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while Instant::now() < deadline {
+            if go_file.exists() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
     #[test]
     fn explicit_cancel_with_terminate_failure_blocks_the_key_until_reconciled() {
         let (jobs, store) = test_jobs();
@@ -8869,17 +9556,43 @@ mod tests {
     /// at reservation blocks a restart until a terminal disposition
     /// or an exact-token operator release frees the key. A crash
     /// after reservation — before any process creation — must never
-    /// permit a retry over an unproved tree.
+    /// permit a retry over an unproved tree. Fix round 17: the
+    /// reservation is made by a REAL separate helper process that
+    /// exits (a same-process "fresh jobs map" cannot model this —
+    /// its reserver PID is the test process itself, still alive,
+    /// so the release must refuse).
     #[test]
     fn prelaunch_record_blocks_restart_until_terminal_or_operator_release() {
         let (jobs, store) = test_jobs();
         let key: JobKey = ("proj-fr15-prelaunch".to_string(), "step-prelaunch".to_string());
         let attempt_id = unique_attempt("att-fr15-prelaunch");
         let token = "req-fr15-prelaunch";
-        try_reserve(&jobs, &store, &key, &attempt_id, PRESENTER, token)
-            .expect("the first reservation must succeed");
+        let dir = test_store_dir(&store);
+        drop(jobs);
+        drop(store);
+        // A real separate process reserves and exits — a crash
+        // with no terminal record.
+        let mut helper = spawn_helper(
+            "reserve_and_exit",
+            "none",
+            &dir,
+            &key,
+            &attempt_id,
+            token,
+            "fr15-prelaunch",
+        );
+        helper.wait_exit(Duration::from_secs(30));
+        assert!(
+            helper.result().contains("reserve=ok"),
+            "the helper reservation must succeed, got: {}",
+            helper.result()
+        );
+        let helper_pid = helper.pid();
+        drop(helper);
         let identity = AttemptIdentity::new(key.0.clone(), key.1.clone(), &attempt_id, token);
-        let record = latest_test_record(&store, &identity)
+        // The prelaunch record names its (now dead) reserver.
+        let (jobs_probe, store_probe) = test_jobs_on_dir(&dir);
+        let record = latest_test_record(&store_probe, &identity)
             .expect("reservation must commit a prelaunch record");
         assert_eq!(
             record.disposition, "reserved",
@@ -8890,9 +9603,15 @@ mod tests {
             record.generation, 0,
             "the prelaunch record is the attempt's first record"
         );
+        assert!(
+            record.reason.contains(&format!("(pid {helper_pid})")),
+            "the prelaunch record must name its reserver, got: {}",
+            record.reason
+        );
+        drop(jobs_probe);
+        drop(store_probe);
         // Simulate a restart: a fresh jobs map + fresh store handle
         // over the same directory.
-        let dir = test_store_dir(&store);
         let jobs2 = Arc::new(Mutex::new(HashMap::<JobKey, Slot>::new()));
         let store2 = Arc::new(Mutex::new(SynthesisDurableStore::for_dir(dir)));
         let reserve_err = try_reserve(
@@ -8942,7 +9661,7 @@ mod tests {
         assert!(
             release_blocked_synthesis_step(&jobs2, &store2, &key, &attempt_id, token, &auth)
                 .unwrap(),
-            "the exact-token release must succeed"
+            "the exact-token release must succeed once the reserver is dead"
         );
         let record = latest_test_record(&store2, &identity)
             .expect("the operator release must be recorded durably");
@@ -9328,7 +10047,7 @@ mod tests {
         // uncertainty — but the marker's owner is still live
         // outside the slot, so the converted record carries the
         // live-owner flag.
-        assert!(
+        assert_eq!(
             transition_marker_to_uncertain(
                 &jobs,
                 &store,
@@ -9336,6 +10055,7 @@ mod tests {
                 &attempt_id,
                 "test: shutdown sweep"
             ),
+            MarkerTransition::Converted,
             "the shutdown sweep must convert the unsettled Finalizing marker"
         );
         {
@@ -9798,12 +10518,16 @@ mod tests {
     /// operator release — exactly one ordered terminal decision
     /// lands, and no newer slot is deleted. Instance A finalizes
     /// with proof paused at the gate; instance B operator-releases
-    /// the attempt (no claim stands — the finalizer has not
-    /// claimed yet) and reserves the freed key for a newer
-    /// attempt; A is released and settles. A's terminal commit
-    /// stands down (AlreadyDecided) so no "succeeded" record lands
-    /// over the release, A does not report its clean result, and
-    /// B's newer slot survives untouched.
+    /// the attempt and reserves the freed key for a newer
+    /// attempt; A is released and settles. Fix round 17: the
+    /// operator release is now REFUSED while A's process is alive
+    /// — the prelaunch record names its reserver, and a live
+    /// reserver may still hold the proof owner (the FR16 behavior
+    /// of preempting an unclaimed live finalizer is exactly the
+    /// hole P1.1 closes: a failed durable proof claim must never
+    /// leave the attempt releasable over a live owner). So the
+    /// single terminal decision here is A's own "succeeded"
+    /// commit, and B reserves the freed key only after A settles.
     #[test]
     fn cross_process_terminal_commit_vs_operator_release_has_one_decision() {
         let _gate_lock = GATE_TEST_LOCK.lock().unwrap();
@@ -9842,8 +10566,8 @@ mod tests {
                 .expect("the Running slot must transfer into a Finalizing marker");
             // `None` exit status (cancelled/superseded under us):
             // the confirmed late publication yields a genuinely
-            // clean `ok` result — which the settlement must refuse
-            // to report once B has already decided the attempt.
+            // clean `ok` result — which the settlement commits
+            // once B's preempting release is refused.
             finish_synthesis(
                 &jobs_a2,
                 &store_a2,
@@ -9861,55 +10585,52 @@ mod tests {
             .recv_timeout(Duration::from_secs(30))
             .expect("finish_synthesis must reach the proof gate");
         // Instance B operator-releases while A's finalizer is
-        // paused in proof: no claim stands yet, so the release
-        // commits — the single terminal decision for this attempt.
+        // paused in proof: refused — A's process is alive and the
+        // prelaunch record names it, so the attempt is not
+        // releasable over the live owner. A rival reservation is
+        // refused the same way.
         let auth = OperatorRecoveryAuthorization {
             operator_confirmed: true,
             reason: "test recovery".to_string(),
         };
-        assert!(
+        let err =
             release_blocked_synthesis_step(&jobs_b, &store_b, &key, &attempt_id, token, &auth)
-                .expect("the operator release must not error"),
-            "the operator release must commit while no claim stands"
+                .expect_err("the operator release over a live finalizer must be refused");
+        assert!(
+            err.contains("still owned by live process"),
+            "the refusal must name the live reserver, got: {err}"
         );
-        // B reserves the freed key for a newer attempt before A
-        // settles.
-        let attempt_b = unique_attempt("att-fr16-term-race-b");
-        try_reserve(
+        let reserve_err = try_reserve(
             &jobs_b,
             &store_b,
             &key,
-            &attempt_b,
+            &unique_attempt("att-fr16-term-race-rival"),
             PRESENTER,
-            "req-fr16-term-race-b",
+            "req-fr16-term-race-rival",
         )
-        .expect("the newer attempt must be able to reserve the freed key");
-        // Release A's proof: its terminal commit must stand down
-        // (AlreadyDecided) and it must NOT report the clean result
-        // or touch B's slot.
+        .expect_err("a rival reservation over a live finalizer must be refused");
+        assert!(
+            reserve_err.contains("blocked for retry"),
+            "expected a blocked-retry error, got: {reserve_err}"
+        );
+        // Release A's proof: its terminal commit stands — the
+        // single terminal decision for this attempt — and it
+        // reports its clean result.
         let _ = release.send(());
         let result = join_bounded(handle, Duration::from_secs(30))
             .expect("the finalizer thread must finish within its bound");
         assert_eq!(
-            result.status, "failed",
-            "the finalizer must not report its clean result over the operator release"
-        );
-        assert!(
-            result
-                .failure_reason
-                .as_deref()
-                .unwrap_or_default()
-                .contains("already decided terminally"),
-            "the failure must name the already-decided race, got: {:?}",
+            result.status, "ok",
+            "the finalizer must report its clean result once the release is refused, got: {:?}",
             result.failure_reason
         );
-        // Exactly one terminal decision: the operator release.
+        // Exactly one terminal decision: A's "succeeded" commit.
         let identity = AttemptIdentity::new(key.0.clone(), key.1.clone(), &attempt_id, token);
         let record =
             latest_test_record(&store_a, &identity).expect("the decision must be recorded durably");
         assert_eq!(
-            record.disposition, "operator_released",
-            "the durable record must say operator_released, got: {}",
+            record.disposition, "succeeded",
+            "the durable record must say succeeded, got: {}",
             record.disposition
         );
         let (records, warnings) = load_attempt_records(&dir);
@@ -9918,23 +10639,38 @@ mod tests {
             "the test store must load cleanly: {warnings:?}"
         );
         assert!(
-            !records.iter().any(|r| r.attempt_id == attempt_id
-                && (r.disposition == "succeeded" || r.disposition == "failed")),
-            "no terminal commit may land over the operator release"
+            !records
+                .iter()
+                .any(|r| r.attempt_id == attempt_id && r.disposition == "operator_released"),
+            "no operator release may land over the finalizer's commit"
         );
-        // B's newer slot survives untouched.
+        // B reserves the freed key for a newer attempt after A
+        // settles — over a fresh handle, as a restart would: the
+        // refused release left B's restored slot in place, and a
+        // retry after the terminal commit re-reads the store.
+        let (jobs_b2, store_b2) = test_jobs_on_dir(&dir);
+        let attempt_b = unique_attempt("att-fr16-term-race-b");
+        try_reserve(
+            &jobs_b2,
+            &store_b2,
+            &key,
+            &attempt_b,
+            PRESENTER,
+            "req-fr16-term-race-b",
+        )
+        .expect("the newer attempt must be able to reserve the freed key");
         {
-            let guard = jobs_b.lock().unwrap();
+            let guard = jobs_b2.lock().unwrap();
             let slot = guard
                 .get(&key)
-                .expect("the newer attempt's slot must survive the settlement");
+                .expect("the newer attempt's slot must be present");
             assert_eq!(
                 slot.attempt_id, attempt_b,
-                "the slot must still belong to the newer attempt"
+                "the slot must belong to the newer attempt"
             );
             assert!(
                 matches!(slot.state, SlotState::Reserved),
-                "the newer slot must still be Reserved"
+                "the newer slot must be Reserved"
             );
         }
         remove_registry_entry(&attempt_id);
@@ -9950,7 +10686,11 @@ mod tests {
     /// still blocks the key — and the operator release from the
     /// restarted instance is refused while the claimant (this test
     /// process) is alive — but once the reconcile commits its
-    /// release, a restart frees the key.
+    /// release, a restart frees the key. Fix round 17: the
+    /// winner in (a)/(b) is a REAL separate helper process that
+    /// exits — a same-process reservation cannot model a restart,
+    /// because its reserver PID is the test process itself, still
+    /// alive, so the operator release in (b) must refuse.
     #[test]
     fn cross_process_restart_preserves_blocking_and_terminal_disposition() {
         let _gate_lock = GATE_TEST_LOCK.lock().unwrap();
@@ -9959,8 +10699,24 @@ mod tests {
         let key: JobKey = ("proj-fr16-restart".to_string(), "step-fr16-restart".to_string());
         let attempt_a = unique_attempt("att-fr16-restart-a");
         let token_a = "req-fr16-restart-a";
-        try_reserve(&jobs_a, &store_a, &key, &attempt_a, PRESENTER, token_a)
-            .expect("the first reservation must succeed");
+        // The winner is a real separate process that reserves and
+        // exits — a crash with no terminal record.
+        let mut winner = spawn_helper(
+            "reserve_and_exit",
+            "none",
+            &dir,
+            &key,
+            &attempt_a,
+            token_a,
+            "fr16-restart-winner",
+        );
+        winner.wait_exit(Duration::from_secs(30));
+        assert!(
+            winner.result().contains("reserve=ok"),
+            "the winner reservation must succeed, got: {}",
+            winner.result()
+        );
+        drop(winner);
         // (a) A restart still blocks the key on the winner's
         // prelaunch record.
         let (jobs_r, store_r) = test_jobs_on_dir(&dir);
@@ -9977,8 +10733,9 @@ mod tests {
             reserve_err.contains("blocked for retry"),
             "expected a blocked-retry error after restart, got: {reserve_err}"
         );
-        // (b) The operator releases the winner; a restart frees
-        // the key.
+        // (b) The operator releases the winner — allowed because
+        // the reserving helper process is dead — and a restart
+        // frees the key.
         let auth = OperatorRecoveryAuthorization {
             operator_confirmed: true,
             reason: "test recovery".to_string(),
@@ -9986,7 +10743,7 @@ mod tests {
         assert!(
             release_blocked_synthesis_step(&jobs_r, &store_r, &key, &attempt_a, token_a, &auth)
                 .expect("the operator release must not error"),
-            "the operator release must commit"
+            "the operator release must commit once the reserver is dead"
         );
         let (jobs_r2, store_r2) = test_jobs_on_dir(&dir);
         try_reserve(
@@ -10277,5 +11034,679 @@ mod tests {
             "the key must be free after the late-publish reconciliation"
         );
         remove_registry_entry(&attempt_id);
+    }
+
+    // --- fix round 17, P1.2: real-process evidence --------------
+    // Every test below spawns a REAL separate helper process (see
+    // the harness above `explicit_cancel_...`) — independent
+    // address space, its own PID, the production OS file lock —
+    // never two instances in this process.
+
+    /// Fix round 17, P1.2: two real helper processes racing the
+    /// same key — exactly one reservation wins, through the
+    /// production OS file lock. The loser's refusal names the
+    /// winner, and exactly one prelaunch record lands.
+    #[test]
+    fn real_process_simultaneous_reservation_has_exactly_one_winner() {
+        let (jobs, store) = test_jobs();
+        let dir = test_store_dir(&store);
+        drop(jobs);
+        drop(store);
+        let key: JobKey = ("proj-fr17-race".to_string(), "step-fr17-race".to_string());
+        let attempt_a = unique_attempt("att-fr17-race-a");
+        let attempt_b = unique_attempt("att-fr17-race-b");
+        let mut helper_a = spawn_helper(
+            "reserve_and_exit",
+            "none",
+            &dir,
+            &key,
+            &attempt_a,
+            "req-fr17-race-a",
+            "fr17-race-a",
+        );
+        let mut helper_b = spawn_helper(
+            "reserve_and_exit",
+            "none",
+            &dir,
+            &key,
+            &attempt_b,
+            "req-fr17-race-b",
+            "fr17-race-b",
+        );
+        helper_a.wait_exit(Duration::from_secs(30));
+        helper_b.wait_exit(Duration::from_secs(30));
+        let res_a = helper_a.result();
+        let res_b = helper_b.result();
+        let a_won = res_a.contains("reserve=ok");
+        let b_won = res_b.contains("reserve=ok");
+        assert!(
+            a_won ^ b_won,
+            "exactly one reservation must win, got A={res_a:?} B={res_b:?}"
+        );
+        let (winner_attempt, loser_result) = if a_won {
+            (&attempt_a, &res_b)
+        } else {
+            (&attempt_b, &res_a)
+        };
+        assert!(
+            loser_result.contains(winner_attempt.as_str()),
+            "the loser refusal must name the winner, got: {loser_result}"
+        );
+        let (records, warnings) = load_attempt_records(&dir);
+        assert!(
+            warnings.is_empty(),
+            "the test store must load cleanly: {warnings:?}"
+        );
+        let reserved: Vec<&AttemptRecord> = records
+            .iter()
+            .filter(|r| r.disposition == "reserved")
+            .collect();
+        assert_eq!(
+            reserved.len(),
+            1,
+            "exactly one prelaunch record must land, got: {:?}",
+            reserved
+                .iter()
+                .map(|r| (&r.attempt_id, &r.disposition))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            reserved[0].attempt_id, *winner_attempt,
+            "the prelaunch record must belong to the winner"
+        );
+    }
+
+    /// Fix round 17, P1.2: a second process cannot operator-release
+    /// (or reserve) while a real helper process holds a durable
+    /// proof claim — the claim names the live helper PID. Once the
+    /// helper exits, the claim is stale and the release commits.
+    #[test]
+    fn real_process_operator_release_refused_while_helper_holds_proof_claim() {
+        let (jobs, store) = test_jobs();
+        let dir = test_store_dir(&store);
+        drop(jobs);
+        drop(store);
+        let key: JobKey = (
+            "proj-fr17-claim-hold".to_string(),
+            "step-fr17-claim-hold".to_string(),
+        );
+        let attempt_id = unique_attempt("att-fr17-claim-hold");
+        let token = "req-fr17-claim-hold";
+        let mut helper = spawn_helper(
+            "claim_and_hold",
+            "none",
+            &dir,
+            &key,
+            &attempt_id,
+            token,
+            "fr17-claim-hold",
+        );
+        helper.wait_ready(Duration::from_secs(30));
+        let result = helper.result();
+        assert!(
+            result.contains("reserve=ok"),
+            "the helper reservation must succeed, got: {result}"
+        );
+        assert!(
+            result.contains("transition=Converted"),
+            "the helper must claim the proof owner durably, got: {result}"
+        );
+        let helper_pid = helper.pid();
+        let identity = AttemptIdentity::new(key.0.clone(), key.1.clone(), &attempt_id, token);
+        let (jobs_probe, store_probe) = test_jobs_on_dir(&dir);
+        let record = latest_test_record(&store_probe, &identity)
+            .expect("the claim must be recorded durably");
+        assert_eq!(
+            record.disposition, "proof_claimed",
+            "the durable record must be proof_claimed, got: {}",
+            record.disposition
+        );
+        assert!(
+            record.reason.contains(&format!("(pid {helper_pid})")),
+            "the claim must name the live helper, got: {}",
+            record.reason
+        );
+        drop(jobs_probe);
+        drop(store_probe);
+        let (jobs_b, store_b) = test_jobs_on_dir(&dir);
+        let auth = OperatorRecoveryAuthorization {
+            operator_confirmed: true,
+            reason: "test recovery".to_string(),
+        };
+        let err =
+            release_blocked_synthesis_step(&jobs_b, &store_b, &key, &attempt_id, token, &auth)
+                .expect_err("an operator release over a live claim must be refused");
+        assert!(
+            err.contains("live proof owner"),
+            "the refusal must name the live proof owner, got: {err}"
+        );
+        let reserve_err = try_reserve(
+            &jobs_b,
+            &store_b,
+            &key,
+            &unique_attempt("att-fr17-claim-hold-rival"),
+            PRESENTER,
+            "req-fr17-claim-hold-rival",
+        )
+        .expect_err("a rival reservation over a live claim must be refused");
+        assert!(
+            reserve_err.contains("blocked for retry"),
+            "expected a blocked-retry error, got: {reserve_err}"
+        );
+        // Let the helper exit: the claim is stale, so the release
+        // commits and the key frees.
+        helper.go();
+        helper.wait_exit(Duration::from_secs(30));
+        assert!(
+            release_blocked_synthesis_step(&jobs_b, &store_b, &key, &attempt_id, token, &auth)
+                .expect("the release over a stale claim must not error"),
+            "the release must commit once the claimant is dead"
+        );
+        let record =
+            latest_test_record(&store_b, &identity).expect("the release must be recorded durably");
+        assert_eq!(
+            record.disposition, "operator_released",
+            "the durable record must say operator_released, got: {}",
+            record.disposition
+        );
+    }
+
+    /// Fix round 17, P1.2: a reconciler in a real helper process,
+    /// paused at the gate after its durable proof claim committed
+    /// — a second process cannot release while the claim stands.
+    /// Once the reconciler runs to completion it proves the tree
+    /// dead and releases the key itself.
+    #[test]
+    fn real_process_reconciler_claim_refuses_operator_release() {
+        let (jobs, store) = test_jobs();
+        let dir = test_store_dir(&store);
+        drop(jobs);
+        drop(store);
+        let key: JobKey = (
+            "proj-fr17-reconcile".to_string(),
+            "step-fr17-reconcile".to_string(),
+        );
+        let attempt_id = unique_attempt("att-fr17-reconcile");
+        let token = "req-fr17-reconcile";
+        let mut helper = spawn_helper(
+            "reconcile_and_hold",
+            "none",
+            &dir,
+            &key,
+            &attempt_id,
+            token,
+            "fr17-reconcile",
+        );
+        helper.wait_ready(Duration::from_secs(30));
+        let result = helper.result();
+        assert!(
+            result.contains("reserve=ok"),
+            "the helper reservation must succeed, got: {result}"
+        );
+        assert!(
+            result.contains("reconcile=started"),
+            "the helper reconciler must reach the gate, got: {result}"
+        );
+        let (jobs_b, store_b) = test_jobs_on_dir(&dir);
+        let auth = OperatorRecoveryAuthorization {
+            operator_confirmed: true,
+            reason: "test recovery".to_string(),
+        };
+        let err =
+            release_blocked_synthesis_step(&jobs_b, &store_b, &key, &attempt_id, token, &auth)
+                .expect_err("an operator release over a live reconciler claim must be refused");
+        assert!(
+            err.contains("live proof owner"),
+            "the refusal must name the live proof owner, got: {err}"
+        );
+        helper.go();
+        helper.wait_exit(Duration::from_secs(90));
+        assert!(
+            helper.result().contains("reconciled=true"),
+            "the helper reconciler must prove the tree dead, got: {}",
+            helper.result()
+        );
+        let identity = AttemptIdentity::new(key.0.clone(), key.1.clone(), &attempt_id, token);
+        let record = latest_test_record(&store_b, &identity)
+            .expect("the reconciliation must be recorded durably");
+        assert_eq!(
+            record.disposition, "released_proved",
+            "the durable record must say released_proved, got: {}",
+            record.disposition
+        );
+        assert!(
+            !release_blocked_synthesis_step(&jobs_b, &store_b, &key, &attempt_id, token, &auth)
+                .expect("a retry after the release must not error"),
+            "a retry after the release must find nothing to release"
+        );
+    }
+
+    /// Fix round 17, P1.2: a helper that claims the proof owner
+    /// and exits at once — a crash while holding the claim — leaves
+    /// a stale claim a second process may release. Only the
+    /// intended claim goes stale: the exit, not a live holder.
+    #[test]
+    fn real_process_claim_is_stale_after_helper_exit() {
+        let (jobs, store) = test_jobs();
+        let dir = test_store_dir(&store);
+        drop(jobs);
+        drop(store);
+        let key: JobKey = (
+            "proj-fr17-claim-exit".to_string(),
+            "step-fr17-claim-exit".to_string(),
+        );
+        let attempt_id = unique_attempt("att-fr17-claim-exit");
+        let token = "req-fr17-claim-exit";
+        let mut helper = spawn_helper(
+            "claim_and_exit",
+            "none",
+            &dir,
+            &key,
+            &attempt_id,
+            token,
+            "fr17-claim-exit",
+        );
+        helper.wait_exit(Duration::from_secs(30));
+        let result = helper.result();
+        assert!(
+            result.contains("reserve=ok"),
+            "the helper reservation must succeed, got: {result}"
+        );
+        assert!(
+            result.contains("transition=Converted"),
+            "the helper must claim the proof owner durably, got: {result}"
+        );
+        let helper_pid = helper.pid();
+        drop(helper);
+        let identity = AttemptIdentity::new(key.0.clone(), key.1.clone(), &attempt_id, token);
+        let (jobs_b, store_b) = test_jobs_on_dir(&dir);
+        let record =
+            latest_test_record(&store_b, &identity).expect("the claim must be recorded durably");
+        assert_eq!(
+            record.disposition, "proof_claimed",
+            "the durable record must be proof_claimed, got: {}",
+            record.disposition
+        );
+        assert!(
+            record.reason.contains(&format!("(pid {helper_pid})")),
+            "the claim must name the exited helper, got: {}",
+            record.reason
+        );
+        let auth = OperatorRecoveryAuthorization {
+            operator_confirmed: true,
+            reason: "test recovery".to_string(),
+        };
+        assert!(
+            release_blocked_synthesis_step(&jobs_b, &store_b, &key, &attempt_id, token, &auth)
+                .expect("the release over a stale claim must not error"),
+            "the release must commit once the claimant is dead"
+        );
+        assert!(
+            try_reserve(
+                &jobs_b,
+                &store_b,
+                &key,
+                &unique_attempt("att-fr17-claim-exit-next"),
+                PRESENTER,
+                "req-fr17-claim-exit-next",
+            )
+            .is_ok(),
+            "the key must free for a new attempt after the release"
+        );
+    }
+
+    /// Fix round 17, P1.2: a terminal commit racing an operator
+    /// release across REAL processes — exactly one ordered
+    /// terminal decision lands. The helper finalizes paused at the
+    /// proof gate; the parent's operator release is refused while
+    /// the helper's process is alive, and the helper's terminal
+    /// commit stands as the single decision.
+    #[test]
+    fn real_process_terminal_commit_vs_operator_release_has_one_decision() {
+        let (jobs, store) = test_jobs();
+        let dir = test_store_dir(&store);
+        drop(jobs);
+        drop(store);
+        let project_id = "proj-fr17-term-race";
+        let step_id = "step-fr17-term-race";
+        let key: JobKey = (project_id.to_string(), step_id.to_string());
+        let attempt_id = unique_attempt("att-fr17-term-race");
+        let token = "req-fr17-term-race";
+        let mut helper = spawn_helper(
+            "finalize_and_hold",
+            "none",
+            &dir,
+            &key,
+            &attempt_id,
+            token,
+            "fr17-term-race",
+        );
+        helper.wait_ready(Duration::from_secs(30));
+        let result = helper.result();
+        assert!(
+            result.contains("reserve=ok"),
+            "the helper reservation must succeed, got: {result}"
+        );
+        assert!(
+            result.contains("install=Proceed"),
+            "the helper install must proceed, got: {result}"
+        );
+        assert!(
+            result.contains("finish=started"),
+            "the helper finalizer must reach the proof gate, got: {result}"
+        );
+        let (jobs_b, store_b) = test_jobs_on_dir(&dir);
+        let auth = OperatorRecoveryAuthorization {
+            operator_confirmed: true,
+            reason: "test recovery".to_string(),
+        };
+        let err =
+            release_blocked_synthesis_step(&jobs_b, &store_b, &key, &attempt_id, token, &auth)
+                .expect_err("the operator release over a live finalizer must be refused");
+        assert!(
+            err.contains("still owned by live process"),
+            "the refusal must name the live reserver, got: {err}"
+        );
+        let reserve_err = try_reserve(
+            &jobs_b,
+            &store_b,
+            &key,
+            &unique_attempt("att-fr17-term-race-rival"),
+            PRESENTER,
+            "req-fr17-term-race-rival",
+        )
+        .expect_err("a rival reservation over a live finalizer must be refused");
+        assert!(
+            reserve_err.contains("blocked for retry"),
+            "expected a blocked-retry error, got: {reserve_err}"
+        );
+        helper.go();
+        helper.wait_exit(Duration::from_secs(90));
+        let result = helper.result();
+        assert!(
+            result.contains("finish_status=ok"),
+            "the finalizer must report its clean result, got: {result}"
+        );
+        assert!(
+            result.contains("durable=succeeded"),
+            "the finalizer must commit succeeded, got: {result}"
+        );
+        let (records, warnings) = load_attempt_records(&dir);
+        assert!(
+            warnings.is_empty(),
+            "the test store must load cleanly: {warnings:?}"
+        );
+        assert!(
+            !records
+                .iter()
+                .any(|r| r.attempt_id == attempt_id && r.disposition == "operator_released"),
+            "no operator release may land over the finalizer's commit"
+        );
+        let (jobs_b2, store_b2) = test_jobs_on_dir(&dir);
+        try_reserve(
+            &jobs_b2,
+            &store_b2,
+            &key,
+            &unique_attempt("att-fr17-term-race-next"),
+            PRESENTER,
+            "req-fr17-term-race-next",
+        )
+        .expect("the key must free for a new attempt after the terminal commit");
+    }
+
+    // --- fix round 17, P1.1: failed proof claim fails closed ----
+    // One test per failure mode. In every mode the helper's
+    // transition must report `ClaimFailed` with the marker still
+    // `Finalizing`; a second process must be unable to
+    // operator-release or reserve while the helper is alive; and
+    // once the helper exits, the release is allowed — EXCEPT the
+    // dirty mode, where the store itself stays unclean and the
+    // release must still error on "not clean".
+
+    /// One failed-claim mode, driven by a real helper process.
+    fn failed_proof_claim_keeps_marker_and_refuses_release(mode: &str) {
+        let (jobs, store) = test_jobs();
+        let dir = test_store_dir(&store);
+        drop(jobs);
+        drop(store);
+        let key: JobKey = (
+            format!("proj-fr17-fault-{mode}"),
+            format!("step-fr17-fault-{mode}"),
+        );
+        let attempt_id = unique_attempt(&format!("att-fr17-fault-{mode}"));
+        let token = format!("req-fr17-fault-{mode}");
+        let mut helper = spawn_helper(
+            "transition_with_fault",
+            mode,
+            &dir,
+            &key,
+            &attempt_id,
+            &token,
+            &format!("fr17-fault-{mode}"),
+        );
+        helper.wait_ready(Duration::from_secs(30));
+        let result = helper.result();
+        assert!(
+            result.contains("reserve=ok"),
+            "the helper reservation must succeed for mode {mode}, got: {result}"
+        );
+        assert!(
+            result.contains("transition=ClaimFailed"),
+            "the transition must report ClaimFailed for mode {mode}, got: {result}"
+        );
+        assert!(
+            result.contains("marker=Finalizing"),
+            "the marker must stay Finalizing for mode {mode}, got: {result}"
+        );
+        let (jobs_b, store_b) = test_jobs_on_dir(&dir);
+        let auth = OperatorRecoveryAuthorization {
+            operator_confirmed: true,
+            reason: "test recovery".to_string(),
+        };
+        let err =
+            release_blocked_synthesis_step(&jobs_b, &store_b, &key, &attempt_id, &token, &auth)
+                .expect_err("an operator release over a live owner must be refused");
+        if mode == "dirty" {
+            assert!(
+                err.contains("is not clean"),
+                "the dirty-mode refusal must name the unclean store, got: {err}"
+            );
+        } else {
+            assert!(
+                err.contains("still owned by live process"),
+                "the refusal must name the live reserver for mode {mode}, got: {err}"
+            );
+        }
+        let reserve_err = try_reserve(
+            &jobs_b,
+            &store_b,
+            &key,
+            &unique_attempt(&format!("att-fr17-fault-{mode}-rival")),
+            PRESENTER,
+            &format!("req-fr17-fault-{mode}-rival"),
+        )
+        .expect_err("a rival reservation over a live owner must be refused");
+        if mode == "dirty" {
+            assert!(
+                reserve_err.contains("is not clean"),
+                "the dirty-mode reservation refusal must name the unclean store, got: {reserve_err}"
+            );
+        } else {
+            assert!(
+                reserve_err.contains("blocked for retry"),
+                "expected a blocked-retry error for mode {mode}, got: {reserve_err}"
+            );
+        }
+        // Let the helper exit: the reserver is dead, so the
+        // release is allowed — except the dirty mode, where the
+        // store itself stays unclean and the release must still
+        // error.
+        helper.go();
+        helper.wait_exit(Duration::from_secs(30));
+        if mode == "dirty" {
+            let err =
+                release_blocked_synthesis_step(&jobs_b, &store_b, &key, &attempt_id, &token, &auth)
+                    .expect_err(
+                        "a dirty store must still refuse the release after the owner exits",
+                    );
+            assert!(
+                err.contains("is not clean"),
+                "the dirty-mode release after exit must name the unclean store, got: {err}"
+            );
+            let (records, warnings) = load_attempt_records(&dir);
+            assert!(
+                !warnings.is_empty(),
+                "the dirty store must still warn after the owner exits"
+            );
+            assert!(
+                records
+                    .iter()
+                    .any(|r| r.attempt_id == attempt_id && r.disposition == "reserved"),
+                "the prelaunch record must still stand in the dirty store"
+            );
+        } else {
+            assert!(
+                release_blocked_synthesis_step(
+                    &jobs_b, &store_b, &key, &attempt_id, &token, &auth,
+                )
+                .expect("the release after the owner exits must not error"),
+                "the release must commit once the reserver is dead (mode {mode})"
+            );
+            let identity = AttemptIdentity::new(key.0.clone(), key.1.clone(), &attempt_id, &token);
+            let record = latest_test_record(&store_b, &identity)
+                .expect("the release must be recorded durably");
+            assert_eq!(
+                record.disposition, "operator_released",
+                "the durable record must say operator_released for mode {mode}, got: {}",
+                record.disposition
+            );
+            assert!(
+                try_reserve(
+                    &jobs_b,
+                    &store_b,
+                    &key,
+                    &unique_attempt(&format!("att-fr17-fault-{mode}-after")),
+                    PRESENTER,
+                    &format!("req-fr17-fault-{mode}-after"),
+                )
+                .is_ok(),
+                "the key must free for a new attempt after the release (mode {mode})"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_proof_claim_lock_open_keeps_marker_and_refuses_release() {
+        failed_proof_claim_keeps_marker_and_refuses_release("lock_open");
+    }
+
+    #[test]
+    fn failed_proof_claim_lock_keeps_marker_and_refuses_release() {
+        failed_proof_claim_keeps_marker_and_refuses_release("lock");
+    }
+
+    #[test]
+    fn failed_proof_claim_dirty_load_keeps_marker_and_refuses_release() {
+        failed_proof_claim_keeps_marker_and_refuses_release("dirty");
+    }
+
+    #[test]
+    fn failed_proof_claim_append_keeps_marker_and_refuses_release() {
+        failed_proof_claim_keeps_marker_and_refuses_release("append");
+    }
+
+    #[test]
+    fn failed_proof_claim_sync_keeps_marker_and_refuses_release() {
+        failed_proof_claim_keeps_marker_and_refuses_release("sync");
+    }
+
+    // --- fix round 17, P1.3: release decisions on tri-state -----
+    // liveness. The override freezes `Unknown` / `Dead` for a PID
+    // no other test uses — the stand-in for the Windows query
+    // failures (OpenProcess access denial, GetExitCodeProcess
+    // failure) that cannot be triggered on demand. The fake PIDs
+    // below name no real process, so no other test can observe the
+    // overrides and no serialization lock is needed.
+
+    /// An operator release is refused when the reserver's liveness
+    /// cannot be established: `Unknown` fails closed, never open.
+    #[test]
+    fn operator_release_refused_when_reserver_liveness_unknown() {
+        let (jobs, store) = test_jobs();
+        let dir = test_store_dir(&store);
+        let key: JobKey = (
+            "proj-fr17-unknown".to_string(),
+            "step-fr17-unknown".to_string(),
+        );
+        let attempt_id = unique_attempt("att-fr17-unknown");
+        let token = "req-fr17-unknown";
+        let identity = AttemptIdentity::new(key.0.clone(), key.1.clone(), &attempt_id, token);
+        let fake_pid = 424244u32;
+        let mut record = AttemptRecord::prelaunch(&identity);
+        record.reason = format!("prelaunch reservation (pid {fake_pid})");
+        let record = record.with_generation(0);
+        append_attempt_record(&dir, &record).expect("the prelaunch record must append");
+        test_process_liveness_override_set(fake_pid, ProcessLiveness::Unknown);
+        let auth = OperatorRecoveryAuthorization {
+            operator_confirmed: true,
+            reason: "test recovery".to_string(),
+        };
+        let err = release_blocked_synthesis_step(&jobs, &store, &key, &attempt_id, token, &auth)
+            .expect_err("an operator release over an Unknown reserver must be refused");
+        assert!(
+            err.contains("cannot be shown dead"),
+            "the refusal must name the unprovable liveness, got: {err}"
+        );
+        let reserve_err = try_reserve(
+            &jobs,
+            &store,
+            &key,
+            &unique_attempt("att-fr17-unknown-rival"),
+            PRESENTER,
+            "req-fr17-unknown-rival",
+        )
+        .expect_err("the key must stay blocked while liveness is Unknown");
+        assert!(
+            reserve_err.contains("blocked for retry"),
+            "expected a blocked-retry error, got: {reserve_err}"
+        );
+        test_process_liveness_override_clear(fake_pid);
+    }
+
+    /// An operator release is allowed when the reserver is
+    /// positively dead — the override freezes `Dead`, proving the
+    /// decision path reads the tri-state result rather than
+    /// treating any non-alive answer as releasable.
+    #[test]
+    fn operator_release_allowed_when_reserver_liveness_overridden_dead() {
+        let (jobs, store) = test_jobs();
+        let dir = test_store_dir(&store);
+        let key: JobKey = ("proj-fr17-dead".to_string(), "step-fr17-dead".to_string());
+        let attempt_id = unique_attempt("att-fr17-dead");
+        let token = "req-fr17-dead";
+        let identity = AttemptIdentity::new(key.0.clone(), key.1.clone(), &attempt_id, token);
+        let fake_pid = 424245u32;
+        let mut record = AttemptRecord::prelaunch(&identity);
+        record.reason = format!("prelaunch reservation (pid {fake_pid})");
+        let record = record.with_generation(0);
+        append_attempt_record(&dir, &record).expect("the prelaunch record must append");
+        test_process_liveness_override_set(fake_pid, ProcessLiveness::Dead);
+        let auth = OperatorRecoveryAuthorization {
+            operator_confirmed: true,
+            reason: "test recovery".to_string(),
+        };
+        assert!(
+            release_blocked_synthesis_step(&jobs, &store, &key, &attempt_id, token, &auth)
+                .expect("the release over a positively dead reserver must not error"),
+            "the release must commit once the reserver is positively dead"
+        );
+        let record =
+            latest_test_record(&store, &identity).expect("the release must be recorded durably");
+        assert_eq!(
+            record.disposition, "operator_released",
+            "the durable record must say operator_released, got: {}",
+            record.disposition
+        );
+        test_process_liveness_override_clear(fake_pid);
     }
 }

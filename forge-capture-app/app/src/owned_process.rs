@@ -2582,6 +2582,64 @@ pub fn cleanup_attempt_dir(
 /// sanitized reason, and the publication proof reference — never raw
 /// narration text or secrets.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+/// Tri-state liveness of a process id (fix round 17, P1.3): only
+/// a positively observed non-`STILL_ACTIVE` exit state — or an
+/// open failure that positively means "no such process" — is
+/// `Dead`. Any inconclusive query is `Unknown` and must be
+/// treated as alive by every release path: a transient query
+/// failure must never release a live claimant. PID reuse can
+/// make a stale claim look live until the unrelated holder
+/// exits; that fails closed (a refused release), never the
+/// reverse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessLiveness {
+    /// Positively observed running (exit code STILL_ACTIVE, or a
+    /// present `/proc` entry on non-Windows).
+    Alive,
+    /// Positively observed dead (no such process, or an observed
+    /// non-STILL_ACTIVE exit code).
+    Dead,
+    /// The query was inconclusive — treat as alive.
+    Unknown,
+}
+
+/// Test-only liveness overrides (fix round 17, P1.3): a test
+/// forces `process_liveness` for a PID, so the release paths'
+/// fail-closed handling of `Unknown` (and the `Dead` release
+/// allowance) is frozen deterministically on any platform — the
+/// real Windows query failures (access denial, failed exit-code
+/// query) cannot be triggered deterministically. Never compiled
+/// into the shipped binary.
+#[cfg(test)]
+static TEST_PROCESS_LIVENESS_OVERRIDES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<u32, ProcessLiveness>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+#[cfg(test)]
+pub(crate) fn test_liveness_override(pid: u32) -> Option<ProcessLiveness> {
+    TEST_PROCESS_LIVENESS_OVERRIDES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&pid)
+        .copied()
+}
+
+#[cfg(test)]
+pub fn test_process_liveness_override_set(pid: u32, liveness: ProcessLiveness) {
+    TEST_PROCESS_LIVENESS_OVERRIDES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(pid, liveness);
+}
+
+#[cfg(test)]
+pub fn test_process_liveness_override_clear(pid: u32) {
+    TEST_PROCESS_LIVENESS_OVERRIDES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&pid);
+}
+
 pub struct AttemptRecord {
     pub project_id: String,
     pub step_id: String,
@@ -2677,6 +2735,11 @@ impl AttemptRecord {
     /// The durable prelaunch ownership record: written before the
     /// child is created, so a crash before terminal still leaves
     /// attempt evidence. Phase "Reserved", disposition "reserved".
+    /// Fix round 17 (P1.1): the reason names the reserving
+    /// process ("(pid N)", the same convention as the FR16 proof
+    /// claim) — an operator release of a pre-claim record may only
+    /// proceed once that process is positively dead, so a live
+    /// reserver can never be released over by another process.
     pub fn prelaunch(identity: &AttemptIdentity) -> Self {
         let recorded_unix_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -2689,7 +2752,7 @@ impl AttemptRecord {
             request_token: identity.request_token.clone(),
             phase: format!("{:?}", AttemptPhase::Reserved),
             disposition: "reserved".to_string(),
-            reason: String::new(),
+            reason: format!("prelaunch reservation (pid {})", std::process::id()),
             publication_proof: None,
             late_commit: false,
             recorded_unix_secs,
@@ -2704,7 +2767,10 @@ impl AttemptRecord {
     /// is verified. A crash between this record and the final one
     /// leaves the key blocked (the disposition is unresolved), never
     /// clean with staging uncleaned. Phase "CleanupPending",
-    /// disposition "cleanup_pending".
+    /// disposition "cleanup_pending". Fix round 17 (P1.1): the
+    /// reason names the writing process ("(pid N)") — like the
+    /// prelaunch record, an operator release may only proceed
+    /// once that process is positively dead.
     pub fn cleanup_pending(identity: &AttemptIdentity) -> Self {
         let recorded_unix_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -2717,7 +2783,7 @@ impl AttemptRecord {
             request_token: identity.request_token.clone(),
             phase: "CleanupPending".to_string(),
             disposition: "cleanup_pending".to_string(),
-            reason: String::new(),
+            reason: format!("cleanup pending (pid {})", std::process::id()),
             publication_proof: None,
             late_commit: false,
             recorded_unix_secs,
@@ -2974,7 +3040,10 @@ pub fn truncate_reason(reason: &str) -> String {
 /// production append path never consults them. The fault is keyed
 /// by the record directory, so parallel tests in other stores are
 /// unaffected; a test sets a fault for its own store and clears it
-/// on drop (see `AppendFaultGuard` in the tests).
+/// on drop (see `AppendFaultGuard` in the tests). The setters are
+/// `pub` (fix round 17) so the binary crate's synthesis tests — and
+/// the real-process helper they spawn — can arm them; same
+/// `#[cfg(test)] pub` pattern as `OwnedProcess::set_fail_proof`.
 #[cfg(test)]
 static TEST_RECORD_APPEND_FAULTS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, TestAppendFault>>,
@@ -3036,7 +3105,7 @@ struct TestAppendFault {
 }
 
 #[cfg(test)]
-fn test_append_fault_set(dir: &std::path::Path, delay_ms: u64, fail: bool) {
+pub fn test_append_fault_set(dir: &std::path::Path, delay_ms: u64, fail: bool) {
     let mut faults = TEST_RECORD_APPEND_FAULTS
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -3062,7 +3131,7 @@ fn test_append_fault_set(dir: &std::path::Path, delay_ms: u64, fail: bool) {
 /// Set only the fail_sync fault for a store (FR6 P1.3): the bytes
 /// are written, then the sync is reported failed.
 #[cfg(test)]
-fn test_append_fault_set_sync(dir: &std::path::Path, fail_sync: bool) {
+pub fn test_append_fault_set_sync(dir: &std::path::Path, fail_sync: bool) {
     let mut faults = TEST_RECORD_APPEND_FAULTS
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -3188,6 +3257,32 @@ fn test_store_lock_fault_set(dir: &std::path::Path, fault: TestStoreLockFault) {
     faults.insert(dir.to_path_buf(), fault);
 }
 
+/// Test-only: fail the lock-file open for one store (fix round
+/// 17). The synthesis helper arms this in its own process to
+/// prove a failed durable proof claim keeps the marker in place
+/// and the attempt unreleasable. `pub` (not `pub(crate)`) so the
+/// binary crate's tests can use it — the same `#[cfg(test)] pub`
+/// pattern as `OwnedProcess::set_fail_proof`. Never compiled into
+/// the shipped binary.
+#[cfg(test)]
+pub fn test_store_lock_fault_set_open(dir: &std::path::Path, fail_open: bool) {
+    let mut faults = TEST_STORE_LOCK_FAULTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    faults.entry(dir.to_path_buf()).or_default().fail_open = fail_open;
+}
+
+/// Test-only: fail the OS lock call for one store (fix round 17).
+/// Same visibility and purpose as
+/// `test_store_lock_fault_set_open`, for the lock-failure mode.
+#[cfg(test)]
+pub fn test_store_lock_fault_set_lock(dir: &std::path::Path, fail_lock: bool) {
+    let mut faults = TEST_STORE_LOCK_FAULTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    faults.entry(dir.to_path_buf()).or_default().fail_lock = fail_lock;
+}
+
 #[cfg(test)]
 fn test_store_lock_fault_get(dir: &std::path::Path) -> TestStoreLockFault {
     let faults = TEST_STORE_LOCK_FAULTS
@@ -3215,7 +3310,7 @@ fn test_store_lock_fault_entered_open(dir: &std::path::Path) -> bool {
 }
 
 #[cfg(test)]
-fn test_store_lock_fault_clear(dir: &std::path::Path) {
+pub fn test_store_lock_fault_clear(dir: &std::path::Path) {
     let mut faults = TEST_STORE_LOCK_FAULTS
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -3231,7 +3326,7 @@ fn test_append_fault_entered_count(dir: &std::path::Path) -> u64 {
 }
 
 #[cfg(test)]
-fn test_append_fault_clear(dir: &std::path::Path) {
+pub fn test_append_fault_clear(dir: &std::path::Path) {
     let mut faults = TEST_RECORD_APPEND_FAULTS
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -5924,30 +6019,63 @@ mod windows_impl {
         }
     }
 
-    /// Whether a process id is still alive (fix round 16): the
-    /// staleness check for a "proof_claimed" record, whose claimant
-    /// may have crashed — or exited normally after the shutdown
-    /// sweep converted its marker. Opens the process and reads its
-    /// exit code: alive while the code is STILL_ACTIVE. An
-    /// access-denied open means a process exists but cannot be
-    /// queried — fail closed (alive). Any other open failure means
-    /// no such process. PID reuse can make a stale claim look live
+    /// Tri-state liveness of a process id (fix round 17, P1.3):
+    /// the staleness check for a "proof_claimed" record — and, for
+    /// a "reserved"/"cleanup_pending" record, its reserving
+    /// process — whose claimant may have crashed, or exited
+    /// normally after the shutdown sweep converted its marker.
+    /// Only a positively observed non-`STILL_ACTIVE` exit state,
+    /// or an open failure that positively means "no such
+    /// process" (`ERROR_INVALID_PARAMETER`), is `Dead`. Any
+    /// inconclusive query — an open failure for any other reason
+    /// (including access denial: a process exists but cannot be
+    /// queried) or a failed exit-code query after a successful
+    /// open — is `Unknown` and must be treated as alive by every
+    /// release path: a transient query failure must never release
+    /// a live claimant. PID reuse can make a stale claim look live
     /// until the unrelated holder exits; that fails closed (a
     /// refused release), never the reverse.
-    pub fn is_process_alive(pid: u32) -> bool {
-        use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
+    pub fn process_liveness(pid: u32) -> super::ProcessLiveness {
+        #[cfg(test)]
+        if let Some(liveness) = super::test_liveness_override(pid) {
+            return liveness;
+        }
+        use windows::Win32::Foundation::ERROR_INVALID_PARAMETER;
         use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
         let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
         else {
             // Distinguish "no such process" from "exists but
-            // unqueryable": only access-denied fails closed.
-            return unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
+            // unqueryable": only ERROR_INVALID_PARAMETER is a
+            // positive observation of death. Every other open
+            // failure fails closed as Unknown.
+            if unsafe { GetLastError() } == ERROR_INVALID_PARAMETER {
+                return super::ProcessLiveness::Dead;
+            }
+            return super::ProcessLiveness::Unknown;
         };
         let mut code = 0u32;
-        let alive = (unsafe { GetExitCodeProcess(handle, &mut code) }).is_ok()
-            && code == STILL_ACTIVE.0 as u32;
+        let queried = (unsafe { GetExitCodeProcess(handle, &mut code) }).is_ok();
         let _ = unsafe { CloseHandle(handle) };
-        alive
+        if !queried {
+            // Fix round 17, P1.3: a failed exit-code query after
+            // a successful open is inconclusive — it must NOT be
+            // read as dead.
+            return super::ProcessLiveness::Unknown;
+        }
+        if code == STILL_ACTIVE.0 as u32 {
+            super::ProcessLiveness::Alive
+        } else {
+            super::ProcessLiveness::Dead
+        }
+    }
+
+    /// Whether a process id is still alive (fix round 16): the
+    /// staleness check for a "proof_claimed" record, whose claimant
+    /// may have crashed — or exited normally after the shutdown
+    /// sweep converted its marker. Fail-closed: true unless the
+    /// process is positively dead (see `process_liveness`).
+    pub fn is_process_alive(pid: u32) -> bool {
+        process_liveness(pid) != super::ProcessLiveness::Dead
     }
 
     /// Count of threads in the current process (diagnostics for W10).
@@ -5980,8 +6108,8 @@ mod windows_impl {
 
 #[cfg(windows)]
 pub use windows_impl::{
-    current_process_thread_count, is_process_alive, JobObject, LaunchFailure, OwnedHandle,
-    OwnedProcess,
+    current_process_thread_count, is_process_alive, process_liveness, JobObject, LaunchFailure,
+    OwnedHandle, OwnedProcess,
 };
 
 /// Non-Windows: every launch fails explicitly. There is no silent
@@ -6295,18 +6423,36 @@ pub mod windows_impl {
         None
     }
 
+    /// Tri-state liveness of a process id (fix round 17, P1.3):
+    /// the non-Windows fallback reads `/proc` (Linux test
+    /// builds). The shipped app is Windows-only; this path never
+    /// gates a production release. A present `/proc` entry is
+    /// `Alive` (a zombie still has one — fail closed); a missing
+    /// entry is `Dead`; any other metadata error is `Unknown`.
+    pub fn process_liveness(pid: u32) -> super::ProcessLiveness {
+        #[cfg(test)]
+        if let Some(liveness) = super::test_liveness_override(pid) {
+            return liveness;
+        }
+        match std::fs::metadata(format!("/proc/{pid}")) {
+            Ok(_) => super::ProcessLiveness::Alive,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => super::ProcessLiveness::Dead,
+            Err(_) => super::ProcessLiveness::Unknown,
+        }
+    }
+
     /// Whether a process id is still alive (fix round 16): the
     /// non-Windows fallback reads `/proc` (Linux test builds).
-    /// The shipped app is Windows-only; this path never gates a
-    /// production release.
+    /// Fail-closed: true unless the process is positively dead
+    /// (see `process_liveness`).
     pub fn is_process_alive(pid: u32) -> bool {
-        std::path::Path::new(&format!("/proc/{pid}")).exists()
+        process_liveness(pid) != super::ProcessLiveness::Dead
     }
 }
 
 #[cfg(not(windows))]
 pub use windows_impl::{
-    current_process_thread_count, is_process_alive, LaunchFailure, OwnedProcess,
+    current_process_thread_count, is_process_alive, process_liveness, LaunchFailure, OwnedProcess,
 };
 
 // ---------------------------------------------------------------------------
@@ -16903,5 +17049,141 @@ mod tests {
             "one bad-version warning and one malformed warning: {warnings:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- fix round 17, P1.3: tri-state process liveness --------
+    // Only a positively observed non-STILL_ACTIVE exit state (or
+    // an open failure that positively means "no such process") is
+    // Dead. Any inconclusive query is Unknown and every release
+    // path must refuse on it — a transient query failure must
+    // never release a live claimant. The real Windows query
+    // failures (OpenProcess access denial, GetExitCodeProcess
+    // failure) cannot be triggered deterministically, so they are
+    // frozen through the test-only override: the override drives
+    // exactly the decision the real query would drive. The
+    // override is keyed by PID and the tests below use PIDs no
+    // other test uses, so parallel tests cannot observe them.
+
+    /// A live process is `Alive` — the test process itself, and a
+    /// spawned child while it runs; once the child exits it is
+    /// `Dead`. This is the real query path on both platforms
+    /// (OpenProcess + GetExitCodeProcess on Windows, /proc
+    /// elsewhere), not the override.
+    #[test]
+    fn process_liveness_reports_live_and_exited_processes() {
+        assert_eq!(
+            process_liveness(std::process::id()),
+            ProcessLiveness::Alive,
+            "this test process must be Alive"
+        );
+        #[cfg(windows)]
+        let mut cmd = std::process::Command::new("cmd");
+        #[cfg(windows)]
+        cmd.args(["/C", "ping", "-n", "30", "127.0.0.1", ">", "nul"]);
+        #[cfg(not(windows))]
+        let mut cmd = std::process::Command::new("/bin/sleep");
+        #[cfg(not(windows))]
+        cmd.arg("30");
+        let mut child = cmd.spawn().expect("a sleeper child must spawn");
+        let pid = child.id();
+        assert_eq!(
+            process_liveness(pid),
+            ProcessLiveness::Alive,
+            "a running child must be Alive"
+        );
+        assert!(
+            is_process_alive(pid),
+            "is_process_alive must be true for a running child"
+        );
+        child.kill().expect("the sleeper child must be killable");
+        child.wait().expect("the sleeper child must be reaped");
+        assert_eq!(
+            process_liveness(pid),
+            ProcessLiveness::Dead,
+            "a reaped child must be Dead"
+        );
+        assert!(
+            !is_process_alive(pid),
+            "is_process_alive must be false for a reaped child"
+        );
+    }
+
+    /// A trivial child that exits at once is `Dead` once reaped.
+    #[test]
+    fn process_liveness_reports_an_exited_process_dead() {
+        #[cfg(windows)]
+        let mut cmd = std::process::Command::new("cmd");
+        #[cfg(windows)]
+        cmd.args(["/C", "exit", "0"]);
+        #[cfg(not(windows))]
+        let mut cmd = std::process::Command::new("/bin/true");
+        let mut child = cmd.spawn().expect("a trivial child must spawn");
+        let pid = child.id();
+        child.wait().expect("the trivial child must exit");
+        assert_eq!(
+            process_liveness(pid),
+            ProcessLiveness::Dead,
+            "an exited child must be Dead"
+        );
+        assert!(
+            !is_process_alive(pid),
+            "is_process_alive must be false for an exited child"
+        );
+    }
+
+    /// The test-only override freezes `Unknown` and `Dead`
+    /// deterministically — the stand-in for the Windows query
+    /// failures that cannot be triggered on demand (OpenProcess
+    /// access denial, GetExitCodeProcess failure). Clearing the
+    /// override restores the real query. The fake PIDs used here
+    /// name no real process, so no other test can observe them.
+    #[test]
+    fn process_liveness_override_freezes_unknown_and_dead() {
+        let fake_pid = 424242u32;
+        test_process_liveness_override_set(fake_pid, ProcessLiveness::Unknown);
+        assert_eq!(
+            process_liveness(fake_pid),
+            ProcessLiveness::Unknown,
+            "an override to Unknown must win over the real query"
+        );
+        assert!(
+            is_process_alive(fake_pid),
+            "is_process_alive must fail closed (true) on Unknown"
+        );
+        test_process_liveness_override_set(fake_pid, ProcessLiveness::Dead);
+        assert_eq!(
+            process_liveness(fake_pid),
+            ProcessLiveness::Dead,
+            "an override to Dead must win over the real query"
+        );
+        assert!(
+            !is_process_alive(fake_pid),
+            "is_process_alive must be false on a positively Dead override"
+        );
+        test_process_liveness_override_clear(fake_pid);
+        // Clearing restores the real query: prove it on a pid
+        // certainly dead — a trivial child just reaped (modulo
+        // immediate PID reuse, vanishingly unlikely in a test).
+        #[cfg(windows)]
+        let mut cmd = std::process::Command::new("cmd");
+        #[cfg(windows)]
+        cmd.args(["/C", "exit", "0"]);
+        #[cfg(not(windows))]
+        let mut cmd = std::process::Command::new("/bin/true");
+        let mut child = cmd.spawn().expect("a trivial child must spawn");
+        let dead_pid = child.id();
+        child.wait().expect("the trivial child must exit");
+        test_process_liveness_override_set(dead_pid, ProcessLiveness::Unknown);
+        assert_eq!(
+            process_liveness(dead_pid),
+            ProcessLiveness::Unknown,
+            "an override to Unknown must win even for a dead pid"
+        );
+        test_process_liveness_override_clear(dead_pid);
+        assert_eq!(
+            process_liveness(dead_pid),
+            ProcessLiveness::Dead,
+            "clearing the override must restore the real query"
+        );
     }
 }
