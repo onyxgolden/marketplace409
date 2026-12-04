@@ -1683,6 +1683,115 @@ def _generate_segments(root, job_dir, script, presenter_id, checkpoints_dir,
     return segment_results, segment_wavs
 
 
+def synthesize_text(root: Path, presenter_id: str, text: str, out_wav: Path,
+                    checkpoints_dir: Path, ffprobe_bin: str,
+                    receipt_path: str | None = None,
+                    melotts_dir: Path | None = None,
+                    silero_dir: Path | None = None) -> dict:
+    """Phase 3 Slice 3 (PPTX-to-video per-step narration): synthesize one
+    ad-hoc text string in the presenter's cloned voice. There is no
+    capture video for a PPTX step, so this writes straight to ``out_wav``
+    with no job-spool directory and no FFmpeg render -- the per-segment
+    TTS + tone-color-conversion path is otherwise identical to
+    ``_generate_segments``, and every preflight/model-provenance gate
+    ``process_job`` enforces (consent, weights, MeloTTS, BERT) runs here
+    too, before any model work. Reuses the presenter's existing
+    enrollment if active; lazily enrolls (same gate ``--enroll-only``
+    uses) if not. Never raises -- always returns a dict with
+    ``status: "ok"`` or ``status: "failed"`` + ``failure_reason``, so the
+    CLI entry point can print it as JSON unconditionally."""
+    consent_ok, reason, _consent = check_consent(root, presenter_id)
+    if not consent_ok:
+        return {"status": "failed", "failure_reason": reason}
+    try:
+        weights = validate_weights_receipt(receipt_path, checkpoints_dir)
+    except RuntimeError as exc:
+        return {"status": "failed", "failure_reason": str(exc)}
+    if melotts_dir is None:
+        melotts_dir = resolve_melotts_dir(None)
+    try:
+        validate_melotts_model(receipt_path, melotts_dir)
+    except RuntimeError as exc:
+        return {"status": "failed", "failure_reason": str(exc)}
+    try:
+        validate_bert_model(receipt_path)
+    except RuntimeError as exc:
+        return {"status": "failed", "failure_reason": str(exc)}
+
+    enrollment_path = root / "presenters" / presenter_id / "enrollment.json"
+    enrollment = None
+    if enrollment_path.is_file():
+        try:
+            enrollment = load_json(enrollment_path)
+        except Exception:
+            enrollment = None
+    if not enrollment or enrollment.get("status") != "active":
+        try:
+            enrollment = enroll_presenter(root, presenter_id, checkpoints_dir,
+                                          receipt_path, silero_dir)
+        except Exception as exc:
+            return {"status": "failed", "failure_reason": f"enrollment_failed: {exc}"}
+
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    import torch  # lazy
+    from melo.api import TTS
+    from openvoice.api import ToneColorConverter
+
+    device = "cuda:0" if torch.cuda.is_available() else "cpu"
+    tmp_dir = out_wav.parent / f".tmp-{out_wav.stem}"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        converter = ToneColorConverter(
+            str(checkpoints_dir / "converter" / "config.json"), device=device)
+        converter.load_ckpt(str(checkpoints_dir / "converter" / "checkpoint.pth"))
+        tgt_se = load_target_se(root, presenter_id)
+
+        tts = TTS(language="EN", device=device,
+                  config_path=str(Path(melotts_dir) / "config.json"),
+                  ckpt_path=str(Path(melotts_dir) / "checkpoint.pth"))
+        speaker_key, speaker_id = pick_en_speaker(tts)
+        src_se_path = resolve_speaker_embedding_path(checkpoints_dir, speaker_key)
+        if not src_se_path.is_file():
+            return {"status": "failed",
+                    "failure_reason": f"base speaker embedding missing: {src_se_path}"}
+        src_se = torch.load(str(src_se_path), map_location=device)
+
+        tmp_src = tmp_dir / "src.wav"
+        gen_start = time.monotonic()
+        tts.tts_to_file(text, speaker_id, str(tmp_src), speed=1.0)
+        converter.convert(str(tmp_src), src_se, tgt_se, str(out_wav), message="@MyShell")
+        gen_sec = time.monotonic() - gen_start
+    except Exception as exc:
+        return {"status": "failed", "failure_reason": f"synthesis_failed: {exc}"}
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    audio_sec = probe_audio_duration_sec(ffprobe_bin, out_wav) if ffprobe_bin else None
+    if audio_sec is None or audio_sec <= 0:
+        return {"status": "failed",
+                "failure_reason": f"could not measure duration of {out_wav}"}
+    rtf = gen_sec / audio_sec
+    result = {
+        "status": "ok",
+        "presenter_id": presenter_id,
+        "audio_file": str(out_wav),
+        "audio_sha256": sha256_file(out_wav),
+        "duration_sec": round(audio_sec, 3),
+        "real_time_factor": round(rtf, 3),
+        "outbound_requests": [],
+        "model": {
+            "model_id": "openvoice-v2",
+            "weights_sha256": weights,
+            "base_tts": "melotts",
+        },
+    }
+    append_audit(root, {"event": "pptx_step_synthesized",
+                        "presenter_id": presenter_id,
+                        "audio_sha256": result["audio_sha256"],
+                        "duration_sec": result["duration_sec"]})
+    return result
+
+
 
 
 def _render(root, job_dir, manifest, script, capture_path, segment_wavs,
@@ -1771,6 +1880,17 @@ def main(argv=None) -> int:
                         help="dir containing ffmpeg.exe/ffprobe.exe (default: PATH, then C:\\forge-bridge\\tools\\ffmpeg\\bin)")
     parser.add_argument("--receipt-path", default=None,
                         help="setup receipt JSON holding the weights SHA-256 (default: C:\\forge-bridge\\narration\\receipt.json)")
+    parser.add_argument("--synthesize-text", action="store_true",
+                        help="Phase 3 Slice 3: synthesize one ad-hoc text string for a PPTX "
+                             "narration step (no job spool, no video render); requires "
+                             "--presenter-id, --text, and --out-wav; prints a JSON result "
+                             "line to stdout")
+    parser.add_argument("--presenter-id", default=None,
+                        help="presenter id for --synthesize-text")
+    parser.add_argument("--text", default=None,
+                        help="text to synthesize for --synthesize-text")
+    parser.add_argument("--out-wav", default=None,
+                        help="output WAV path for --synthesize-text")
     args = parser.parse_args(argv)
 
     root = Path(args.narration_root) if args.narration_root else default_narration_root()
@@ -1819,11 +1939,25 @@ def main(argv=None) -> int:
             return 2
         return 0
 
+    if args.synthesize_text:
+        if not args.presenter_id or args.text is None or not args.out_wav:
+            parser.error("--synthesize-text requires --presenter-id, --text, and --out-wav")
+        if not checkpoints_ok:
+            print(json.dumps({"status": "failed", "failure_reason": "checkpoints_missing"}))
+            return 2
+        out_wav = Path(args.out_wav)
+        out_wav.parent.mkdir(parents=True, exist_ok=True)
+        result = synthesize_text(root, args.presenter_id, args.text, out_wav,
+                                 checkpoints_dir, ffprobe_bin, args.receipt_path,
+                                 melotts_dir, silero_dir)
+        print(json.dumps(result))
+        return 0 if result.get("status") == "ok" else 2
+
     if args.loop and args.once:
         log("ERROR: --loop and --once are mutually exclusive")
         return 2
     if not args.loop and not args.once:
-        parser.error("one of --once, --loop, or --enroll-only is required")
+        parser.error("one of --once, --loop, --enroll-only, or --synthesize-text is required")
 
     # Startup recovery (shared managed-output store): resolve any
     # publication intents left unresolved by a crash (finish, abort,

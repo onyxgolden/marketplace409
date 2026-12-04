@@ -77,6 +77,16 @@ function makeStep({ id, kind, slideId, title, sourceKind, currentText, needsGene
     // audit trail, not an unbounded undo buffer.
     previousText: null,
     revisionHistory: [],
+    // Slice 3 (OpenVoice synthesis): no audio yet, nothing requested.
+    // `audio` holds the most recent successful synthesis result once one
+    // exists; `audioHistory` keeps every prior one (mirrors
+    // `revisionHistory` for text) so a regenerate is never a silent,
+    // unrecoverable overwrite.
+    audio: null,
+    audioHistory: [],
+    needsSynthesis: false,
+    synthesisVoicePresenterId: null,
+    synthesisError: null,
   };
 }
 
@@ -273,6 +283,93 @@ export function requestRegenerate(manifest, stepId) {
   }
   const next = updateStep(manifest, stepId, (s) => ({ ...s, needsGeneration: true, generationError: null }));
   return touchManifest(next, "narration-regenerate-requested", `Requested a new draft for “${step.title}.”`);
+}
+
+// ---------------------------------------------------------------------------
+// Slice 3: per-step OpenVoice narration synthesis (pure manifest helpers).
+//
+// These mirror the text-generation functions above exactly: pure,
+// immutable updates via `updateStep`/`touchManifest`, one call per
+// request/response, no Tauri `invoke` here — the caller (the event-
+// handler layer) does the actual `pptx_video_synthesize_step` call and
+// feeds this module the result. The Rust side (`pptx_narration_synthesis.rs`)
+// is the only place that talks to the OpenVoice sidecar; this module only
+// ever records what it was told.
+// ---------------------------------------------------------------------------
+
+/** Marks a step as queued for synthesis with the given voice — the
+ * caller still owns deciding WHEN to actually call
+ * `pptx_video_synthesize_step` (first synthesis, an explicit "Regenerate",
+ * or a "Retry" after `synthesisError`); this function only records the
+ * request and clears any prior error, the same mechanical action in all
+ * three cases, so there is one function instead of three near-duplicates
+ * for "first time", "again", and "again after failing". */
+export function requestSynthesis(manifest, stepId, presenterId) {
+  const step = findStep(manifest, stepId);
+  if (!presenterId) {
+    throw new Error(`Choose a voice for “${step.title}” before synthesizing.`);
+  }
+  const next = updateStep(manifest, stepId, (s) => ({
+    ...s,
+    needsSynthesis: true,
+    synthesisVoicePresenterId: presenterId,
+    synthesisError: null,
+  }));
+  return touchManifest(next, "narration-synthesis-requested", `Requested narration audio for “${step.title}.”`);
+}
+
+/** Applies a successful synthesis result from
+ * `pptx_video_synthesize_step` to a step. A prior successful result (a
+ * regenerate) is archived into `audioHistory` first — every past take
+ * stays recoverable, never silently replaced, same discipline as
+ * `applyGeneratedDraft`'s `revisionHistory`. */
+export function applySynthesizedAudio(manifest, stepId, result) {
+  const { presenterId, audioPath, audioSha256, durationSec, realTimeFactor } = result || {};
+  if (!audioPath || !audioSha256 || typeof durationSec !== "number") {
+    throw new Error("Synthesis result is missing audioPath, audioSha256, or durationSec.");
+  }
+  const step = findStep(manifest, stepId);
+  const next = updateStep(manifest, stepId, (s) => ({
+    ...s,
+    needsSynthesis: false,
+    synthesisError: null,
+    audio: { presenterId, audioPath, audioSha256, durationSec, realTimeFactor: realTimeFactor ?? null, at: new Date().toISOString() },
+    audioHistory: s.audio ? [...s.audioHistory, s.audio] : s.audioHistory,
+  }));
+  return touchManifest(next, "narration-audio-synthesized", `Synthesized narration audio for “${step.title}.”`);
+}
+
+/** Records that synthesis failed (or was refused — a revoked/unavailable
+ * voice, a sidecar error) for a step. No auto-retry: `needsSynthesis`
+ * drops back to false, exactly like `markGenerationFailed` for text — the
+ * user explicitly retries via `requestSynthesis` once they've seen why. */
+export function markSynthesisFailed(manifest, stepId, plainErrorMessage) {
+  const step = findStep(manifest, stepId);
+  const next = updateStep(manifest, stepId, (s) => ({
+    ...s,
+    needsSynthesis: false,
+    synthesisError: plainErrorMessage || "Narration audio could not be synthesized.",
+  }));
+  return touchManifest(next, "narration-synthesis-failed", `Could not synthesize narration audio for “${step.title}.”`);
+}
+
+/** Records that an in-flight synthesis was cancelled by the user (via
+ * `pptx_video_cancel_synthesis_step`). This is NOT a failure — any
+ * existing prior `audio` is left exactly as it was (cancelling a
+ * regenerate must never lose the take it was about to replace), and no
+ * `synthesisError` is set. */
+export function markSynthesisCancelled(manifest, stepId) {
+  const step = findStep(manifest, stepId);
+  const next = updateStep(manifest, stepId, (s) => ({ ...s, needsSynthesis: false }));
+  return touchManifest(next, "narration-synthesis-cancelled", `Cancelled narration audio synthesis for “${step.title}.”`);
+}
+
+/** Steps whose synthesis has been requested but not yet run — what the
+ * caller should send to `pptx_video_synthesize_step`, one at a time (the
+ * sidecar is a fresh process per call; running several in parallel would
+ * just contend for the same GPU with no benefit). */
+export function stepsPendingSynthesis(manifest) {
+  return (manifest.steps || []).filter((s) => s.needsSynthesis);
 }
 
 export function findStep(manifest, stepId) {

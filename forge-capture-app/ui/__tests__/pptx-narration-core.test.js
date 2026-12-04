@@ -6,6 +6,7 @@ import {
   STEP_KIND,
   allStepsHaveText,
   applyGeneratedDraft,
+  applySynthesizedAudio,
   buildInitialSteps,
   canRevertStep,
   cleanSpeakerNotes,
@@ -14,11 +15,15 @@ import {
   hasUnsavedEditsSinceGeneration,
   hasUsableSlideText,
   markGenerationFailed,
+  markSynthesisCancelled,
+  markSynthesisFailed,
   requestRegenerate,
+  requestSynthesis,
   revertStepToOriginal,
   setInitialSteps,
   setStepText,
   stepsPendingGeneration,
+  stepsPendingSynthesis,
   undoStepEdit,
 } from "../pptx-narration-core.js";
 
@@ -295,5 +300,114 @@ describe("persistence round trip (save/close/reopen)", () => {
     manifest = applyGeneratedDraft(manifest, "step-slide-2", "Draft 2.");
     const roundTripped = JSON.parse(JSON.stringify(manifest));
     expect(roundTripped.steps).toEqual(manifest.steps);
+  });
+});
+
+// --- Slice 3: OpenVoice narration synthesis ---------------------------------
+
+describe("requestSynthesis", () => {
+  it("marks a step pending synthesis with the chosen voice and clears any prior error", () => {
+    let manifest = setInitialSteps(fourSlideManifest(), buildInitialSteps(fourSlideManifest()));
+    manifest = markSynthesisFailed(manifest, "step-slide-2", "sidecar unreachable");
+    manifest = requestSynthesis(manifest, "step-slide-2", "tyler-welch");
+    const step = findStep(manifest, "step-slide-2");
+    expect(step.needsSynthesis).toBe(true);
+    expect(step.synthesisVoicePresenterId).toBe("tyler-welch");
+    expect(step.synthesisError).toBeNull();
+  });
+
+  it("refuses to queue synthesis with no voice chosen", () => {
+    const manifest = setInitialSteps(fourSlideManifest(), buildInitialSteps(fourSlideManifest()));
+    expect(() => requestSynthesis(manifest, "step-slide-2", null)).toThrow(/Choose a voice/);
+  });
+});
+
+describe("stepsPendingSynthesis", () => {
+  it("returns only steps whose synthesis was requested", () => {
+    let manifest = setInitialSteps(fourSlideManifest(), buildInitialSteps(fourSlideManifest()));
+    manifest = requestSynthesis(manifest, "step-slide-2", "tyler-welch");
+    expect(stepsPendingSynthesis(manifest).map((s) => s.id)).toEqual(["step-slide-2"]);
+  });
+});
+
+describe("applySynthesizedAudio", () => {
+  it("records the synthesis result and clears the pending/error state", () => {
+    let manifest = setInitialSteps(fourSlideManifest(), buildInitialSteps(fourSlideManifest()));
+    manifest = requestSynthesis(manifest, "step-slide-2", "tyler-welch");
+    manifest = applySynthesizedAudio(manifest, "step-slide-2", {
+      presenterId: "tyler-welch",
+      audioPath: "C:\\audio\\step-slide-2.wav",
+      audioSha256: "a".repeat(64),
+      durationSec: 3.4,
+      realTimeFactor: 5.7,
+    });
+    const step = findStep(manifest, "step-slide-2");
+    expect(step.needsSynthesis).toBe(false);
+    expect(step.synthesisError).toBeNull();
+    expect(step.audio).toMatchObject({ presenterId: "tyler-welch", durationSec: 3.4 });
+    expect(step.audioHistory).toEqual([]);
+  });
+
+  it("archives the previous take into audioHistory on a regenerate, never dropping it silently", () => {
+    let manifest = setInitialSteps(fourSlideManifest(), buildInitialSteps(fourSlideManifest()));
+    manifest = applySynthesizedAudio(manifest, "step-slide-2", {
+      presenterId: "tyler-welch",
+      audioPath: "take-1.wav",
+      audioSha256: "a".repeat(64),
+      durationSec: 3.0,
+    });
+    manifest = applySynthesizedAudio(manifest, "step-slide-2", {
+      presenterId: "tyler-welch",
+      audioPath: "take-2.wav",
+      audioSha256: "b".repeat(64),
+      durationSec: 3.2,
+    });
+    const step = findStep(manifest, "step-slide-2");
+    expect(step.audio.audioPath).toBe("take-2.wav");
+    expect(step.audioHistory).toHaveLength(1);
+    expect(step.audioHistory[0].audioPath).toBe("take-1.wav");
+  });
+
+  it("rejects a result missing required fields rather than recording a half-valid one", () => {
+    const manifest = setInitialSteps(fourSlideManifest(), buildInitialSteps(fourSlideManifest()));
+    expect(() => applySynthesizedAudio(manifest, "step-slide-2", { presenterId: "tyler-welch" })).toThrow(
+      /audioPath|audioSha256|durationSec/
+    );
+  });
+});
+
+describe("markSynthesisFailed", () => {
+  it("records the error and clears the pending flag without touching existing audio", () => {
+    let manifest = setInitialSteps(fourSlideManifest(), buildInitialSteps(fourSlideManifest()));
+    manifest = applySynthesizedAudio(manifest, "step-slide-2", {
+      presenterId: "tyler-welch",
+      audioPath: "take-1.wav",
+      audioSha256: "a".repeat(64),
+      durationSec: 3.0,
+    });
+    manifest = requestSynthesis(manifest, "step-slide-2", "tyler-welch");
+    manifest = markSynthesisFailed(manifest, "step-slide-2", "consent_revoked");
+    const step = findStep(manifest, "step-slide-2");
+    expect(step.needsSynthesis).toBe(false);
+    expect(step.synthesisError).toBe("consent_revoked");
+    expect(step.audio.audioPath).toBe("take-1.wav");
+  });
+});
+
+describe("markSynthesisCancelled", () => {
+  it("clears the pending flag, sets no error, and never touches existing audio", () => {
+    let manifest = setInitialSteps(fourSlideManifest(), buildInitialSteps(fourSlideManifest()));
+    manifest = applySynthesizedAudio(manifest, "step-slide-2", {
+      presenterId: "tyler-welch",
+      audioPath: "take-1.wav",
+      audioSha256: "a".repeat(64),
+      durationSec: 3.0,
+    });
+    manifest = requestSynthesis(manifest, "step-slide-2", "tyler-welch");
+    manifest = markSynthesisCancelled(manifest, "step-slide-2");
+    const step = findStep(manifest, "step-slide-2");
+    expect(step.needsSynthesis).toBe(false);
+    expect(step.synthesisError).toBeNull();
+    expect(step.audio.audioPath).toBe("take-1.wav");
   });
 });
