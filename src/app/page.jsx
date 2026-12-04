@@ -5,6 +5,7 @@ import { createClient } from "@/lib/supabase/server";
 import { loadProgrammerAuthorization } from "@/lib/supabase/loadProgrammerAuthorization";
 import WorkspaceHubGrid from "@/components/WorkspaceHubGrid";
 import WorkspaceAccountPanel from "@/components/WorkspaceAccountPanel";
+import ShareSiteButton from "@/components/ShareSiteButton";
 import { WORKSPACES } from "@/lib/workspaces";
 
 export const dynamic = "force-dynamic";
@@ -116,6 +117,10 @@ export default async function HubPage({ searchParams } = {}) {
         <p className="mt-3 text-slate-600 dark:text-slate-300">
           Pick where you want to work, or star one as your favorite to open it automatically next time.
         </p>
+      </div>
+
+      <div className="mb-8 flex justify-center">
+        <ShareSiteButton />
       </div>
 
       <WorkspaceAccountPanel initialUser={user} />
