@@ -7352,6 +7352,23 @@ fn main() {
                     unterminated
                 );
             }
+            // Fix round 12: the #872 narration synthesis jobs are a
+            // separate registry from the #874 attempts above — shut
+            // their owned trees down too, on the same bounded budget.
+            // Kill-on-close alone is only a crash backstop, not
+            // proved shutdown.
+            let synthesis_jobs = app.state::<pptx_narration_synthesis::SynthesisJobs>();
+            let synthesis_unproved = pptx_narration_synthesis::shutdown_all_synthesis_jobs(
+                &synthesis_jobs,
+                Duration::from_secs(10),
+            );
+            if !synthesis_unproved.is_empty() {
+                eprintln!(
+                    "pptx narration: exit requested with {} unterminated synthesis attempt(s): {:?}; cleanup NOT proved",
+                    synthesis_unproved.len(),
+                    synthesis_unproved
+                );
+            }
         }
     });
 }

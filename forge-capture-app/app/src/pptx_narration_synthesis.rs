@@ -18,8 +18,9 @@
 // narration-draft backend (`narration_draft.rs`) already uses for its
 // llama.cpp calls. Each call is a fresh process (the sidecar reloads
 // OpenVoice/MeloTTS/BERT from disk every invocation — there is no
-// long-running warm sidecar process in this slice). Cancellation kills
-// that one OS child process.
+// long-running warm sidecar process in this slice). Cancellation
+// terminates the whole owned process tree (a Windows Job Object,
+// via `OwnedProcess` from the #874 lifecycle module — fix round 12).
 //
 // Consent is re-verified by the sidecar itself on every call (fail
 // closed); this module never caches a "voice is available" result past a
@@ -67,11 +68,31 @@
 //    bytes are independently re-hashed and checked for a RIFF/WAVE
 //    header before being treated as published — the sidecar's own
 //    claims are evidence, not proof.
+//
+// --- Fix round 12 (process-tree ownership; verdict on the FR11 head
+// f4fba40 — "cancelling the narration sidecar kills only the named
+// process and reproducibly leaves its model child running as an
+// orphan", proved twice on real Windows 11 in the FR11 proof run) ----
+// The worker no longer spawns the sidecar with a bare
+// `std::process::Command` and no longer kills only the named child.
+// It launches through `OwnedProcess::launch` (the #874 Job Object
+// pattern, as a shared extraction — NOT the full `OwnedAttempt`
+// migration, which was rejected as too large for a fix round):
+// CREATE_SUSPENDED, assign to the job, then resume, with a
+// pre-resume check that refuses the launch when the exact attempt
+// was already cancelled. `SlotState::Running` holds the
+// `OwnedProcess`; cancel, timeout, failure cleanup, and shutdown
+// all terminate the same owned tree (`terminate_and_reap`, which
+// proves the job empty) outside the jobs-map lock, and the worker
+// never holds that lock across a kill/wait. If job ownership cannot
+// be established, the launch fails closed — there is no silent
+// fallback to single-process cancellation. The exact-attempt and
+// token/slot linearization guarantees from fix rounds 1 and 7 are
+// unchanged.
 
 use std::collections::HashMap;
-use std::io::Read;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStderr, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -80,6 +101,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::Emitter;
 
+use forge_capture_app::owned_process::{AttemptIdentity, Deadlines, LaunchSpec, OwnedProcess};
 use forge_capture_core::narration::{ConsentReceipt, VoiceEnrollment};
 
 /// Deployed sidecar entry point — same convention as the rest of the
@@ -96,23 +118,6 @@ const VENV_PYTHON: &str = r"C:\forge-bridge\narration\venv\Scripts\python.exe";
 /// a genuinely stuck process still gets killed rather than blocking the
 /// UI forever.
 const SYNTHESIS_TIMEOUT: Duration = Duration::from_secs(180);
-
-/// Hard cap per stream on how much sidecar stdout/stderr this module will
-/// ever buffer in memory (fix round 1, P1 result protocol: "bounded
-/// output" — a runaway or malicious child cannot exhaust memory just by
-/// writing forever; bytes past the cap are dropped, never read into
-/// memory, and the truncation is recorded in the failure reason when it
-/// matters).
-const MAX_CAPTURED_STREAM_BYTES: usize = 1024 * 1024;
-
-/// Fix round 3 (P1.3 residual): a `RESULT::` sentinel line that would
-/// otherwise fall past `MAX_CAPTURED_STREAM_BYTES` (a noisy sidecar
-/// filling the general cap with other stdout output before the real
-/// result line arrives) is retained here instead, in a small, separately
-/// bounded buffer independent of the general log cap — so draining never
-/// silently discards the one line that actually matters.
-const MAX_RETAINED_SENTINEL_BYTES: usize = 64 * 1024;
-const MAX_RETAINED_SENTINEL_LINES: usize = 16;
 
 /// Monotonic per-process counter used (together with wall-clock
 /// nanoseconds) to generate unique attempt ids without pulling in a new
@@ -138,13 +143,52 @@ enum SlotState {
     /// recorded as `CancelRequested` and honored the instant the child
     /// exists.
     Reserved,
-    Running(Child),
+    /// The sidecar is running as an `OwnedProcess`: the Windows Job
+    /// Object for the whole sidecar tree travels with this value.
+    /// Cancellation, timeout, failure cleanup, and shutdown all
+    /// terminate this same owned tree (never just the named child)
+    /// and prove it dead before a result is published.
+    Running(OwnedProcess),
+    /// A cancel arrived after the child started. The worker polls
+    /// this state and stops; the cancel call itself owns the
+    /// termination of the tree it took out of the slot.
     CancelRequested,
 }
 
 struct Slot {
     attempt_id: String,
     state: SlotState,
+}
+
+/// What one poll-loop observation found. Owned data only — no borrow
+/// of the jobs map is retained past the observation, so the caller can
+/// act on it (including taking the slot out) inside the same lock
+/// acquisition that made it (fix round 3, P1.3 residual: observe +
+/// remove in one acquisition, no gap for a concurrent cancel to act
+/// on a slot whose child has already exited).
+enum Observed {
+    /// The direct child exited with this code.
+    Exited(i32),
+    /// Still running (direct child alive).
+    Running,
+    /// A cancel was requested for this exact attempt.
+    Cancelled,
+    /// The slot is gone (removed or superseded under us).
+    Gone,
+    /// Still `Reserved` — unreachable once installed, kept explicit.
+    Reserved,
+}
+
+/// Install decision at spawn time (which way the install block goes).
+enum Install {
+    /// The slot is still ours and not cancelled — install the owned
+    /// process as `Running`.
+    Proceed,
+    /// A cancel raced in while `Reserved` — terminate the
+    /// just-launched tree and report cancelled.
+    CancelRequested,
+    /// Our own reservation is gone — terminate and fail safe.
+    Gone,
 }
 
 /// The jobs-map key: `(project_id, step_id)`. Fix round 3 (P1.3
@@ -695,6 +739,10 @@ const READER_JOIN_BOUND: Duration = Duration::from_secs(5);
 /// forwarding thread + channel rather than polling `JoinHandle` directly
 /// (the standard library offers no non-blocking/timed join), so the
 /// timeout applies to the WAIT, never to the underlying thread.
+/// Test-only since fix round 12: production draining moved into
+/// `OwnedProcess` (which has its own `join_bounded`); this copy
+/// survives only for the two timing tests below.
+#[cfg(test)]
 fn join_bounded<T: Send + 'static>(
     handle: std::thread::JoinHandle<T>,
     bound: Duration,
@@ -708,99 +756,6 @@ fn join_bounded<T: Send + 'static>(
         Ok(Err(_)) => Err("reader thread panicked"),
         Err(_) => Err("reader thread did not finish within the join bound"),
     }
-}
-
-/// Reads up to `MAX_CAPTURED_STREAM_BYTES` from a child's stdout/stderr
-/// pipe on a dedicated thread, started immediately after spawn and BEFORE
-/// the child is registered in the jobs map — draining concurrently while
-/// the process runs, not only after it exits, so a chatty child cannot
-/// deadlock on a full pipe buffer (fix round 1, P1 child
-/// ownership/pipes). Returns a `JoinHandle` the caller joins once the
-/// process has exited.
-fn spawn_bounded_reader<R: Read + Send + 'static>(
-    mut reader: R,
-) -> std::thread::JoinHandle<Vec<u8>> {
-    std::thread::spawn(move || {
-        let mut buf = vec![0u8; 8192];
-        let mut out = Vec::new();
-        loop {
-            if out.len() >= MAX_CAPTURED_STREAM_BYTES {
-                // Keep draining to avoid blocking the child on a full
-                // pipe, but stop retaining bytes past the cap.
-                match reader.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(_) => continue,
-                    Err(_) => break,
-                }
-            }
-            match reader.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    let remaining = MAX_CAPTURED_STREAM_BYTES - out.len();
-                    out.extend_from_slice(&buf[..n.min(remaining)]);
-                }
-                Err(_) => break,
-            }
-        }
-        out
-    })
-}
-
-/// Stdout-specific drain: same general cap as `spawn_bounded_reader`, but
-/// additionally scans every byte of the stream (even past the general
-/// cap) for complete lines starting with `RESULT::`, retaining any such
-/// line THAT WOULD OTHERWISE HAVE BEEN TRUNCATED AWAY in a small,
-/// separately bounded buffer (fix round 3, P1.3 residual). A line fully
-/// within the general cap is already present in the first return value
-/// and is deliberately not duplicated into the second.
-fn spawn_stdout_reader(mut reader: ChildStdout) -> std::thread::JoinHandle<(Vec<u8>, Vec<u8>)> {
-    std::thread::spawn(move || {
-        let mut buf = vec![0u8; 8192];
-        let mut out = Vec::new();
-        let mut retained = Vec::new();
-        let mut retained_lines = 0usize;
-        let mut line_acc: Vec<u8> = Vec::new();
-        let mut total_pos: usize = 0;
-        loop {
-            match reader.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    let chunk = &buf[..n];
-                    if out.len() < MAX_CAPTURED_STREAM_BYTES {
-                        let remaining = MAX_CAPTURED_STREAM_BYTES - out.len();
-                        out.extend_from_slice(&chunk[..n.min(remaining)]);
-                    }
-                    for &b in chunk {
-                        total_pos += 1;
-                        if b == b'\n' {
-                            let fully_within_cap = total_pos <= MAX_CAPTURED_STREAM_BYTES;
-                            if !fully_within_cap
-                                && line_acc.starts_with(b"RESULT::")
-                                && retained_lines < MAX_RETAINED_SENTINEL_LINES
-                                && retained.len() + line_acc.len() + 1 < MAX_RETAINED_SENTINEL_BYTES
-                            {
-                                retained.extend_from_slice(&line_acc);
-                                retained.push(b'\n');
-                                retained_lines += 1;
-                            }
-                            line_acc.clear();
-                        } else if line_acc.len() < MAX_RETAINED_SENTINEL_BYTES {
-                            line_acc.push(b);
-                        }
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-        if total_pos > MAX_CAPTURED_STREAM_BYTES
-            && line_acc.starts_with(b"RESULT::")
-            && retained_lines < MAX_RETAINED_SENTINEL_LINES
-        {
-            retained.extend_from_slice(&line_acc);
-            retained.push(b'\n');
-        }
-        (out, retained)
-    })
 }
 
 /// Synthesize one PPTX narration step. Reserves a unique `attempt_id`
@@ -873,6 +828,7 @@ pub async fn pptx_video_synthesize_step(
     let text = dto.text.clone();
     let key_for_task = key.clone();
     let attempt_id_for_task = attempt_id.clone();
+    let request_token_for_task = dto.request_token.clone();
     let out_wav_for_task = out_wav.clone();
 
     let join = tauri::async_runtime::spawn_blocking(move || {
@@ -880,6 +836,7 @@ pub async fn pptx_video_synthesize_step(
             jobs_arc,
             key_for_task,
             attempt_id_for_task,
+            request_token_for_task,
             presenter_id,
             text,
             out_wav_for_task,
@@ -910,83 +867,143 @@ fn run_synthesis_blocking(
     jobs: Arc<Mutex<HashMap<JobKey, Slot>>>,
     key: JobKey,
     attempt_id: String,
+    request_token: String,
     presenter_id: String,
     text: String,
     out_wav: PathBuf,
 ) -> SynthesizeStepResult {
-    let spawned = Command::new(VENV_PYTHON)
-        .arg(SIDECAR_SCRIPT)
-        .arg("--synthesize-text")
-        .arg("--presenter-id")
-        .arg(&presenter_id)
-        .arg("--text")
-        .arg(&text)
-        .arg("--out-wav")
-        .arg(&out_wav)
-        .arg("--attempt-id")
-        .arg(&attempt_id)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn();
-
-    let mut child = match spawned {
-        Ok(c) => c,
-        Err(e) => {
+    // Fix round 12: the sidecar is launched as an `OwnedProcess` — a
+    // Windows Job Object with kill-on-close / explicit job termination
+    // — not a bare `std::process::Command`. The child is created
+    // suspended, assigned to the job, then resumed, so it can never
+    // spawn a descendant before ownership is established. If the
+    // exact attempt was already cancelled, the pre-resume check
+    // refuses the launch outright (cancel-before-publication).
+    let identity = AttemptIdentity::new(
+        key.0.clone(),
+        key.1.clone(),
+        attempt_id.clone(),
+        request_token,
+    );
+    let spec = LaunchSpec::new(
+        PathBuf::from(VENV_PYTHON),
+        vec![
+            OsString::from(SIDECAR_SCRIPT),
+            OsString::from("--synthesize-text"),
+            OsString::from("--presenter-id"),
+            OsString::from(presenter_id.clone()),
+            OsString::from("--text"),
+            OsString::from(text.clone()),
+            OsString::from("--out-wav"),
+            OsString::from(out_wav.clone()),
+            OsString::from("--attempt-id"),
+            OsString::from(attempt_id.clone()),
+        ],
+    );
+    // Pre-resume cancellation check: refuses the launch when this
+    // exact attempt was already cancelled. Runs while the worker
+    // holds NO lock (the launch happens before install), so it can
+    // briefly take the jobs mutex without deadlocking.
+    let jobs_for_cancel_check = jobs.clone();
+    let key_for_cancel_check = key.clone();
+    let attempt_id_for_cancel_check = attempt_id.clone();
+    let pre_resume_cancelled = move || {
+        let guard = jobs_for_cancel_check.lock().unwrap();
+        if let Some(slot) = guard.get(&key_for_cancel_check) {
+            if slot.attempt_id == attempt_id_for_cancel_check {
+                return matches!(slot.state, SlotState::CancelRequested);
+            }
+        }
+        false
+    };
+    let launch_deadline = Instant::now() + Deadlines::default().launch;
+    let mut launched = match OwnedProcess::launch(
+        identity,
+        &spec,
+        &pre_resume_cancelled,
+        launch_deadline,
+    ) {
+        Ok(owned) => owned,
+        Err(failure) => {
             remove_slot(&jobs, &key, &attempt_id);
-            return failed_result(format!("cannot spawn narration sidecar: {e}"));
+            // Fail closed: no silent fallback to single-process
+            // cancellation. `no_tree_proved` distinguishes a launch
+            // that provably left nothing behind from one that may
+            // have left an unowned child (see `LaunchFailure`).
+            if failure.no_tree_proved {
+                eprintln!(
+                    "pptx narration: job ownership could not be established for \
+                     attempt {attempt_id}: {}; the launch may have left an \
+                     unowned child behind -- failing closed",
+                    failure.error
+                );
+                return failed_result(format!(
+                    "job ownership could not be established for the narration \
+                     sidecar ({}) and the launch may have left an unowned child \
+                     behind -- failing closed; see the app log",
+                    failure.error
+                ));
+            }
+            return failed_result(format!(
+                "cannot establish job ownership for the narration sidecar: {}",
+                failure.error
+            ));
         }
     };
 
-    // Take the pipes and start draining them concurrently BEFORE this
-    // attempt's Child is handed to the jobs map for ownership/kill
-    // purposes — the reader threads keep running against the taken
-    // handles regardless of what the map later holds.
-    let stdout_handle: Option<std::thread::JoinHandle<(Vec<u8>, Vec<u8>)>> =
-        child.stdout.take().map(spawn_stdout_reader);
-    let stderr_handle: Option<std::thread::JoinHandle<Vec<u8>>> =
-        child.stderr.take().map(spawn_bounded_reader::<ChildStderr>);
-
-    // Install the (now pipe-less) child for ownership/cancellation, and
+    // Install the owned process for ownership/cancellation, and
     // check whether a cancel already raced in while this attempt was
-    // only `Reserved`.
+    // only `Reserved`. The removal happens in THIS SAME lock
+    // acquisition that observed CancelRequested, so a concurrent
+    // retry can never see a half-torn-down slot (fix round 3, P1.3
+    // residual).
     {
         let mut guard = jobs.lock().unwrap();
-        match guard.get(&key) {
+        let install = match guard.get(&key) {
             Some(slot) if slot.attempt_id == attempt_id => match &slot.state {
-                SlotState::CancelRequested => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    // Linearized: the removal happens in THIS SAME lock
-                    // acquisition that observed CancelRequested, so a
-                    // concurrent retry can never see a half-torn-down
-                    // slot (fix round 3, P1.3 residual).
-                    guard.remove(&key);
-                    drop(guard);
-                    let _ = stdout_handle.map(|h| h.join());
-                    let _ = stderr_handle.map(|h| h.join());
-                    return cancelled_result();
-                }
-                _ => {
-                    guard.insert(
-                        key.clone(),
-                        Slot {
-                            attempt_id: attempt_id.clone(),
-                            state: SlotState::Running(child),
-                        },
-                    );
-                }
+                SlotState::CancelRequested => Install::CancelRequested,
+                _ => Install::Proceed,
             },
-            _ => {
+            _ => Install::Gone,
+        };
+        match install {
+            Install::CancelRequested => {
+                guard.remove(&key);
+                drop(guard);
+                // Terminate the owned tree OUTSIDE the lock (never
+                // hold the map mutex across kill/wait), then report
+                // the cancel.
+                match launched.terminate_and_reap(Deadlines::default().terminate) {
+                    Ok(_) => launched.mark_finalized(),
+                    Err(e) => eprintln!(
+                        "pptx narration: failed to terminate sidecar tree for \
+                         cancelled attempt {attempt_id}: {e}"
+                    ),
+                }
+                return cancelled_result();
+            }
+            Install::Proceed => {
+                guard.insert(
+                    key.clone(),
+                    Slot {
+                        attempt_id: attempt_id.clone(),
+                        state: SlotState::Running(launched),
+                    },
+                );
+            }
+            Install::Gone => {
                 // Our own reservation is gone. Only this function (for
                 // this exact attempt_id) ever inserts or removes its own
                 // slot except via a matching cancel, so this should be
                 // unreachable in practice — fail safe rather than assume.
                 drop(guard);
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = stdout_handle.map(|h| h.join());
-                let _ = stderr_handle.map(|h| h.join());
+                match launched.terminate_and_reap(Deadlines::default().terminate) {
+                    Ok(_) => launched.mark_finalized(),
+                    Err(e) => eprintln!(
+                        "pptx narration: failed to terminate sidecar tree for \
+                         unregistered attempt {attempt_id}: {e}"
+                    ),
+                }
                 return failed_result("attempt registration lost unexpectedly".to_string());
             }
         }
@@ -1002,145 +1019,190 @@ fn run_synthesis_blocking(
     // previously removed unconditionally and could delete a newer
     // attempt's reservation if a cancel+retry raced in during the same
     // timeout window.
-    let exit_status = loop {
+    // Fix round 12: the loop observes via `try_wait_exit` (an exit
+    // code, not a `Child` status) and takes the `OwnedProcess` out of
+    // the slot in the same acquisition — termination always happens
+    // OUTSIDE the lock, on the taken value.
+    let mut owned: Option<OwnedProcess> = None;
+    let exit_status: Option<Result<i32, String>> = loop {
         let mut guard = jobs.lock().unwrap();
-        let slot = match guard.get_mut(&key) {
-            Some(s) if s.attempt_id == attempt_id => s,
-            _ => {
+        // Observe first (this borrow ends before any mutation below).
+        let observed = match guard.get(&key) {
+            Some(slot) if slot.attempt_id == attempt_id => match &slot.state {
+                SlotState::Running(process) => match process.try_wait_exit() {
+                    Some(code) => Observed::Exited(code),
+                    None => Observed::Running,
+                },
+                SlotState::CancelRequested => Observed::Cancelled,
+                SlotState::Reserved => Observed::Reserved,
+            },
+            _ => Observed::Gone,
+        };
+        match observed {
+            Observed::Exited(code) => {
+                // Take the owned process out in THIS SAME lock
+                // acquisition (the mutex is still held), so a
+                // concurrent cancel can never take it from under us
+                // after we observed the exit.
+                owned = guard.remove(&key).and_then(|slot| match slot.state {
+                    SlotState::Running(process) => Some(process),
+                    _ => None,
+                });
+                drop(guard);
+                break Some(Ok(code));
+            }
+            Observed::Running => {
+                if start.elapsed() > SYNTHESIS_TIMEOUT {
+                    let taken = guard.remove(&key).and_then(|slot| match slot.state {
+                        SlotState::Running(process) => Some(process),
+                        _ => None,
+                    });
+                    drop(guard);
+                    // Terminate the owned tree OUTSIDE the lock.
+                    // The late-publish reconciliation for a timeout
+                    // (the sidecar may have renamed the WAV an
+                    // instant before the termination landed) happens
+                    // in the post-loop `Some(Err)` arm below.
+                    if let Some(mut process) = taken {
+                        match process.terminate_and_reap(Deadlines::default().terminate) {
+                            Ok(_) => process.mark_finalized(),
+                            Err(e) => eprintln!(
+                                "pptx narration: failed to terminate timed-out sidecar tree \
+                                 (attempt {attempt_id}): {e}"
+                            ),
+                        }
+                        owned = Some(process);
+                    }
+                    break Some(Err(format!(
+                        "synthesis exceeded {SYNTHESIS_TIMEOUT:?}"
+                    )));
+                }
+                drop(guard);
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            Observed::Cancelled | Observed::Gone => {
                 // Removed or superseded under us — treat as cancelled;
                 // nothing left for us to reap here (whoever removed it
-                // is responsible for the child, see cancel's own
-                // kill+wait).
+                // is responsible for the tree, see cancel's own
+                // termination).
                 drop(guard);
                 break None;
             }
-        };
-        match &mut slot.state {
-            SlotState::Running(child_ref) => match child_ref.try_wait() {
-                Ok(Some(status)) => {
-                    guard.remove(&key);
-                    drop(guard);
-                    break Some(Ok(status));
-                }
-                Ok(None) => {
-                    if start.elapsed() > SYNTHESIS_TIMEOUT {
-                        let killed = if let SlotState::Running(c) = &mut slot.state {
-                            let k = c.kill();
-                            let _ = c.wait();
-                            k
-                        } else {
-                            unreachable!("just matched Running above");
-                        };
-                        if let Err(e) = killed {
-                            eprintln!(
-                                "pptx narration: failed to kill timed-out sidecar \
-                                 (attempt {attempt_id}): {e}"
-                            );
-                        }
-                        // Conditional on the SAME attempt_id match already
-                        // established by `guard.get_mut` above, and done
-                        // inside this same lock acquisition -- no longer
-                        // an unconditional remove that could delete a
-                        // newer attempt's slot.
-                        guard.remove(&key);
-                        drop(guard);
-                        let _ = stdout_handle.map(|h| h.join());
-                        let _ = stderr_handle.map(|h| h.join());
-                        // Reconciliation: the sidecar publishes the final
-                        // WAV atomically (stage-then-rename) and could
-                        // have completed that rename an instant before
-                        // the kill signal landed. Never report a timeout
-                        // over a take that is actually sitting on disk,
-                        // durably published (fix round 3, P1.3 residual).
-                        if out_wav.is_file() {
-                            return reconciled_late_publish_result(&out_wav, &attempt_id, &presenter_id, &key.0, &key.1);
-                        }
-                        return failed_result(format!(
-                            "synthesis exceeded {SYNTHESIS_TIMEOUT:?}"
-                        ));
-                    }
-                    drop(guard);
-                    std::thread::sleep(Duration::from_millis(150));
-                }
-                Err(e) => {
-                    // Fix round 3 (P1.3 residual): a poll error no longer
-                    // drops the Child without an explicit kill+wait --
-                    // its exact state after a poll error is unknown, so
-                    // it is reaped defensively rather than assumed dead.
-                    if let SlotState::Running(c) = &mut slot.state {
-                        let _ = c.kill();
-                        let _ = c.wait();
-                    }
-                    guard.remove(&key);
-                    drop(guard);
-                    break Some(Err(e.to_string()));
-                }
-            },
-            SlotState::CancelRequested => {
-                // A cancel landed after we installed Running but before
-                // this poll observed it — the cancel call itself is
-                // responsible for the kill+wait (see
-                // pptx_video_cancel_synthesis_step); just stop polling.
-                drop(guard);
-                break None;
-            }
-            SlotState::Reserved => unreachable!("already transitioned to Running above"),
+            Observed::Reserved => unreachable!("already transitioned to Running above"),
         }
     };
 
     // Any removal that still needed to happen (the `None` breaks above,
     // where ownership was already someone else's) is a safe no-op here:
     // `remove_slot` only removes a slot whose attempt_id still matches
-    // ours, and the Ok(Some)/Err paths above already removed their own
+    // ours, and the Ok/Err paths above already removed their own
     // slot inline.
     remove_slot(&jobs, &key, &attempt_id);
 
-    // Fix round 4 (P1.3 residual): a reader thread that does not finish
-    // within `READER_JOIN_BOUND` means we cannot prove what the sidecar
-    // actually wrote -- a descendant may still be holding the pipe open
-    // after kill(). Report a conservative, distinguishable failure rather
-    // than either hanging this command forever or silently treating a
-    // partial/absent capture as if it were the complete, real output.
-    let stdout_joined = stdout_handle.map(|h| join_bounded(h, READER_JOIN_BOUND));
-    let stderr_joined = stderr_handle.map(|h| join_bounded(h, READER_JOIN_BOUND));
-    if matches!(stdout_joined, Some(Err(_))) || matches!(stderr_joined, Some(Err(_))) {
-        // Same late-publish reconciliation as the timeout/cancel paths:
-        // check for a real durable take before reporting failure, since
-        // the sidecar may have finished and published despite its
-        // stdout/stderr pipe still being held open by a descendant.
-        if out_wav.is_file() {
-            return reconciled_late_publish_result(&out_wav, &attempt_id, &presenter_id, &key.0, &key.1);
+    // The worker owns the readers only when it took the owned process
+    // out of the slot itself (normal exit / timeout). On the
+    // cancel/shutdown paths someone else took it — they own
+    // termination and the readers, so there is nothing to join here.
+    let mut tree_uncertain = false;
+    let (stdout_bytes, stderr_bytes) = match owned {
+        Some(mut process) => {
+            // Normal exit: the direct child is gone, but a descendant
+            // may still be alive — the tree is not proved dead until
+            // the job is empty. Bounded drain, then terminate the
+            // owned tree if anything lingers. (On the timeout path
+            // the tree was already terminated above, so
+            // `wait_tree_empty` returns at once.)
+            match process.wait_tree_empty(Deadlines::default().drain) {
+                Ok(_) => process.mark_finalized(),
+                Err(_) => match process.terminate_and_reap(Deadlines::default().terminate) {
+                    Ok(_) => process.mark_finalized(),
+                    Err(e) => {
+                        tree_uncertain = true;
+                        eprintln!(
+                            "pptx narration: sidecar exited but its process tree could not \
+                             be proved dead (attempt {attempt_id}): {e}"
+                        );
+                    }
+                },
+            }
+            // Fix round 4 (P1.3 residual): a reader thread that does
+            // not finish within `READER_JOIN_BOUND` means we cannot
+            // prove what the sidecar actually wrote. Report a
+            // conservative, distinguishable failure rather than
+            // either hanging this command forever or silently
+            // treating a partial/absent capture as if it were the
+            // complete, real output.
+            match process.join_readers(READER_JOIN_BOUND) {
+                Ok((stdout_outcome, stderr_outcome)) => {
+                    // The retained-sentinel buffer only ever holds
+                    // lines that were NOT already fully captured in
+                    // `capped_log`, so concatenating the two can never
+                    // double-count a sentinel line.
+                    let mut stdout = stdout_outcome.capped_log;
+                    stdout.extend_from_slice(&stdout_outcome.retained_sentinel);
+                    (stdout, stderr_outcome.capped_log)
+                }
+                Err(e) => {
+                    // Same late-publish reconciliation as the
+                    // timeout/cancel paths: check for a real durable
+                    // take before reporting failure, since the
+                    // sidecar may have finished and published despite
+                    // its stdout/stderr pipe still being held open by
+                    // a descendant.
+                    if out_wav.is_file() {
+                        return reconciled_late_publish_result(&out_wav, &attempt_id, &presenter_id, &key.0, &key.1);
+                    }
+                    return failed_result(format!(
+                        "could not confirm the sidecar's captured output within the reader join bound \
+                         (a descendant process may still be holding its stdout/stderr pipe open after \
+                         the tree was terminated) -- treating as unresolved rather than guessing: {e}"
+                    ));
+                }
+            }
         }
-        return failed_result(
-            "could not confirm the sidecar's captured output within the reader join bound \
-             (a descendant process may still be holding its stdout/stderr pipe open after \
-             the child was killed/reaped) -- treating as unresolved rather than guessing"
-                .to_string(),
-        );
-    }
-    let (stdout_capped, stdout_retained_sentinel) =
-        stdout_joined.and_then(|r| r.ok()).unwrap_or_default();
-    // The retained-sentinel buffer only ever holds lines that were NOT
-    // already fully captured in `stdout_capped` (see `spawn_stdout_reader`),
-    // so concatenating the two can never double-count a sentinel line.
-    let mut stdout_bytes = stdout_capped;
-    stdout_bytes.extend_from_slice(&stdout_retained_sentinel);
-    let stderr_bytes = stderr_joined.and_then(|r| r.ok()).unwrap_or_default();
+        None => (Vec::new(), Vec::new()),
+    };
 
     match exit_status {
         None => {
             // Same late-publish reconciliation as the timeout path: a
-            // cancel's kill+wait can still lose a race against the
-            // sidecar's own atomic rename.
+            // cancel's job termination can still lose a race against
+            // the sidecar's own atomic rename.
             if out_wav.is_file() {
                 return reconciled_late_publish_result(&out_wav, &attempt_id, &presenter_id, &key.0, &key.1);
             }
             cancelled_result()
         }
-        Some(Err(e)) => failed_result(format!("cannot poll sidecar process: {e}")),
-        Some(Ok(status)) => {
+        Some(Err(e)) => {
+            // Timeout (the poll-error arm no longer exists:
+            // `try_wait_exit` cannot fail). Same late-publish
+            // reconciliation as before: the sidecar publishes the
+            // final WAV atomically (stage-then-rename) and could have
+            // completed that rename an instant before the termination
+            // landed. Never report a timeout over a take that is
+            // actually sitting on disk, durably published (fix round
+            // 3, P1.3 residual).
+            if out_wav.is_file() {
+                return reconciled_late_publish_result(&out_wav, &attempt_id, &presenter_id, &key.0, &key.1);
+            }
+            failed_result(e)
+        }
+        Some(Ok(code)) => {
+            if tree_uncertain {
+                // The sidecar exited, but its tree could not be
+                // proved dead — a descendant may still be running.
+                // Never report "ok" over an unproved tree.
+                if out_wav.is_file() {
+                    return reconciled_late_publish_result(&out_wav, &attempt_id, &presenter_id, &key.0, &key.1);
+                }
+                return failed_result(
+                    "sidecar exited but its process tree could not be proved dead \
+                     (a descendant may still be running) -- treating as unresolved rather than guessing"
+                        .to_string(),
+                );
+            }
             parse_sidecar_result(
-                status.success(),
+                code == 0,
                 &stdout_bytes,
                 &stderr_bytes,
                 &attempt_id,
@@ -1683,6 +1745,39 @@ fn reconciled_late_publish_result(
     }
 }
 
+/// Which way the explicit-cancel call goes.
+enum CancelStep {
+    /// The slot holds a running owned process — take it out and
+    /// terminate its tree.
+    Take,
+    /// The slot is still `Reserved` — record the request.
+    MarkRequested,
+    /// A cancel was already requested for this exact attempt.
+    AlreadyRequested,
+    /// No slot for this exact attempt (already finished, never
+    /// started, or superseded).
+    Stale,
+}
+
+/// Terminate a taken owned process (outside any lock) and report
+/// whether the tree was proved dead. `None` means nothing was taken
+/// (the slot vanished between the match and the take); `Ok(true)`
+/// only when `terminate_and_reap` proved the job empty.
+fn terminate_taken(taken: Option<OwnedProcess>, attempt_id: &str) -> Result<bool, String> {
+    match taken {
+        Some(mut process) => match process.terminate_and_reap(Deadlines::default().terminate) {
+            Ok(_) => {
+                process.mark_finalized();
+                Ok(true)
+            }
+            Err(e) => Err(format!(
+                "cancellation for attempt {attempt_id} could not prove the process tree dead: {e}"
+            )),
+        },
+        None => Ok(false),
+    }
+}
+
 /// Cancel an in-flight step synthesis. Requires the exact `attempt_id`
 /// the caller is trying to cancel (learned from the `pptx-synthesis-started`
 /// event) — a cancel for an attempt that has already finished (and whose
@@ -1690,9 +1785,13 @@ fn reconciled_late_publish_result(
 /// never reaching into a different attempt it was not meant to touch
 /// (fix round 1, P1 child ownership: "cancel-then-retry lets the old call
 /// observe the new job" is exactly the hazard this closes). Returns
-/// `true` if this exact attempt was found and killed, `false` if there
-/// was nothing matching to cancel (already finished, never started, or
-/// superseded) — a `false` result is not an error.
+/// `true` if this exact attempt was found and its whole process tree
+/// was terminated and proved dead, `false` if there was nothing
+/// matching to cancel (already finished, never started, or
+/// superseded) — a `false` result is not an error. An `Err` means the
+/// attempt matched but its tree could not be proved dead (fix round
+/// 12); the JS caller swallows rejections here, so the UI is
+/// unaffected, but the uncertainty is on the record.
 #[tauri::command]
 pub fn pptx_video_cancel_synthesis_step(
     project_id: String,
@@ -1701,38 +1800,133 @@ pub fn pptx_video_cancel_synthesis_step(
     jobs: tauri::State<'_, SynthesisJobs>,
 ) -> Result<bool, String> {
     let key: JobKey = (project_id, step_id);
+    // Take the owned process out of the slot under the lock; terminate
+    // it OUTSIDE the lock (never hold the map mutex across kill/wait).
+    // Fix round 12: termination is `terminate_and_reap` on the whole
+    // owned tree, not `kill()` on the named child — and `Ok(true)` is
+    // returned only when the tree was PROVED dead.
     let mut guard = jobs.0.lock().unwrap();
-    let matches = guard
-        .get(&key)
-        .map(|slot| slot.attempt_id == attempt_id)
-        .unwrap_or(false);
-    if !matches {
-        return Ok(false);
-    }
-    match guard.get_mut(&key).map(|slot| &mut slot.state) {
-        Some(SlotState::Running(child)) => {
-            let killed = child.kill();
-            let _ = child.wait();
-            guard.remove(&key);
+    let step = match guard.get(&key) {
+        Some(slot) if slot.attempt_id == attempt_id => match &slot.state {
+            SlotState::Running(_) => CancelStep::Take,
+            SlotState::Reserved => CancelStep::MarkRequested,
+            SlotState::CancelRequested => CancelStep::AlreadyRequested,
+        },
+        _ => CancelStep::Stale,
+    };
+    match step {
+        CancelStep::Stale => Ok(false),
+        CancelStep::AlreadyRequested => Ok(true),
+        CancelStep::MarkRequested => {
+            // The mutex was held throughout, so the state cannot have
+            // changed since the observation above.
+            if let Some(slot) = guard.get_mut(&key) {
+                if slot.attempt_id == attempt_id
+                    && matches!(slot.state, SlotState::Reserved)
+                {
+                    slot.state = SlotState::CancelRequested;
+                    return Ok(true);
+                }
+            }
+            // Defensive fall-through (unreachable in practice): the
+            // state moved on; take whatever is there now.
+            let taken = guard.remove(&key).and_then(|slot| match slot.state {
+                SlotState::Running(process) => Some(process),
+                _ => None,
+            });
             drop(guard);
-            Ok(killed.is_ok())
+            terminate_taken(taken, &attempt_id)
         }
-        Some(state @ SlotState::Reserved) => {
-            // No child exists yet -- record the request; the worker
-            // thread checks for exactly this after spawning and kills
-            // the child immediately once it exists, before it is ever
-            // polled as "running".
-            *state = SlotState::CancelRequested;
-            Ok(true)
+        CancelStep::Take => {
+            let taken = guard.remove(&key).and_then(|slot| match slot.state {
+                SlotState::Running(process) => Some(process),
+                _ => None,
+            });
+            drop(guard);
+            terminate_taken(taken, &attempt_id)
         }
-        Some(SlotState::CancelRequested) => Ok(true), // already requested
-        None => Ok(false),
     }
+}
+
+/// Which way the shutdown sweep goes for one slot.
+enum ShutdownStep {
+    /// The slot holds a running owned process — take it out and
+    /// terminate its tree.
+    Take,
+    /// The slot is still `Reserved` — record the request so its
+    /// worker refuses the launch / terminates at install.
+    MarkRequested,
+    /// Already requested, or no slot — nothing to do.
+    Skip,
+}
+
+/// Orderly shutdown (fix round 12): terminate every live owned
+/// synthesis tree, bounded by the shared `budget`. Reserved slots
+/// are marked `CancelRequested` (their worker terminates at install,
+/// or the pre-resume check refuses the launch); Running slots are
+/// taken out and terminated here, outside the lock. Returns the
+/// `(project_id, step_id, attempt_id)` of every attempt whose tree
+/// could not be proved dead. Called from the `ExitRequested` handler
+/// in `main.rs` after the #874 registry shutdown.
+pub fn shutdown_all_synthesis_jobs(
+    jobs: &SynthesisJobs,
+    budget: Duration,
+) -> Vec<(String, String, String)> {
+    let deadline = Instant::now() + budget;
+    // Take every Running owned process out under one lock acquisition;
+    // mark every Reserved slot CancelRequested.
+    let mut taken: Vec<((String, String), String, OwnedProcess)> = Vec::new();
+    {
+        let mut guard = jobs.0.lock().unwrap();
+        let keys: Vec<JobKey> = guard.keys().cloned().collect();
+        for key in keys {
+            let step = match guard.get(&key) {
+                Some(slot) => match &slot.state {
+                    SlotState::Running(_) => ShutdownStep::Take,
+                    SlotState::Reserved => ShutdownStep::MarkRequested,
+                    SlotState::CancelRequested => ShutdownStep::Skip,
+                },
+                None => ShutdownStep::Skip,
+            };
+            match step {
+                ShutdownStep::Take => {
+                    if let Some(Slot {
+                        state: SlotState::Running(process),
+                        attempt_id,
+                    }) = guard.remove(&key)
+                    {
+                        taken.push((key, attempt_id, process));
+                    }
+                }
+                ShutdownStep::MarkRequested => {
+                    if let Some(slot) = guard.get_mut(&key) {
+                        slot.state = SlotState::CancelRequested;
+                    }
+                }
+                ShutdownStep::Skip => {}
+            }
+        }
+    }
+    let mut unproved = Vec::new();
+    for ((project_id, step_id), attempt_id, mut process) in taken {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match process.terminate_and_reap(remaining) {
+            Ok(_) => process.mark_finalized(),
+            Err(e) => {
+                eprintln!(
+                    "pptx narration: shutdown could not prove the process tree dead for attempt {attempt_id}: {e}"
+                );
+                unproved.push((project_id, step_id, attempt_id));
+            }
+        }
+    }
+    unproved
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use forge_capture_app::owned_process::OwnedProcessError;
 
     /// A header-only, no-data "WAV" -- valid RIFF/WAVE magic bytes, no
     /// `fmt `/`data` chunks at all. Fix round 3, P1.4 residual: this must
@@ -2373,28 +2567,39 @@ mod tests {
     // Uses a real OS child process (a short `cmd /c` sleep on Windows,
     // `sh -c sleep` elsewhere) through the actual `SynthesisJobs` map and
     // `pptx_video_cancel_synthesis_step` command, not simulated timing --
-    // this exercises the exact reservation/registration/kill path
-    // `run_synthesis_blocking` and cancel share.
-
-    fn spawn_sleeper(seconds: u32) -> Child {
+    // this exercises the exact reservation/registration/termination path
+    // `run_synthesis_blocking` and cancel share. Since fix round 12 the
+    // sleeper is an `OwnedProcess` (a real job-owned process on Windows,
+    // a wrapped test child elsewhere), not a bare `Child`.
+    fn spawn_sleeper(seconds: u32) -> OwnedProcess {
+        let identity = AttemptIdentity::new(
+            "proj-1",
+            "step-sleeper",
+            format!("att-sleeper-{seconds}"),
+            "tok-test",
+        );
         if cfg!(windows) {
-            Command::new("cmd")
-                .arg("/c")
-                .arg(format!("ping -n {} 127.0.0.1 > nul", seconds + 1))
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
+            let program =
+                std::env::var("ComSpec").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".to_string());
+            let spec = LaunchSpec::new(
+                PathBuf::from(program),
+                vec![
+                    OsString::from("/c"),
+                    OsString::from(format!("ping -n {} 127.0.0.1 > nul", seconds + 1)),
+                ],
+            );
+            OwnedProcess::launch(identity, &spec, &|| false, Instant::now() + Duration::from_secs(10))
                 .expect("spawn ping sleeper")
         } else {
-            Command::new("sh")
+            let child = std::process::Command::new("sh")
                 .arg("-c")
                 .arg(format!("sleep {seconds}"))
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
                 .spawn()
-                .expect("spawn sh sleeper")
+                .expect("spawn sh sleeper");
+            OwnedProcess::from_test_child(identity, child)
         }
     }
 
@@ -2415,15 +2620,21 @@ mod tests {
                 slot.state = SlotState::CancelRequested;
             }
         }
-        let mut child = spawn_sleeper(30);
+        let mut owned = spawn_sleeper(30);
         // Mirror run_synthesis_blocking's own post-spawn check.
-        let mut guard = jobs.lock().unwrap();
+        let guard = jobs.lock().unwrap();
         let slot = guard.get(&key).unwrap();
         assert!(matches!(slot.state, SlotState::CancelRequested));
-        let _ = child.kill();
-        let status = child.wait();
         drop(guard);
-        assert!(status.is_ok(), "the child must actually be reaped (killed + waited)");
+        // Fix round 12: the install-time cancel terminates the whole
+        // owned tree and proves it dead — no bare kill/wait.
+        let proof = owned.terminate_and_reap(Duration::from_secs(10));
+        assert!(proof.is_ok(), "the owned tree must be proved dead: {:?}", proof.err());
+        owned.mark_finalized();
+        assert!(
+            owned.try_wait_exit().is_some(),
+            "the owned process must actually be reaped"
+        );
     }
 
     #[test]
@@ -2432,10 +2643,10 @@ mod tests {
         let key: JobKey = ("proj-1".to_string(), "step-shared".to_string());
         let old_attempt = "att-old".to_string();
         let new_attempt = "att-new".to_string();
-        let mut new_child = spawn_sleeper(30);
+        let owned = spawn_sleeper(30);
         jobs.lock().unwrap().insert(
             key.clone(),
-            Slot { attempt_id: new_attempt.clone(), state: SlotState::Running(new_child) },
+            Slot { attempt_id: new_attempt.clone(), state: SlotState::Running(owned) },
         );
 
         // A stale cancel for the OLD (already-finished) attempt arrives
@@ -2448,27 +2659,30 @@ mod tests {
         assert!(!cancelled, "the stale attempt id must not match the new attempt");
 
         // The real child (new_attempt's) must still be alive and owned.
-        let mut guard = jobs.lock().unwrap();
-        match guard.get_mut(&key) {
-            Some(slot) => {
-                assert_eq!(slot.attempt_id, new_attempt);
-                if let SlotState::Running(c) = &mut slot.state {
-                    assert!(c.try_wait().unwrap().is_none(), "the new attempt's child must still be running");
-                    let _ = c.kill();
-                    let _ = c.wait();
-                } else {
-                    panic!("expected Running state");
-                }
+        {
+            let guard = jobs.lock().unwrap();
+            let slot = guard.get(&key).expect("new attempt's slot must still be present");
+            assert_eq!(slot.attempt_id, new_attempt);
+            if let SlotState::Running(process) = &slot.state {
+                assert!(
+                    process.try_wait_exit().is_none(),
+                    "the new attempt's process must still be running"
+                );
+            } else {
+                panic!("expected Running state");
             }
-            None => panic!("new attempt's slot must still be present"),
         }
-        drop(guard);
-        new_child = match jobs.lock().unwrap().remove(&key) {
-            Some(Slot { state: SlotState::Running(c), .. }) => c,
-            _ => return,
+        // Clean up: take the newer attempt's owned process out and
+        // terminate its tree (fix round 12 — no bare kill/wait).
+        let mut taken = match jobs.lock().unwrap().remove(&key) {
+            Some(Slot { state: SlotState::Running(process), .. }) => process,
+            _ => panic!("new attempt's slot must still be present"),
         };
-        let _ = new_child.kill();
-        let _ = new_child.wait();
+        assert!(
+            taken.terminate_and_reap(Duration::from_secs(10)).is_ok(),
+            "the newer attempt's tree must be proved dead"
+        );
+        taken.mark_finalized();
     }
 
     #[test]
@@ -3243,7 +3457,7 @@ mod tests {
 
     #[test]
     fn a_cancel_arriving_after_try_wait_observes_exit_must_not_touch_the_removed_slot() {
-        // Mirrors the fixed ordering: the poller observes Ok(Some(status))
+        // Mirrors the fixed ordering: the poller observes the exit code
         // and removes the slot INSIDE that same lock acquisition, before
         // a concurrent cancel can ever run. This proves that once removed,
         // a subsequent cancel attempt for the same attempt_id is correctly
@@ -3252,25 +3466,35 @@ mod tests {
         let jobs = Arc::new(Mutex::new(HashMap::<JobKey, Slot>::new()));
         let key: JobKey = ("proj-1".to_string(), "step-race".to_string());
         let attempt_id = "att-race".to_string();
-        let child = spawn_sleeper(0); // exits almost immediately
+        let owned = spawn_sleeper(0); // exits almost immediately
         jobs.lock().unwrap().insert(
             key.clone(),
-            Slot { attempt_id: attempt_id.clone(), state: SlotState::Running(child) },
+            Slot { attempt_id: attempt_id.clone(), state: SlotState::Running(owned) },
         );
         // Wait for the real child to actually exit.
+        let mut taken: Option<OwnedProcess> = None;
         loop {
             let mut guard = jobs.lock().unwrap();
-            if let Some(Slot { state: SlotState::Running(c), .. }) = guard.get_mut(&key) {
-                if c.try_wait().unwrap().is_some() {
-                    // Fixed behavior: remove inside this same lock
-                    // acquisition, atomically with the observation.
-                    guard.remove(&key);
-                    break;
-                }
+            let exited = match guard.get(&key) {
+                Some(slot) if slot.attempt_id == attempt_id => match &slot.state {
+                    SlotState::Running(process) => process.try_wait_exit(),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if exited.is_some() {
+                // Fixed behavior: remove inside this same lock
+                // acquisition, atomically with the observation.
+                taken = guard.remove(&key).and_then(|slot| match slot.state {
+                    SlotState::Running(process) => Some(process),
+                    _ => None,
+                });
+                break;
             }
             drop(guard);
             std::thread::sleep(Duration::from_millis(20));
         }
+        assert!(taken.is_some(), "the exited process must have been taken out of the slot");
         // A "cancel" for this exact attempt, arriving after the above,
         // must see nothing to cancel -- the race window the old code left
         // open (separate lock acquisitions for try_wait vs remove_slot) no
@@ -3278,5 +3502,199 @@ mod tests {
         let guard = jobs.lock().unwrap();
         let still_matches = guard.get(&key).map(|s| s.attempt_id == attempt_id).unwrap_or(false);
         assert!(!still_matches, "the slot must already be gone, atomically, by the time any cancel could run");
+        drop(guard);
+        if let Some(mut process) = taken {
+            // The tree is already dead (the child exited); prove it and
+            // finalize so the Drop backstop stays silent.
+            let _ = process.wait_tree_empty(Duration::from_secs(5));
+            process.mark_finalized();
+        }
+    }
+
+    // --- fix round 12: Job Object ownership ------------------------------
+    //
+    // The Windows-only tests below prove the P1 correction on the
+    // platform where Job Objects exist (the FR11 failure mode was the
+    // parent dying in ~25 ms while the model child survived). The
+    // Linux test proves the fail-closed half: no unowned launch is
+    // ever possible there.
+
+    #[test]
+    #[cfg(windows)]
+    fn cancel_terminates_the_whole_job_tree() {
+        // A sleeper that spawns a REAL descendant (a second ping via
+        // `start`), so the job holds at least two processes.
+        // Terminating must leave ZERO processes behind.
+        let identity = AttemptIdentity::new("proj-1", "step-tree", "att-tree", "tok-tree");
+        let program =
+            std::env::var("ComSpec").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".to_string());
+        let spec = LaunchSpec::new(
+            PathBuf::from(program),
+            vec![
+                OsString::from("/c"),
+                OsString::from(
+                    "start /min ping -n 30 127.0.0.1 > nul & ping -n 30 127.0.0.1 > nul",
+                ),
+            ],
+        );
+        let mut owned = OwnedProcess::launch(
+            identity,
+            &spec,
+            &|| false,
+            Instant::now() + Duration::from_secs(10),
+        )
+        .expect("spawn tree sleeper");
+        // Wait until the descendant actually exists (bounded): the job
+        // must hold at least the cmd plus one spawned ping.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match owned.active_processes() {
+                Ok(n) if n >= 2 => break,
+                _ => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "the sleeper never produced a descendant within 10s"
+                    );
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+        let proof = owned.terminate_and_reap(Duration::from_secs(30));
+        assert!(proof.is_ok(), "termination must prove the tree dead: {:?}", proof.err());
+        owned.mark_finalized();
+        assert_eq!(
+            owned.active_processes().unwrap_or(u32::MAX),
+            0,
+            "no process of the cancelled tree may survive"
+        );
+        assert!(owned.try_wait_exit().is_some(), "the direct child must be reaped");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn launch_fails_closed_when_job_creation_fails() {
+        let identity = AttemptIdentity::new("proj-1", "step-fault", "att-fault-job", "tok-fault");
+        let program =
+            std::env::var("ComSpec").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".to_string());
+        let mut spec = LaunchSpec::new(
+            PathBuf::from(program),
+            vec![OsString::from("/c"), OsString::from("ping -n 2 127.0.0.1 > nul")],
+        );
+        spec.faults.fail_job_create = true;
+        let result = OwnedProcess::launch(
+            identity,
+            &spec,
+            &|| false,
+            Instant::now() + Duration::from_secs(10),
+        );
+        let failure = result.expect_err("job creation failure must fail the launch");
+        assert!(
+            matches!(&failure.error, OwnedProcessError::JobFailed(_)),
+            "expected JobFailed, got {:?}",
+            failure.error
+        );
+        assert!(failure.no_tree_proved, "a failed job creation must leave nothing unproved");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn launch_fails_closed_when_assignment_fails() {
+        let identity = AttemptIdentity::new("proj-1", "step-fault", "att-fault-assign", "tok-fault");
+        let program =
+            std::env::var("ComSpec").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".to_string());
+        let mut spec = LaunchSpec::new(
+            PathBuf::from(program),
+            vec![OsString::from("/c"), OsString::from("ping -n 2 127.0.0.1 > nul")],
+        );
+        spec.faults.fail_assign = true;
+        let result = OwnedProcess::launch(
+            identity,
+            &spec,
+            &|| false,
+            Instant::now() + Duration::from_secs(10),
+        );
+        let failure = result.expect_err("assignment failure must fail the launch");
+        assert!(
+            matches!(&failure.error, OwnedProcessError::AssignmentFailed(_)),
+            "expected AssignmentFailed, got {:?}",
+            failure.error
+        );
+        assert!(failure.no_tree_proved, "a failed assignment must leave nothing unproved");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn launch_refuses_a_pre_resume_cancel() {
+        let identity =
+            AttemptIdentity::new("proj-1", "step-precancel", "att-precancel", "tok-precancel");
+        let program =
+            std::env::var("ComSpec").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".to_string());
+        let spec = LaunchSpec::new(
+            PathBuf::from(program),
+            vec![OsString::from("/c"), OsString::from("ping -n 2 127.0.0.1 > nul")],
+        );
+        let result = OwnedProcess::launch(
+            identity,
+            &spec,
+            &|| true,
+            Instant::now() + Duration::from_secs(10),
+        );
+        let failure = result.expect_err("a pre-resume cancel must refuse the launch");
+        assert!(
+            matches!(&failure.error, OwnedProcessError::Cancelled(_)),
+            "expected Cancelled, got {:?}",
+            failure.error
+        );
+        assert!(failure.no_tree_proved, "a refused launch must leave nothing unproved");
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn launch_fails_closed_on_unsupported_platform() {
+        let identity = AttemptIdentity::new("proj-1", "step-linux", "att-linux", "tok-linux");
+        let spec = LaunchSpec::new(
+            PathBuf::from("/bin/sh"),
+            vec![OsString::from("-c"), OsString::from("sleep 1")],
+        );
+        let result = OwnedProcess::launch(
+            identity,
+            &spec,
+            &|| false,
+            Instant::now() + Duration::from_secs(10),
+        );
+        let failure = result.expect_err("a launch on a non-Windows platform must fail closed");
+        assert!(
+            matches!(&failure.error, OwnedProcessError::UnsupportedPlatform(_)),
+            "expected UnsupportedPlatform, got {:?}",
+            failure.error
+        );
+        assert!(failure.no_tree_proved, "a refused launch must leave nothing unproved");
+    }
+
+    #[test]
+    fn shutdown_terminates_live_trees() {
+        let jobs = SynthesisJobs(Arc::new(Mutex::new(HashMap::<JobKey, Slot>::new())));
+        let key: JobKey = ("proj-1".to_string(), "step-shutdown".to_string());
+        let attempt_id = "att-shutdown".to_string();
+        let owned = spawn_sleeper(30);
+        jobs.0.lock().unwrap().insert(
+            key.clone(),
+            Slot { attempt_id: attempt_id.clone(), state: SlotState::Running(owned) },
+        );
+        // A Reserved slot must be marked CancelRequested, not killed.
+        let reserved_key: JobKey = ("proj-1".to_string(), "step-shutdown-reserved".to_string());
+        jobs.0.lock().unwrap().insert(
+            reserved_key.clone(),
+            Slot { attempt_id: "att-shutdown-reserved".to_string(), state: SlotState::Reserved },
+        );
+        let unproved = shutdown_all_synthesis_jobs(&jobs, Duration::from_secs(10));
+        assert!(unproved.is_empty(), "every live tree must be proved dead: {unproved:?}");
+        let guard = jobs.0.lock().unwrap();
+        assert!(!guard.contains_key(&key), "the terminated attempt's slot must be gone");
+        let reserved = guard.get(&reserved_key).expect("the reserved slot must still be present");
+        assert!(
+            matches!(reserved.state, SlotState::CancelRequested),
+            "a reserved slot must be marked CancelRequested at shutdown"
+        );
     }
 }

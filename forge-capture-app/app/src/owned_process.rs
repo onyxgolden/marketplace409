@@ -5847,6 +5847,16 @@ pub mod windows_impl {
     pub struct OwnedProcess {
         identity: AttemptIdentity,
         exit_code: Option<i32>,
+        /// Test-only wrapped child (non-Windows test builds only): lets
+        /// the #872 module's sleeper tests exercise the `OwnedProcess`
+        /// API (try_wait/terminate) without a Job Object, which does
+        /// not exist on this platform. Never present in production
+        /// code — `launch` fails closed with `UnsupportedPlatform`
+        /// here, so no production path can construct one. The `Mutex`
+        /// is interior mutability for the `&self` wait methods, which
+        /// mirror the Windows handle-based API.
+        #[cfg(test)]
+        child: Option<std::sync::Mutex<std::process::Child>>,
     }
 
     pub struct LaunchFailure {
@@ -5855,6 +5865,23 @@ pub mod windows_impl {
     }
 
     impl OwnedProcess {
+        /// Test-only constructor (non-Windows test builds): wrap an
+        /// already spawned `std::process::Child` so the #872 module's
+        /// tests can exercise the `OwnedProcess` API without a Job
+        /// Object. The wrapped child is a single process — there is
+        /// no job, so the "tree" is exactly that one child;
+        /// `terminate_and_reap` kills and reaps it and returns a
+        /// test-only `TreeZeroProof` for it. Production code can never
+        /// reach this: `launch` fails closed on this platform.
+        #[cfg(test)]
+        pub fn from_test_child(identity: AttemptIdentity, child: std::process::Child) -> Self {
+            Self {
+                identity,
+                exit_code: None,
+                child: Some(std::sync::Mutex::new(child)),
+            }
+        }
+
         pub fn launch(
             _identity: AttemptIdentity,
             _spec: &LaunchSpec,
@@ -5879,26 +5906,93 @@ pub mod windows_impl {
         }
 
         pub fn try_wait_exit(&self) -> Option<i32> {
+            #[cfg(test)]
+            if let Some(child) = &self.child {
+                if let Ok(mut guard) = child.lock() {
+                    return guard
+                        .try_wait()
+                        .ok()
+                        .flatten()
+                        .map(|status| status.code().unwrap_or(-1));
+                }
+            }
             None
         }
 
-        pub fn wait_exit(&self, _budget: Duration) -> Option<i32> {
-            None
+        pub fn wait_exit(&self, budget: Duration) -> Option<i32> {
+            #[cfg(test)]
+            {
+                let deadline = Instant::now() + budget;
+                while Instant::now() < deadline {
+                    if let Some(code) = self.try_wait_exit() {
+                        return Some(code);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                return self.try_wait_exit();
+            }
+            #[cfg(not(test))]
+            {
+                let _ = budget;
+                None
+            }
         }
 
         pub fn active_processes(&self) -> Result<u32, OwnedProcessError> {
+            #[cfg(test)]
+            {
+                if self.child.is_some() {
+                    return Ok(if self.try_wait_exit().is_some() { 0 } else { 1 });
+                }
+            }
             Err(OwnedProcessError::UnsupportedPlatform(
                 "no job exists on this platform".to_string(),
             ))
         }
 
         pub fn wait_tree_empty(&self, _budget: Duration) -> Result<TreeZeroProof, OwnedProcessError> {
+            #[cfg(test)]
+            {
+                if self.child.is_some() {
+                    let start = Instant::now();
+                    while start.elapsed() < _budget {
+                        match self.active_processes() {
+                            Ok(0) => {
+                                return Ok(TreeZeroProof {
+                                    active_processes: 0,
+                                    job_signaled: true,
+                                    waited_ms: start
+                                        .elapsed()
+                                        .as_millis()
+                                        .min(u128::from(u64::MAX))
+                                        as u64,
+                                });
+                            }
+                            Ok(_) => std::thread::sleep(Duration::from_millis(5)),
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    return Err(OwnedProcessError::Timeout(format!(
+                        "test child did not exit within {_budget:?}"
+                    )));
+                }
+            }
             Err(OwnedProcessError::UnsupportedPlatform(
                 "no job exists on this platform".to_string(),
             ))
         }
 
         pub fn terminate_initiate(&self) -> Result<(), OwnedProcessError> {
+            #[cfg(test)]
+            {
+                if let Some(child) = &self.child {
+                    if let Ok(mut guard) = child.lock() {
+                        return guard
+                            .kill()
+                            .map_err(|e| OwnedProcessError::Io(format!("kill test child: {e}")));
+                    }
+                }
+            }
             Err(OwnedProcessError::UnsupportedPlatform(
                 "no job exists on this platform".to_string(),
             ))
@@ -5908,6 +6002,62 @@ pub mod windows_impl {
             &mut self,
             _budget: Duration,
         ) -> Result<TreeZeroProof, OwnedProcessError> {
+            #[cfg(test)]
+            {
+                if let Some(child) = &self.child {
+                    let start = Instant::now();
+                    let mut guard = match child.lock() {
+                        Ok(guard) => guard,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    // Best effort: kill the wrapped child. A child
+                    // that already exited makes kill() fail with
+                    // InvalidInput — that is success, not an error.
+                    match guard.kill() {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {}
+                        Err(e) => {
+                            return Err(OwnedProcessError::Io(format!("kill test child: {e}")));
+                        }
+                    }
+                    // Reap (bounded): wait for the exit status.
+                    let status = loop {
+                        match guard.try_wait() {
+                            Ok(Some(status)) => break Some(status),
+                            Ok(None) => {
+                                if start.elapsed() >= _budget {
+                                    break None;
+                                }
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                            Err(e) => {
+                                return Err(OwnedProcessError::Io(format!("wait test child: {e}")));
+                            }
+                        }
+                    };
+                    match status {
+                        Some(status) => {
+                            let code = status.code().unwrap_or(-1);
+                            drop(guard);
+                            self.exit_code = Some(code);
+                            return Ok(TreeZeroProof {
+                                active_processes: 0,
+                                job_signaled: true,
+                                waited_ms: start
+                                    .elapsed()
+                                    .as_millis()
+                                    .min(u128::from(u64::MAX))
+                                    as u64,
+                            });
+                        }
+                        None => {
+                            return Err(OwnedProcessError::Timeout(format!(
+                                "test child did not exit after kill within {_budget:?}"
+                            )));
+                        }
+                    }
+                }
+            }
             Err(OwnedProcessError::UnsupportedPlatform(
                 "no job exists on this platform".to_string(),
             ))
@@ -5917,6 +6067,16 @@ pub mod windows_impl {
             &mut self,
             _budget: Duration,
         ) -> Result<(DrainOutcome, DrainOutcome), OwnedProcessError> {
+            #[cfg(test)]
+            {
+                if self.child.is_some() {
+                    // The wrapped test child has no reader threads (its
+                    // pipes were never drained); there is no captured
+                    // output to return. The sleeper fixtures print
+                    // nothing.
+                    return Ok((DrainOutcome::default(), DrainOutcome::default()));
+                }
+            }
             Err(OwnedProcessError::UnsupportedPlatform(
                 "no job exists on this platform".to_string(),
             ))
@@ -5926,6 +6086,20 @@ pub mod windows_impl {
 
         pub fn current_process_handle_count() -> Option<u32> {
             None
+        }
+    }
+
+    /// Test-only backstop: kill and reap a wrapped test child a test
+    /// forgot to terminate, so no sleeper survives the test process.
+    #[cfg(test)]
+    impl Drop for OwnedProcess {
+        fn drop(&mut self) {
+            if let Some(child) = &self.child {
+                if let Ok(mut guard) = child.lock() {
+                    let _ = guard.kill();
+                    let _ = guard.wait();
+                }
+            }
         }
     }
 
