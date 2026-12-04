@@ -89,6 +89,28 @@
 // fallback to single-process cancellation. The exact-attempt and
 // token/slot linearization guarantees from fix rounds 1 and 7 are
 // unchanged.
+//
+// --- Fix round 13 (blocking uncertain state; verdict on the FR12 head
+// 2129cf92 — "unproved tree cleanup is discarded, so retry and terminal
+// publication can proceed without reconciliation") ---------------------
+// FR12 proved the tree dead in the normal path but discarded the
+// ownership record whenever proof FAILED: the launch error arm, the
+// install-time cancel, the explicit cancel, the timeout path, the
+// direct-exit path, and shutdown all released the key and reported a
+// clean failed/cancelled/ok result over an unproved tree. This round
+// adds the blocking state the shared lifecycle contract requires:
+// `SlotState::UncertainCleanup` retains the exact attempt, its
+// `OwnedProcess` owner, and the reason/evidence, and the key stays
+// reserved — no retry may start and no terminal result may be
+// consumed over that attempt — until
+// `pptx_video_reconcile_synthesis_step` proves the tree dead and
+// releases the key. A cancel or shutdown that is mid-termination
+// leaves a `Cancelling` marker instead of removing the slot, so the
+// worker never reports a cancel over a termination still in flight.
+// The `LaunchFailure::no_tree_proved` polarity is corrected to the
+// shared contract's meaning (true = proved no tree remains, false =
+// uncertain). Dropping a Job Object (kill-on-job-close) remains a
+// crash backstop only — never proof the tree is already empty.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -101,7 +123,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::Emitter;
 
-use forge_capture_app::owned_process::{AttemptIdentity, Deadlines, LaunchSpec, OwnedProcess};
+use forge_capture_app::owned_process::{
+    AttemptIdentity, Deadlines, LaunchFailure, LaunchSpec, OwnedProcess,
+};
 use forge_capture_core::narration::{ConsentReceipt, VoiceEnrollment};
 
 /// Deployed sidecar entry point — same convention as the rest of the
@@ -119,6 +143,14 @@ const VENV_PYTHON: &str = r"C:\forge-bridge\narration\venv\Scripts\python.exe";
 /// UI forever.
 const SYNTHESIS_TIMEOUT: Duration = Duration::from_secs(180);
 
+/// How long the worker waits for a `Cancelling` marker to settle
+/// before concluding the cancelling caller is gone (fix round 13):
+/// the terminate budget the canceller itself uses, plus scheduling
+/// slack. Past this bound the worker keeps the key blocked by
+/// transitioning the marker to `UncertainCleanup` (ownerless — the
+/// caller still holds the tree) instead of waiting forever.
+const CANCELLING_SETTLE_BOUND: Duration = Duration::from_secs(35);
+
 /// Monotonic per-process counter used (together with wall-clock
 /// nanoseconds) to generate unique attempt ids without pulling in a new
 /// crate — unique within this process's lifetime, and the timestamp
@@ -132,6 +164,30 @@ fn new_attempt_id() -> String {
         .unwrap_or(0);
     let seq = ATTEMPT_COUNTER.fetch_add(1, Ordering::SeqCst);
     format!("att-{nanos:x}-{seq:x}")
+}
+
+/// Evidence retained when an attempt's tree cleanup could not be
+/// proved (fix round 13). The slot keeps the key blocked until
+/// reconciliation proves the tree dead — the owner (whose Job Object
+/// close is only a crash backstop), the reason, and the identity a
+/// later reconciliation needs are all retained, never discarded.
+struct UncertainEvidence {
+    /// The owned process tree, when this module still holds it.
+    /// `None` only while a reconciliation is in flight (the
+    /// reconciler holds the owner outside the slot) or when no
+    /// owner ever existed (a launch failure that could not prove
+    /// the tree empty — there is no job handle to retain).
+    owner: Option<OwnedProcess>,
+    /// What could not be proved (launch cleanup / termination /
+    /// reader drain / tree-zero / shutdown), with the underlying
+    /// error text. Never a path, hash, or narration text.
+    reason: String,
+    /// Presenter id, retained so a later reconciliation can check
+    /// a late publication against the registry.
+    presenter_id: String,
+    /// Request token of the exact dispatch, binding any later
+    /// reconciliation to this attempt.
+    request_token: String,
 }
 
 /// State of one in-flight (or just-finished-but-not-yet-removed) synthesis
@@ -153,10 +209,31 @@ enum SlotState {
     /// this state and stops; the cancel call itself owns the
     /// termination of the tree it took out of the slot.
     CancelRequested,
+    /// A cancel or shutdown is mid-termination: the owner was taken
+    /// out of the slot by the cancelling caller, which is
+    /// terminating the tree outside the lock. The worker polls this
+    /// state and waits; the caller removes the marker when the tree
+    /// is proved dead, or replaces it with `UncertainCleanup` when
+    /// it is not. The marker keeps the key reserved so no retry can
+    /// start while termination is in flight.
+    Cancelling,
+    /// Tree cleanup could not be proved. BLOCKING: the key stays
+    /// reserved, no retry may start, and no terminal result may be
+    /// consumed over this attempt, until reconciliation proves the
+    /// tree dead (see `pptx_video_reconcile_synthesis_step`) or an
+    /// operator-authorized successor releases it.
+    UncertainCleanup(UncertainEvidence),
 }
 
 struct Slot {
     attempt_id: String,
+    /// Presenter id of the exact dispatch — retained so any later
+    /// uncertain-cleanup record can be reconciled against the
+    /// registry (fix round 13).
+    presenter_id: String,
+    /// Request token of the exact dispatch — retained for the same
+    /// reason, binding reconciliation to this attempt.
+    request_token: String,
     state: SlotState,
 }
 
@@ -173,6 +250,14 @@ enum Observed {
     Running,
     /// A cancel was requested for this exact attempt.
     Cancelled,
+    /// A cancel or shutdown is mid-termination for this exact
+    /// attempt (the `Cancelling` marker). The worker waits for
+    /// the marker to settle — never reports over it.
+    Cancelling,
+    /// The attempt is in the blocking uncertain state: tree
+    /// cleanup could not be proved. The worker must not emit a
+    /// terminal result over it.
+    Uncertain,
     /// The slot is gone (removed or superseded under us).
     Gone,
     /// Still `Reserved` — unreachable once installed, kept explicit.
@@ -798,7 +883,20 @@ pub async fn pptx_video_synthesize_step(
     let jobs_arc = jobs.0.clone();
     {
         let mut guard = jobs_arc.lock().unwrap();
-        if guard.contains_key(&key) {
+        if let Some(slot) = guard.get(&key) {
+            // Fix round 13: a previous attempt in the blocking
+            // uncertain state rejects a retry with a distinguishable
+            // message — the step is blocked pending reconciliation,
+            // not merely busy.
+            if matches!(slot.state, SlotState::UncertainCleanup(_)) {
+                return Err(format!(
+                    "a previous synthesis attempt for step {step_id:?} in project \
+                     {project_id:?} ended with unproved process-tree cleanup \
+                     (attempt {:?}); the step is blocked for retry pending \
+                     reconciliation — see the app log",
+                    slot.attempt_id
+                ));
+            }
             return Err(format!(
                 "a synthesis attempt is already running for step {step_id:?} \
                  in project {project_id:?}; cancel it before starting another"
@@ -808,6 +906,8 @@ pub async fn pptx_video_synthesize_step(
             key.clone(),
             Slot {
                 attempt_id: attempt_id.clone(),
+                presenter_id: presenter_id.clone(),
+                request_token: dto.request_token.clone(),
                 state: SlotState::Reserved,
             },
         );
@@ -883,7 +983,7 @@ fn run_synthesis_blocking(
         key.0.clone(),
         key.1.clone(),
         attempt_id.clone(),
-        request_token,
+        request_token.clone(),
     );
     let spec = LaunchSpec::new(
         PathBuf::from(VENV_PYTHON),
@@ -917,96 +1017,50 @@ fn run_synthesis_blocking(
         false
     };
     let launch_deadline = Instant::now() + Deadlines::default().launch;
-    let mut launched = match OwnedProcess::launch(
+    let launched = match OwnedProcess::launch(
         identity,
         &spec,
         &pre_resume_cancelled,
         launch_deadline,
     ) {
         Ok(owned) => owned,
+        // Fix round 13: the polarity is the shared contract's, not
+        // FR12's inverted reading — `no_tree_proved: true` means the
+        // launch provably left no tree behind (nothing spawned, or
+        // the suspended child was verified dead), so an ordinary
+        // failure frees the key; `false` is the uncertain case, and
+        // the key stays blocked in `UncertainCleanup` (see
+        // `handle_launch_failure`).
         Err(failure) => {
-            remove_slot(&jobs, &key, &attempt_id);
-            // Fail closed: no silent fallback to single-process
-            // cancellation. `no_tree_proved` distinguishes a launch
-            // that provably left nothing behind from one that may
-            // have left an unowned child (see `LaunchFailure`).
-            if failure.no_tree_proved {
-                eprintln!(
-                    "pptx narration: job ownership could not be established for \
-                     attempt {attempt_id}: {}; the launch may have left an \
-                     unowned child behind -- failing closed",
-                    failure.error
-                );
-                return failed_result(format!(
-                    "job ownership could not be established for the narration \
-                     sidecar ({}) and the launch may have left an unowned child \
-                     behind -- failing closed; see the app log",
-                    failure.error
-                ));
-            }
-            return failed_result(format!(
-                "cannot establish job ownership for the narration sidecar: {}",
-                failure.error
-            ));
+            return handle_launch_failure(
+                &jobs,
+                &key,
+                &attempt_id,
+                &presenter_id,
+                &request_token,
+                failure,
+            );
         }
     };
 
     // Install the owned process for ownership/cancellation, and
     // check whether a cancel already raced in while this attempt was
-    // only `Reserved`. The removal happens in THIS SAME lock
-    // acquisition that observed CancelRequested, so a concurrent
-    // retry can never see a half-torn-down slot (fix round 3, P1.3
-    // residual).
-    {
-        let mut guard = jobs.lock().unwrap();
-        let install = match guard.get(&key) {
-            Some(slot) if slot.attempt_id == attempt_id => match &slot.state {
-                SlotState::CancelRequested => Install::CancelRequested,
-                _ => Install::Proceed,
-            },
-            _ => Install::Gone,
-        };
-        match install {
-            Install::CancelRequested => {
-                guard.remove(&key);
-                drop(guard);
-                // Terminate the owned tree OUTSIDE the lock (never
-                // hold the map mutex across kill/wait), then report
-                // the cancel.
-                match launched.terminate_and_reap(Deadlines::default().terminate) {
-                    Ok(_) => launched.mark_finalized(),
-                    Err(e) => eprintln!(
-                        "pptx narration: failed to terminate sidecar tree for \
-                         cancelled attempt {attempt_id}: {e}"
-                    ),
-                }
-                return cancelled_result();
-            }
-            Install::Proceed => {
-                guard.insert(
-                    key.clone(),
-                    Slot {
-                        attempt_id: attempt_id.clone(),
-                        state: SlotState::Running(launched),
-                    },
-                );
-            }
-            Install::Gone => {
-                // Our own reservation is gone. Only this function (for
-                // this exact attempt_id) ever inserts or removes its own
-                // slot except via a matching cancel, so this should be
-                // unreachable in practice — fail safe rather than assume.
-                drop(guard);
-                match launched.terminate_and_reap(Deadlines::default().terminate) {
-                    Ok(_) => launched.mark_finalized(),
-                    Err(e) => eprintln!(
-                        "pptx narration: failed to terminate sidecar tree for \
-                         unregistered attempt {attempt_id}: {e}"
-                    ),
-                }
-                return failed_result("attempt registration lost unexpectedly".to_string());
-            }
-        }
+    // only `Reserved`. Termination always happens OUTSIDE the lock
+    // (never hold the map mutex across kill/wait); on an unproved
+    // termination the key stays blocked in `UncertainCleanup`
+    // instead of reporting a clean cancel/failure (see
+    // `install_launched`). On `Proceed` the owned process is
+    // installed as `Running` and the poll loop below observes it
+    // through the slot.
+    if let InstallOutcome::Terminal(result) = install_launched(
+        &jobs,
+        &key,
+        &attempt_id,
+        &presenter_id,
+        &request_token,
+        launched,
+    ) {
+        return result;
     }
 
     let start = Instant::now();
@@ -1023,7 +1077,13 @@ fn run_synthesis_blocking(
     // code, not a `Child` status) and takes the `OwnedProcess` out of
     // the slot in the same acquisition — termination always happens
     // OUTSIDE the lock, on the taken value.
+    // Fix round 13: the loop also observes the `Cancelling` marker
+    // (a cancel/shutdown is mid-termination — wait for it to settle,
+    // never report over it) and `UncertainCleanup` (tree cleanup
+    // unproved — no terminal result may be emitted over it).
     let mut owned: Option<OwnedProcess> = None;
+    let mut cancelling_since: Option<Instant> = None;
+    let mut blocked_uncertain = false;
     let exit_status: Option<Result<i32, String>> = loop {
         let mut guard = jobs.lock().unwrap();
         // Observe first (this borrow ends before any mutation below).
@@ -1035,6 +1095,8 @@ fn run_synthesis_blocking(
                 },
                 SlotState::CancelRequested => Observed::Cancelled,
                 SlotState::Reserved => Observed::Reserved,
+                SlotState::Cancelling => Observed::Cancelling,
+                SlotState::UncertainCleanup(_) => Observed::Uncertain,
             },
             _ => Observed::Gone,
         };
@@ -1052,6 +1114,7 @@ fn run_synthesis_blocking(
                 break Some(Ok(code));
             }
             Observed::Running => {
+                cancelling_since = None;
                 if start.elapsed() > SYNTHESIS_TIMEOUT {
                     let taken = guard.remove(&key).and_then(|slot| match slot.state {
                         SlotState::Running(process) => Some(process),
@@ -1062,7 +1125,8 @@ fn run_synthesis_blocking(
                     // The late-publish reconciliation for a timeout
                     // (the sidecar may have renamed the WAV an
                     // instant before the termination landed) happens
-                    // in the post-loop `Some(Err)` arm below.
+                    // in `finish_synthesis` below — and is refused
+                    // there whenever the tree is unproved.
                     if let Some(mut process) = taken {
                         match process.terminate_and_reap(Deadlines::default().terminate) {
                             Ok(_) => process.mark_finalized(),
@@ -1080,11 +1144,43 @@ fn run_synthesis_blocking(
                 drop(guard);
                 std::thread::sleep(Duration::from_millis(150));
             }
+            Observed::Cancelling => {
+                // A cancel/shutdown owns termination and is still
+                // working: wait for the marker to settle (proved =
+                // marker removed, unproved = uncertain record).
+                // Bounded: a marker that never settles means the
+                // cancelling caller is gone — keep the key blocked
+                // rather than waiting forever.
+                let since = *cancelling_since.get_or_insert_with(Instant::now);
+                if since.elapsed() > CANCELLING_SETTLE_BOUND {
+                    transition_marker_to_uncertain(
+                        &mut guard,
+                        &key,
+                        &attempt_id,
+                        "cancellation did not settle within the termination bound; \
+                         the cancelling caller still holds the tree",
+                    );
+                    blocked_uncertain = true;
+                    drop(guard);
+                    break None;
+                }
+                drop(guard);
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            Observed::Uncertain => {
+                // The tree is unproved and the key is blocked — no
+                // terminal result may be emitted over this attempt.
+                blocked_uncertain = true;
+                drop(guard);
+                break None;
+            }
             Observed::Cancelled | Observed::Gone => {
                 // Removed or superseded under us — treat as cancelled;
                 // nothing left for us to reap here (whoever removed it
                 // is responsible for the tree, see cancel's own
-                // termination).
+                // termination). With the fix-round-13 `Cancelling`
+                // marker, `Gone` now means the canceller removed the
+                // marker only after proving the tree dead.
                 drop(guard);
                 break None;
             }
@@ -1096,16 +1192,414 @@ fn run_synthesis_blocking(
     // where ownership was already someone else's) is a safe no-op here:
     // `remove_slot` only removes a slot whose attempt_id still matches
     // ours, and the Ok/Err paths above already removed their own
-    // slot inline.
+    // slot inline. It never removes a `Cancelling` marker or a blocking
+    // `UncertainCleanup` record (fix round 13).
     remove_slot(&jobs, &key, &attempt_id);
 
     // The worker owns the readers only when it took the owned process
     // out of the slot itself (normal exit / timeout). On the
     // cancel/shutdown paths someone else took it — they own
     // termination and the readers, so there is nothing to join here.
+    // Tree proof, reader drain, and the terminal decision all live in
+    // `finish_synthesis`: a late publication is never consumed over
+    // an unproved tree (fix round 13).
+    finish_synthesis(
+        &jobs,
+        &key,
+        &attempt_id,
+        &presenter_id,
+        &request_token,
+        &out_wav,
+        exit_status,
+        blocked_uncertain,
+        owned,
+    )
+}
+
+fn remove_slot(jobs: &Arc<Mutex<HashMap<JobKey, Slot>>>, key: &JobKey, attempt_id: &str) {
+    let mut guard = jobs.lock().unwrap();
+    if let Some(slot) = guard.get(key) {
+        // Fix round 13: never remove a `Cancelling` marker or a
+        // blocking `UncertainCleanup` record — those belong to a
+        // canceller's in-flight termination or a blocked key, and
+        // only their owner may settle them.
+        if slot.attempt_id == attempt_id
+            && !matches!(
+                slot.state,
+                SlotState::Cancelling | SlotState::UncertainCleanup(_)
+            )
+        {
+            guard.remove(key);
+        }
+        // else: a different (newer) attempt now owns this key —
+        // never remove someone else's slot.
+    }
+}
+
+/// Install (or replace) a blocking `UncertainCleanup` slot for this
+/// exact attempt (fix round 13). Only touches a slot this attempt
+/// owns (matching attempt_id) or an empty key; a different (newer)
+/// attempt's slot is never clobbered — in that case the evidence's
+/// owner drops here, and its Job Object kill-on-close is the crash
+/// backstop (not proof).
+fn install_uncertain(
+    jobs: &Arc<Mutex<HashMap<JobKey, Slot>>>,
+    key: &JobKey,
+    attempt_id: &str,
+    evidence: UncertainEvidence,
+) {
+    let mut guard = jobs.lock().unwrap();
+    match guard.get(key) {
+        Some(slot) if slot.attempt_id == attempt_id => {
+            guard.insert(
+                key.clone(),
+                Slot {
+                    attempt_id: attempt_id.to_string(),
+                    presenter_id: evidence.presenter_id.clone(),
+                    request_token: evidence.request_token.clone(),
+                    state: SlotState::UncertainCleanup(evidence),
+                },
+            );
+        }
+        None => {
+            guard.insert(
+                key.clone(),
+                Slot {
+                    attempt_id: attempt_id.to_string(),
+                    presenter_id: evidence.presenter_id.clone(),
+                    request_token: evidence.request_token.clone(),
+                    state: SlotState::UncertainCleanup(evidence),
+                },
+            );
+        }
+        Some(slot) => {
+            eprintln!(
+                "pptx narration: refusing to install an uncertain-cleanup record for \
+                 attempt {attempt_id}: key {key:?} is owned by a different attempt {}",
+                slot.attempt_id
+            );
+        }
+    }
+}
+
+/// True only when this exact attempt is in the blocking uncertain
+/// state for this key.
+fn slot_is_uncertain_for(
+    jobs: &Arc<Mutex<HashMap<JobKey, Slot>>>,
+    key: &JobKey,
+    attempt_id: &str,
+) -> bool {
+    let guard = jobs.lock().unwrap();
+    matches!(
+        guard.get(key),
+        Some(slot) if slot.attempt_id == attempt_id
+            && matches!(slot.state, SlotState::UncertainCleanup(_))
+    )
+}
+
+/// Test-only: clear the injected proof fault on the owner retained
+/// in an `UncertainCleanup` record, so a test can prove that
+/// reconciliation releases the key once the fault clears (fix round
+/// 13). The owner is otherwise unreachable after it is retained —
+/// this is the only handle a test has to it. Never compiled into
+/// the shipped binary.
+#[cfg(test)]
+fn clear_retained_proof_fault(
+    jobs: &Arc<Mutex<HashMap<JobKey, Slot>>>,
+    key: &JobKey,
+    attempt_id: &str,
+) {
+    let guard = jobs.lock().unwrap();
+    if let Some(slot) = guard.get(key) {
+        if slot.attempt_id == attempt_id {
+            if let SlotState::UncertainCleanup(evidence) = &slot.state {
+                if let Some(owner) = &evidence.owner {
+                    owner.set_fail_proof(false);
+                }
+            }
+        }
+    }
+}
+
+/// Transition a `Cancelling` marker this worker observed into a
+/// blocking ownerless uncertain record (fix round 13): the
+/// cancelling caller did not settle the marker within the bound,
+/// so the key stays blocked with the reason on record. The caller
+/// still holds the tree; when it eventually settles, its own
+/// remove-or-uncertain step must not disturb this record. The
+/// caller holds the jobs-map lock across this call.
+fn transition_marker_to_uncertain(
+    guard: &mut std::sync::MutexGuard<'_, HashMap<JobKey, Slot>>,
+    key: &JobKey,
+    attempt_id: &str,
+    reason: &str,
+) {
+    if let Some(slot) = guard.get(key) {
+        if slot.attempt_id == attempt_id && matches!(slot.state, SlotState::Cancelling) {
+            let presenter_id = slot.presenter_id.clone();
+            let request_token = slot.request_token.clone();
+            guard.insert(
+                key.clone(),
+                Slot {
+                    attempt_id: attempt_id.to_string(),
+                    presenter_id,
+                    request_token: request_token.clone(),
+                    state: SlotState::UncertainCleanup(UncertainEvidence {
+                        owner: None,
+                        reason: reason.to_string(),
+                        presenter_id: slot.presenter_id.clone(),
+                        request_token,
+                    }),
+                },
+            );
+        }
+    }
+}
+
+/// The launch error arm of `run_synthesis_blocking` (fix round 13).
+/// The shared contract's polarity — the opposite of FR12's reading —
+/// is: `no_tree_proved: true` means the launch provably left no
+/// tree behind (nothing spawned, or the suspended child was verified
+/// dead), so an ordinary failure frees the key; `false` is the
+/// uncertain case (the suspended child may still be alive, with no
+/// job handle retained), so the key stays blocked in
+/// `UncertainCleanup` and the failure says so. Either way there is
+/// no silent fallback to single-process cancellation.
+fn handle_launch_failure(
+    jobs: &Arc<Mutex<HashMap<JobKey, Slot>>>,
+    key: &JobKey,
+    attempt_id: &str,
+    presenter_id: &str,
+    request_token: &str,
+    failure: LaunchFailure,
+) -> SynthesizeStepResult {
+    if failure.no_tree_proved {
+        remove_slot(jobs, key, attempt_id);
+        return failed_result(format!(
+            "cannot establish job ownership for the narration sidecar: {}",
+            failure.error
+        ));
+    }
+    eprintln!(
+        "pptx narration: job ownership could not be established for attempt {attempt_id}: {}; \
+         the launch cleanup could not be proved -- failing closed and blocking the step",
+        failure.error
+    );
+    install_uncertain(
+        jobs,
+        key,
+        attempt_id,
+        UncertainEvidence {
+            owner: None,
+            reason: format!("launch cleanup unproved: {}", failure.error),
+            presenter_id: presenter_id.to_string(),
+            request_token: request_token.to_string(),
+        },
+    );
+    failed_result(format!(
+        "job ownership could not be established for the narration sidecar ({}) and the launch \
+         cleanup could not be proved -- failing closed; the step is blocked for retry pending \
+         reconciliation; see the app log",
+        failure.error
+    ))
+}
+
+/// Outcome of installing a just-launched owned process.
+enum InstallOutcome {
+    /// Installed as `Running`; the worker continues polling.
+    Proceed,
+    /// A terminal result the worker must return at once (a cancel
+    /// raced in, or the reservation was lost).
+    Terminal(SynthesizeStepResult),
+}
+
+/// The install block of `run_synthesis_blocking` (fix round 13):
+/// install the launched tree as `Running`, or terminate it when a
+/// cancel already raced in / the reservation is gone. The observation
+/// and the install happen in ONE lock acquisition (fix round 3, P1.3
+/// residual), so a cancel racing in cannot be overwritten by a
+/// `Running` install. Termination always happens OUTSIDE the lock.
+/// On an unproved termination the key stays blocked in
+/// `UncertainCleanup` and the result is a failure naming the
+/// uncertainty — never a clean cancel.
+fn install_launched(
+    jobs: &Arc<Mutex<HashMap<JobKey, Slot>>>,
+    key: &JobKey,
+    attempt_id: &str,
+    presenter_id: &str,
+    request_token: &str,
+    launched: OwnedProcess,
+) -> InstallOutcome {
+    let mut guard = jobs.lock().unwrap();
+    let install = match guard.get(key) {
+        Some(slot) if slot.attempt_id == attempt_id => match &slot.state {
+            SlotState::CancelRequested | SlotState::Cancelling => Install::CancelRequested,
+            SlotState::Reserved => Install::Proceed,
+            // Running / UncertainCleanup here means another owner
+            // already settled this attempt — never overwrite a
+            // blocking record or a live install (fix round 13).
+            _ => Install::Gone,
+        },
+        _ => Install::Gone,
+    };
+    match install {
+        Install::Proceed => {
+            guard.insert(
+                key.clone(),
+                Slot {
+                    attempt_id: attempt_id.to_string(),
+                    presenter_id: presenter_id.to_string(),
+                    request_token: request_token.to_string(),
+                    state: SlotState::Running(launched),
+                },
+            );
+            InstallOutcome::Proceed
+        }
+        Install::CancelRequested => {
+            drop(guard);
+            install_cancel_termination(jobs, key, attempt_id, presenter_id, request_token, launched)
+        }
+        Install::Gone => {
+            drop(guard);
+            install_gone_termination(jobs, key, attempt_id, presenter_id, request_token, launched)
+        }
+    }
+}
+
+/// Shared termination for the install-time cancel path (fix round 13):
+/// terminate the just-launched tree outside the lock; on proof,
+/// remove the slot and report the cancel; on failure, block the key
+/// with the owner retained and report the uncertainty.
+fn install_cancel_termination(
+    jobs: &Arc<Mutex<HashMap<JobKey, Slot>>>,
+    key: &JobKey,
+    attempt_id: &str,
+    presenter_id: &str,
+    request_token: &str,
+    launched: OwnedProcess,
+) -> InstallOutcome {
+    let mut launched = launched;
+    match launched.terminate_and_reap(Deadlines::default().terminate) {
+        Ok(_) => {
+            launched.mark_finalized();
+            remove_slot(jobs, key, attempt_id);
+            InstallOutcome::Terminal(cancelled_result())
+        }
+        Err(e) => {
+            eprintln!(
+                "pptx narration: failed to terminate sidecar tree for cancelled \
+                 attempt {attempt_id}: {e}"
+            );
+            install_uncertain(
+                jobs,
+                key,
+                attempt_id,
+                UncertainEvidence {
+                    owner: Some(launched),
+                    reason: format!("install-time cancel could not prove the tree dead: {e}"),
+                    presenter_id: presenter_id.to_string(),
+                    request_token: request_token.to_string(),
+                },
+            );
+            InstallOutcome::Terminal(failed_result(format!(
+                "cancellation could not prove the sidecar tree dead ({e}); the step is \
+                 blocked for retry pending reconciliation"
+            )))
+        }
+    }
+}
+
+/// Shared termination for the install-time lost-registration path
+/// (fix round 13): our own reservation is gone — terminate the
+/// just-launched tree outside the lock; on proof, report the lost
+/// registration as a failure; on failure, block the key with the
+/// owner retained (only if the key is free) and report the
+/// uncertainty. Only this function (for this exact attempt_id) ever
+/// inserts or removes its own slot except via a matching cancel, so
+/// this should be unreachable in practice — fail safe rather than
+/// assume.
+fn install_gone_termination(
+    jobs: &Arc<Mutex<HashMap<JobKey, Slot>>>,
+    key: &JobKey,
+    attempt_id: &str,
+    presenter_id: &str,
+    request_token: &str,
+    launched: OwnedProcess,
+) -> InstallOutcome {
+    let mut launched = launched;
+    match launched.terminate_and_reap(Deadlines::default().terminate) {
+        Ok(_) => {
+            launched.mark_finalized();
+            InstallOutcome::Terminal(failed_result(
+                "attempt registration lost unexpectedly".to_string(),
+            ))
+        }
+        Err(e) => {
+            eprintln!(
+                "pptx narration: failed to terminate sidecar tree for \
+                 unregistered attempt {attempt_id}: {e}"
+            );
+            install_uncertain(
+                jobs,
+                key,
+                attempt_id,
+                UncertainEvidence {
+                    owner: Some(launched),
+                    reason: format!("reservation lost and termination unproved: {e}"),
+                    presenter_id: presenter_id.to_string(),
+                    request_token: request_token.to_string(),
+                },
+            );
+            InstallOutcome::Terminal(failed_result(format!(
+                "attempt registration lost unexpectedly, and the sidecar tree \
+                 could not be proved dead ({e}); the step is blocked for retry \
+                 pending reconciliation"
+            )))
+        }
+    }
+}
+
+/// The post-loop tail of `run_synthesis_blocking` (fix round 13):
+/// tree proof, reader drain, and the terminal decision. The worker
+/// owns the readers only when it took the owned process out of the
+/// slot itself (normal exit / timeout); on the cancel/shutdown paths
+/// `owned` is `None` and someone else owns termination.
+///
+/// Invariants (the FR12 verdict's residual): a late publication is
+/// NEVER consumed over an unproved tree — whenever launch cleanup,
+/// termination, reader drain, or tree-zero proof is uncertain, the
+/// owner is retained in a blocking `UncertainCleanup` slot and the
+/// result is a failure naming the uncertainty. `blocked_uncertain`
+/// is set when the poll loop already observed the blocking state
+/// (a canceller installed it, or a `Cancelling` marker timed out).
+#[allow(clippy::too_many_arguments)]
+fn finish_synthesis(
+    jobs: &Arc<Mutex<HashMap<JobKey, Slot>>>,
+    key: &JobKey,
+    attempt_id: &str,
+    presenter_id: &str,
+    request_token: &str,
+    out_wav: &Path,
+    exit_status: Option<Result<i32, String>>,
+    blocked_uncertain: bool,
+    owned: Option<OwnedProcess>,
+) -> SynthesizeStepResult {
+    // The poll loop already observed a blocking uncertain state:
+    // the tree is unproved and the key is blocked. Never emit a
+    // terminal result over it — not even a cancel.
+    if blocked_uncertain || slot_is_uncertain_for(jobs, key, attempt_id) {
+        return failed_result(
+            "the sidecar tree cleanup could not be proved; the step is blocked for retry \
+             pending reconciliation"
+                .to_string(),
+        );
+    }
+
+    let mut owned = owned;
     let mut tree_uncertain = false;
-    let (stdout_bytes, stderr_bytes) = match owned {
-        Some(mut process) => {
+    let mut reader_failure: Option<String> = None;
+    let (stdout_bytes, stderr_bytes) = match owned.as_mut() {
+        Some(process) => {
             // Normal exit: the direct child is gone, but a descendant
             // may still be alive — the tree is not proved dead until
             // the job is empty. Bounded drain, then terminate the
@@ -1131,7 +1625,10 @@ fn run_synthesis_blocking(
             // conservative, distinguishable failure rather than
             // either hanging this command forever or silently
             // treating a partial/absent capture as if it were the
-            // complete, real output.
+            // complete, real output. Fix round 13: a stuck reader
+            // also means a descendant may still hold the pipe, so
+            // the tree is unproved — block the key, never consume a
+            // late publication over it.
             match process.join_readers(READER_JOIN_BOUND) {
                 Ok((stdout_outcome, stderr_outcome)) => {
                     // The retained-sentinel buffer only ever holds
@@ -1143,47 +1640,97 @@ fn run_synthesis_blocking(
                     (stdout, stderr_outcome.capped_log)
                 }
                 Err(e) => {
-                    // Same late-publish reconciliation as the
-                    // timeout/cancel paths: check for a real durable
-                    // take before reporting failure, since the
-                    // sidecar may have finished and published despite
-                    // its stdout/stderr pipe still being held open by
-                    // a descendant.
-                    if out_wav.is_file() {
-                        return reconciled_late_publish_result(&out_wav, &attempt_id, &presenter_id, &key.0, &key.1);
-                    }
-                    return failed_result(format!(
-                        "could not confirm the sidecar's captured output within the reader join bound \
-                         (a descendant process may still be holding its stdout/stderr pipe open after \
-                         the tree was terminated) -- treating as unresolved rather than guessing: {e}"
-                    ));
+                    reader_failure = Some(format!("{e}"));
+                    (Vec::new(), Vec::new())
                 }
             }
         }
         None => (Vec::new(), Vec::new()),
     };
 
+    // Reader drain unproved: block the key with the owner retained
+    // and fail — never consume a late publication over it.
+    if let Some(join_err) = reader_failure {
+        if let Some(process) = owned.take() {
+            install_uncertain(
+                jobs,
+                key,
+                attempt_id,
+                UncertainEvidence {
+                    owner: Some(process),
+                    reason: format!("reader drain unproved: {join_err}"),
+                    presenter_id: presenter_id.to_string(),
+                    request_token: request_token.to_string(),
+                },
+            );
+        }
+        return failed_result(format!(
+            "could not confirm the sidecar's captured output within the reader join bound \
+             (a descendant process may still be holding its stdout/stderr pipe open after \
+             the tree was terminated) -- treating as unresolved rather than guessing: {join_err}; \
+             the step is blocked for retry pending reconciliation"
+        ));
+    }
+
     match exit_status {
         None => {
-            // Same late-publish reconciliation as the timeout path: a
-            // cancel's job termination can still lose a race against
-            // the sidecar's own atomic rename.
+            // Cancelled or superseded under us. Same late-publish
+            // reconciliation as the timeout path: a cancel's job
+            // termination can still lose a race against the sidecar's
+            // own atomic rename. The uncertain check above already
+            // excluded the case where the canceller could not prove
+            // the tree dead.
             if out_wav.is_file() {
-                return reconciled_late_publish_result(&out_wav, &attempt_id, &presenter_id, &key.0, &key.1);
+                return reconciled_late_publish_result(
+                    out_wav,
+                    attempt_id,
+                    presenter_id,
+                    &key.0,
+                    &key.1,
+                );
             }
             cancelled_result()
         }
         Some(Err(e)) => {
             // Timeout (the poll-error arm no longer exists:
-            // `try_wait_exit` cannot fail). Same late-publish
-            // reconciliation as before: the sidecar publishes the
-            // final WAV atomically (stage-then-rename) and could have
-            // completed that rename an instant before the termination
-            // landed. Never report a timeout over a take that is
-            // actually sitting on disk, durably published (fix round
-            // 3, P1.3 residual).
+            // `try_wait_exit` cannot fail). Fix round 13: when the
+            // tree is unproved, never consume a late publication
+            // over it — block the key and fail instead.
+            if tree_uncertain {
+                if let Some(process) = owned.take() {
+                    install_uncertain(
+                        jobs,
+                        key,
+                        attempt_id,
+                        UncertainEvidence {
+                            owner: Some(process),
+                            reason: format!(
+                                "timeout: tree cleanup unproved after termination attempt: {e}"
+                            ),
+                            presenter_id: presenter_id.to_string(),
+                            request_token: request_token.to_string(),
+                        },
+                    );
+                }
+                return failed_result(format!(
+                    "synthesis timed out and the sidecar tree could not be proved dead ({e}); \
+                     the step is blocked for retry pending reconciliation"
+                ));
+            }
+            // Same late-publish reconciliation as before: the sidecar
+            // publishes the final WAV atomically (stage-then-rename)
+            // and could have completed that rename an instant before
+            // the termination landed. Never report a timeout over a
+            // take that is actually sitting on disk, durably
+            // published (fix round 3, P1.3 residual).
             if out_wav.is_file() {
-                return reconciled_late_publish_result(&out_wav, &attempt_id, &presenter_id, &key.0, &key.1);
+                return reconciled_late_publish_result(
+                    out_wav,
+                    attempt_id,
+                    presenter_id,
+                    &key.0,
+                    &key.1,
+                );
             }
             failed_result(e)
         }
@@ -1191,13 +1738,27 @@ fn run_synthesis_blocking(
             if tree_uncertain {
                 // The sidecar exited, but its tree could not be
                 // proved dead — a descendant may still be running.
-                // Never report "ok" over an unproved tree.
-                if out_wav.is_file() {
-                    return reconciled_late_publish_result(&out_wav, &attempt_id, &presenter_id, &key.0, &key.1);
+                // Fix round 13: never let a matching late
+                // publication override that uncertainty with an
+                // `ok` result — block the key and fail instead.
+                if let Some(process) = owned.take() {
+                    install_uncertain(
+                        jobs,
+                        key,
+                        attempt_id,
+                        UncertainEvidence {
+                            owner: Some(process),
+                            reason: "sidecar exited but its process tree could not be proved dead"
+                                .to_string(),
+                            presenter_id: presenter_id.to_string(),
+                            request_token: request_token.to_string(),
+                        },
+                    );
                 }
                 return failed_result(
                     "sidecar exited but its process tree could not be proved dead \
-                     (a descendant may still be running) -- treating as unresolved rather than guessing"
+                     (a descendant may still be running); the step is blocked for retry \
+                     pending reconciliation"
                         .to_string(),
                 );
             }
@@ -1205,22 +1766,11 @@ fn run_synthesis_blocking(
                 code == 0,
                 &stdout_bytes,
                 &stderr_bytes,
-                &attempt_id,
-                &presenter_id,
-                &out_wav,
+                attempt_id,
+                presenter_id,
+                out_wav,
             )
         }
-    }
-}
-
-fn remove_slot(jobs: &Arc<Mutex<HashMap<JobKey, Slot>>>, key: &JobKey, attempt_id: &str) {
-    let mut guard = jobs.lock().unwrap();
-    if let Some(slot) = guard.get(key) {
-        if slot.attempt_id == attempt_id {
-            guard.remove(key);
-        }
-        // else: a different (newer) attempt now owns this key —
-        // never remove someone else's slot.
     }
 }
 
@@ -1754,27 +2304,236 @@ enum CancelStep {
     MarkRequested,
     /// A cancel was already requested for this exact attempt.
     AlreadyRequested,
+    /// A `Cancelling` marker is already in place — a termination is
+    /// in flight for this exact attempt and the worker is waiting
+    /// on it (fix round 13).
+    Cancelling,
     /// No slot for this exact attempt (already finished, never
-    /// started, or superseded).
+    /// started, or superseded), or the attempt is already in the
+    /// blocking uncertain state (already terminal).
     Stale,
 }
 
-/// Terminate a taken owned process (outside any lock) and report
-/// whether the tree was proved dead. `None` means nothing was taken
-/// (the slot vanished between the match and the take); `Ok(true)`
-/// only when `terminate_and_reap` proved the job empty.
-fn terminate_taken(taken: Option<OwnedProcess>, attempt_id: &str) -> Result<bool, String> {
+/// Outcome of terminating a taken owned process (fix round 13).
+/// `Unproved` carries the owner back to the caller so it can be
+/// retained in a blocking `UncertainCleanup` record instead of
+/// being dropped — the FR12 defect was exactly that the owner was
+/// dropped here and no uncertain record remained.
+enum TerminateTaken {
+    /// The tree was proved dead (or nothing was taken).
+    Proved,
+    /// Termination could not be proved; the caller keeps the owner.
+    Unproved(OwnedProcess, String),
+}
+
+/// Terminate a taken owned process (outside any lock). `Proved` is
+/// reported only when the tree was PROVED dead.
+fn terminate_taken(taken: Option<OwnedProcess>, attempt_id: &str) -> TerminateTaken {
     match taken {
         Some(mut process) => match process.terminate_and_reap(Deadlines::default().terminate) {
             Ok(_) => {
                 process.mark_finalized();
-                Ok(true)
+                TerminateTaken::Proved
             }
-            Err(e) => Err(format!(
-                "cancellation for attempt {attempt_id} could not prove the process tree dead: {e}"
-            )),
+            Err(e) => TerminateTaken::Unproved(
+                process,
+                format!(
+                    "cancellation for attempt {attempt_id} could not prove the process tree dead: {e}"
+                ),
+            ),
         },
-        None => Ok(false),
+        None => TerminateTaken::Proved,
+    }
+}
+
+/// Remove a `Cancelling` marker — or an `UncertainCleanup` record
+/// this attempt's worker installed after timing the marker out —
+/// once the tree has been proved dead (fix round 13). A no-op when
+/// the slot is gone or belongs to another attempt. Only called with
+/// proof in hand; never used to free a key over an unproved tree.
+fn remove_marker_or_uncertain(
+    jobs: &Arc<Mutex<HashMap<JobKey, Slot>>>,
+    key: &JobKey,
+    attempt_id: &str,
+) {
+    let mut guard = jobs.lock().unwrap();
+    if let Some(slot) = guard.get(key) {
+        if slot.attempt_id == attempt_id
+            && matches!(
+                slot.state,
+                SlotState::Cancelling | SlotState::UncertainCleanup(_)
+            )
+        {
+            guard.remove(key);
+        }
+    }
+}
+
+/// Settle a termination performed by a canceller (explicit cancel or
+/// shutdown) after the taken process was terminated outside the lock
+/// (fix round 13). `Ok(())` when the tree was proved dead and the
+/// marker/record was removed; `Err` (carrying the reason) when the
+/// tree is still unproved and the owner was retained in a blocking
+/// `UncertainCleanup` record.
+fn settle_taken_termination(
+    jobs: &Arc<Mutex<HashMap<JobKey, Slot>>>,
+    key: &JobKey,
+    attempt_id: &str,
+    presenter_id: &str,
+    request_token: &str,
+    outcome: TerminateTaken,
+) -> Result<(), String> {
+    match outcome {
+        TerminateTaken::Proved => {
+            remove_marker_or_uncertain(jobs, key, attempt_id);
+            Ok(())
+        }
+        TerminateTaken::Unproved(process, e) => {
+            eprintln!(
+                "pptx narration: termination for attempt {attempt_id} could not prove the tree dead: {e}"
+            );
+            install_uncertain(
+                jobs,
+                key,
+                attempt_id,
+                UncertainEvidence {
+                    owner: Some(process),
+                    reason: format!("termination could not prove the tree dead: {e}"),
+                    presenter_id: presenter_id.to_string(),
+                    request_token: request_token.to_string(),
+                },
+            );
+            Err(e)
+        }
+    }
+}
+
+/// Terminate a taken process and settle the marker (fix round 13):
+/// on proof, remove the marker and report the cancel as recorded;
+/// on failure, retain the owner in a blocking uncertain record and
+/// report the uncertainty as an error.
+fn terminate_and_settle(
+    jobs: &Arc<Mutex<HashMap<JobKey, Slot>>>,
+    key: &JobKey,
+    attempt_id: &str,
+    presenter_id: &str,
+    request_token: &str,
+    taken: Option<OwnedProcess>,
+) -> Result<bool, String> {
+    let outcome = terminate_taken(taken, attempt_id);
+    settle_taken_termination(jobs, key, attempt_id, presenter_id, request_token, outcome)?;
+    Ok(true)
+}
+
+/// Cancel an in-flight step synthesis (extracted inner, fix round
+/// 13 — the Tauri command delegates to this so tests can drive it
+/// directly). Requires the exact `attempt_id` the caller is trying
+/// to cancel (learned from the `pptx-synthesis-started` event) — a
+/// cancel for an attempt that has already finished (and whose
+/// `step_id` may since have been reused by a newer attempt) is a
+/// no-op, never reaching into a different attempt it was not meant
+/// to touch (fix round 1, P1 child ownership: "cancel-then-retry
+/// lets the old call observe the new job" is exactly the hazard
+/// this closes). Returns `true` if this exact attempt was found
+/// and its whole process tree was terminated and proved dead,
+/// `false` if there was nothing matching to cancel (already
+/// finished, never started, or superseded) — a `false` result is
+/// not an error. An `Err` means the attempt matched but its tree
+/// could not be proved dead; the owner is retained in a blocking
+/// `UncertainCleanup` record and the key stays blocked for retry
+/// pending reconciliation. The JS caller swallows rejections here,
+/// so the UI is unaffected, but the uncertainty is on the record.
+fn cancel_synthesis_step(
+    jobs: &Arc<Mutex<HashMap<JobKey, Slot>>>,
+    key: &JobKey,
+    attempt_id: &str,
+) -> Result<bool, String> {
+    // Take the owned process out of the slot under the lock and
+    // install a `Cancelling` marker in its place, so the worker
+    // waits (bounded) for this termination to settle instead of
+    // observing a missing slot as a clean cancel; terminate OUTSIDE
+    // the lock (never hold the map mutex across kill/wait). Fix
+    // round 12: termination is `terminate_and_reap` on the whole
+    // owned tree, not `kill()` on the named child — and `Ok(true)`
+    // is returned only when the tree was PROVED dead. Fix round 13:
+    // the marker replaces the old slot-removed-first behavior that
+    // discarded the ownership record before proof.
+    let mut guard = jobs.lock().unwrap();
+    let step = match guard.get(key) {
+        Some(slot) if slot.attempt_id == attempt_id => match &slot.state {
+            SlotState::Running(_) => CancelStep::Take,
+            SlotState::Reserved => CancelStep::MarkRequested,
+            SlotState::CancelRequested => CancelStep::AlreadyRequested,
+            SlotState::Cancelling => CancelStep::Cancelling,
+            SlotState::UncertainCleanup(_) => CancelStep::Stale,
+        },
+        _ => CancelStep::Stale,
+    };
+    match step {
+        CancelStep::Stale => Ok(false),
+        CancelStep::AlreadyRequested | CancelStep::Cancelling => Ok(true),
+        CancelStep::MarkRequested => {
+            // The mutex was held throughout, so the state cannot have
+            // changed since the observation above.
+            if let Some(slot) = guard.get_mut(key) {
+                if slot.attempt_id == attempt_id && matches!(slot.state, SlotState::Reserved) {
+                    slot.state = SlotState::CancelRequested;
+                    return Ok(true);
+                }
+            }
+            // Defensive fall-through (unreachable in practice): the
+            // state moved on; take whatever is there now.
+            let presenter_id = guard
+                .get(key)
+                .map(|slot| slot.presenter_id.clone())
+                .unwrap_or_default();
+            let request_token = guard
+                .get(key)
+                .map(|slot| slot.request_token.clone())
+                .unwrap_or_default();
+            let taken = guard.remove(key).and_then(|slot| match slot.state {
+                SlotState::Running(process) => Some(process),
+                _ => None,
+            });
+            if taken.is_some() {
+                guard.insert(
+                    key.clone(),
+                    Slot {
+                        attempt_id: attempt_id.to_string(),
+                        presenter_id: presenter_id.clone(),
+                        request_token: request_token.clone(),
+                        state: SlotState::Cancelling,
+                    },
+                );
+            }
+            drop(guard);
+            terminate_and_settle(jobs, key, attempt_id, &presenter_id, &request_token, taken)
+        }
+        CancelStep::Take => {
+            let presenter_id = guard
+                .get(key)
+                .map(|slot| slot.presenter_id.clone())
+                .unwrap_or_default();
+            let request_token = guard
+                .get(key)
+                .map(|slot| slot.request_token.clone())
+                .unwrap_or_default();
+            let taken = guard.remove(key).and_then(|slot| match slot.state {
+                SlotState::Running(process) => Some(process),
+                _ => None,
+            });
+            guard.insert(
+                key.clone(),
+                Slot {
+                    attempt_id: attempt_id.to_string(),
+                    presenter_id: presenter_id.clone(),
+                    request_token: request_token.clone(),
+                    state: SlotState::Cancelling,
+                },
+            );
+            drop(guard);
+            terminate_and_settle(jobs, key, attempt_id, &presenter_id, &request_token, taken)
+        }
     }
 }
 
@@ -1791,7 +2550,9 @@ fn terminate_taken(taken: Option<OwnedProcess>, attempt_id: &str) -> Result<bool
 /// superseded) — a `false` result is not an error. An `Err` means the
 /// attempt matched but its tree could not be proved dead (fix round
 /// 12); the JS caller swallows rejections here, so the UI is
-/// unaffected, but the uncertainty is on the record.
+/// unaffected, but the uncertainty is on the record. Fix round 13:
+/// the owner is retained in a blocking `UncertainCleanup` record and
+/// the key stays blocked for retry pending reconciliation.
 #[tauri::command]
 pub fn pptx_video_cancel_synthesis_step(
     project_id: String,
@@ -1799,53 +2560,7 @@ pub fn pptx_video_cancel_synthesis_step(
     attempt_id: String,
     jobs: tauri::State<'_, SynthesisJobs>,
 ) -> Result<bool, String> {
-    let key: JobKey = (project_id, step_id);
-    // Take the owned process out of the slot under the lock; terminate
-    // it OUTSIDE the lock (never hold the map mutex across kill/wait).
-    // Fix round 12: termination is `terminate_and_reap` on the whole
-    // owned tree, not `kill()` on the named child — and `Ok(true)` is
-    // returned only when the tree was PROVED dead.
-    let mut guard = jobs.0.lock().unwrap();
-    let step = match guard.get(&key) {
-        Some(slot) if slot.attempt_id == attempt_id => match &slot.state {
-            SlotState::Running(_) => CancelStep::Take,
-            SlotState::Reserved => CancelStep::MarkRequested,
-            SlotState::CancelRequested => CancelStep::AlreadyRequested,
-        },
-        _ => CancelStep::Stale,
-    };
-    match step {
-        CancelStep::Stale => Ok(false),
-        CancelStep::AlreadyRequested => Ok(true),
-        CancelStep::MarkRequested => {
-            // The mutex was held throughout, so the state cannot have
-            // changed since the observation above.
-            if let Some(slot) = guard.get_mut(&key) {
-                if slot.attempt_id == attempt_id
-                    && matches!(slot.state, SlotState::Reserved)
-                {
-                    slot.state = SlotState::CancelRequested;
-                    return Ok(true);
-                }
-            }
-            // Defensive fall-through (unreachable in practice): the
-            // state moved on; take whatever is there now.
-            let taken = guard.remove(&key).and_then(|slot| match slot.state {
-                SlotState::Running(process) => Some(process),
-                _ => None,
-            });
-            drop(guard);
-            terminate_taken(taken, &attempt_id)
-        }
-        CancelStep::Take => {
-            let taken = guard.remove(&key).and_then(|slot| match slot.state {
-                SlotState::Running(process) => Some(process),
-                _ => None,
-            });
-            drop(guard);
-            terminate_taken(taken, &attempt_id)
-        }
-    }
+    cancel_synthesis_step(&jobs.0, &(project_id, step_id), &attempt_id)
 }
 
 /// Which way the shutdown sweep goes for one slot.
@@ -1856,7 +2571,8 @@ enum ShutdownStep {
     /// The slot is still `Reserved` — record the request so its
     /// worker refuses the launch / terminates at install.
     MarkRequested,
-    /// Already requested, or no slot — nothing to do.
+    /// Already requested, already cancelling, already uncertain, or
+    /// no slot — nothing to do.
     Skip,
 }
 
@@ -1864,18 +2580,25 @@ enum ShutdownStep {
 /// synthesis tree, bounded by the shared `budget`. Reserved slots
 /// are marked `CancelRequested` (their worker terminates at install,
 /// or the pre-resume check refuses the launch); Running slots are
-/// taken out and terminated here, outside the lock. Returns the
-/// `(project_id, step_id, attempt_id)` of every attempt whose tree
-/// could not be proved dead. Called from the `ExitRequested` handler
-/// in `main.rs` after the #874 registry shutdown.
+/// taken out and terminated here, outside the lock. Fix round 13:
+/// a `Cancelling` marker is left in place of each taken slot while
+/// its termination runs, and an unproved termination retains the
+/// owner in a blocking `UncertainCleanup` record instead of only
+/// logging the identity — the key stays blocked for retry pending
+/// reconciliation. Returns the `(project_id, step_id, attempt_id)`
+/// of every attempt whose tree could not be proved dead. Called
+/// from the `ExitRequested` handler in `main.rs` after the #874
+/// registry shutdown.
 pub fn shutdown_all_synthesis_jobs(
     jobs: &SynthesisJobs,
     budget: Duration,
 ) -> Vec<(String, String, String)> {
     let deadline = Instant::now() + budget;
     // Take every Running owned process out under one lock acquisition;
-    // mark every Reserved slot CancelRequested.
-    let mut taken: Vec<((String, String), String, OwnedProcess)> = Vec::new();
+    // mark every Reserved slot CancelRequested; leave a `Cancelling`
+    // marker where each taken process was, so a polling worker waits
+    // (bounded) instead of observing a missing slot as a clean cancel.
+    let mut taken: Vec<((String, String), String, String, String, OwnedProcess)> = Vec::new();
     {
         let mut guard = jobs.0.lock().unwrap();
         let keys: Vec<JobKey> = guard.keys().cloned().collect();
@@ -1884,18 +2607,38 @@ pub fn shutdown_all_synthesis_jobs(
                 Some(slot) => match &slot.state {
                     SlotState::Running(_) => ShutdownStep::Take,
                     SlotState::Reserved => ShutdownStep::MarkRequested,
-                    SlotState::CancelRequested => ShutdownStep::Skip,
+                    SlotState::CancelRequested
+                    | SlotState::Cancelling
+                    | SlotState::UncertainCleanup(_) => ShutdownStep::Skip,
                 },
                 None => ShutdownStep::Skip,
             };
             match step {
                 ShutdownStep::Take => {
+                    let presenter_id = guard
+                        .get(&key)
+                        .map(|slot| slot.presenter_id.clone())
+                        .unwrap_or_default();
+                    let request_token = guard
+                        .get(&key)
+                        .map(|slot| slot.request_token.clone())
+                        .unwrap_or_default();
                     if let Some(Slot {
                         state: SlotState::Running(process),
                         attempt_id,
+                        ..
                     }) = guard.remove(&key)
                     {
-                        taken.push((key, attempt_id, process));
+                        guard.insert(
+                            key.clone(),
+                            Slot {
+                                attempt_id: attempt_id.clone(),
+                                presenter_id: presenter_id.clone(),
+                                request_token: request_token.clone(),
+                                state: SlotState::Cancelling,
+                            },
+                        );
+                        taken.push((key, attempt_id, presenter_id, request_token, process));
                     }
                 }
                 ShutdownStep::MarkRequested => {
@@ -1908,19 +2651,135 @@ pub fn shutdown_all_synthesis_jobs(
         }
     }
     let mut unproved = Vec::new();
-    for ((project_id, step_id), attempt_id, mut process) in taken {
+    for ((project_id, step_id), attempt_id, presenter_id, request_token, mut process) in taken {
+        let key: JobKey = (project_id.clone(), step_id.clone());
         let remaining = deadline.saturating_duration_since(Instant::now());
-        match process.terminate_and_reap(remaining) {
-            Ok(_) => process.mark_finalized(),
-            Err(e) => {
-                eprintln!(
-                    "pptx narration: shutdown could not prove the process tree dead for attempt {attempt_id}: {e}"
-                );
-                unproved.push((project_id, step_id, attempt_id));
+        let outcome = match process.terminate_and_reap(remaining) {
+            Ok(_) => {
+                process.mark_finalized();
+                TerminateTaken::Proved
             }
+            Err(e) => TerminateTaken::Unproved(
+                process,
+                format!(
+                    "shutdown could not prove the process tree dead for attempt {attempt_id}: {e}"
+                ),
+            ),
+        };
+        if settle_taken_termination(
+            &jobs.0,
+            &key,
+            &attempt_id,
+            &presenter_id,
+            &request_token,
+            outcome,
+        )
+        .is_err()
+        {
+            unproved.push((project_id, step_id, attempt_id));
         }
     }
     unproved
+}
+
+/// Re-attempt tree proof on a retained uncertain attempt (fix round
+/// 13). Returns:
+/// - `Ok(true)` — the tree was proved dead and the blocking record
+///   was removed; the key is free for retry.
+/// - `Ok(false)` — the key is not in a blocking uncertain state for
+///   this attempt (nothing to reconcile: already freed, superseded,
+///   or never uncertain).
+/// - `Err(...)` — the tree is still unproved; the owner is retained
+///   in the blocking record and the key stays blocked. An ownerless
+///   uncertain record (launch cleanup, or a worker-timed-out
+///   `Cancelling` marker) has no tree handle to re-prove, so it
+///   stays blocked pending operator recovery — never silently freed.
+fn reconcile_synthesis_step(
+    jobs: &Arc<Mutex<HashMap<JobKey, Slot>>>,
+    key: &JobKey,
+    attempt_id: &str,
+) -> Result<bool, String> {
+    // Take the owner out of the uncertain slot under the lock (the
+    // slot stays as an ownerless uncertain record while the proof
+    // runs, so a concurrent retry still fails closed); re-attempt
+    // the tree proof OUTSIDE the lock.
+    let owned = {
+        let mut guard = jobs.lock().unwrap();
+        match guard.get_mut(key) {
+            Some(slot) if slot.attempt_id == attempt_id => match &mut slot.state {
+                SlotState::UncertainCleanup(evidence) => evidence.owner.take(),
+                _ => return Ok(false),
+            },
+            _ => return Ok(false),
+        }
+    };
+    let Some(mut process) = owned else {
+        return Err(format!(
+            "attempt {attempt_id} has an unproved tree cleanup with no retained owner \
+             (launch cleanup or a timed-out cancellation); the step stays blocked pending \
+             operator recovery"
+        ));
+    };
+    // First try a bounded drain — the tree may already be dead
+    // (the child exited on its own after the uncertain event).
+    // Only terminate when something is still alive.
+    match process.wait_tree_empty(Deadlines::default().drain) {
+        Ok(_) => process.mark_finalized(),
+        Err(_) => match process.terminate_and_reap(Deadlines::default().terminate) {
+            Ok(_) => process.mark_finalized(),
+            Err(e) => {
+                // Still unproved: put the owner back so the next
+                // reconcile (or operator recovery) can retry.
+                let mut guard = jobs.lock().unwrap();
+                if let Some(slot) = guard.get_mut(key) {
+                    if slot.attempt_id == attempt_id {
+                        if let SlotState::UncertainCleanup(evidence) = &mut slot.state {
+                            evidence.owner = Some(process);
+                            return Err(format!(
+                                "reconciliation could not prove the process tree dead for \
+                                 attempt {attempt_id}: {e}; the step stays blocked"
+                            ));
+                        }
+                    }
+                }
+                // The record vanished under us (an operator or a
+                // concurrent settle removed it) — the owner drops
+                // here; its Job Object kill-on-close is the crash
+                // backstop, not proof.
+                return Err(format!(
+                    "reconciliation could not prove the process tree dead for attempt \
+                     {attempt_id}: {e}; the blocking record is gone, so the owner could \
+                     not be retained"
+                ));
+            }
+        },
+    }
+    // Proof succeeded: remove the blocking record.
+    let mut guard = jobs.lock().unwrap();
+    if let Some(slot) = guard.get(key) {
+        if slot.attempt_id == attempt_id && matches!(slot.state, SlotState::UncertainCleanup(_)) {
+            guard.remove(key);
+        }
+    }
+    Ok(true)
+}
+
+/// Reconcile a step whose synthesis cleanup could not be proved
+/// (fix round 13). Re-attempts the tree proof on the retained
+/// owner; on proof the blocking record is removed and the key is
+/// free for retry (`Ok(true)`). `Ok(false)` means the key is not
+/// in a blocking uncertain state for this attempt (nothing to
+/// reconcile). `Err` means the tree is still unproved and the key
+/// stays blocked. Called by the UI after a failed-uncertain result,
+/// or by an operator recovery flow.
+#[tauri::command]
+pub fn pptx_video_reconcile_synthesis_step(
+    project_id: String,
+    step_id: String,
+    attempt_id: String,
+    jobs: tauri::State<'_, SynthesisJobs>,
+) -> Result<bool, String> {
+    reconcile_synthesis_step(&jobs.0, &(project_id, step_id), &attempt_id)
 }
 
 #[cfg(test)]
@@ -2610,7 +3469,12 @@ mod tests {
         let attempt_id = "att-cancel-reserved".to_string();
         jobs.lock().unwrap().insert(
             key.clone(),
-            Slot { attempt_id: attempt_id.clone(), state: SlotState::Reserved },
+            Slot {
+                attempt_id: attempt_id.clone(),
+                presenter_id: "presenter-test".to_string(),
+                request_token: "req-test".to_string(),
+                state: SlotState::Reserved,
+            },
         );
         // Simulate the cancel API's own logic directly against the Reserved slot.
         {
@@ -2646,7 +3510,12 @@ mod tests {
         let owned = spawn_sleeper(30);
         jobs.lock().unwrap().insert(
             key.clone(),
-            Slot { attempt_id: new_attempt.clone(), state: SlotState::Running(owned) },
+            Slot {
+                attempt_id: new_attempt.clone(),
+                presenter_id: "presenter-test".to_string(),
+                request_token: "req-test".to_string(),
+                state: SlotState::Running(owned),
+            },
         );
 
         // A stale cancel for the OLD (already-finished) attempt arrives
@@ -2693,7 +3562,12 @@ mod tests {
             let mut guard = jobs.lock().unwrap();
             guard.insert(
                 key.clone(),
-                Slot { attempt_id: "att-first".to_string(), state: SlotState::Reserved },
+                Slot {
+                    attempt_id: "att-first".to_string(),
+                    presenter_id: "presenter-test".to_string(),
+                    request_token: "req-test".to_string(),
+                    state: SlotState::Reserved,
+                },
             );
         }
         // Mirrors the exact check pptx_video_synthesize_step performs
@@ -2717,7 +3591,12 @@ mod tests {
             let mut guard = jobs.lock().unwrap();
             guard.insert(
                 key_a.clone(),
-                Slot { attempt_id: "att-a".to_string(), state: SlotState::Reserved },
+                Slot {
+                    attempt_id: "att-a".to_string(),
+                    presenter_id: "presenter-test".to_string(),
+                    request_token: "req-test".to_string(),
+                    state: SlotState::Reserved,
+                },
             );
         }
         let guard = jobs.lock().unwrap();
@@ -2733,7 +3612,12 @@ mod tests {
         let key: JobKey = ("proj-1".to_string(), "step-x".to_string());
         jobs.lock().unwrap().insert(
             key.clone(),
-            Slot { attempt_id: "att-newer".to_string(), state: SlotState::Reserved },
+            Slot {
+                attempt_id: "att-newer".to_string(),
+                presenter_id: "presenter-test".to_string(),
+                request_token: "req-test".to_string(),
+                state: SlotState::Reserved,
+            },
         );
         // An older attempt's own cleanup call must not remove the newer
         // attempt's slot just because it shares a key.
@@ -3469,7 +4353,12 @@ mod tests {
         let owned = spawn_sleeper(0); // exits almost immediately
         jobs.lock().unwrap().insert(
             key.clone(),
-            Slot { attempt_id: attempt_id.clone(), state: SlotState::Running(owned) },
+            Slot {
+                attempt_id: attempt_id.clone(),
+                presenter_id: "presenter-test".to_string(),
+                request_token: "req-test".to_string(),
+                state: SlotState::Running(owned),
+            },
         );
         // Wait for the real child to actually exit.
         let mut taken: Option<OwnedProcess> = None;
@@ -3679,13 +4568,23 @@ mod tests {
         let owned = spawn_sleeper(30);
         jobs.0.lock().unwrap().insert(
             key.clone(),
-            Slot { attempt_id: attempt_id.clone(), state: SlotState::Running(owned) },
+            Slot {
+                attempt_id: attempt_id.clone(),
+                presenter_id: "presenter-test".to_string(),
+                request_token: "req-test".to_string(),
+                state: SlotState::Running(owned),
+            },
         );
         // A Reserved slot must be marked CancelRequested, not killed.
         let reserved_key: JobKey = ("proj-1".to_string(), "step-shutdown-reserved".to_string());
         jobs.0.lock().unwrap().insert(
             reserved_key.clone(),
-            Slot { attempt_id: "att-shutdown-reserved".to_string(), state: SlotState::Reserved },
+            Slot {
+                attempt_id: "att-shutdown-reserved".to_string(),
+                presenter_id: "presenter-test".to_string(),
+                request_token: "req-test".to_string(),
+                state: SlotState::Reserved,
+            },
         );
         let unproved = shutdown_all_synthesis_jobs(&jobs, Duration::from_secs(10));
         assert!(unproved.is_empty(), "every live tree must be proved dead: {unproved:?}");
@@ -3695,6 +4594,546 @@ mod tests {
         assert!(
             matches!(reserved.state, SlotState::CancelRequested),
             "a reserved slot must be marked CancelRequested at shutdown"
+        );
+    }
+
+    // --- fix round 13: blocking uncertain state for unproved --------
+    // --- process-tree cleanup -----------------------------------------
+    // The fault injection in `OwnedProcess::set_fail_proof` makes
+    // `wait_tree_empty`, `terminate_and_reap`, and `join_readers`
+    // fail as if the tree could not be proved dead, so these tests
+    // are deterministic on every platform (including this VM's
+    // non-Windows stub) and on real Windows, where the app suite
+    // actually runs. Every test proves the same invariant for its
+    // scenario: the key stays blocked in `UncertainCleanup` and no
+    // `ok` / confirmed-`cancelled` terminal result is emitted until
+    // a reconciliation proves the tree dead.
+
+    /// A unique attempt id, so registry entries and take paths never
+    /// collide between tests running in the same process.
+    fn unique_attempt(prefix: &str) -> String {
+        format!(
+            "{prefix}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )
+    }
+
+    /// Writes a VALID late publication for `attempt_id` (a real
+    /// parseable WAV at its real store-owned destination, with a
+    /// matching active registry entry and COMMITTED intent), so a
+    /// test can prove an unproved tree never lets that publication
+    /// through as an `ok` result. Returns the WAV path. Callers
+    /// must call `remove_registry_entry(attempt_id)` when done.
+    fn write_valid_late_publication(project_id: &str, step_id: &str, attempt_id: &str) -> PathBuf {
+        ensure_project_dir(project_id);
+        let out_wav = resolve_attempt_wav_path(project_id, step_id, attempt_id).unwrap();
+        let (bytes, _duration) = real_wav_bytes(16000);
+        std::fs::write(&out_wav, &bytes).unwrap();
+        use sha2::{Digest, Sha256};
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        write_registry_entry(attempt_id, PRESENTER, project_id, step_id, &out_wav, &digest);
+        out_wav
+    }
+
+    #[test]
+    fn explicit_cancel_with_terminate_failure_blocks_the_key_until_reconciled() {
+        let jobs = Arc::new(Mutex::new(HashMap::<JobKey, Slot>::new()));
+        let key: JobKey = ("proj-fr13-cancel".to_string(), "step-cancel".to_string());
+        let attempt_id = unique_attempt("att-fr13-cancel");
+        let owned = spawn_sleeper(30);
+        owned.set_fail_proof(true);
+        jobs.lock().unwrap().insert(
+            key.clone(),
+            Slot {
+                attempt_id: attempt_id.clone(),
+                presenter_id: PRESENTER.to_string(),
+                request_token: "req-fr13-cancel".to_string(),
+                state: SlotState::Running(owned),
+            },
+        );
+
+        // The cancel must NOT report success: the tree could not be
+        // proved dead, so the key stays blocked.
+        let err = cancel_synthesis_step(&jobs, &key, &attempt_id)
+            .expect_err("an unproved termination must be an error, never Ok(true)");
+        assert!(
+            err.contains("could not prove"),
+            "expected an unproved-tree error, got: {err}"
+        );
+        assert!(
+            slot_is_uncertain_for(&jobs, &key, &attempt_id),
+            "the key must be in the blocking uncertain state after an unproved cancel"
+        );
+
+        // A retry fails closed while the key is uncertain: the
+        // reservation check rejects it (mirrored here at the map
+        // level — the same check the synthesize command performs
+        // before reserving a slot).
+        {
+            let guard = jobs.lock().unwrap();
+            let slot = guard
+                .get(&key)
+                .expect("the uncertain record must still be present");
+            assert!(
+                matches!(slot.state, SlotState::UncertainCleanup(_)),
+                "a retry must see the blocking record, not a free key"
+            );
+        }
+
+        // Reconciliation while the fault is still set stays blocked.
+        let reconciled = reconcile_synthesis_step(&jobs, &key, &attempt_id);
+        assert!(
+            reconciled.is_err(),
+            "reconcile must fail while the tree is still unproved: {reconciled:?}"
+        );
+        assert!(slot_is_uncertain_for(&jobs, &key, &attempt_id));
+
+        // Once the fault clears, reconciliation proves the tree dead
+        // and frees the key.
+        clear_retained_proof_fault(&jobs, &key, &attempt_id);
+        assert!(
+            reconcile_synthesis_step(&jobs, &key, &attempt_id).unwrap(),
+            "reconcile must release the key once the tree can be proved dead"
+        );
+        assert!(
+            !jobs.lock().unwrap().contains_key(&key),
+            "the key must be free after reconciliation"
+        );
+    }
+
+    #[test]
+    fn install_time_cancel_with_terminate_failure_blocks_the_key_until_reconciled() {
+        let jobs = Arc::new(Mutex::new(HashMap::<JobKey, Slot>::new()));
+        let key: JobKey = ("proj-fr13-install".to_string(), "step-install".to_string());
+        let attempt_id = unique_attempt("att-fr13-install");
+        jobs.lock().unwrap().insert(
+            key.clone(),
+            Slot {
+                attempt_id: attempt_id.clone(),
+                presenter_id: PRESENTER.to_string(),
+                request_token: "req-fr13-install".to_string(),
+                state: SlotState::Reserved,
+            },
+        );
+        // A cancel races in before the launch is installed.
+        {
+            let mut guard = jobs.lock().unwrap();
+            if let Some(slot) = guard.get_mut(&key) {
+                slot.state = SlotState::CancelRequested;
+            }
+        }
+        let owned = spawn_sleeper(30);
+        owned.set_fail_proof(true);
+        let outcome = install_launched(
+            &jobs,
+            &key,
+            &attempt_id,
+            PRESENTER,
+            "req-fr13-install",
+            owned,
+        );
+        let result = match outcome {
+            InstallOutcome::Terminal(result) => result,
+            InstallOutcome::Proceed => {
+                panic!("a CancelRequested install must terminate, never proceed")
+            }
+        };
+        assert_eq!(
+            result.status, "failed",
+            "an unproved install-time cancel must fail, never report cancelled"
+        );
+        assert!(
+            result
+                .failure_reason
+                .as_ref()
+                .map(|r| r.contains("could not prove"))
+                .unwrap_or(false),
+            "the failure must name the unproved tree: {:?}",
+            result.failure_reason
+        );
+        assert!(
+            slot_is_uncertain_for(&jobs, &key, &attempt_id),
+            "the key must be blocked after an unproved install-time cancel"
+        );
+
+        assert!(reconcile_synthesis_step(&jobs, &key, &attempt_id).is_err());
+        clear_retained_proof_fault(&jobs, &key, &attempt_id);
+        assert!(reconcile_synthesis_step(&jobs, &key, &attempt_id).unwrap());
+        assert!(!jobs.lock().unwrap().contains_key(&key));
+    }
+
+    #[test]
+    fn timeout_with_unproved_tree_never_returns_ok_over_a_valid_late_publication() {
+        let project_id = "test-fr13-timeout";
+        let step_id = "step-timeout";
+        let attempt_id = unique_attempt("att-fr13-timeout");
+        let out_wav = write_valid_late_publication(project_id, step_id, &attempt_id);
+        let jobs = Arc::new(Mutex::new(HashMap::<JobKey, Slot>::new()));
+        let key: JobKey = (project_id.to_string(), step_id.to_string());
+        let owned = spawn_sleeper(30);
+        owned.set_fail_proof(true);
+        let result = finish_synthesis(
+            &jobs,
+            &key,
+            &attempt_id,
+            PRESENTER,
+            "req-fr13-timeout",
+            &out_wav,
+            Some(Err("synthesis exceeded 300s".to_string())),
+            false,
+            Some(owned),
+        );
+        assert_ne!(
+            result.status, "ok",
+            "a timeout over an unproved tree must never return ok, even with a valid late publication on disk"
+        );
+        assert_eq!(result.status, "failed");
+        assert!(
+            slot_is_uncertain_for(&jobs, &key, &attempt_id),
+            "the key must be blocked after an unproved timeout"
+        );
+        assert!(reconcile_synthesis_step(&jobs, &key, &attempt_id).is_err());
+        clear_retained_proof_fault(&jobs, &key, &attempt_id);
+        assert!(reconcile_synthesis_step(&jobs, &key, &attempt_id).unwrap());
+        assert!(!jobs.lock().unwrap().contains_key(&key));
+        remove_registry_entry(&attempt_id);
+    }
+
+    #[test]
+    fn timeout_with_proved_tree_reconciles_a_valid_late_publication() {
+        // Control for the test above: the same timeout + valid late
+        // publication, but with the tree provable, must still
+        // reconcile to `ok` — the fix refuses the publication only
+        // over an UNPROVED tree, it does not disable late-publish
+        // reconciliation.
+        let project_id = "test-fr13-timeout-ok";
+        let step_id = "step-timeout-ok";
+        let attempt_id = unique_attempt("att-fr13-timeout-ok");
+        let out_wav = write_valid_late_publication(project_id, step_id, &attempt_id);
+        let jobs = Arc::new(Mutex::new(HashMap::<JobKey, Slot>::new()));
+        let key: JobKey = (project_id.to_string(), step_id.to_string());
+        let owned = spawn_sleeper(30);
+        let result = finish_synthesis(
+            &jobs,
+            &key,
+            &attempt_id,
+            PRESENTER,
+            "req-fr13-timeout-ok",
+            &out_wav,
+            Some(Err("synthesis exceeded 300s".to_string())),
+            false,
+            Some(owned),
+        );
+        assert_eq!(
+            result.status, "ok",
+            "a proved timeout must still reconcile a valid late publication: {:?}",
+            result.failure_reason
+        );
+        assert!(!slot_is_uncertain_for(&jobs, &key, &attempt_id));
+        remove_registry_entry(&attempt_id);
+    }
+
+    #[test]
+    fn direct_exit_with_unproved_tree_never_returns_ok_over_a_valid_late_publication() {
+        let project_id = "test-fr13-direct";
+        let step_id = "step-direct";
+        let attempt_id = unique_attempt("att-fr13-direct");
+        let out_wav = write_valid_late_publication(project_id, step_id, &attempt_id);
+        let jobs = Arc::new(Mutex::new(HashMap::<JobKey, Slot>::new()));
+        let key: JobKey = (project_id.to_string(), step_id.to_string());
+        let owned = spawn_sleeper(30);
+        owned.set_fail_proof(true);
+        let result = finish_synthesis(
+            &jobs,
+            &key,
+            &attempt_id,
+            PRESENTER,
+            "req-fr13-direct",
+            &out_wav,
+            Some(Ok(0)),
+            false,
+            Some(owned),
+        );
+        assert_ne!(
+            result.status, "ok",
+            "a direct exit over an unproved tree must never return ok, even with a valid late publication on disk"
+        );
+        assert_eq!(result.status, "failed");
+        assert!(
+            slot_is_uncertain_for(&jobs, &key, &attempt_id),
+            "the key must be blocked after an unproved direct exit"
+        );
+        assert!(reconcile_synthesis_step(&jobs, &key, &attempt_id).is_err());
+        clear_retained_proof_fault(&jobs, &key, &attempt_id);
+        assert!(reconcile_synthesis_step(&jobs, &key, &attempt_id).unwrap());
+        assert!(!jobs.lock().unwrap().contains_key(&key));
+        remove_registry_entry(&attempt_id);
+    }
+
+    #[test]
+    fn direct_exit_with_proved_tree_frees_the_key_despite_a_protocol_failure() {
+        // Control: the same direct exit with a provable tree, but
+        // the sleeper prints no RESULT sentinel, so the result is a
+        // protocol failure — and the key must still be FREE, because
+        // the tree was proved dead. A failed result over a proved
+        // tree never blocks the key; only an unproved tree does.
+        let project_id = "test-fr13-direct-ok";
+        let step_id = "step-direct-ok";
+        let attempt_id = unique_attempt("att-fr13-direct-ok");
+        ensure_project_dir(project_id);
+        let out_wav = resolve_attempt_wav_path(project_id, step_id, &attempt_id).unwrap();
+        let jobs = Arc::new(Mutex::new(HashMap::<JobKey, Slot>::new()));
+        let key: JobKey = (project_id.to_string(), step_id.to_string());
+        let owned = spawn_sleeper(30);
+        let result = finish_synthesis(
+            &jobs,
+            &key,
+            &attempt_id,
+            PRESENTER,
+            "req-fr13-direct-ok",
+            &out_wav,
+            Some(Ok(0)),
+            false,
+            Some(owned),
+        );
+        assert_eq!(result.status, "failed");
+        assert!(!slot_is_uncertain_for(&jobs, &key, &attempt_id));
+        assert!(
+            !jobs.lock().unwrap().contains_key(&key),
+            "a proved direct exit must leave the key free"
+        );
+    }
+
+    #[test]
+    fn shutdown_with_terminate_failure_blocks_the_key_until_reconciled() {
+        let jobs = SynthesisJobs(Arc::new(Mutex::new(HashMap::<JobKey, Slot>::new())));
+        let key: JobKey = (
+            "proj-fr13-shutdown".to_string(),
+            "step-shutdown".to_string(),
+        );
+        let attempt_id = unique_attempt("att-fr13-shutdown");
+        let owned = spawn_sleeper(30);
+        owned.set_fail_proof(true);
+        jobs.0.lock().unwrap().insert(
+            key.clone(),
+            Slot {
+                attempt_id: attempt_id.clone(),
+                presenter_id: PRESENTER.to_string(),
+                request_token: "req-fr13-shutdown".to_string(),
+                state: SlotState::Running(owned),
+            },
+        );
+        let unproved = shutdown_all_synthesis_jobs(&jobs, Duration::from_secs(10));
+        assert_eq!(
+            unproved.len(),
+            1,
+            "the unproved tree must be reported: {unproved:?}"
+        );
+        assert_eq!(unproved[0].2, attempt_id);
+        assert!(
+            slot_is_uncertain_for(&jobs.0, &key, &attempt_id),
+            "shutdown must retain the unproved attempt as a blocking record, not just log its identity"
+        );
+        assert!(reconcile_synthesis_step(&jobs.0, &key, &attempt_id).is_err());
+        clear_retained_proof_fault(&jobs.0, &key, &attempt_id);
+        assert!(reconcile_synthesis_step(&jobs.0, &key, &attempt_id).unwrap());
+        assert!(!jobs.0.lock().unwrap().contains_key(&key));
+    }
+
+    #[test]
+    fn launch_failure_polarity_proved_empty_frees_the_key_and_uncertain_blocks_it() {
+        let jobs = Arc::new(Mutex::new(HashMap::<JobKey, Slot>::new()));
+        let key: JobKey = ("proj-fr13-launch".to_string(), "step-launch".to_string());
+        let attempt_id = unique_attempt("att-fr13-launch");
+
+        // Proved empty: no tree remains, so the failure is ordinary
+        // and the key is free.
+        jobs.lock().unwrap().insert(
+            key.clone(),
+            Slot {
+                attempt_id: attempt_id.clone(),
+                presenter_id: PRESENTER.to_string(),
+                request_token: "req-fr13-launch".to_string(),
+                state: SlotState::Reserved,
+            },
+        );
+        let proved = handle_launch_failure(
+            &jobs,
+            &key,
+            &attempt_id,
+            PRESENTER,
+            "req-fr13-launch",
+            LaunchFailure {
+                error: OwnedProcessError::UnsupportedPlatform("test launch refused".to_string()),
+                no_tree_proved: true,
+            },
+        );
+        assert_eq!(proved.status, "failed");
+        assert!(
+            !jobs.lock().unwrap().contains_key(&key),
+            "a proved-empty launch failure must free the key"
+        );
+
+        // Uncertain: the launch cleanup could not be proved, so the
+        // failure must say so and the key stays blocked.
+        jobs.lock().unwrap().insert(
+            key.clone(),
+            Slot {
+                attempt_id: attempt_id.clone(),
+                presenter_id: PRESENTER.to_string(),
+                request_token: "req-fr13-launch".to_string(),
+                state: SlotState::Reserved,
+            },
+        );
+        let uncertain = handle_launch_failure(
+            &jobs,
+            &key,
+            &attempt_id,
+            PRESENTER,
+            "req-fr13-launch",
+            LaunchFailure {
+                error: OwnedProcessError::UnsupportedPlatform(
+                    "test launch cleanup unproved".to_string(),
+                ),
+                no_tree_proved: false,
+            },
+        );
+        assert_eq!(uncertain.status, "failed");
+        assert!(
+            uncertain
+                .failure_reason
+                .as_ref()
+                .map(|r| r.contains("blocked"))
+                .unwrap_or(false),
+            "the uncertain launch failure must say the step is blocked: {:?}",
+            uncertain.failure_reason
+        );
+        assert!(
+            slot_is_uncertain_for(&jobs, &key, &attempt_id),
+            "an uncertain launch failure must block the key"
+        );
+
+        // An ownerless uncertain record has no tree handle to
+        // re-prove, so reconcile keeps it blocked rather than
+        // silently freeing it.
+        let reconciled = reconcile_synthesis_step(&jobs, &key, &attempt_id);
+        assert!(
+            reconciled.is_err(),
+            "an ownerless uncertain record must stay blocked: {reconciled:?}"
+        );
+        assert!(slot_is_uncertain_for(&jobs, &key, &attempt_id));
+    }
+
+    #[test]
+    fn reader_drain_failure_blocks_the_key_until_reconciled() {
+        // The fault injection faults tree proof AND reader drain
+        // together (both are the same underlying uncertainty: the
+        // tree cannot be proved dead). With the drain unproved, the
+        // result must be a failure and the key must stay blocked —
+        // never a cancel, and never a late publication consumed
+        // over it.
+        let project_id = "test-fr13-reader";
+        let step_id = "step-reader";
+        let attempt_id = unique_attempt("att-fr13-reader");
+        let out_wav = write_valid_late_publication(project_id, step_id, &attempt_id);
+        let jobs = Arc::new(Mutex::new(HashMap::<JobKey, Slot>::new()));
+        let key: JobKey = (project_id.to_string(), step_id.to_string());
+        let owned = spawn_sleeper(30);
+        owned.set_fail_proof(true);
+        let result = finish_synthesis(
+            &jobs,
+            &key,
+            &attempt_id,
+            PRESENTER,
+            "req-fr13-reader",
+            &out_wav,
+            None,
+            false,
+            Some(owned),
+        );
+        assert_ne!(
+            result.status, "cancelled",
+            "a cancelled observation over an unproved drain must never confirm the cancel"
+        );
+        assert_eq!(result.status, "failed");
+        assert!(
+            slot_is_uncertain_for(&jobs, &key, &attempt_id),
+            "the key must be blocked after an unproved reader drain"
+        );
+        assert!(reconcile_synthesis_step(&jobs, &key, &attempt_id).is_err());
+        clear_retained_proof_fault(&jobs, &key, &attempt_id);
+        assert!(reconcile_synthesis_step(&jobs, &key, &attempt_id).unwrap());
+        assert!(!jobs.lock().unwrap().contains_key(&key));
+        remove_registry_entry(&attempt_id);
+    }
+
+    #[test]
+    fn reconcile_returns_false_for_a_non_uncertain_slot() {
+        let jobs = Arc::new(Mutex::new(HashMap::<JobKey, Slot>::new()));
+        let key: JobKey = (
+            "proj-fr13-reconcile".to_string(),
+            "step-reconcile".to_string(),
+        );
+        let attempt_id = unique_attempt("att-fr13-reconcile");
+        // No slot at all: nothing to reconcile.
+        assert!(!reconcile_synthesis_step(&jobs, &key, &attempt_id).unwrap());
+        // A live Reserved slot is not uncertain: nothing to reconcile.
+        jobs.lock().unwrap().insert(
+            key.clone(),
+            Slot {
+                attempt_id: attempt_id.clone(),
+                presenter_id: PRESENTER.to_string(),
+                request_token: "req-fr13-reconcile".to_string(),
+                state: SlotState::Reserved,
+            },
+        );
+        assert!(!reconcile_synthesis_step(&jobs, &key, &attempt_id).unwrap());
+        assert!(
+            jobs.lock().unwrap().contains_key(&key),
+            "reconcile must not disturb a live slot"
+        );
+    }
+
+    #[test]
+    fn remove_slot_never_removes_a_cancelling_marker_or_an_uncertain_record() {
+        let jobs = Arc::new(Mutex::new(HashMap::<JobKey, Slot>::new()));
+        let key: JobKey = ("proj-fr13-remove".to_string(), "step-remove".to_string());
+        let attempt_id = unique_attempt("att-fr13-remove");
+        jobs.lock().unwrap().insert(
+            key.clone(),
+            Slot {
+                attempt_id: attempt_id.clone(),
+                presenter_id: PRESENTER.to_string(),
+                request_token: "req-fr13-remove".to_string(),
+                state: SlotState::Cancelling,
+            },
+        );
+        remove_slot(&jobs, &key, &attempt_id);
+        assert!(
+            jobs.lock().unwrap().contains_key(&key),
+            "remove_slot must never remove a Cancelling marker"
+        );
+        jobs.lock().unwrap().insert(
+            key.clone(),
+            Slot {
+                attempt_id: attempt_id.clone(),
+                presenter_id: PRESENTER.to_string(),
+                request_token: "req-fr13-remove".to_string(),
+                state: SlotState::UncertainCleanup(UncertainEvidence {
+                    owner: None,
+                    reason: "test".to_string(),
+                    presenter_id: PRESENTER.to_string(),
+                    request_token: "req-fr13-remove".to_string(),
+                }),
+            },
+        );
+        remove_slot(&jobs, &key, &attempt_id);
+        assert!(
+            jobs.lock().unwrap().contains_key(&key),
+            "remove_slot must never remove a blocking uncertain record"
         );
     }
 }

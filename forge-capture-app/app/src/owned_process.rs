@@ -5121,6 +5121,14 @@ mod windows_impl {
         /// True once a terminal disposition has been produced; the
         /// `Drop` backstop only fires when this is false.
         finalized: AtomicBool,
+        /// Test-only proof fault (fix round 13): when set,
+        /// `wait_tree_empty`, `terminate_and_reap`, and
+        /// `join_readers` all fail as if the tree could not be
+        /// proved dead. Lets the #872 module's fault tests
+        /// exercise the blocking uncertain-cleanup paths
+        /// deterministically. Never set in production code.
+        #[cfg(test)]
+        fail_proof: std::sync::atomic::AtomicBool,
     }
 
     /// A launch failure, with whether the failure provably left no
@@ -5600,11 +5608,29 @@ mod windows_impl {
                 stderr_reader,
                 exit_code: None,
                 finalized: AtomicBool::new(false),
+                #[cfg(test)]
+                fail_proof: std::sync::atomic::AtomicBool::new(false),
             })
         }
 
         pub fn identity(&self) -> &AttemptIdentity {
             &self.identity
+        }
+
+        /// Test-only (fix round 13): make the next tree-proof
+        /// operations fail, so a test can exercise the
+        /// uncertain-cleanup paths deterministically. The tree is
+        /// left exactly as found; the `Drop` backstop still fires
+        /// when the owner is dropped without finalize.
+        #[cfg(test)]
+        pub fn set_fail_proof(&self, fail: bool) {
+            self.fail_proof
+                .store(fail, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        #[cfg(test)]
+        fn proof_fault(&self) -> bool {
+            self.fail_proof.load(std::sync::atomic::Ordering::SeqCst)
         }
 
         /// The direct child's exit code, once observed.
@@ -5650,6 +5676,12 @@ mod windows_impl {
         /// empty (or terminated). The signal is actually waited on
         /// — never constructed from an active-count snapshot alone.
         pub fn wait_tree_empty(&self, budget: Duration) -> Result<TreeZeroProof, OwnedProcessError> {
+            #[cfg(test)]
+            if self.proof_fault() {
+                return Err(OwnedProcessError::Timeout(
+                    "injected fault: tree proof refused".to_string(),
+                ));
+            }
             let start = Instant::now();
             if !self.job.wait_empty(budget) {
                 return Err(OwnedProcessError::Timeout(format!(
@@ -5689,6 +5721,12 @@ mod windows_impl {
             &mut self,
             budget: Duration,
         ) -> Result<TreeZeroProof, OwnedProcessError> {
+            #[cfg(test)]
+            if self.proof_fault() {
+                return Err(OwnedProcessError::Timeout(
+                    "injected fault: termination proof refused".to_string(),
+                ));
+            }
             let start = Instant::now();
             // Initiate termination. If it fails, the accounting
             // query below is still the authority: an already-empty
@@ -5746,6 +5784,12 @@ mod windows_impl {
             &mut self,
             budget: Duration,
         ) -> Result<(DrainOutcome, DrainOutcome), OwnedProcessError> {
+            #[cfg(test)]
+            if self.proof_fault() {
+                return Err(OwnedProcessError::Timeout(
+                    "injected fault: reader drain refused".to_string(),
+                ));
+            }
             let deadline = Instant::now() + budget;
             let stdout = match self.stdout_reader.take() {
                 Some(h) => join_bounded(
@@ -5857,6 +5901,15 @@ pub mod windows_impl {
         /// mirror the Windows handle-based API.
         #[cfg(test)]
         child: Option<std::sync::Mutex<std::process::Child>>,
+        /// Test-only proof fault (non-Windows test builds only):
+        /// when set, `wait_tree_empty`, `terminate_and_reap`, and
+        /// `join_readers` all fail as if the tree could not be
+        /// proved dead. Lets the #872 module's fix-round-13 fault
+        /// tests exercise the blocking uncertain-cleanup paths
+        /// deterministically, without a Job Object. Never present
+        /// in production code.
+        #[cfg(test)]
+        fail_proof: std::sync::atomic::AtomicBool,
     }
 
     pub struct LaunchFailure {
@@ -5879,7 +5932,24 @@ pub mod windows_impl {
                 identity,
                 exit_code: None,
                 child: Some(std::sync::Mutex::new(child)),
+                fail_proof: std::sync::atomic::AtomicBool::new(false),
             }
+        }
+
+        /// Test-only (fix round 13): make the next tree-proof
+        /// operations fail, so a test can exercise the
+        /// uncertain-cleanup paths deterministically. The wrapped
+        /// child is left exactly as found; the `Drop` backstop
+        /// still reaps it when the owner is dropped.
+        #[cfg(test)]
+        pub fn set_fail_proof(&self, fail: bool) {
+            self.fail_proof
+                .store(fail, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        #[cfg(test)]
+        fn proof_fault(&self) -> bool {
+            self.fail_proof.load(std::sync::atomic::Ordering::SeqCst)
         }
 
         pub fn launch(
@@ -5953,6 +6023,11 @@ pub mod windows_impl {
         pub fn wait_tree_empty(&self, _budget: Duration) -> Result<TreeZeroProof, OwnedProcessError> {
             #[cfg(test)]
             {
+                if self.proof_fault() {
+                    return Err(OwnedProcessError::Timeout(
+                        "injected fault: tree proof refused".to_string(),
+                    ));
+                }
                 if self.child.is_some() {
                     let start = Instant::now();
                     while start.elapsed() < _budget {
@@ -6004,6 +6079,11 @@ pub mod windows_impl {
         ) -> Result<TreeZeroProof, OwnedProcessError> {
             #[cfg(test)]
             {
+                if self.proof_fault() {
+                    return Err(OwnedProcessError::Timeout(
+                        "injected fault: termination proof refused".to_string(),
+                    ));
+                }
                 if let Some(child) = &self.child {
                     let start = Instant::now();
                     let mut guard = match child.lock() {
@@ -6069,6 +6149,11 @@ pub mod windows_impl {
         ) -> Result<(DrainOutcome, DrainOutcome), OwnedProcessError> {
             #[cfg(test)]
             {
+                if self.proof_fault() {
+                    return Err(OwnedProcessError::Timeout(
+                        "injected fault: reader drain refused".to_string(),
+                    ));
+                }
                 if self.child.is_some() {
                     // The wrapped test child has no reader threads (its
                     // pipes were never drained); there is no captured
