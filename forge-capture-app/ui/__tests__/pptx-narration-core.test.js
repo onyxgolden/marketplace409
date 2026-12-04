@@ -412,12 +412,28 @@ describe("applySynthesizedAudio", () => {
     expect(step.audioHistory[0].audioPath).toBe("take-1.wav");
   });
 
-  it("rejects a result missing required fields rather than recording a half-valid one", () => {
+  it("fix round 4 (P1.1 residual): a current but invalid result (missing fields) is an explicit failure that consumes the token, not an uncaught throw", () => {
     let manifest = setInitialSteps(fourSlideManifest(), buildInitialSteps(fourSlideManifest()));
     const req = requestSynthesis(manifest, "step-slide-2", "tyler-welch");
-    expect(() =>
-      applySynthesizedAudio(req.manifest, "step-slide-2", { presenterId: "tyler-welch" }, req.requestToken)
-    ).toThrow(/audioPath|audioSha256|durationSec/);
+    manifest = applySynthesizedAudio(req.manifest, "step-slide-2", { presenterId: "tyler-welch" }, req.requestToken);
+    const step = findStep(manifest, "step-slide-2");
+    expect(step.needsSynthesis).toBe(false);
+    expect(step.synthesisError).toMatch(/audioPath|audioSha256|durationSec/);
+    expect(step.synthesisRequestToken).toBeNull(); // the token was consumed, not left dangling
+    expect(step.audio).toBeNull();
+  });
+
+  it("fix round 4 (P1.1 residual): rejects a result missing presenterId entirely (previously silently permitted)", () => {
+    let manifest = setInitialSteps(fourSlideManifest(), buildInitialSteps(fourSlideManifest()));
+    const req = requestSynthesis(manifest, "step-slide-2", "tyler-welch");
+    manifest = applySynthesizedAudio(req.manifest, "step-slide-2", {
+      audioPath: "take.wav",
+      audioSha256: "a".repeat(64),
+      durationSec: 2.0,
+    }, req.requestToken);
+    const step = findStep(manifest, "step-slide-2");
+    expect(step.synthesisError).toMatch(/missing presenterId/);
+    expect(step.audio).toBeNull();
   });
 
   it("fix round 2 (P1.1 residual): labels the audio with the text as it was AT DISPATCH TIME, not text edited afterward, so it is correctly stale immediately", () => {
@@ -488,14 +504,47 @@ describe("applySynthesizedAudio", () => {
   it("fix round 2 (P1.1 residual): rejects a result whose voice does not match the one actually requested", () => {
     let manifest = setInitialSteps(fourSlideManifest(), buildInitialSteps(fourSlideManifest()));
     const req = requestSynthesis(manifest, "step-slide-2", "tyler-welch");
+    manifest = applySynthesizedAudio(req.manifest, "step-slide-2", {
+      presenterId: "someone-else",
+      audioPath: "take.wav",
+      audioSha256: "a".repeat(64),
+      durationSec: 2.0,
+    }, req.requestToken);
+    const step = findStep(manifest, "step-slide-2");
+    // Fix round 4 (P1.1 residual): this is now a current-but-invalid
+    // result, consumed as an explicit failure rather than thrown.
+    expect(step.synthesisError).toMatch(/does not match the requested voice/);
+    expect(step.audio).toBeNull();
+    expect(step.synthesisRequestToken).toBeNull();
+  });
+
+  it("fix round 4 (P1.1 residual): a stale, malformed result is silently ignored, never thrown, and never clears the current request's token", () => {
+    let manifest = setInitialSteps(fourSlideManifest(), buildInitialSteps(fourSlideManifest()));
+    const firstReq = requestSynthesis(manifest, "step-slide-2", "tyler-welch");
+    const secondReq = requestSynthesis(firstReq.manifest, "step-slide-2", "tyler-welch");
+    // The stale response is missing every required field -- under the
+    // OLD ordering this threw before the staleness check ever ran.
     expect(() =>
-      applySynthesizedAudio(req.manifest, "step-slide-2", {
-        presenterId: "someone-else",
-        audioPath: "take.wav",
-        audioSha256: "a".repeat(64),
-        durationSec: 2.0,
-      }, req.requestToken)
-    ).toThrow(/does not match the requested voice/);
+      applySynthesizedAudio(secondReq.manifest, "step-slide-2", {}, firstReq.requestToken)
+    ).not.toThrow();
+    const result = applySynthesizedAudio(secondReq.manifest, "step-slide-2", {}, firstReq.requestToken);
+    expect(result).toBe(secondReq.manifest);
+    const step = findStep(result, "step-slide-2");
+    expect(step.needsSynthesis).toBe(true); // the second (current) request is still pending, untouched
+    expect(step.synthesisRequestToken).toBe(secondReq.requestToken);
+  });
+
+  it("fix round 4 (P1.1 residual): persists the attemptId from the result as provenance on the audio record", () => {
+    let manifest = setInitialSteps(fourSlideManifest(), buildInitialSteps(fourSlideManifest()));
+    const req = requestSynthesis(manifest, "step-slide-2", "tyler-welch");
+    manifest = applySynthesizedAudio(req.manifest, "step-slide-2", {
+      presenterId: "tyler-welch",
+      attemptId: "att-xyz-123",
+      audioPath: "take.wav",
+      audioSha256: "a".repeat(64),
+      durationSec: 2.0,
+    }, req.requestToken);
+    expect(findStep(manifest, "step-slide-2").audio.attemptId).toBe("att-xyz-123");
   });
 });
 

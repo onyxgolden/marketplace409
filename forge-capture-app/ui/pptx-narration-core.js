@@ -410,24 +410,52 @@ function clearSynthesisRequest(step) {
  * so `isAudioStale` can later tell whether an edit or voice change has
  * invalidated it. */
 export function applySynthesizedAudio(manifest, stepId, result, requestToken) {
-  const { presenterId, audioPath, audioSha256, durationSec, realTimeFactor } = result || {};
-  if (!audioPath || !audioSha256 || typeof durationSec !== "number") {
-    throw new Error("Synthesis result is missing audioPath, audioSha256, or durationSec.");
-  }
   const step = findStep(manifest, stepId);
+  // Fix round 4 (P1.1 residual): staleness is checked BEFORE any payload
+  // validation. The previous order ran the payload-shape check first, so
+  // a stale, malformed late result THREW instead of silently no-op'ing —
+  // worse, a stale result rejected before the staleness check could
+  // never reach `clearSynthesisRequest`, leaving a dangling token behind
+  // for whatever request actually IS current. A superseded response is
+  // uninteresting no matter what it contains.
   if (!isCurrentSynthesisRequest(step, requestToken)) {
     return manifest;
   }
-  // Fix round 2 (P1.1 residual): a response claiming a voice other than
-  // the one THIS request actually asked for is a caller-protocol
-  // violation (the Rust layer always echoes back the presenter it was
-  // given) — reject it outright rather than silently recording the
-  // wrong voice against this step's audio.
+  // The dispatch-time snapshot is the exact pending request this result
+  // claims to answer. `requestSynthesis` always writes one before minting
+  // a token (see above), so by the time `isCurrentSynthesisRequest` just
+  // matched, `snapshot` is never missing/falsy in practice — this check
+  // exists so a genuinely missing snapshot is an explicit protocol
+  // failure instead of `synthesizedText` silently falling back to
+  // whatever `currentText` happens to be right now (the exact mislabeling
+  // bug fix round 2 closed on the request side).
   const snapshot = step.synthesisRequestSnapshot;
-  if (snapshot && presenterId && presenterId !== snapshot.presenterId) {
-    throw new Error(
-      `Synthesis result voice “${presenterId}” does not match the requested voice “${snapshot.presenterId}”.`
-    );
+  const { presenterId, attemptId, audioPath, audioSha256, durationSec, realTimeFactor } = result || {};
+  // Fix round 4 (P1.1 residual): the current request's own result is now
+  // held to the full contract — a nonempty expected presenter (from the
+  // snapshot `requestSynthesis` always sets), a PRESENT presenter_id in
+  // the result (previously optional: a missing presenter silently
+  // passed), and it must match. A current-but-invalid result is an
+  // explicit failure that still consumes the token (mirrors
+  // `markSynthesisFailed`), never an uncaught throw that could leave the
+  // token dangling.
+  const invalidReason =
+    !snapshot || !snapshot.presenterId
+      ? "the pending request has no dispatch-time snapshot to verify against"
+      : !presenterId
+        ? "the synthesis result is missing presenterId"
+        : presenterId !== snapshot.presenterId
+          ? `the synthesis result's voice “${presenterId}” does not match the requested voice “${snapshot.presenterId}”`
+          : !audioPath || !audioSha256 || typeof durationSec !== "number"
+            ? "the synthesis result is missing audioPath, audioSha256, or durationSec"
+            : null;
+  if (invalidReason) {
+    const next = updateStep(manifest, stepId, (s) => ({
+      ...clearSynthesisRequest(s),
+      needsSynthesis: false,
+      synthesisError: `Synthesis result rejected: ${invalidReason}.`,
+    }));
+    return touchManifest(next, "narration-synthesis-failed", `Could not synthesize narration audio for “${step.title}.”`);
   }
   const next = updateStep(manifest, stepId, (s) => ({
     ...clearSynthesisRequest(s),
@@ -435,6 +463,13 @@ export function applySynthesizedAudio(manifest, stepId, result, requestToken) {
     synthesisError: null,
     audio: {
       presenterId,
+      // Fix round 4 (P1.1 residual): the attempt that actually produced
+      // this audio, persisted as real provenance rather than discarded —
+      // the Rust result's `attemptId` is the only provenance identity
+      // currently carried over the wire (no model-identity field exists
+      // in `SynthesizeStepResult` yet; that remains a real gap, not
+      // fabricated here).
+      attemptId: attemptId ?? null,
       audioPath,
       audioSha256,
       durationSec,
@@ -442,7 +477,7 @@ export function applySynthesizedAudio(manifest, stepId, result, requestToken) {
       // Fix round 2 (P1.1 residual): the text this audio was actually
       // synthesized from is the DISPATCH-TIME snapshot, never
       // `s.currentText` read now — see `requestSynthesis`.
-      synthesizedText: snapshot ? snapshot.text : s.currentText,
+      synthesizedText: snapshot.text,
       at: new Date().toISOString(),
     },
     audioHistory: s.audio ? [...s.audioHistory, s.audio] : s.audioHistory,

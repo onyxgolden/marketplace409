@@ -1701,10 +1701,19 @@ def upsert_pptx_managed_output(root: Path, presenter_id: str, attempt_id: str,
     path = root / "managed-outputs.json"
     doc = {"version": 1, "outputs": []}
     if path.is_file():
-        try:
-            doc = load_json(path)
-        except Exception:
-            doc = {"version": 1, "outputs": []}
+        # Fix round 4 (P1.2 residual): a malformed registry file used to
+        # be silently reset to empty here, which would durably DELETE
+        # every other presenter's/job's previously-recorded output the
+        # instant any single PPTX attempt happened to publish next --
+        # real data loss masquerading as a no-op. Fail loudly instead;
+        # the caller is inside `presenter_lock` and this exception
+        # propagates up to `synthesize_text`'s caller as a genuine
+        # failure, never a silently-accepted "ok" over a corrupted
+        # registry. (Full cross-writer registry coordination --
+        # `upsert_managed_output`'s job-render path writes the same file
+        # under no shared lock at all -- is broader than this fix round;
+        # not attempted here.)
+        doc = load_json(path)
     outputs = [o for o in doc.get("outputs", [])
                if isinstance(o, dict) and o.get("job_id") != attempt_id]
     outputs.append({
@@ -1767,6 +1776,17 @@ def _publish_synthesis_output(root: Path, presenter_id: str, attempt_id: str,
         if duration_sec is None or duration_sec <= 0:
             partial_wav.unlink(missing_ok=True)
             return False, f"could not measure duration of {partial_wav}", None, None
+        # Fix round 4 (P1.1 residual): the existence check callers run
+        # before invoking synthesis at all is preflight-only and races
+        # against a second concurrent caller targeting the same
+        # destination. This is the one check that actually matters --
+        # taken under the SAME presenter_lock as the rename itself, so
+        # nothing can land between this check and `os.replace` below.
+        # Fail closed rather than let a second attempt silently clobber
+        # an already-published take.
+        if final_wav.is_file():
+            partial_wav.unlink(missing_ok=True)
+            return False, "final_already_published", None, None
         audio_sha256 = sha256_file(partial_wav)
         # Atomic publish: same filesystem rename, never a copy -- the
         # take is either fully absent or fully present at final_wav,
@@ -1839,16 +1859,25 @@ def synthesize_text(root: Path, presenter_id: str, text: str, out_wav: Path,
     # ``synthesize_text`` itself, so the defense applies regardless of
     # caller (CLI or any future in-process caller), not only when the
     # Rust layer happens to be the one invoking this.
-    if attempt_id is not None and not attempt_id_valid(attempt_id):
+    #
+    # Fix round 4 (P1.1 residual): both of these were previously
+    # CONDITIONAL on the value being present at all -- a missing
+    # environment variable or a missing attempt_id bypassed the
+    # boundary entirely rather than failing it. Every PPTX invocation
+    # (Rust-mediated or standalone CLI) now requires both; there is no
+    # longer a "manual debugging, no validation" mode for this entry
+    # point.
+    if not attempt_id or not attempt_id_valid(attempt_id):
         return {"status": "failed", "failure_reason": "invalid_attempt_id"}
     cache_root_env = os.environ.get("LOCALAPPDATA")
-    if cache_root_env:
-        cache_root = Path(cache_root_env) / "FORGE Capture" / "pptx-narration-audio"
-        contained_parent = resolve_contained_path(out_wav, cache_root)
-        if contained_parent is None:
-            return {"status": "failed",
-                    "failure_reason": "out_wav_escapes_synthesis_cache_root"}
-    if attempt_id is not None and out_wav.name != f"{attempt_id}.wav":
+    if not cache_root_env:
+        return {"status": "failed", "failure_reason": "synthesis_cache_root_unavailable"}
+    cache_root = Path(cache_root_env) / "FORGE Capture" / "pptx-narration-audio"
+    contained_parent = resolve_contained_path(out_wav, cache_root)
+    if contained_parent is None:
+        return {"status": "failed",
+                "failure_reason": "out_wav_escapes_synthesis_cache_root"}
+    if out_wav.name != f"{attempt_id}.wav":
         return {"status": "failed",
                 "failure_reason": "out_wav_name_does_not_match_attempt_id"}
     # No-clobber: an existing FINAL take at this exact path is never
@@ -1859,20 +1888,59 @@ def synthesize_text(root: Path, presenter_id: str, text: str, out_wav: Path,
     if out_wav.is_file():
         return {"status": "failed", "failure_reason": "out_wav_already_exists"}
     out_wav.parent.mkdir(parents=True, exist_ok=True)
+    # Private working area, keyed by attempt_id (fix round 4: attempt_id
+    # is now always present, validated above -- no more "manual CLI run
+    # with no attempt_id, fall back to the output stem" case, which gave
+    # two callers that both omitted --attempt-id for the SAME out_wav a
+    # shared, colliding tmp dir): a concurrent attempt for the SAME
+    # step/out_wav never shares a tmp dir or partial file, so a
+    # failed/cancelled attempt's cleanup can never touch a sibling
+    # attempt's bytes (fix round 2, P1 ownership carried over from the
+    # Rust side's unique attempt paths).
+    #
+    # Fix round 4 (P1.1 residual): this reservation is made as early as
+    # possible -- right after the cheap no-clobber check and BEFORE the
+    # weights/MeloTTS/BERT preflight and the heavy torch/melo/openvoice
+    # imports below -- so a concurrent duplicate attempt fails fast
+    # rather than paying for preflight/imports first. Nothing between
+    # here and the old location depended on this ordering.
+    attempt_key = attempt_id
+    tmp_dir = out_wav.parent / f".tmp-{attempt_key}"
+    # Fix round 3, P1.2 residual: ``.partial.wav``, not a bare ``.partial``
+    # extension, so any real converter that infers format from the file
+    # extension (rather than content) still sees WAV, not an unrecognized
+    # extension.
+    partial_wav = out_wav.parent / f"{out_wav.name}.{attempt_key}.partial.wav"
+    try:
+        # Fix round 4 (P1.1 residual): `exist_ok=True` here could not
+        # tell "this directory is ours from last time" apart from "a
+        # SECOND concurrent caller just created this exact attempt_key's
+        # tmp dir a moment ago" -- both looked like a no-op success. The
+        # Rust layer already guarantees a fresh attempt_id per call, so
+        # a genuine collision here always means two processes are
+        # racing on the same attempt, never legitimate reentry. Fail
+        # closed and distinguishably rather than silently sharing (and
+        # later cross-cleaning) another attempt's private tmp dir.
+        tmp_dir.mkdir(parents=False, exist_ok=False)
+    except FileExistsError:
+        return {"status": "failed", "failure_reason": "attempt_tmp_dir_already_exists"}
     # Consent was already re-checked above, before the enrollment gate.
     try:
         weights = validate_weights_receipt(receipt_path, checkpoints_dir)
     except RuntimeError as exc:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
         return {"status": "failed", "failure_reason": str(exc)}
     if melotts_dir is None:
         melotts_dir = resolve_melotts_dir(None)
     try:
         validate_melotts_model(receipt_path, melotts_dir)
     except RuntimeError as exc:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
         return {"status": "failed", "failure_reason": str(exc)}
     try:
         validate_bert_model(receipt_path)
     except RuntimeError as exc:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
         return {"status": "failed", "failure_reason": str(exc)}
     # Enrollment itself was already validated as active, above, before any
     # of this preflight ran (fix round 3, P1.2: no lazy auto-enroll here).
@@ -1883,20 +1951,6 @@ def synthesize_text(root: Path, presenter_id: str, text: str, out_wav: Path,
     from openvoice.api import ToneColorConverter
 
     device = "cuda:0" if torch.cuda.is_available() else "cpu"
-    # Private working area, keyed by attempt_id (falls back to the output
-    # stem for a manual/no-attempt-id CLI run): a concurrent attempt for
-    # the SAME step/out_wav never shares a tmp dir or partial file, so a
-    # failed/cancelled attempt's cleanup can never touch a sibling
-    # attempt's bytes (fix round 2, P1 ownership carried over from the
-    # Rust side's unique attempt paths).
-    attempt_key = attempt_id or out_wav.stem
-    tmp_dir = out_wav.parent / f".tmp-{attempt_key}"
-    # Fix round 3, P1.2 residual: ``.partial.wav``, not a bare ``.partial``
-    # extension, so any real converter that infers format from the file
-    # extension (rather than content) still sees WAV, not an unrecognized
-    # extension.
-    partial_wav = out_wav.parent / f"{out_wav.name}.{attempt_key}.partial.wav"
-    tmp_dir.mkdir(parents=True, exist_ok=True)
     try:
         converter = ToneColorConverter(
             str(checkpoints_dir / "converter" / "config.json"), device=device)

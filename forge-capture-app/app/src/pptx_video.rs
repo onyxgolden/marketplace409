@@ -377,11 +377,29 @@ pub fn pptx_video_finish_upload(
 
 /// Read and parse a project's manifest. Returns the raw JSON value so the
 /// UI gets exactly what was stored.
-fn read_manifest(project_id: &str) -> Result<serde_json::Value, String> {
+///
+/// `pub(crate)` (fix round 4, PPTX narration-synthesis P1.1 residual):
+/// exposed so `pptx_narration_synthesis.rs` can verify that a caller-
+/// supplied `(project_id, step_id)` pair actually names a real project and
+/// one of its real slides/cover/ending steps, instead of accepting any
+/// syntactically-valid id pair with no membership proof at all.
+pub(crate) fn read_manifest(project_id: &str) -> Result<serde_json::Value, String> {
     let path = project_path(project_id, "project.json")?;
     let text = std::fs::read_to_string(&path)
         .map_err(|e| format!("cannot read the project file: {e}"))?;
-    serde_json::from_str(&text).map_err(|e| format!("the project file is not valid JSON: {e}"))?
+    // Fix round 4 (found while wiring the PPTX narration-synthesis P1.1
+    // ownership check, pre-existing bug, not introduced by this round): a
+    // stray trailing `?` here forced the compiler to infer
+    // `serde_json::from_str`'s target type as `Result<serde_json::Value,
+    // String>` itself (the only type making the chain's tail value equal
+    // this function's declared return type), so it tried to deserialize
+    // every real `project.json` -- a plain object with `id`/`slides`/etc.
+    // keys -- as Rust's own externally-tagged `Result` enum shape
+    // (`{"Ok": ...}` / `{"Err": ...}`), failing on every real file with
+    // "unknown variant `id`, expected `Ok` or `Err`". `.map_err(...)`
+    // already produces exactly this function's return type; no further
+    // unwrap-and-rewrap was ever needed.
+    serde_json::from_str(&text).map_err(|e| format!("the project file is not valid JSON: {e}"))
 }
 
 /// Structural checks the backend enforces on any manifest it stores.

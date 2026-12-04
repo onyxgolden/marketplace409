@@ -175,6 +175,50 @@ def test_publish_fails_closed_on_zero_duration_audio(tmp_path, monkeypatch):
 
 # --- synthesize_text: presenter_id validation at the entry point ----------
 
+def test_publish_fails_closed_when_final_wav_already_exists(tmp_path, monkeypatch):
+    # Fix round 4 (P1.1 residual): the existence check callers run before
+    # even starting synthesis is preflight-only -- two concurrent callers
+    # for the same destination can both pass it. This is the check that
+    # actually matters, taken under the same presenter_lock as the
+    # rename, so it must fire even though the EARLIER preflight check
+    # (in synthesize_text) would have let this call through.
+    root = tmp_path
+    pdir = root / "presenters" / "tyler-welch"
+    _write_consent(pdir)
+    _write_active_enrollment(pdir)
+    _stub_duration(monkeypatch)
+    partial = root / "out.wav.attempt-race.partial"
+    partial.write_bytes(b"RIFF....WAVEfake-new-take")
+    final = root / "out.wav"
+    final.write_bytes(b"RIFF....WAVEfake-already-there")
+
+    published, reason, audio_sha256, duration_sec = runner._publish_synthesis_output(
+        root, "tyler-welch", "attempt-race", partial, final, "ffprobe")
+
+    assert published is False
+    assert reason == "final_already_published"
+    assert audio_sha256 is None
+    assert final.read_bytes() == b"RIFF....WAVEfake-already-there", \
+        "the existing published take must never be clobbered"
+    assert not partial.exists(), "the losing attempt's own partial must still be cleaned up"
+
+
+def test_upsert_pptx_managed_output_raises_rather_than_silently_resetting_a_malformed_registry(tmp_path):
+    # Fix round 4 (P1.2 residual): a malformed registry file used to be
+    # silently treated as empty, which would durably delete every other
+    # presenter's/job's previously-recorded output on the very next
+    # write. It must now fail loudly instead.
+    root = tmp_path
+    (root / "managed-outputs.json").write_text("{not valid json at all")
+    with pytest.raises(Exception):
+        runner.upsert_pptx_managed_output(root, "tyler-welch", "attempt-1",
+                                          str(root / "out.wav"), "a" * 64)
+    # The malformed file itself must be left exactly as found -- never
+    # overwritten with an empty registry as a side effect of the failed
+    # attempt to parse it.
+    assert (root / "managed-outputs.json").read_text() == "{not valid json at all"
+
+
 def test_synthesize_text_rejects_an_invalid_presenter_id_before_any_consent_read(tmp_path, monkeypatch):
     root = tmp_path
     out_wav = root / "out.wav"
@@ -284,6 +328,60 @@ def test_synthesize_text_rejects_an_out_wav_name_that_does_not_match_the_attempt
                                     attempt_id="att-DIFFERENT")
     assert result["status"] == "failed"
     assert result["failure_reason"] == "out_wav_name_does_not_match_attempt_id"
+    assert not out_wav.exists()
+
+
+def test_synthesize_text_rejects_a_missing_attempt_id(tmp_path, monkeypatch):
+    # Fix round 4 (P1.1 residual): attempt_id was previously only
+    # validated IF SUPPLIED -- a caller that simply omitted it bypassed
+    # the boundary entirely rather than failing it. Every invocation now
+    # requires one.
+    root = tmp_path
+    _active_voice(root)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "AppData" / "Local"))
+    out_wav = (tmp_path / "AppData" / "Local" / "FORGE Capture"
+               / "pptx-narration-audio" / "att-1.wav")
+    result = runner.synthesize_text(root, "tyler-welch", "hello world",
+                                    out_wav, root / "checkpoints", "ffprobe")
+    assert result == {"status": "failed", "failure_reason": "invalid_attempt_id"}
+    assert not out_wav.exists()
+
+
+def test_synthesize_text_rejects_a_missing_localappdata_rather_than_skipping_containment(tmp_path, monkeypatch):
+    # Fix round 4 (P1.1 residual): the containment check was previously
+    # CONDITIONAL on LOCALAPPDATA being set -- an environment where it is
+    # absent (or deliberately unset by a caller) bypassed the containment
+    # boundary entirely instead of failing it.
+    root = tmp_path
+    _active_voice(root)
+    monkeypatch.delenv("LOCALAPPDATA", raising=False)
+    out_wav = tmp_path / "anywhere" / "att-1.wav"
+    result = runner.synthesize_text(root, "tyler-welch", "hello world",
+                                    out_wav, root / "checkpoints", "ffprobe",
+                                    attempt_id="att-1")
+    assert result == {"status": "failed", "failure_reason": "synthesis_cache_root_unavailable"}
+    assert not out_wav.exists()
+
+
+def test_synthesize_text_rejects_a_concurrent_duplicate_attempt_sharing_a_tmp_dir(tmp_path, monkeypatch):
+    # Fix round 4 (P1.1 residual): `tmp_dir.mkdir(..., exist_ok=True)`
+    # could not tell legitimate reentry apart from a second concurrent
+    # caller racing on the exact same attempt_id. Simulates the race
+    # directly: the tmp dir this call is about to create already exists
+    # (as it would if another in-flight call for the same attempt_id got
+    # there first).
+    root = tmp_path
+    _active_voice(root)
+    cache_root = tmp_path / "AppData" / "Local" / "FORGE Capture" / "pptx-narration-audio"
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "AppData" / "Local"))
+    out_dir = cache_root / "project-a" / "step-1"
+    out_wav = out_dir / "att-1.wav"
+    (out_dir / ".tmp-att-1").mkdir(parents=True)
+
+    result = runner.synthesize_text(root, "tyler-welch", "hello world",
+                                    out_wav, root / "checkpoints", "ffprobe",
+                                    attempt_id="att-1")
+    assert result == {"status": "failed", "failure_reason": "attempt_tmp_dir_already_exists"}
     assert not out_wav.exists()
 
 

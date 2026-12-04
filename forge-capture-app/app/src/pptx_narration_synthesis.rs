@@ -245,6 +245,53 @@ fn narration_presenters_dir() -> Result<PathBuf, String> {
         .join("presenters"))
 }
 
+/// Path to the SAME `managed-outputs.json` registry the Python sidecar's
+/// `upsert_pptx_managed_output`/`_publish_synthesis_output` write under
+/// `default_narration_root()` (`%LOCALAPPDATA%\FORGE Capture\narration`,
+/// the direct parent of `narration_presenters_dir()`) -- fix round 4,
+/// P1.3 residual: lets `reconciled_late_publish_result` check for durable,
+/// bound publication evidence instead of trusting raw file bytes alone.
+fn narration_managed_outputs_path() -> Result<PathBuf, String> {
+    let base = std::env::var("LOCALAPPDATA")
+        .map_err(|_| "LOCALAPPDATA is not set".to_string())?;
+    Ok(PathBuf::from(base)
+        .join("FORGE Capture")
+        .join("narration")
+        .join("managed-outputs.json"))
+}
+
+/// True only if the registry contains an `active`, `kind: "pptx_step"`
+/// entry whose `job_id`, `presenter_id`, `output_file`, and
+/// `output_sha256` all exactly match -- a late-published file whose bytes
+/// merely LOOK right is not itself proof that the sidecar's own
+/// consent/enrollment-gated publish path actually ran and durably
+/// recorded it (fix round 4, P1.3 residual: "reconcile only against
+/// durable bound publication evidence ... do not fabricate a presenter or
+/// a success"). Pure over an already-parsed registry document, so it can
+/// be unit-tested without touching the real filesystem.
+fn registry_confirms_publication(
+    registry: &Value,
+    attempt_id: &str,
+    presenter_id: &str,
+    out_wav: &Path,
+    audio_sha256: &str,
+) -> bool {
+    let Some(outputs) = registry.get("outputs").and_then(|v| v.as_array()) else {
+        return false;
+    };
+    let expected_path = out_wav.to_string_lossy();
+    outputs.iter().any(|o| {
+        o.get("job_id").and_then(|v| v.as_str()) == Some(attempt_id)
+            && o.get("kind").and_then(|v| v.as_str()) == Some("pptx_step")
+            && o.get("status").and_then(|v| v.as_str()) == Some("active")
+            && o.get("presenter_id").and_then(|v| v.as_str()) == Some(presenter_id)
+            && o.get("output_file").and_then(|v| v.as_str()) == Some(expected_path.as_ref())
+            && o.get("output_sha256")
+                .and_then(|v| v.as_str())
+                .is_some_and(|h| h.eq_ignore_ascii_case(audio_sha256))
+    })
+}
+
 /// Windows reserved device names (case-insensitive), with or without a
 /// following extension — `CON`, `CON.txt`, `com1`, etc. are all reserved
 /// at the filesystem level regardless of what a naive ASCII allowlist
@@ -321,6 +368,48 @@ fn resolve_attempt_wav_path(
     // the exact same bar, never a special case.
     let attempt_id = validate_id_component("attempt_id", attempt_id)?;
     Ok(canonical_step_dir.join(format!("{attempt_id}.wav")))
+}
+
+/// Verifies that `(project_id, step_id)` names a real project and one of
+/// its real steps -- fix round 4, P1.1 residual: "project/step authoritative
+/// membership ... no arbitrary caller ownership inference." The existing
+/// `pptx_video` module IS this app's authoritative project store
+/// (`pptx_video_get_project`/`pptx_video_delete_project` already read and
+/// own `project.json` under its own validated `project_dir`); this reuses
+/// that same store via `read_manifest` rather than inventing a second,
+/// parallel notion of project identity.
+///
+/// Step ids are deterministic and fully derivable from the manifest (see
+/// `ui/pptx-narration-core.js`'s `buildInitialSteps`): exactly `step-cover`,
+/// `step-ending`, or `step-<slideId>` for a slide actually present in
+/// `manifest.slides` (membership is checked against every slide in the
+/// deck, not only currently-`selected` ones -- a step for a slide that was
+/// selected when narration began and later deselected must not become
+/// retroactively "unowned").
+fn verify_project_owns_step(project_id: &str, step_id: &str) -> Result<(), String> {
+    let manifest = crate::pptx_video::read_manifest(project_id)
+        .map_err(|e| format!("project {project_id:?} could not be verified: {e}"))?;
+    if step_id == "step-cover" || step_id == "step-ending" {
+        return Ok(());
+    }
+    let slides = manifest
+        .get("slides")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| format!("project {project_id:?} has no slides to own step {step_id:?}"))?;
+    let owns = slides.iter().any(|slide| {
+        slide
+            .get("id")
+            .and_then(|v| v.as_str())
+            .is_some_and(|slide_id| step_id == format!("step-{slide_id}"))
+    });
+    if owns {
+        Ok(())
+    } else {
+        Err(format!(
+            "step {step_id:?} does not belong to project {project_id:?} \
+             (not step-cover/step-ending, and no matching slide id found)"
+        ))
+    }
 }
 
 /// Consent-aware voice picker (brief §Slice 3): lists every enrolled
@@ -419,6 +508,38 @@ fn evaluate_voice_availability(
         Some(e) if e.status == "active" => (true, None),
         Some(_) => (false, Some("enrollment not active".to_string())),
         None => (false, Some("not yet enrolled".to_string())),
+    }
+}
+
+/// Fix round 4 (P1.3 residual): how long the final collection point will
+/// wait for a reader thread before giving up on it. `kill()`ing the
+/// immediate child does not close its stdout/stderr pipe if a descendant
+/// process inherited the same handle and is still alive -- the reader
+/// thread's blocking `read()` then never sees EOF, and a plain
+/// `JoinHandle::join()` would hang this whole Tauri command forever.
+/// Rust has no safe way to force a blocked OS thread to stop, so this
+/// bounds the WAIT, not the thread itself: a thread that outlives the
+/// bound is left to finish on its own time (harmless; it only ever holds
+/// a Vec<u8> buffer) while the command proceeds with a conservative
+/// failure instead of hanging.
+const READER_JOIN_BOUND: Duration = Duration::from_secs(5);
+
+/// Waits for `handle` to finish, but no longer than `bound`. Uses a
+/// forwarding thread + channel rather than polling `JoinHandle` directly
+/// (the standard library offers no non-blocking/timed join), so the
+/// timeout applies to the WAIT, never to the underlying thread.
+fn join_bounded<T: Send + 'static>(
+    handle: std::thread::JoinHandle<T>,
+    bound: Duration,
+) -> Result<T, &'static str> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(handle.join());
+    });
+    match rx.recv_timeout(bound) {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(_)) => Err("reader thread panicked"),
+        Err(_) => Err("reader thread did not finish within the join bound"),
     }
 }
 
@@ -538,6 +659,12 @@ pub async fn pptx_video_synthesize_step(
     let project_id = validate_id_component("project_id", &dto.project_id)?;
     let step_id = validate_id_component("step_id", &dto.step_id)?;
     let presenter_id = validate_id_component("presenter_id", &dto.presenter_id)?;
+    // Fix round 4 (P1.1 residual): verify real project/step membership
+    // against the actual authoritative project store BEFORE reserving an
+    // attempt or creating any cache directory -- a syntactically-valid but
+    // nonexistent/unowned (project_id, step_id) pair is rejected here, not
+    // silently accepted as any caller's to use.
+    verify_project_owns_step(&project_id, &step_id)?;
 
     let attempt_id = new_attempt_id();
     let out_wav = resolve_attempt_wav_path(&project_id, &step_id, &attempt_id)?;
@@ -758,7 +885,7 @@ fn run_synthesis_blocking(
                         // over a take that is actually sitting on disk,
                         // durably published (fix round 3, P1.3 residual).
                         if out_wav.is_file() {
-                            return reconciled_late_publish_result(&out_wav, &attempt_id);
+                            return reconciled_late_publish_result(&out_wav, &attempt_id, &presenter_id);
                         }
                         return failed_result(format!(
                             "synthesis exceeded {SYNTHESIS_TIMEOUT:?}"
@@ -799,14 +926,38 @@ fn run_synthesis_blocking(
     // ours, and the Ok(Some)/Err paths above already removed their own
     // slot inline.
     remove_slot(&jobs, &key, &attempt_id);
+
+    // Fix round 4 (P1.3 residual): a reader thread that does not finish
+    // within `READER_JOIN_BOUND` means we cannot prove what the sidecar
+    // actually wrote -- a descendant may still be holding the pipe open
+    // after kill(). Report a conservative, distinguishable failure rather
+    // than either hanging this command forever or silently treating a
+    // partial/absent capture as if it were the complete, real output.
+    let stdout_joined = stdout_handle.map(|h| join_bounded(h, READER_JOIN_BOUND));
+    let stderr_joined = stderr_handle.map(|h| join_bounded(h, READER_JOIN_BOUND));
+    if matches!(stdout_joined, Some(Err(_))) || matches!(stderr_joined, Some(Err(_))) {
+        // Same late-publish reconciliation as the timeout/cancel paths:
+        // check for a real durable take before reporting failure, since
+        // the sidecar may have finished and published despite its
+        // stdout/stderr pipe still being held open by a descendant.
+        if out_wav.is_file() {
+            return reconciled_late_publish_result(&out_wav, &attempt_id, &presenter_id);
+        }
+        return failed_result(
+            "could not confirm the sidecar's captured output within the reader join bound \
+             (a descendant process may still be holding its stdout/stderr pipe open after \
+             the child was killed/reaped) -- treating as unresolved rather than guessing"
+                .to_string(),
+        );
+    }
     let (stdout_capped, stdout_retained_sentinel) =
-        stdout_handle.map(|h| h.join().unwrap_or_default()).unwrap_or_default();
+        stdout_joined.and_then(|r| r.ok()).unwrap_or_default();
     // The retained-sentinel buffer only ever holds lines that were NOT
     // already fully captured in `stdout_capped` (see `spawn_stdout_reader`),
     // so concatenating the two can never double-count a sentinel line.
     let mut stdout_bytes = stdout_capped;
     stdout_bytes.extend_from_slice(&stdout_retained_sentinel);
-    let stderr_bytes = stderr_handle.map(|h| h.join().unwrap_or_default()).unwrap_or_default();
+    let stderr_bytes = stderr_joined.and_then(|r| r.ok()).unwrap_or_default();
 
     match exit_status {
         None => {
@@ -814,7 +965,7 @@ fn run_synthesis_blocking(
             // cancel's kill+wait can still lose a race against the
             // sidecar's own atomic rename.
             if out_wav.is_file() {
-                return reconciled_late_publish_result(&out_wav, &attempt_id);
+                return reconciled_late_publish_result(&out_wav, &attempt_id, &presenter_id);
             }
             cancelled_result()
         }
@@ -888,12 +1039,34 @@ fn parse_sidecar_result(
     expected_out_wav: &Path,
 ) -> SynthesizeStepResult {
     let prefix = format!("RESULT::{expected_attempt_id}::");
+    let generic_prefix = "RESULT::";
     let text = String::from_utf8_lossy(stdout_bytes);
-    let matches: Vec<&str> = text
-        .lines()
-        .map(str::trim)
-        .filter(|l| l.starts_with(&prefix))
-        .collect();
+    let mut matches: Vec<&str> = Vec::new();
+    let mut foreign_count = 0usize;
+    for line in text.lines().map(str::trim) {
+        if line.starts_with(&prefix) {
+            matches.push(line);
+        } else if line.starts_with(generic_prefix) {
+            // Fix round 4 (P1.4 residual): this is a one-attempt-per-process
+            // protocol -- a fresh sidecar process is spawned per attempt
+            // and told exactly one `--attempt-id`, so a `RESULT::` line for
+            // ANY other attempt id appearing in THIS process's own stdout
+            // is itself a protocol violation (log injection, a confused
+            // sidecar, or corrupted output), never something to silently
+            // filter out while still trusting whatever else is present.
+            // Previously this branch did not exist at all: a foreign-id
+            // line simply failed `starts_with(&prefix)` and vanished from
+            // consideration with no record that it had been seen.
+            foreign_count += 1;
+        }
+    }
+    if foreign_count > 0 {
+        return failed_result(format!(
+            "stdout contained {foreign_count} RESULT:: sentinel line(s) for an attempt id \
+             other than the expected {expected_attempt_id:?} -- refusing to trust this \
+             process's output at all (one-attempt-per-process protocol violation)"
+        ));
+    }
 
     if matches.len() != 1 {
         let stderr_tail: String = String::from_utf8_lossy(stderr_bytes)
@@ -952,16 +1125,28 @@ fn parse_sidecar_result(
              the requested presenter {expected_presenter_id:?}"
         ));
     }
-    // Fix round 3 (P1.4 residual): the JSON body's own `attempt_id` field
+    // Fix round 4 (P1.4 residual): the JSON body's own `attempt_id` field
     // (distinct from the sentinel line's `RESULT::<attempt_id>::` prefix,
-    // which is already checked above) is also validated, if present --
-    // closing the gap where the prefix matched but the JSON payload
-    // itself claimed a different attempt.
-    if let Some(json_attempt_id) = v.get("attempt_id").and_then(|s| s.as_str()) {
-        if json_attempt_id != expected_attempt_id {
+    // which is already checked above) is now REQUIRED, not merely
+    // validated when present. The prior `if let Some(...)` form let a
+    // response with a MISSING field, or one present with the wrong JSON
+    // TYPE (a number instead of a string, say), pass through this check
+    // entirely -- `Value::as_str()` returns `None` for both "absent" and
+    // "wrong type", so both silently skipped the comparison. The sidecar
+    // is expected to always emit this field (see `sentinel_result_line`'s
+    // auto-injection in tests, and the Python side's success-frame
+    // construction) -- its absence or wrong shape is itself a failure.
+    match v.get("attempt_id") {
+        Some(Value::String(json_attempt_id)) if json_attempt_id == expected_attempt_id => {}
+        Some(Value::String(json_attempt_id)) => {
             return failed_result(format!(
                 "RESULT ok but the JSON body's attempt_id {json_attempt_id:?} does not \
                  match the expected attempt {expected_attempt_id:?}"
+            ));
+        }
+        other => {
+            return failed_result(format!(
+                "RESULT ok but the JSON body's attempt_id is missing or not a string: {other:?}"
             ));
         }
     }
@@ -1071,28 +1256,79 @@ fn compute_wav_duration_sec(bytes: &[u8]) -> Result<f64, String> {
     if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         return Err("missing RIFF/WAVE header".to_string());
     }
+    // Fix round 3 (P1.4 residual, strict validator): PCM format tag 1
+    // (integer PCM) or 0xFFFE (WAVE_FORMAT_EXTENSIBLE, used by some
+    // encoders for >16-bit/float PCM) only -- this module never claims to
+    // play back compressed WAV-container formats (ADPCM, MP3-in-WAV,
+    // etc.), so one is rejected outright rather than silently measured as
+    // if it were raw PCM.
+    const WAVE_FORMAT_PCM: u16 = 1;
+    const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
     let mut pos = 12usize;
     let mut sample_rate: Option<u32> = None;
     let mut channels: Option<u16> = None;
     let mut bits_per_sample: Option<u16> = None;
+    let mut format_tag: Option<u16> = None;
+    let mut byte_rate: Option<u32> = None;
+    let mut block_align: Option<u16> = None;
     let mut data_len: Option<usize> = None;
+    let mut saw_fmt = false;
+    let mut saw_data = false;
 
     while pos + 8 <= bytes.len() {
         let chunk_id = &bytes[pos..pos + 4];
         let chunk_size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
         let body_start = pos + 8;
-        let body_end = body_start.saturating_add(chunk_size).min(bytes.len());
+        // Fix round 3 (P1.4 residual): a chunk whose DECLARED size reaches
+        // past the bytes actually present is a truncated/malformed file,
+        // not something to silently clamp and measure anyway -- the old
+        // `.min(bytes.len())` here let a `data` chunk claim far more bytes
+        // than were really written and still produce a plausible-looking
+        // duration from whatever happened to be left in the buffer.
+        let body_end = body_start
+            .checked_add(chunk_size)
+            .filter(|&e| e <= bytes.len())
+            .ok_or_else(|| {
+                format!(
+                    "{} chunk declares {chunk_size} bytes but only {} are present (truncated file)",
+                    String::from_utf8_lossy(chunk_id),
+                    bytes.len().saturating_sub(body_start)
+                )
+            })?;
         if chunk_id == b"fmt " {
+            // Fix round 3 (P1.4 residual): a second `fmt ` chunk is
+            // rejected rather than silently overwriting the first -- a
+            // well-formed WAV never has more than one, and accepting a
+            // duplicate let a later, differently-shaped chunk silently
+            // replace the format that was actually validated.
+            if saw_fmt {
+                return Err("duplicate fmt chunk".to_string());
+            }
+            saw_fmt = true;
             if body_end - body_start < 16 {
                 return Err("fmt chunk is too short".to_string());
             }
             let fmt = &bytes[body_start..body_end];
+            let tag = u16::from_le_bytes(fmt[0..2].try_into().unwrap());
+            if tag != WAVE_FORMAT_PCM && tag != WAVE_FORMAT_EXTENSIBLE {
+                return Err(format!(
+                    "unsupported WAV format tag {tag:#06x} (only PCM/extensible-PCM is accepted)"
+                ));
+            }
+            format_tag = Some(tag);
             channels = Some(u16::from_le_bytes(fmt[2..4].try_into().unwrap()));
             sample_rate = Some(u32::from_le_bytes(fmt[4..8].try_into().unwrap()));
+            byte_rate = Some(u32::from_le_bytes(fmt[8..12].try_into().unwrap()));
+            block_align = Some(u16::from_le_bytes(fmt[12..14].try_into().unwrap()));
             bits_per_sample = Some(u16::from_le_bytes(fmt[14..16].try_into().unwrap()));
         } else if chunk_id == b"data" {
-            // The actual available byte count, in case a truncated file
-            // claims a chunk_size larger than what is really there.
+            // Fix round 3 (P1.4 residual): a second `data` chunk is
+            // rejected the same way -- never let a later chunk silently
+            // override the length/hash-relevant bytes already measured.
+            if saw_data {
+                return Err("duplicate data chunk".to_string());
+            }
+            saw_data = true;
             data_len = Some(body_end - body_start);
         }
         // RIFF chunks are padded to an even byte boundary.
@@ -1105,18 +1341,53 @@ fn compute_wav_duration_sec(bytes: &[u8]) -> Result<f64, String> {
         }
     }
 
+    let _format_tag = format_tag.ok_or("no fmt chunk found")?;
     let sample_rate = sample_rate.ok_or("no fmt chunk found")?;
     let channels = channels.ok_or("no fmt chunk found")? as usize;
     let bits_per_sample = bits_per_sample.ok_or("no fmt chunk found")? as usize;
+    let byte_rate = byte_rate.ok_or("no fmt chunk found")?;
+    let block_align = block_align.ok_or("no fmt chunk found")? as usize;
     let data_len = data_len.ok_or("no data chunk found")?;
     if sample_rate == 0 || channels == 0 || bits_per_sample == 0 {
         return Err("fmt chunk has a zero field".to_string());
     }
+    // Fix round 3 (P1.4 residual): this module only produces/accepts
+    // byte-aligned sample widths -- a bit depth that is not a multiple of
+    // 8 (e.g. a corrupt or exotic fmt chunk) is rejected rather than
+    // rounded via `(bits_per_sample / 8).max(1)`, which previously turned
+    // any 1-7 bit depth into a silently-wrong 1-byte frame size.
+    if bits_per_sample % 8 != 0 {
+        return Err(format!(
+            "bits_per_sample {bits_per_sample} is not byte-aligned (must be a multiple of 8)"
+        ));
+    }
+    let expected_block_align = channels * (bits_per_sample / 8);
+    if block_align != expected_block_align {
+        return Err(format!(
+            "block_align {block_align} is inconsistent with channels={channels} \
+             bits_per_sample={bits_per_sample} (expected {expected_block_align})"
+        ));
+    }
+    let expected_byte_rate = sample_rate as usize * expected_block_align;
+    if byte_rate as usize != expected_byte_rate {
+        return Err(format!(
+            "byte_rate {byte_rate} is inconsistent with sample_rate={sample_rate} \
+             block_align={block_align} (expected {expected_byte_rate})"
+        ));
+    }
     if data_len == 0 {
         return Err("data chunk is empty".to_string());
     }
-    let bytes_per_frame = channels * (bits_per_sample / 8).max(1);
-    Ok(data_len as f64 / (sample_rate as f64 * bytes_per_frame as f64))
+    // Fix round 3 (P1.4 residual): an incomplete trailing frame (data_len
+    // not an exact multiple of the frame size) is rejected rather than
+    // silently truncated by integer division -- a well-formed encoder
+    // output never ends mid-frame.
+    if data_len % expected_block_align != 0 {
+        return Err(format!(
+            "data chunk length {data_len} is not a whole number of {expected_block_align}-byte frames"
+        ));
+    }
+    Ok(data_len as f64 / expected_byte_rate as f64)
 }
 
 /// Built when a cancel or timeout kill lost a race against the
@@ -1126,7 +1397,11 @@ fn compute_wav_duration_sec(bytes: &[u8]) -> Result<f64, String> {
 /// would for a normal success, rather than trusting that its mere
 /// existence means it is valid -- the same independent-hash/duration
 /// discipline applies here too.
-fn reconciled_late_publish_result(out_wav: &Path, attempt_id: &str) -> SynthesizeStepResult {
+fn reconciled_late_publish_result(
+    out_wav: &Path,
+    attempt_id: &str,
+    presenter_id: &str,
+) -> SynthesizeStepResult {
     let real_bytes = match std::fs::read(out_wav) {
         Ok(b) => b,
         Err(e) => return failed_result(format!(
@@ -1148,10 +1423,37 @@ fn reconciled_late_publish_result(out_wav: &Path, attempt_id: &str) -> Synthesiz
     let mut hasher = Sha256::new();
     hasher.update(&real_bytes);
     let real_digest = format!("{:x}", hasher.finalize());
+
+    // Fix round 4 (P1.3 residual): raw file bytes/hash alone are not proof
+    // that the sidecar's own consent/enrollment-gated publish path ran --
+    // this file could be left over from a rename that happened just
+    // before a failed registry write, or (worse) belong to a take whose
+    // consent was revoked between the rename and whatever this reconciler
+    // is racing against. Require a durable, bound registry entry too;
+    // without one, report a conservative, distinguishable failure and
+    // preserve the file on disk exactly as found -- never fabricate a
+    // presenter identity or a false "ok" from bytes alone.
+    let registry: Value = match narration_managed_outputs_path()
+        .and_then(|p| std::fs::read_to_string(&p).map_err(|e| e.to_string()))
+        .and_then(|t| serde_json::from_str(&t).map_err(|e| e.to_string()))
+    {
+        Ok(v) => v,
+        Err(_) => serde_json::json!({"outputs": []}),
+    };
+    if !registry_confirms_publication(&registry, attempt_id, presenter_id, out_wav, &real_digest) {
+        return failed_result(format!(
+            "cancelled/timed out, and a late-published file exists at {out_wav:?} with a \
+             verified RIFF/WAVE body and hash {real_digest}, but no matching active \
+             managed-registry entry confirms the sidecar's own publish path actually ran -- \
+             treating as uncertain rather than a false success; the file is left on disk, \
+             not deleted"
+        ));
+    }
+
     SynthesizeStepResult {
         status: "ok".to_string(),
         attempt_id: Some(attempt_id.to_string()),
-        presenter_id: None,
+        presenter_id: Some(presenter_id.to_string()),
         audio_path: Some(out_wav.to_string_lossy().into_owned()),
         audio_sha256: Some(real_digest),
         duration_sec: Some(real_duration),
@@ -1259,10 +1561,93 @@ mod tests {
     }
 
     fn sentinel_result_line(attempt_id: &str, json: &Value) -> String {
-        format!("RESULT::{attempt_id}::{json}")
+        // Fix round 4 (P1.4 residual): the JSON body's own `attempt_id`
+        // field is now REQUIRED by `parse_sidecar_result` (previously only
+        // checked when present, so a missing or wrong-typed field silently
+        // passed). Auto-inject it here unless a test has deliberately set
+        // a different value on purpose (the "JSON body disagrees with the
+        // sentinel prefix" test), so every existing fixture keeps testing
+        // the exact scenario it was written for instead of failing on a
+        // field it never had reason to think about.
+        let mut v = json.clone();
+        if let Value::Object(map) = &mut v {
+            map.entry("attempt_id".to_string())
+                .or_insert_with(|| Value::String(attempt_id.to_string()));
+        }
+        format!("RESULT::{attempt_id}::{v}")
     }
 
     const PRESENTER: &str = "tyler-welch";
+
+    // --- verify_project_owns_step: fix round 4, P1.1 residual --------------
+    // ("project/step authoritative membership ... no arbitrary caller
+    // ownership inference") -- a real project.json is written under the
+    // same `pptx_videos_root()` the production `pptx_video` module itself
+    // reads from, so these are genuine integration tests against the real
+    // authoritative store, not a mocked stand-in for it.
+
+    fn write_real_test_project(project_id: &str, slide_ids: &[&str]) {
+        let root = crate::pptx_video::pptx_videos_root().unwrap();
+        let dir = root.join(project_id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let slides: Vec<Value> = slide_ids
+            .iter()
+            .map(|id| {
+                serde_json::json!({"id": id, "index": 0, "selected": true, "title": "t"})
+            })
+            .collect();
+        let manifest = serde_json::json!({
+            "schemaVersion": "pptx-video-v1",
+            "id": project_id,
+            "title": "test project",
+            "source": {"sha256": "a".repeat(64)},
+            "slides": slides,
+        });
+        std::fs::write(
+            dir.join("project.json"),
+            serde_json::to_string(&manifest).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn remove_real_test_project(project_id: &str) {
+        if let Ok(root) = crate::pptx_video::pptx_videos_root() {
+            let _ = std::fs::remove_dir_all(root.join(project_id));
+        }
+    }
+
+    #[test]
+    fn verify_project_owns_step_accepts_cover_and_ending_for_any_real_project() {
+        let pid = "test-own-fixed-steps";
+        write_real_test_project(pid, &["slide-a"]);
+        assert!(verify_project_owns_step(pid, "step-cover").is_ok());
+        assert!(verify_project_owns_step(pid, "step-ending").is_ok());
+        remove_real_test_project(pid);
+    }
+
+    #[test]
+    fn verify_project_owns_step_accepts_a_real_slide_id_actually_in_the_manifest() {
+        let pid = "test-own-real-slide";
+        write_real_test_project(pid, &["slide-xyz"]);
+        assert!(verify_project_owns_step(pid, "step-slide-xyz").is_ok());
+        remove_real_test_project(pid);
+    }
+
+    #[test]
+    fn verify_project_owns_step_rejects_a_slide_id_not_in_the_manifest() {
+        let pid = "test-own-wrong-slide";
+        write_real_test_project(pid, &["slide-real"]);
+        let err = verify_project_owns_step(pid, "step-slide-imaginary").unwrap_err();
+        assert!(err.contains("does not belong"), "expected an ownership rejection, got: {err}");
+        remove_real_test_project(pid);
+    }
+
+    #[test]
+    fn verify_project_owns_step_rejects_a_project_that_does_not_exist_at_all() {
+        let err = verify_project_owns_step("test-own-nonexistent-project-xyz", "step-cover")
+            .unwrap_err();
+        assert!(err.contains("could not be verified"), "expected a not-found rejection, got: {err}");
+    }
 
     // --- validate_id_component: P1 ownership -------------------------------
 
@@ -1411,22 +1796,30 @@ mod tests {
     }
 
     #[test]
-    fn parse_sidecar_result_ignores_a_sentinel_for_a_different_attempt_id() {
+    fn parse_sidecar_result_rejects_a_sentinel_for_a_different_attempt_id() {
+        // Fix round 4 (P1.4 residual): a stray/leaked RESULT:: line for a
+        // DIFFERENT attempt is a one-attempt-per-process protocol
+        // violation in its own right -- it is now rejected outright
+        // (never silently treated as "no result found for us", which
+        // would mask exactly the kind of log-injection/confused-sidecar
+        // scenario this check exists to catch).
         let json = serde_json::json!({"status": "ok", "presenter_id": PRESENTER, "audio_sha256": "a".repeat(64), "duration_sec": 1.0, "audio_file": "x.wav"});
-        // A stray/leaked line from a DIFFERENT attempt must never be
-        // mistaken for this attempt's own result.
         let foreign_line = sentinel_result_line("att-OTHER", &json);
         let r = parse_sidecar_result(true, foreign_line.as_bytes(), b"", "att-1", PRESENTER, Path::new("x.wav"));
         assert_eq!(r.status, "failed");
-        assert!(r.failure_reason.unwrap().contains("found 0"));
+        let reason = r.failure_reason.unwrap();
+        assert!(reason.contains("other than the expected"), "expected a foreign-sentinel rejection, got: {reason}");
     }
 
     #[test]
     fn parse_sidecar_result_rejects_mixed_legitimate_and_foreign_frames() {
-        // Fix round 3 (P1.4 residual, explicit test): a legitimate
-        // sentinel for OUR attempt mixed in among foreign-attempt
-        // sentinel lines must still be found and used correctly -- the
-        // foreign lines must never contaminate or multiply-match.
+        // Fix round 4 (P1.4 residual): FR2 silently filtered a foreign
+        // frame out and still used the legitimate one underneath it --
+        // that violates the one-attempt-per-process protocol (why would
+        // THIS process's stdout ever legitimately carry a result for a
+        // different attempt at all?). The presence of the foreign frame
+        // must now reject the whole result, even though a well-formed
+        // frame for OUR OWN attempt is also present.
         let ours = serde_json::json!({"status": "ok", "presenter_id": PRESENTER, "audio_sha256": "a".repeat(64), "duration_sec": 1.0, "audio_file": "x.wav"});
         let foreign = serde_json::json!({"status": "ok", "presenter_id": "someone-else", "audio_sha256": "b".repeat(64), "duration_sec": 9.0, "audio_file": "y.wav"});
         let mixed = format!(
@@ -1435,13 +1828,12 @@ mod tests {
             sentinel_result_line("att-1", &ours),
         );
         let r = parse_sidecar_result(true, mixed.as_bytes(), b"", "att-1", PRESENTER, Path::new("x.wav"));
-        // x.wav does not exist, so this still fails -- but on the
-        // "file does not exist" path, never on sentinel-count confusion
-        // or the foreign attempt's claims leaking through.
         assert_eq!(r.status, "failed");
         let reason = r.failure_reason.unwrap();
-        assert!(!reason.contains("found 0"), "the matching sentinel must have been found: {reason}");
-        assert!(!reason.contains("found 2"), "the foreign line must not be counted as a second match: {reason}");
+        assert!(
+            reason.contains("other than the expected"),
+            "expected rejection specifically for the foreign frame's presence, got: {reason}"
+        );
     }
 
     #[test]
@@ -1518,6 +1910,40 @@ mod tests {
         let r = parse_sidecar_result(true, line.as_bytes(), b"", "att-1", PRESENTER, Path::new("x.wav"));
         assert_eq!(r.status, "failed");
         assert!(r.failure_reason.unwrap().contains("does not match the expected attempt"));
+    }
+
+    #[test]
+    fn parse_sidecar_result_rejects_a_wrong_typed_json_body_attempt_id() {
+        // Fix round 4 (P1.4 residual): a wrong-TYPE `attempt_id` (a number
+        // instead of a string) must be rejected the same as a missing one
+        // -- `as_str()` returns `None` for both, and the prior `if let
+        // Some(...)` form silently let either slip through unchecked.
+        let json = serde_json::json!({
+            "status": "ok", "presenter_id": PRESENTER, "attempt_id": 12345,
+            "audio_sha256": "a".repeat(64), "duration_sec": 1.0, "audio_file": "x.wav",
+        });
+        // Bypass sentinel_result_line's auto-injection entirely by
+        // building the line directly -- this test needs the wrong-typed
+        // field to actually be the one present, not overwritten back to
+        // a correct string.
+        let line = format!("RESULT::att-1::{json}");
+        let r = parse_sidecar_result(true, line.as_bytes(), b"", "att-1", PRESENTER, Path::new("x.wav"));
+        assert_eq!(r.status, "failed");
+        assert!(r.failure_reason.unwrap().contains("missing or not a string"));
+    }
+
+    #[test]
+    fn parse_sidecar_result_rejects_a_missing_json_body_attempt_id() {
+        // Fix round 4 (P1.4 residual): the field being entirely absent
+        // must also be rejected now, not treated as "nothing to check".
+        let json = serde_json::json!({
+            "status": "ok", "presenter_id": PRESENTER,
+            "audio_sha256": "a".repeat(64), "duration_sec": 1.0, "audio_file": "x.wav",
+        });
+        let line = format!("RESULT::att-1::{json}"); // no auto-injection, built directly
+        let r = parse_sidecar_result(true, line.as_bytes(), b"", "att-1", PRESENTER, Path::new("x.wav"));
+        assert_eq!(r.status, "failed");
+        assert!(r.failure_reason.unwrap().contains("missing or not a string"));
     }
 
     #[test]
@@ -1808,25 +2234,197 @@ mod tests {
         assert!(compute_wav_duration_sec(&bytes).is_err());
     }
 
+    // --- compute_wav_duration_sec: fix round 4, P1.4 residual (strict ------
+    // RIFF/WAVE validation) ---------------------------------------------
+
+    #[test]
+    fn compute_wav_duration_sec_accepts_a_real_valid_encoder_shaped_file() {
+        // Positive control: the exact shape `real_wav_bytes` produces (the
+        // same shape every other passing test in this file already relies
+        // on) must still be accepted after the stricter validation below --
+        // the new checks must not have made the validator reject
+        // everything.
+        let (bytes, expected) = real_wav_bytes(16000);
+        let got = compute_wav_duration_sec(&bytes).expect("a well-formed file must be accepted");
+        assert!((got - expected).abs() < 1e-9);
+    }
+
+    #[test]
+    fn compute_wav_duration_sec_rejects_a_non_pcm_format_tag() {
+        let (mut bytes, _) = real_wav_bytes(8000);
+        // The fmt chunk's format-tag field is the first two bytes of the
+        // fmt chunk body, at offset 20 (12 header + 8 fmt-chunk-header).
+        // 0x0002 is WAVE_FORMAT_ADPCM -- a real, non-PCM tag, not PCM
+        // (1) or extensible-PCM (0xFFFE).
+        bytes[20..22].copy_from_slice(&0x0002u16.to_le_bytes());
+        let err = compute_wav_duration_sec(&bytes).unwrap_err();
+        assert!(err.contains("format tag"), "expected a format-tag rejection, got: {err}");
+    }
+
+    #[test]
+    fn compute_wav_duration_sec_rejects_a_data_chunk_that_declares_more_bytes_than_are_present() {
+        let (mut bytes, _) = real_wav_bytes(8000);
+        // The `data` chunk's declared-size field sits right after its 4-byte
+        // "data" tag, at offset (12 header + 8 + 16 fmt chunk + 4) = 40.
+        let declared_too_large = (8000u32 + 4096).to_le_bytes();
+        bytes[40..44].copy_from_slice(&declared_too_large);
+        // Do NOT also grow `bytes` -- the file is genuinely truncated
+        // relative to what it claims.
+        let err = compute_wav_duration_sec(&bytes).unwrap_err();
+        assert!(err.contains("truncated"), "expected a truncation rejection, got: {err}");
+    }
+
+    #[test]
+    fn compute_wav_duration_sec_rejects_an_inconsistent_block_align() {
+        let (mut bytes, _) = real_wav_bytes(8000);
+        // block_align sits at fmt-chunk-body offset 12 (channels=2,
+        // sample_rate=4..8, byte_rate=8..12), i.e. absolute offset
+        // 12 + 8 + 12 = 32. Corrupt it to a value inconsistent with
+        // channels=1/bits_per_sample=16 (which requires block_align=2).
+        bytes[32..34].copy_from_slice(&99u16.to_le_bytes());
+        let err = compute_wav_duration_sec(&bytes).unwrap_err();
+        assert!(err.contains("block_align"), "expected a block_align rejection, got: {err}");
+    }
+
+    #[test]
+    fn compute_wav_duration_sec_rejects_an_inconsistent_byte_rate() {
+        let (mut bytes, _) = real_wav_bytes(8000);
+        // byte_rate sits at fmt-chunk-body offset 8, absolute offset
+        // 12 + 8 + 8 = 28.
+        bytes[28..32].copy_from_slice(&123456u32.to_le_bytes());
+        let err = compute_wav_duration_sec(&bytes).unwrap_err();
+        assert!(err.contains("byte_rate"), "expected a byte_rate rejection, got: {err}");
+    }
+
+    #[test]
+    fn compute_wav_duration_sec_rejects_an_incomplete_trailing_frame() {
+        // 16-bit mono: each frame is 2 bytes. An odd data length can never
+        // be a whole number of frames.
+        let (mut bytes, _) = real_wav_bytes(8001);
+        // `real_wav_bytes` wrote the real (odd) length into the data
+        // chunk's own size field already; nothing else to corrupt.
+        let _ = &mut bytes; // keep as constructed by real_wav_bytes(8001)
+        let err = compute_wav_duration_sec(&bytes).unwrap_err();
+        assert!(err.contains("whole number"), "expected an incomplete-frame rejection, got: {err}");
+    }
+
+    #[test]
+    fn compute_wav_duration_sec_rejects_a_duplicate_fmt_chunk() {
+        let (bytes, _) = real_wav_bytes(8000);
+        // Splice in a second, identical fmt chunk right after the first
+        // one (before "data"): RIFF(4) + size(4) + WAVE(4) + "fmt "(4) +
+        // fmt_size(4) + fmt_body(16) = 36 bytes before the second chunk ID.
+        let fmt_chunk_total = 8 + 16; // "fmt " + size + 16-byte body
+        let first_fmt_end = 12 + fmt_chunk_total;
+        let mut spliced = bytes[..first_fmt_end].to_vec();
+        spliced.extend_from_slice(&bytes[12..first_fmt_end]); // duplicate fmt chunk
+        spliced.extend_from_slice(&bytes[first_fmt_end..]); // original data chunk
+        let err = compute_wav_duration_sec(&spliced).unwrap_err();
+        assert!(err.contains("duplicate fmt"), "expected a duplicate-fmt rejection, got: {err}");
+    }
+
+    #[test]
+    fn compute_wav_duration_sec_rejects_a_duplicate_data_chunk() {
+        let (bytes, _) = real_wav_bytes(8000);
+        // Append the entire file's data chunk a second time after itself.
+        let fmt_chunk_total = 8 + 16;
+        let first_fmt_end = 12 + fmt_chunk_total;
+        let second_data_chunk = bytes[first_fmt_end..].to_vec();
+        let mut spliced = bytes.clone();
+        spliced.extend_from_slice(&second_data_chunk);
+        let err = compute_wav_duration_sec(&spliced).unwrap_err();
+        assert!(err.contains("duplicate data"), "expected a duplicate-data rejection, got: {err}");
+    }
+
     // --- reconciled_late_publish_result: fix round 3, P1.3 residual -------
     // "do not report cancelled after durable publication without
     // reconciliation" -- a cancel/timeout that loses the race against
     // the sidecar's own atomic rename must still surface the real,
     // independently-reverified take, not a false cancellation/timeout.
 
+    /// Writes one real entry into the SAME real `managed-outputs.json`
+    /// `registry_confirms_publication` reads, preserving any other
+    /// entries already present (read-modify-write, never a blind
+    /// overwrite of a file other tests or a real local sidecar run might
+    /// also be using).
+    fn write_registry_entry(attempt_id: &str, presenter_id: &str, output_file: &Path, output_sha256: &str) {
+        let path = narration_managed_outputs_path().unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut doc: Value = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_else(|| serde_json::json!({"version": 1, "outputs": []}));
+        let outputs = doc["outputs"].as_array_mut().unwrap();
+        outputs.retain(|o| o.get("job_id").and_then(|v| v.as_str()) != Some(attempt_id));
+        outputs.push(serde_json::json!({
+            "job_id": attempt_id, "kind": "pptx_step", "presenter_id": presenter_id,
+            "output_file": output_file.to_string_lossy(), "output_sha256": output_sha256,
+            "status": "active",
+        }));
+        std::fs::write(&path, serde_json::to_string(&doc).unwrap()).unwrap();
+    }
+
+    fn remove_registry_entry(attempt_id: &str) {
+        let Ok(path) = narration_managed_outputs_path() else { return };
+        let Some(mut doc) = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        else {
+            return;
+        };
+        if let Some(outputs) = doc["outputs"].as_array_mut() {
+            outputs.retain(|o| o.get("job_id").and_then(|v| v.as_str()) != Some(attempt_id));
+        }
+        let _ = std::fs::write(&path, serde_json::to_string(&doc).unwrap());
+    }
+
     #[test]
-    fn reconciled_late_publish_result_accepts_a_real_late_published_file() {
+    fn reconciled_late_publish_result_accepts_a_real_late_published_file_confirmed_in_the_registry() {
         let tmp = std::env::temp_dir().join(format!(
             "pptx-test-reconcile-ok-{}.wav",
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
         ));
         let (bytes, expected_duration) = real_wav_bytes(16000);
         std::fs::write(&tmp, &bytes).unwrap();
-        let r = reconciled_late_publish_result(&tmp, "att-1");
+        use sha2::{Digest, Sha256};
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        let attempt_id = format!("att-reconcile-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+        write_registry_entry(&attempt_id, PRESENTER, &tmp, &digest);
+
+        let r = reconciled_late_publish_result(&tmp, &attempt_id, PRESENTER);
         assert_eq!(r.status, "ok");
-        assert_eq!(r.attempt_id, Some("att-1".to_string()));
+        assert_eq!(r.attempt_id, Some(attempt_id.clone()));
+        assert_eq!(r.presenter_id, Some(PRESENTER.to_string()));
         assert!((r.duration_sec.unwrap() - expected_duration).abs() < 1e-9);
-        assert!(r.audio_sha256.is_some());
+        assert_eq!(r.audio_sha256, Some(digest));
+
+        remove_registry_entry(&attempt_id);
+        std::fs::remove_file(&tmp).ok();
+    }
+
+    #[test]
+    fn reconciled_late_publish_result_fails_closed_when_the_registry_has_no_matching_entry() {
+        // Fix round 4 (P1.3 residual, explicit test): valid RIFF/WAVE
+        // bytes on disk alone must NOT be enough -- without a durable,
+        // bound registry entry, this must report a conservative failure,
+        // not a false "ok", and must leave the file exactly as found
+        // (never delete evidence of an uncertain state).
+        let tmp = std::env::temp_dir().join(format!(
+            "pptx-test-reconcile-noregistry-{}.wav",
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let (bytes, _) = real_wav_bytes(16000);
+        std::fs::write(&tmp, &bytes).unwrap();
+        let attempt_id = format!("att-noreg-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+        // Deliberately no write_registry_entry call for this attempt_id.
+
+        let r = reconciled_late_publish_result(&tmp, &attempt_id, PRESENTER);
+        assert_eq!(r.status, "failed");
+        assert!(
+            r.failure_reason.unwrap().contains("uncertain"),
+            "expected the uncertain/no-registry-confirmation reason"
+        );
+        assert!(tmp.is_file(), "the file must be left on disk, not deleted, on an uncertain outcome");
         std::fs::remove_file(&tmp).ok();
     }
 
@@ -1834,7 +2432,7 @@ mod tests {
     fn reconciled_late_publish_result_fails_closed_on_a_missing_file() {
         let tmp = std::env::temp_dir().join("pptx-test-reconcile-missing-does-not-exist.wav");
         std::fs::remove_file(&tmp).ok();
-        let r = reconciled_late_publish_result(&tmp, "att-1");
+        let r = reconciled_late_publish_result(&tmp, "att-1", PRESENTER);
         assert_eq!(r.status, "failed");
     }
 
@@ -1845,9 +2443,64 @@ mod tests {
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
         ));
         std::fs::write(&tmp, header_only_wav_bytes()).unwrap();
-        let r = reconciled_late_publish_result(&tmp, "att-1");
+        let r = reconciled_late_publish_result(&tmp, "att-1", PRESENTER);
         assert_eq!(r.status, "failed");
         std::fs::remove_file(&tmp).ok();
+    }
+
+    // --- join_bounded: fix round 4, P1.3 residual ---------------------------
+
+    #[test]
+    fn join_bounded_returns_promptly_for_a_thread_that_finishes_immediately() {
+        let handle = std::thread::spawn(|| 42);
+        let r = join_bounded(handle, Duration::from_secs(5));
+        assert_eq!(r, Ok(42));
+    }
+
+    #[test]
+    fn join_bounded_gives_up_within_the_bound_on_a_thread_that_never_finishes() {
+        // Simulates a reader thread blocked on `read()` forever because a
+        // descendant process still holds the pipe open after the parent
+        // was killed -- the real scenario this residual closes. The
+        // spawned thread is deliberately leaked (never joined by anyone):
+        // that is the documented, accepted tradeoff of bounding the WAIT
+        // rather than the underlying unkillable OS thread.
+        let handle: std::thread::JoinHandle<()> =
+            std::thread::spawn(|| loop {
+                std::thread::sleep(Duration::from_secs(3600));
+            });
+        let started = std::time::Instant::now();
+        let r = join_bounded(handle, Duration::from_millis(100));
+        assert!(r.is_err(), "expected a bound-exceeded error, got {r:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "join_bounded must return promptly once its bound elapses, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    // --- registry_confirms_publication: pure unit coverage -----------------
+
+    #[test]
+    fn registry_confirms_publication_requires_every_field_to_match_exactly() {
+        let reg = serde_json::json!({"outputs": [
+            {"job_id": "att-1", "kind": "pptx_step", "presenter_id": PRESENTER,
+             "output_file": "C:\\x.wav", "output_sha256": "a".repeat(64), "status": "active"},
+        ]});
+        assert!(registry_confirms_publication(&reg, "att-1", PRESENTER, Path::new("C:\\x.wav"), &"a".repeat(64)));
+        assert!(!registry_confirms_publication(&reg, "att-DIFFERENT", PRESENTER, Path::new("C:\\x.wav"), &"a".repeat(64)), "wrong attempt_id must not match");
+        assert!(!registry_confirms_publication(&reg, "att-1", "someone-else", Path::new("C:\\x.wav"), &"a".repeat(64)), "wrong presenter must not match");
+        assert!(!registry_confirms_publication(&reg, "att-1", PRESENTER, Path::new("C:\\y.wav"), &"a".repeat(64)), "wrong output path must not match");
+        assert!(!registry_confirms_publication(&reg, "att-1", PRESENTER, Path::new("C:\\x.wav"), &"b".repeat(64)), "wrong hash must not match");
+    }
+
+    #[test]
+    fn registry_confirms_publication_rejects_an_inactive_status() {
+        let reg = serde_json::json!({"outputs": [
+            {"job_id": "att-1", "kind": "pptx_step", "presenter_id": PRESENTER,
+             "output_file": "C:\\x.wav", "output_sha256": "a".repeat(64), "status": "revoked"},
+        ]});
+        assert!(!registry_confirms_publication(&reg, "att-1", PRESENTER, Path::new("C:\\x.wav"), &"a".repeat(64)));
     }
 
     // --- run_synthesis_blocking's terminal-removal race, at the map/lock --
