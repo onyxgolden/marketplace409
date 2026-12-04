@@ -15,6 +15,13 @@ const CONFIRMATION_MS = 4000;
 // the site link to the clipboard. The button label itself becomes the
 // confirmation ("Link copied" / "Link shared") so the user sees it exactly
 // where they tapped, with no alert() and no layout shift.
+//
+// Assistive technology gets the same confirmation two ways, without
+// double-announcing: the button's accessible name follows the visible label
+// (a name change on the focused button is not announced by screen readers),
+// and a visually hidden polite status region announces the result while
+// focus stays on the button. Cancellation leaves both empty, so nothing
+// is announced.
 export default function ShareSiteButton({ fullWidth = false }) {
   const [confirmation, setConfirmation] = useState("");
   const timerRef = useRef(null);
@@ -55,20 +62,25 @@ export default function ShareSiteButton({ fullWidth = false }) {
   }
 
   return (
-    <button
-      type="button"
-      onClick={handleShare}
-      aria-label="Share 409 Marketplace"
-      className={`flex min-h-[44px] items-center gap-1.5 rounded-xl bg-slate-800 px-4 py-2 font-bold text-white hover:bg-slate-700 ${
-        fullWidth ? "w-full justify-start" : ""
-      }`}
-    >
-      {confirmation ? (
-        <Check aria-hidden="true" className="h-4 w-4" />
-      ) : (
-        <Share2 aria-hidden="true" className="h-4 w-4" />
-      )}
-      {confirmation || "Share"}
-    </button>
+    <>
+      <button
+        type="button"
+        onClick={handleShare}
+        aria-label={confirmation || "Share 409 Marketplace"}
+        className={`flex min-h-[44px] items-center gap-1.5 rounded-xl bg-slate-800 px-4 py-2 font-bold text-white hover:bg-slate-700 ${
+          fullWidth ? "w-full justify-start" : ""
+        }`}
+      >
+        {confirmation ? (
+          <Check aria-hidden="true" className="h-4 w-4" />
+        ) : (
+          <Share2 aria-hidden="true" className="h-4 w-4" />
+        )}
+        {confirmation || "Share"}
+      </button>
+      <p role="status" className="sr-only">
+        {confirmation}
+      </p>
+    </>
   );
 }

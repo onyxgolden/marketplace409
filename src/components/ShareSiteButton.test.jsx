@@ -71,6 +71,26 @@ async function clickButton(button) {
   });
 }
 
+// The polite status region that announces the result to assistive
+// technology while focus stays on the button.
+function getStatus(container) {
+  return container.querySelector('[role="status"]');
+}
+
+function mockClipboard(writeText) {
+  Object.defineProperty(window.navigator, "clipboard", {
+    value: { writeText },
+    configurable: true,
+  });
+}
+
+function mockShare(share) {
+  Object.defineProperty(window.navigator, "share", {
+    value: share,
+    configurable: true,
+  });
+}
+
 describe("ShareSiteButton", () => {
   it("renders a Share button with a 44px minimum tap target", () => {
     const { button } = renderButton();
@@ -192,5 +212,74 @@ describe("ShareSiteButton", () => {
       vi.advanceTimersByTime(4000);
     });
     expect(button.textContent).toBe("Share");
+  });
+
+  it("announces native-share success through the accessible name and status region", async () => {
+    const share = vi.fn().mockResolvedValue(undefined);
+    mockShare(share);
+    mockClipboard(vi.fn().mockResolvedValue(undefined));
+
+    const { container, button } = renderButton();
+    expect(button.getAttribute("aria-label")).toBe("Share 409 Marketplace");
+    expect(getStatus(container).textContent).toBe("");
+
+    await clickButton(button);
+
+    expect(button.getAttribute("aria-label")).toBe("Link shared");
+    expect(getStatus(container).textContent).toBe("Link shared");
+  });
+
+  it("announces clipboard success through the accessible name and status region", async () => {
+    mockClipboard(vi.fn().mockResolvedValue(undefined));
+
+    const { container, button } = renderButton();
+    await clickButton(button);
+
+    expect(button.getAttribute("aria-label")).toBe("Link copied");
+    expect(getStatus(container).textContent).toBe("Link copied");
+  });
+
+  it("announces the manual-copy fallback through the accessible name and status region", async () => {
+    mockClipboard(vi.fn().mockRejectedValue(new Error("Denied")));
+
+    const { container, button } = renderButton();
+    await clickButton(button);
+
+    expect(button.getAttribute("aria-label")).toBe(
+      "Copy this link: 409marketplace.online",
+    );
+    expect(getStatus(container).textContent).toBe(
+      "Copy this link: 409marketplace.online",
+    );
+  });
+
+  it("announces nothing and keeps the Share name when the user cancels the share sheet", async () => {
+    const abortError = Object.assign(new Error("Share cancelled"), {
+      name: "AbortError",
+    });
+    mockShare(vi.fn().mockRejectedValue(abortError));
+    mockClipboard(vi.fn().mockResolvedValue(undefined));
+
+    const { container, button } = renderButton();
+    await clickButton(button);
+
+    expect(button.getAttribute("aria-label")).toBe("Share 409 Marketplace");
+    expect(getStatus(container).textContent).toBe("");
+  });
+
+  it("returns the accessible name and status to Share after the confirmation window", async () => {
+    vi.useFakeTimers();
+    mockClipboard(vi.fn().mockResolvedValue(undefined));
+
+    const { container, button } = renderButton();
+    await clickButton(button);
+    expect(button.getAttribute("aria-label")).toBe("Link copied");
+    expect(getStatus(container).textContent).toBe("Link copied");
+
+    act(() => {
+      vi.advanceTimersByTime(4000);
+    });
+    expect(button.getAttribute("aria-label")).toBe("Share 409 Marketplace");
+    expect(getStatus(container).textContent).toBe("");
   });
 });
