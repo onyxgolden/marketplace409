@@ -494,12 +494,29 @@ def verify_project_owns_step(local_app_data: str, project_id: str, step_id: str)
     slides = manifest.get("slides")
     if not isinstance(slides, list) or len(slides) == 0:
         return False
+    # Fix round 6: mirror Rust's ``check_manifest_shape`` exactly -- every
+    # slide must be a dict with a nonempty STRING ``id`` (unique across the
+    # manifest) and a ``selected`` field that is actually a bool (only the
+    # type is checked, same as Rust's ``v.is_boolean()``). A malformed
+    # manifest (duplicate/missing/non-string id, or a missing/non-bool
+    # ``selected`` on ANY slide) is rejected outright, even if the specific
+    # ``step_id`` being asked about would otherwise look valid -- this is
+    # what the old ``f"step-{slide.get('id')}"`` coercion missed: an f-string
+    # silently turns a numeric or missing id into a matchable string like
+    # ``"step-5"``/``"step-None"`` instead of refusing it.
+    seen_ids: set[str] = set()
+    for slide in slides:
+        if not isinstance(slide, dict):
+            return False
+        slide_id = slide.get("id")
+        if not isinstance(slide_id, str) or slide_id == "" or slide_id in seen_ids:
+            return False
+        seen_ids.add(slide_id)
+        if not isinstance(slide.get("selected"), bool):
+            return False
     if step_id in ("step-cover", "step-ending"):
         return True
-    for slide in slides:
-        if isinstance(slide, dict) and f"step-{slide.get('id')}" == step_id:
-            return True
-    return False
+    return any(step_id == f"step-{slide_id}" for slide_id in seen_ids)
 
 
 def resolve_contained_path(candidate: Path, root: Path) -> Path | None:

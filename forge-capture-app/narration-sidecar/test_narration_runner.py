@@ -674,6 +674,88 @@ def test_synthesize_text_accepts_cover_and_ending_steps_for_any_real_project(tmp
     assert result == {"status": "failed", "failure_reason": "out_wav_already_exists"}
 
 
+def _project_with_raw_slides(local_app_data: Path, project_id: str, slides: list):
+    """Writes a project.json with an arbitrary, possibly-malformed
+    ``slides`` list verbatim -- for exercising verify_project_owns_step's
+    manifest-shape validation directly (fix round 6, P1.1 residual #1:
+    it must mirror Rust's check_manifest_shape exactly, not just coerce
+    whatever is in each slide's ``id`` field into a matchable string)."""
+    project_dir = local_app_data / "FORGE Capture" / "PptxVideos" / project_id
+    project_dir.mkdir(parents=True, exist_ok=True)
+    (project_dir / "project.json").write_text(json.dumps({
+        "schemaVersion": "PptxVideoProjectV1",
+        "id": project_id,
+        "source": {"sha256": "a" * 64},
+        "slides": slides,
+    }))
+
+
+@pytest.mark.parametrize("slides,asked_step", [
+    # Numeric id: the old f"step-{slide.get('id')}" coercion turned this
+    # into the matchable string "step-5" instead of refusing it outright.
+    ([{"id": 5, "selected": True}], "step-5"),
+    # Missing id entirely: the old coercion produced "step-None", which
+    # could only ever match a request for literally "step-None" -- but
+    # the manifest itself is still malformed and must be rejected, not
+    # silently treated as merely "that slide doesn't match".
+    ([{"id": None, "selected": True}], "step-1"),
+    # Duplicate ids: Rust's check_manifest_shape rejects this manifest
+    # outright via its HashSet::insert check -- must refuse the whole
+    # manifest, not just deduplicate and proceed.
+    ([{"id": "1", "selected": True}, {"id": "1", "selected": False}], "step-1"),
+    # selected present but not a bool (Rust checks v.is_boolean(), not
+    # merely presence) -- must reject the whole manifest.
+    ([{"id": "1", "selected": "yes"}], "step-1"),
+    # selected missing entirely.
+    ([{"id": "1"}], "step-1"),
+    # A slide entry that is not even an object.
+    (["not-a-dict"], "step-1"),
+])
+def test_synthesize_text_rejects_a_malformed_manifest_even_for_a_syntactically_matching_step(
+        tmp_path, monkeypatch, slides, asked_step):
+    root = tmp_path
+    _active_voice(root)
+    local_app_data = tmp_path / "AppData" / "Local"
+    cache_root = local_app_data / "FORGE Capture" / "pptx-narration-audio"
+    monkeypatch.setenv("LOCALAPPDATA", str(local_app_data))
+    _project_with_raw_slides(local_app_data, "project-a", slides)
+    out_wav = cache_root / "project-a" / asked_step / "att-1.wav"
+    result = runner.synthesize_text(root, "tyler-welch", "hello world",
+                                    out_wav, root / "checkpoints", "ffprobe",
+                                    attempt_id="att-1")
+    assert result == {"status": "failed", "failure_reason": "out_wav_hierarchy_not_owned"}
+    assert not out_wav.exists()
+
+
+def test_synthesize_text_still_accepts_a_well_formed_multi_slide_manifest(tmp_path, monkeypatch):
+    # Positive control: a manifest with several genuinely well-formed,
+    # uniquely-identified slides (unlike the single-slide helper used
+    # elsewhere) must still be accepted for a real slide id -- the
+    # stricter fix round 6 validation must not have become so strict it
+    # rejects legitimately well-formed manifests.
+    root = tmp_path
+    _active_voice(root)
+    local_app_data = tmp_path / "AppData" / "Local"
+    cache_root = local_app_data / "FORGE Capture" / "pptx-narration-audio"
+    monkeypatch.setenv("LOCALAPPDATA", str(local_app_data))
+    _project_with_raw_slides(local_app_data, "project-a", [
+        {"id": "1", "selected": True},
+        {"id": "2", "selected": False},
+        {"id": "3", "selected": True},
+    ])
+    out_dir = cache_root / "project-a" / "step-2"
+    out_dir.mkdir(parents=True)
+    out_wav = out_dir / "att-1.wav"
+    out_wav.write_bytes(b"an existing published take")
+    result = runner.synthesize_text(root, "tyler-welch", "hello world",
+                                    out_wav, root / "checkpoints", "ffprobe",
+                                    attempt_id="att-1")
+    # Ownership passed; the no-clobber check is what refuses this call --
+    # proves the manifest-shape validation did not itself block a real,
+    # well-formed multi-slide manifest.
+    assert result == {"status": "failed", "failure_reason": "out_wav_already_exists"}
+
+
 def test_upsert_pptx_managed_output_rejects_the_same_attempt_id_at_a_different_destination(tmp_path):
     # Fix round 4 (P1.1 residual, WRONG DIRECTION) keyed dedup on
     # (job_id, output_file) specifically SO THAT a colliding attempt_id

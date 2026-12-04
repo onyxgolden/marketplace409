@@ -398,6 +398,26 @@ export function applySynthesisStarted(manifest, stepId, requestToken, attemptId)
   if (typeof attemptId !== "string" || attemptId.length === 0) {
     return manifest;
   }
+  // Fix round 6 (P1.1 residual #3): a binding, once made for this request
+  // token, is immutable -- a SECOND started event for the SAME token must
+  // either be the identical attemptId (a duplicated/retried event: a true
+  // no-op, not a fresh write) or it is a genuine conflict (two different
+  // backend attempts somehow both claiming to be the start of this one
+  // request) and must be rejected as a failure, never silently allowed to
+  // overwrite the first binding -- the exact gap that let a stale or
+  // foreign attemptId quietly replace the real one.
+  const existingAttemptId = step.synthesisRequestSnapshot?.attemptId;
+  if (existingAttemptId === attemptId) {
+    return manifest;
+  }
+  if (existingAttemptId) {
+    const next = updateStep(manifest, stepId, (s) => ({
+      ...clearSynthesisRequest(s),
+      needsSynthesis: false,
+      synthesisError: `Synthesis start rejected: a conflicting start (attemptId “${attemptId}”) arrived for a request already bound to attemptId “${existingAttemptId}”.`,
+    }));
+    return touchManifest(next, "narration-synthesis-failed", `Could not synthesize narration audio for “${step.title}.”`);
+  }
   const next = updateStep(manifest, stepId, (s) => ({
     ...s,
     synthesisRequestSnapshot: { ...s.synthesisRequestSnapshot, attemptId },
@@ -498,15 +518,24 @@ export function applySynthesizedAudio(manifest, stepId, result, requestToken) {
           ? `the synthesis result's voice “${presenterId}” does not match the requested voice “${snapshot.presenterId}”`
           : typeof attemptId !== "string" || attemptId.length === 0
             ? "the synthesis result is missing a valid attemptId"
-            : snapshot.attemptId && attemptId !== snapshot.attemptId
-              ? `the synthesis result's attemptId “${attemptId}” does not match the dispatched attemptId “${snapshot.attemptId}”`
-              : typeof audioPath !== "string" || audioPath.length === 0
-              ? "the synthesis result is missing a valid audioPath"
-              : typeof audioSha256 !== "string" || audioSha256.length === 0
-                ? "the synthesis result is missing a valid audioSha256"
-                : typeof durationSec !== "number" || !Number.isFinite(durationSec) || durationSec <= 0
-                  ? "the synthesis result's durationSec is not a finite positive number"
-                  : null;
+            // Fix round 6 (P1.1 residual #3): `snapshot.attemptId && ...`
+            // previously short-circuited to "no mismatch" whenever NO
+            // started event had ever bound an attemptId at all -- letting
+            // a completion with an arbitrary nonempty attemptId through
+            // with no prior start to answer for it. A completion can only
+            // ever be authorized by a matching start; a missing binding is
+            // now itself a rejection, not a free pass.
+            : !snapshot.attemptId
+              ? "the synthesis result arrived with no matching dispatched attemptId (no synthesis-started event was ever recorded for this request)"
+              : attemptId !== snapshot.attemptId
+                ? `the synthesis result's attemptId “${attemptId}” does not match the dispatched attemptId “${snapshot.attemptId}”`
+                : typeof audioPath !== "string" || audioPath.length === 0
+                  ? "the synthesis result is missing a valid audioPath"
+                  : typeof audioSha256 !== "string" || audioSha256.length === 0
+                    ? "the synthesis result is missing a valid audioSha256"
+                    : typeof durationSec !== "number" || !Number.isFinite(durationSec) || durationSec <= 0
+                      ? "the synthesis result's durationSec is not a finite positive number"
+                      : null;
   if (invalidReason) {
     const next = updateStep(manifest, stepId, (s) => ({
       ...clearSynthesisRequest(s),

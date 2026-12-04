@@ -174,6 +174,14 @@ pub struct SynthesizeStepDto {
     pub step_id: String,
     pub presenter_id: String,
     pub text: String,
+    /// Fix round 6 (P1.1 residual #3): the JS-minted
+    /// `synthesisRequestToken` for this specific dispatch (see
+    /// `ui/pptx-narration-core.js`'s `requestSynthesis`). Opaque to the
+    /// Rust side -- never validated, just carried through unchanged into
+    /// the emitted `pptx-synthesis-started` event so the UI can bind the
+    /// started event to the exact request that caused it, rather than
+    /// merely to whichever request currently occupies this step.
+    pub request_token: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -221,6 +229,12 @@ struct SynthesisStartedEvent {
     project_id: String,
     step_id: String,
     attempt_id: String,
+    /// Fix round 6 (P1.1 residual #3): carried straight from
+    /// `SynthesizeStepDto.request_token` so a listener can bind this
+    /// started event to the exact request it was emitted for, instead of
+    /// inferring it from `(project_id, step_id)` alone -- which a stale
+    /// event for an already-superseded request could still match.
+    request_token: String,
 }
 
 /// Root of the per-step synthesis output cache, under the same
@@ -755,6 +769,7 @@ pub async fn pptx_video_synthesize_step(
             project_id: project_id.clone(),
             step_id: step_id.clone(),
             attempt_id: attempt_id.clone(),
+            request_token: dto.request_token.clone(),
         },
     );
 
