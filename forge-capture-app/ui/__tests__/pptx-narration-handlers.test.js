@@ -141,12 +141,133 @@ function synthesizeDeferred(h, presenterId = PRESENTER) {
   return { promise, call, token };
 }
 
+/** Let queued microtasks run (listener-registration continuations,
+ * `synthesize`'s post-`await listenerReady` dispatch). The production
+ * registration is async, so a test that holds the listener promise
+ * pending needs several ticks to prove dispatch has NOT happened yet —
+ * one tick is not proof the gate held. */
+async function flushTicks(n = 5) {
+  for (let i = 0; i < n; i++) await Promise.resolve();
+}
+
 describe("createPptxSynthesisHandler", () => {
   it("registers the pptx-synthesis-started listener before any dispatch", () => {
     const h = makeHarness();
     expect(h.transport.listenCalls).toEqual(["pptx-synthesis-started"]);
     expect(h.transport.invokeCalls).toEqual([]);
     h.handler.dispose();
+  });
+
+  it("does not dispatch while the listener promise is still pending", async () => {
+    // Fix round 8 (FR7 review, P1 listener-before-dispatch): the
+    // production registration is async, so the proof must hold the
+    // listener promise unresolved while dispatch is attempted — a
+    // synchronous fake listener cannot prove the production ordering.
+    // The request IS minted and published while waiting (so the
+    // panel's in-flight guard and an early cancel both work); only the
+    // backend invoke waits for the listener.
+    let manifest = fixtureManifest();
+    const stepId = manifest.steps.find((s) => s.kind === "slide").id;
+    let resolveListen;
+    let startedHandler = null;
+    const invokeCalls = [];
+    const deferred = [];
+    const listen = (event, handler) => {
+      startedHandler = handler;
+      return new Promise((resolve) => {
+        resolveListen = resolve;
+      });
+    };
+    const invoke = (cmd, args) => {
+      invokeCalls.push({ cmd, args });
+      let resolve;
+      let reject;
+      const promise = new Promise((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      deferred.push({ cmd, args, resolve, reject });
+      return promise;
+    };
+    const handler = createPptxSynthesisHandler({
+      projectId: PROJECT_ID,
+      listen,
+      invoke,
+      getManifest: () => manifest,
+      onManifest: (next) => {
+        manifest = next;
+      },
+    });
+    const promise = handler.synthesize(stepId, PRESENTER);
+    const token = findStep(manifest, stepId).synthesisRequestToken;
+    expect(token).toBeTruthy();
+    // The listener is still pending: several microtask ticks pass and
+    // dispatch must not have happened.
+    await flushTicks();
+    expect(invokeCalls).toEqual([]);
+    // Establish the listener: dispatch follows, and the exposed ready
+    // promise resolves with it.
+    let unlistenCalled = false;
+    resolveListen(() => {
+      unlistenCalled = true;
+    });
+    await flushTicks();
+    await expect(handler.ready).resolves.toBeUndefined();
+    expect(invokeCalls).toHaveLength(1);
+    expect(invokeCalls[0]).toEqual({
+      cmd: "pptx_video_synthesize_step",
+      args: {
+        dto: {
+          projectId: PROJECT_ID,
+          stepId,
+          presenterId: PRESENTER,
+          text: "Say hello warmly.",
+          requestToken: token,
+        },
+      },
+    });
+    // Finish the happy path through the now-registered listener.
+    startedHandler({
+      event: "pptx-synthesis-started",
+      id: 1,
+      payload: { projectId: PROJECT_ID, stepId, attemptId: "att-1", requestToken: token },
+    });
+    deferred[0].resolve(okResult("att-1"));
+    await promise;
+    expect(findStep(manifest, stepId).audio.attemptId).toBe("att-1");
+    handler.dispose();
+    expect(unlistenCalled).toBe(true);
+  });
+
+  it("fails closed without dispatching when listener registration rejects", async () => {
+    // Fix round 8: a listener that never establishes must not dispatch
+    // into a void (where the started event could never arrive and the
+    // result would fail closed only after a wasted backend run) — the
+    // step records the registration failure and no invoke happens.
+    let manifest = fixtureManifest();
+    const stepId = manifest.steps.find((s) => s.kind === "slide").id;
+    const invokeCalls = [];
+    const handler = createPptxSynthesisHandler({
+      projectId: PROJECT_ID,
+      listen: () => Promise.reject(new Error("plugin:event|listen boom")),
+      invoke: (cmd, args) => {
+        invokeCalls.push({ cmd, args });
+        return Promise.resolve(okResult("att-1"));
+      },
+      getManifest: () => manifest,
+      onManifest: (next) => {
+        manifest = next;
+      },
+    });
+    const promise = handler.synthesize(stepId, PRESENTER);
+    await expect(promise).resolves.toBeUndefined();
+    await expect(handler.ready).rejects.toThrow(/plugin:event|listen boom/);
+    expect(invokeCalls).toEqual([]);
+    const step = findStep(manifest, stepId);
+    expect(step.audio).toBeNull();
+    expect(step.synthesisError).toMatch(/listener could not be registered/);
+    expect(step.synthesisRequestToken).toBeNull();
+    handler.dispose();
   });
 
   it("runs the happy path: dispatch, started-event binding, ok result applied", async () => {
@@ -354,7 +475,12 @@ describe("createPptxSynthesisHandler", () => {
     expect(h.handler.cancel(h.stepId)).toBe(true);
     expect(h.transport.invokeCalls).toContainEqual({
       cmd: "pptx_video_cancel_synthesis_step",
-      args: { project_id: PROJECT_ID, step_id: h.stepId, attempt_id: "att-1" },
+      // Fix round 8 (FR7 review, P1 cancel argument names): the
+      // production Tauri boundary expects camelCase — these are the
+      // exact keys the Rust `project_id` / `step_id` / `attempt_id`
+      // parameters are called with. The snake_case keys this asserted
+      // before were rejected before reaching the kill path.
+      args: { projectId: PROJECT_ID, stepId: h.stepId, attemptId: "att-1" },
     });
     h.transport.deferred[0].resolve({
       status: "cancelled",
@@ -394,7 +520,9 @@ describe("createPptxSynthesisHandler", () => {
     await Promise.resolve();
     expect(h.transport.invokeCalls).toContainEqual({
       cmd: "pptx_video_cancel_synthesis_step",
-      args: { project_id: PROJECT_ID, step_id: h.stepId, attempt_id: "att-1" },
+      // Fix round 8: camelCase, matching the production Tauri boundary
+      // (see the cancel-after-start case above).
+      args: { projectId: PROJECT_ID, stepId: h.stepId, attemptId: "att-1" },
     });
     h.transport.deferred[0].resolve({
       status: "cancelled",
