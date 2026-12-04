@@ -16,6 +16,7 @@ import {
 
 import { supabase } from "@/lib/supabase";
 import { friendlySignOutError, signOutSafely } from "@/lib/auth/signOutSafely.js";
+import ShareSiteButton from "@/components/ShareSiteButton";
 
 export default function Header() {
   const [user, setUser] = useState(null);
@@ -115,6 +116,8 @@ export default function Header() {
             Post Free
           </a>
 
+          <ShareSiteButton />
+
           {user ? (
             <>
               <span className="text-sm text-slate-300">{user.email}</span>
@@ -182,6 +185,7 @@ export default function Header() {
             <Plus aria-hidden="true" className="h-4 w-4" />
             Post Free
           </a>
+          <ShareSiteButton fullWidth />
 
           {user ? (
             <>
