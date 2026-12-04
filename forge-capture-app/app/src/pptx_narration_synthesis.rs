@@ -28,17 +28,18 @@
 //
 // --- Fix round 1 (safety review, 4 P1 findings) -----------------------
 // 1. Ownership: every attempt gets a unique, process-generated
-//    `attempt_id`; the synthesis cache is project-local
-//    (`<project_id>/<step_id>/<attempt_id>.wav`), never a single global
-//    `<step_id>.wav` that regeneration overwrote in place and that
-//    collided across different projects sharing a step id. Publication
-//    is atomic (the sidecar renames into place only after its own
-//    consent re-check; see narration_runner.py's
+//    `attempt_id`; synthesis takes are project-local
+//    (`PptxVideos/<project_id>/takes/<step_id>/<attempt_id>.wav`), never
+//    a single global `<step_id>.wav` that regeneration overwrote in place
+//    and that collided across different projects sharing a step id.
+//    Publication is atomic through the shared store (the sidecar
+//    publishes via `managed_output_store.publish_output(kind="pptx", ...)`
+//    only after its own consent re-check; see narration_runner.py's
 //    `_publish_synthesis_output`) — a cancelled or failed attempt's own
 //    partial file is the only thing ever cleaned up.
 // 2. Consent lifecycle: unchanged here (the sidecar owns the
 //    re-check-under-lock-then-publish gate); this module only surfaces
-//    the sidecar's result and never writes to the cache path itself.
+//    the sidecar's result and never writes to the takes path itself.
 // 3. Child ownership/cancellation/pipes: attempts are reserved in the
 //    jobs map BEFORE spawning (atomic check-and-insert, reservation
 //    rejected outright rather than silently replacing an in-flight
@@ -153,7 +154,7 @@ struct Slot {
 /// as "already running" by an unrelated in-flight attempt in project A.
 /// Keying on the pair makes each project's steps independent, matching
 /// the same project-scoping fix round 1 already applied to the on-disk
-/// cache path.
+/// takes path.
 type JobKey = (String, String);
 
 /// Per-process registry of in-flight synthesis attempts, keyed by
@@ -237,17 +238,18 @@ struct SynthesisStartedEvent {
     request_token: String,
 }
 
-/// Root of the per-step synthesis output cache, under the same
-/// `%LOCALAPPDATA%\FORGE Capture` tree the rest of Capture's spools use.
-/// Separate from the Slice A job spool (`...\narration\jobs\`) — a PPTX
+/// Root of the per-step synthesis takes, inside the project tree the
+/// shared managed-output store owns: `<data_root>/PptxVideos`. A PPTX
 /// step has no capture video, no job manifest, no render; it is just a
-/// cached WAV per (project, step, attempt).
-fn pptx_synthesis_cache_dir() -> Result<PathBuf, String> {
-    let base = std::env::var("LOCALAPPDATA")
-        .map_err(|_| "LOCALAPPDATA is not set".to_string())?;
-    Ok(PathBuf::from(base)
-        .join("FORGE Capture")
-        .join("pptx-narration-audio"))
+/// take per (project, step, attempt) at
+/// `PptxVideos/<project_id>/takes/<step_id>/<attempt_id>.wav` -- the
+/// store-owned destination `publish_output(kind="pptx", ...)` records
+/// (fix round 7, integrated review, P1 publication authority: the take
+/// no longer lives in the `pptx-narration-audio` cache the store cannot
+/// own). Reuses the same `PptxVideos` root `pptx_video` itself owns, so
+/// there is exactly one notion of where a project's files live.
+fn pptx_takes_root() -> Result<PathBuf, String> {
+    crate::pptx_video::pptx_videos_root()
 }
 
 fn narration_presenters_dir() -> Result<PathBuf, String> {
@@ -260,11 +262,12 @@ fn narration_presenters_dir() -> Result<PathBuf, String> {
 }
 
 /// Path to the SAME `managed-outputs.json` registry the Python sidecar's
-/// `upsert_pptx_managed_output`/`_publish_synthesis_output` write under
-/// `default_narration_root()` (`%LOCALAPPDATA%\FORGE Capture\narration`,
-/// the direct parent of `narration_presenters_dir()`) -- fix round 4,
-/// P1.3 residual: lets `reconciled_late_publish_result` check for durable,
-/// bound publication evidence instead of trusting raw file bytes alone.
+/// shared store (`managed_output_store.publish_output(kind="pptx", ...)`,
+/// merged #873) writes under `default_narration_root()`
+/// (`%LOCALAPPDATA%\FORGE Capture\narration`, the direct parent of
+/// `narration_presenters_dir()`) -- fix round 4, P1.3 residual: lets
+/// `reconciled_late_publish_result` check for durable, bound publication
+/// evidence instead of trusting raw file bytes alone.
 fn narration_managed_outputs_path() -> Result<PathBuf, String> {
     let base = std::env::var("LOCALAPPDATA")
         .map_err(|_| "LOCALAPPDATA is not set".to_string())?;
@@ -274,36 +277,107 @@ fn narration_managed_outputs_path() -> Result<PathBuf, String> {
         .join("managed-outputs.json"))
 }
 
-/// True only if the registry contains an `active`, `kind: "pptx_step"`
-/// entry whose `job_id`, `presenter_id`, `output_file`, and
-/// `output_sha256` all exactly match -- a late-published file whose bytes
-/// merely LOOK right is not itself proof that the sidecar's own
-/// consent/enrollment-gated publish path actually ran and durably
-/// recorded it (fix round 4, P1.3 residual: "reconcile only against
-/// durable bound publication evidence ... do not fabricate a presenter or
-/// a success"). Pure over an already-parsed registry document, so it can
-/// be unit-tested without touching the real filesystem.
+/// True only if the registry contains an `active`, `kind: "pptx"` entry
+/// for this attempt AND the store intent it names is COMMITTED with
+/// every identity field matching -- the committed marker for a PPTX
+/// take is the store's COMMITTED intent state (fix round 7, integrated
+/// review, P1 publication authority), never the mere existence of the
+/// WAV at its final path. A late-published file whose bytes merely LOOK
+/// right is not itself proof that the sidecar's own store-mediated
+/// publish path actually ran and durably recorded it (fix round 4, P1.3
+/// residual: "reconcile only against durable bound publication
+/// evidence ... do not fabricate a presenter or a success"). Legacy
+/// `kind: "pptx_step"` rows (the pre-store local upsert's shape, no
+/// transaction) never confirm a publication. Pure over an already-parsed
+/// registry document, so it can be unit-tested without touching the real
+/// filesystem -- except for the intent file itself, which is read from
+/// disk (see `narration_intent_path`).
 fn registry_confirms_publication(
     registry: &Value,
     attempt_id: &str,
     presenter_id: &str,
+    project_id: &str,
+    step_id: &str,
     out_wav: &Path,
     audio_sha256: &str,
 ) -> bool {
+    let expected_destination = format!("PptxVideos/{project_id}/takes/{step_id}/{attempt_id}.wav");
+    // The path this attempt was told to publish to must itself be the
+    // store-owned destination for this (project, step, attempt) -- a
+    // row for the right identity at the wrong path proves nothing.
+    let mut expected_tail = PathBuf::from("PptxVideos");
+    expected_tail.push(project_id);
+    expected_tail.push("takes");
+    expected_tail.push(step_id);
+    expected_tail.push(format!("{attempt_id}.wav"));
+    if !out_wav.ends_with(&expected_tail) {
+        return false;
+    }
     let Some(outputs) = registry.get("outputs").and_then(|v| v.as_array()) else {
         return false;
     };
-    let expected_path = out_wav.to_string_lossy();
-    outputs.iter().any(|o| {
-        o.get("job_id").and_then(|v| v.as_str()) == Some(attempt_id)
-            && o.get("kind").and_then(|v| v.as_str()) == Some("pptx_step")
+    let Some(row) = outputs.iter().find(|o| {
+        o.get("kind").and_then(|v| v.as_str()) == Some("pptx")
+            && o.get("id").and_then(|v| v.as_str()) == Some(attempt_id)
             && o.get("status").and_then(|v| v.as_str()) == Some("active")
             && o.get("presenter_id").and_then(|v| v.as_str()) == Some(presenter_id)
-            && o.get("output_file").and_then(|v| v.as_str()) == Some(expected_path.as_ref())
-            && o.get("output_sha256")
+            && o.get("project_id").and_then(|v| v.as_str()) == Some(project_id)
+            && o.get("step_id").and_then(|v| v.as_str()) == Some(step_id)
+            && o.get("destination").and_then(|v| v.as_str()) == Some(expected_destination.as_str())
+            && o.get("content_sha256")
                 .and_then(|v| v.as_str())
                 .is_some_and(|h| h.eq_ignore_ascii_case(audio_sha256))
-    })
+    }) else {
+        return false;
+    };
+    let Some(transaction_id) = row.get("transaction_id").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    // The row alone is not proof: its `publication_state` is written at
+    // REGISTERED, before the audit event and the COMMITTED flip. The
+    // intent file is the durable record of whether the transaction
+    // actually committed.
+    let Ok(intent_path) = narration_intent_path(transaction_id) else {
+        return false;
+    };
+    let Ok(intent_text) = std::fs::read_to_string(&intent_path) else {
+        return false;
+    };
+    let Ok(intent) = serde_json::from_str::<Value>(&intent_text) else {
+        return false;
+    };
+    intent.get("state").and_then(|v| v.as_str()) == Some("COMMITTED")
+        && intent.get("kind").and_then(|v| v.as_str()) == Some("pptx")
+        && intent.get("id").and_then(|v| v.as_str()) == Some(attempt_id)
+        && intent.get("presenter_id").and_then(|v| v.as_str()) == Some(presenter_id)
+        && intent.get("project_id").and_then(|v| v.as_str()) == Some(project_id)
+        && intent.get("step_id").and_then(|v| v.as_str()) == Some(step_id)
+        && intent.get("destination").and_then(|v| v.as_str()) == Some(expected_destination.as_str())
+        && intent
+            .get("content_sha256")
+            .and_then(|v| v.as_str())
+            .is_some_and(|h| h.eq_ignore_ascii_case(audio_sha256))
+}
+
+/// Path to one store intent record: `<narration>/intents/<transaction_id>.json`.
+/// The transaction id comes from a registry row, never from a caller, and
+/// must be a bare file stem -- anything shaped like a path is refused
+/// rather than followed.
+fn narration_intent_path(transaction_id: &str) -> Result<PathBuf, String> {
+    if transaction_id.is_empty()
+        || transaction_id.contains('/')
+        || transaction_id.contains('\\')
+        || transaction_id.contains("..")
+    {
+        return Err(format!("invalid transaction id: {transaction_id:?}"));
+    }
+    let registry_path = narration_managed_outputs_path()?;
+    let narration_root = registry_path
+        .parent()
+        .ok_or_else(|| "managed-outputs path has no parent".to_string())?;
+    Ok(narration_root
+        .join("intents")
+        .join(format!("{transaction_id}.json")))
 }
 
 /// Windows reserved device names (case-insensitive), with or without a
@@ -350,13 +424,6 @@ fn validate_id_component(kind: &str, raw: &str) -> Result<String, String> {
     Ok(raw.to_string())
 }
 
-/// Resolves and validates the project-local output path for one attempt:
-/// `<cache_dir>/<project_id>/<step_id>/<attempt_id>.wav`. Every path
-/// component is validated independently via `validate_id_component`
-/// before any path is built, and the final resolved path is confirmed to
-/// still be contained under `cache_dir` (defense in depth against a
-/// reparse point or symlink planted at any level) before being handed to
-/// the sidecar.
 /// True if `meta` describes a reparse point (Windows: symlink, junction, or
 /// any other reparse tag; off Windows: a symlink). Checked via
 /// [`std::fs::symlink_metadata`] (never [`std::fs::metadata`], which would
@@ -378,6 +445,13 @@ fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
     }
 }
 
+/// Resolves and validates the project-local output path for one attempt:
+/// `PptxVideos/<project_id>/takes/<step_id>/<attempt_id>.wav` under the
+/// takes root. Every path component is validated independently via
+/// `validate_id_component` before any path is built, and the final
+/// resolved path is confirmed to still be contained under the project
+/// directory (defense in depth against a reparse point or symlink
+/// planted at any level) before being handed to the sidecar.
 fn resolve_attempt_wav_path(
     project_id: &str,
     step_id: &str,
@@ -385,44 +459,67 @@ fn resolve_attempt_wav_path(
 ) -> Result<PathBuf, String> {
     let project_id = validate_id_component("project_id", project_id)?;
     let step_id = validate_id_component("step_id", step_id)?;
-    let cache_dir = pptx_synthesis_cache_dir()?;
-    let canonical_cache_root = std::fs::canonicalize(&cache_dir)
-        .map_err(|e| format!("cannot resolve synthesis cache root: {e}"))?;
+    // Fix round 7 (integrated review, P1 publication authority): the
+    // take lives in the store-owned project tree, not the old synthesis
+    // cache. The project directory itself must already exist -- the
+    // command verifies real project/step membership before resolving,
+    // and this module must never invent a project directory for an
+    // unverified id -- so a reparse point planted at the project level
+    // is checked BEFORE canonicalizing (canonicalize would silently
+    // follow it and the escape would never be seen). Only the `takes/`
+    // and `<step_id>/` levels below it are created here, one level at a
+    // time with the fix-round-4 walk.
+    let takes_root = pptx_takes_root()?;
+    let project_dir = takes_root.join(project_id.as_str());
+    match std::fs::symlink_metadata(&project_dir) {
+        Ok(meta) => {
+            if is_reparse_point(&meta) || !meta.is_dir() {
+                return Err(
+                    "resolved synthesis output path escapes the project takes root (reparse point?)"
+                        .to_string(),
+                );
+            }
+        }
+        Err(e) => {
+            return Err(format!("cannot resolve synthesis project dir: {e}"));
+        }
+    }
+    let canonical_project_dir = std::fs::canonicalize(&project_dir)
+        .map_err(|e| format!("cannot resolve synthesis project dir: {e}"))?;
     // Fix round 4, P1.1 residual: the prior code built the full
     // `<project_id>/<step_id>` path and called `create_dir_all` on it in one
     // shot, only canonicalizing and checking containment AFTER both levels
     // were created -- so a reparse point planted at either level (by
-    // whatever created the cache tree, or by another process racing this
+    // whatever created the tree, or by another process racing this
     // one) would already have been traversed into and written through
     // before the escape was ever detected. Walk one level at a time instead:
     // before creating or descending into each level, confirm it doesn't
     // already exist as a reparse point. This closes the gap without
     // requiring the level to already exist (a real project's first
     // synthesis attempt legitimately needs both levels created fresh).
-    let mut dir = canonical_cache_root.clone();
-    for component in [project_id.as_str(), step_id.as_str()] {
+    let mut dir = canonical_project_dir.clone();
+    for component in ["takes", step_id.as_str()] {
         dir.push(component);
         match std::fs::symlink_metadata(&dir) {
             Ok(meta) => {
                 if is_reparse_point(&meta) || !meta.is_dir() {
                     return Err(
-                        "resolved synthesis cache path escapes the cache root (reparse point?)"
+                        "resolved synthesis output path escapes the project takes root (reparse point?)"
                             .to_string(),
                     );
                 }
             }
             Err(_) => {
                 std::fs::create_dir(&dir)
-                    .map_err(|e| format!("cannot create synthesis cache dir: {e}"))?;
+                    .map_err(|e| format!("cannot create synthesis takes dir: {e}"))?;
             }
         }
     }
     let canonical_step_dir = std::fs::canonicalize(&dir)
-        .map_err(|e| format!("cannot resolve synthesis cache dir: {e}"))?;
-    if !canonical_step_dir.starts_with(&canonical_cache_root) {
-        return Err(
-            "resolved synthesis cache path escapes the cache root (reparse point?)".to_string(),
-        );
+        .map_err(|e| format!("cannot resolve synthesis takes dir: {e}"))?;
+    if !canonical_step_dir.starts_with(&canonical_project_dir) {
+        return Err("resolved synthesis output path escapes the project takes root (reparse point?)"
+            .to_string());
     }
     // attempt_id is generated by this module, not caller-controlled, but
     // validate it too — any future caller-supplied attempt id must meet
@@ -956,7 +1053,7 @@ fn run_synthesis_blocking(
                         // over a take that is actually sitting on disk,
                         // durably published (fix round 3, P1.3 residual).
                         if out_wav.is_file() {
-                            return reconciled_late_publish_result(&out_wav, &attempt_id, &presenter_id);
+                            return reconciled_late_publish_result(&out_wav, &attempt_id, &presenter_id, &key.0, &key.1);
                         }
                         return failed_result(format!(
                             "synthesis exceeded {SYNTHESIS_TIMEOUT:?}"
@@ -1012,7 +1109,7 @@ fn run_synthesis_blocking(
         // the sidecar may have finished and published despite its
         // stdout/stderr pipe still being held open by a descendant.
         if out_wav.is_file() {
-            return reconciled_late_publish_result(&out_wav, &attempt_id, &presenter_id);
+            return reconciled_late_publish_result(&out_wav, &attempt_id, &presenter_id, &key.0, &key.1);
         }
         return failed_result(
             "could not confirm the sidecar's captured output within the reader join bound \
@@ -1036,7 +1133,7 @@ fn run_synthesis_blocking(
             // cancel's kill+wait can still lose a race against the
             // sidecar's own atomic rename.
             if out_wav.is_file() {
-                return reconciled_late_publish_result(&out_wav, &attempt_id, &presenter_id);
+                return reconciled_late_publish_result(&out_wav, &attempt_id, &presenter_id, &key.0, &key.1);
             }
             cancelled_result()
         }
@@ -1515,6 +1612,8 @@ fn reconciled_late_publish_result(
     out_wav: &Path,
     attempt_id: &str,
     presenter_id: &str,
+    project_id: &str,
+    step_id: &str,
 ) -> SynthesizeStepResult {
     let real_bytes = match std::fs::read(out_wav) {
         Ok(b) => b,
@@ -1554,7 +1653,15 @@ fn reconciled_late_publish_result(
         Ok(v) => v,
         Err(_) => serde_json::json!({"outputs": []}),
     };
-    if !registry_confirms_publication(&registry, attempt_id, presenter_id, out_wav, &real_digest) {
+    if !registry_confirms_publication(
+        &registry,
+        attempt_id,
+        presenter_id,
+        project_id,
+        step_id,
+        out_wav,
+        &real_digest,
+    ) {
         return failed_result(format!(
             "cancelled/timed out, and a late-published file exists at {out_wav:?} with a \
              verified RIFF/WAVE body and hash {real_digest}, but no matching active \
@@ -1870,25 +1977,60 @@ mod tests {
 
     // --- resolve_attempt_wav_path: two different projects never collide ---
 
+    /// Creates an (empty) project directory for `project_id` under the
+    /// real PptxVideos root, so `resolve_attempt_wav_path` -- which
+    /// refuses to invent a project directory for an unverified id --
+    /// can resolve under it. Deliberately left in place (like the old
+    /// cache dirs these tests used to create): removing it would race
+    /// parallel tests resolving under the same project id.
+    fn ensure_project_dir(project_id: &str) -> PathBuf {
+        let dir = crate::pptx_video::pptx_videos_root()
+            .unwrap()
+            .join(project_id);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     #[test]
     fn resolve_attempt_wav_path_keeps_same_step_id_separate_across_projects() {
+        ensure_project_dir("project-a");
+        ensure_project_dir("project-b");
         let p1 = resolve_attempt_wav_path("project-a", "slide-2", "att-1").unwrap();
         let p2 = resolve_attempt_wav_path("project-b", "slide-2", "att-2").unwrap();
-        assert_ne!(p1, p2, "the same step_id in two projects must never resolve to the same path");
+        assert_ne!(
+            p1, p2,
+            "the same step_id in two projects must never resolve to the same path"
+        );
         assert!(p1.to_string_lossy().contains("project-a"));
         assert!(p2.to_string_lossy().contains("project-b"));
+        assert!(p1.to_string_lossy().contains("takes"));
+        assert!(p1.ends_with("att-1.wav"));
     }
 
     #[test]
     fn resolve_attempt_wav_path_keeps_different_attempts_of_the_same_step_separate() {
+        ensure_project_dir("project-a");
         let p1 = resolve_attempt_wav_path("project-a", "slide-2", "att-1").unwrap();
         let p2 = resolve_attempt_wav_path("project-a", "slide-2", "att-2").unwrap();
-        assert_ne!(p1, p2, "two attempts of the same step must never share a filename");
+        assert_ne!(
+            p1, p2,
+            "two attempts of the same step must never share a filename"
+        );
     }
 
     #[test]
     fn resolve_attempt_wav_path_rejects_a_traversal_project_id() {
         assert!(resolve_attempt_wav_path("../escape", "slide-2", "att-1").is_err());
+    }
+
+    #[test]
+    fn resolve_attempt_wav_path_rejects_a_missing_project_dir() {
+        // Fix round 7: the project directory must already exist (the
+        // command verifies real membership before resolving) -- this
+        // module never invents one for an unverified id.
+        assert!(
+            resolve_attempt_wav_path("definitely-not-a-real-project", "slide-2", "att-1").is_err()
+        );
     }
 
     #[cfg(windows)]
@@ -1898,14 +2040,16 @@ mod tests {
         // `<project_id>/<step_id>` levels in one `create_dir_all` call and
         // only checked containment afterward -- so a reparse point already
         // planted at the project level would be traversed into (and the
-        // step directory created THROUGH it, outside the cache root) before
-        // the escape was ever detected. This plants a real Windows junction
-        // (`mklink /J`, no elevation required, unlike a symlink) and proves
-        // the new level-by-level check refuses to descend into it.
-        let cache_dir = pptx_synthesis_cache_dir().unwrap();
-        std::fs::create_dir_all(&cache_dir).unwrap();
+        // step directory created THROUGH it, outside the takes root)
+        // before the escape was ever detected. This plants a real Windows
+        // junction (`mklink /J`, no elevation required, unlike a symlink)
+        // and proves the project-level reparse check (which runs BEFORE
+        // canonicalizing, so the junction cannot be silently followed)
+        // refuses to descend into it.
+        let takes_root = pptx_takes_root().unwrap();
+        std::fs::create_dir_all(&takes_root).unwrap();
         let project_id = "test-resolve-junction-escape";
-        let link = cache_dir.join(project_id);
+        let link = takes_root.join(project_id);
         let outside = std::env::temp_dir().join("pptx-synth-junction-escape-target");
         std::fs::create_dir_all(&outside).unwrap();
         let _ = std::fs::remove_dir(&link); // in case a prior run left it
@@ -1916,12 +2060,12 @@ mod tests {
             Ok(s) if s.success() => {
                 let err = resolve_attempt_wav_path(project_id, "slide-9", "att-1").unwrap_err();
                 assert!(
-                    err.contains("escapes the cache root"),
+                    err.contains("escapes the project takes root"),
                     "expected the junction to be refused, got: {err}"
                 );
-                // The step directory must never have been created THROUGH
-                // the junction, outside the real cache root.
-                assert!(!outside.join("slide-9").exists());
+                // The takes/step directories must never have been created
+                // THROUGH the junction, outside the real takes root.
+                assert!(!outside.join("takes").exists());
                 let _ = std::fs::remove_dir(&link);
                 let _ = std::fs::remove_dir_all(&outside);
             }
@@ -2689,51 +2833,119 @@ mod tests {
     /// entries already present (read-modify-write, never a blind
     /// overwrite of a file other tests or a real local sidecar run might
     /// also be using).
-    fn write_registry_entry(attempt_id: &str, presenter_id: &str, output_file: &Path, output_sha256: &str) {
+    /// Writes one real v2 entry into the SAME real `managed-outputs.json`
+    /// `registry_confirms_publication` reads, preserving any other
+    /// entries already present (read-modify-write, never a blind
+    /// overwrite of a file other tests or a real local sidecar run might
+    /// also be using) -- plus the COMMITTED store intent the row names,
+    /// which is the committed marker (fix round 7, integrated review, P1
+    /// publication authority). Returns the transaction id, so callers can
+    /// rewrite the intent state for negative tests.
+    fn write_registry_entry(
+        attempt_id: &str,
+        presenter_id: &str,
+        project_id: &str,
+        step_id: &str,
+        output_file: &Path,
+        output_sha256: &str,
+    ) -> String {
+        let transaction_id = format!("tx-test-{attempt_id}");
+        let destination = format!("PptxVideos/{project_id}/takes/{step_id}/{attempt_id}.wav");
         let path = narration_managed_outputs_path().unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let mut doc: Value = std::fs::read_to_string(&path)
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_else(|| serde_json::json!({"version": 1, "outputs": []}));
+            .unwrap_or_else(|| serde_json::json!({"version": 2, "outputs": []}));
         let outputs = doc["outputs"].as_array_mut().unwrap();
-        outputs.retain(|o| o.get("job_id").and_then(|v| v.as_str()) != Some(attempt_id));
+        outputs.retain(|o| o.get("id").and_then(|v| v.as_str()) != Some(attempt_id));
         outputs.push(serde_json::json!({
-            "job_id": attempt_id, "kind": "pptx_step", "presenter_id": presenter_id,
-            "output_file": output_file.to_string_lossy(), "output_sha256": output_sha256,
-            "status": "active",
+            "kind": "pptx", "id": attempt_id, "presenter_id": presenter_id,
+            "project_id": project_id, "step_id": step_id,
+            "destination": destination, "content_sha256": output_sha256,
+            "transaction_id": transaction_id, "status": "active",
         }));
         std::fs::write(&path, serde_json::to_string(&doc).unwrap()).unwrap();
+        let intent_path = narration_intent_path(&transaction_id).unwrap();
+        std::fs::create_dir_all(intent_path.parent().unwrap()).unwrap();
+        let content_bytes = std::fs::metadata(output_file).map(|m| m.len()).unwrap_or(0);
+        let intent = serde_json::json!({
+            "version": 1, "transaction_id": transaction_id,
+            "kind": "pptx", "id": attempt_id, "presenter_id": presenter_id,
+            "project_id": project_id, "step_id": step_id,
+            "destination": destination, "content_sha256": output_sha256,
+            "content_bytes": content_bytes, "authorization": {}, "derivatives": [],
+            "state": "COMMITTED",
+            "created_at": "2026-12-03T00:00:00Z", "updated_at": "2026-12-03T00:00:00Z",
+            "history": [],
+        });
+        std::fs::write(&intent_path, serde_json::to_string(&intent).unwrap()).unwrap();
+        transaction_id
     }
 
+    /// Removes the registry row for `attempt_id` AND the intent file it
+    /// names (looked up from the row before removal), so no orphaned
+    /// COMMITTED intent can confirm a later test's file.
     fn remove_registry_entry(attempt_id: &str) {
-        let Ok(path) = narration_managed_outputs_path() else { return };
+        let Ok(path) = narration_managed_outputs_path() else {
+            return;
+        };
         let Some(mut doc) = std::fs::read_to_string(&path)
             .ok()
             .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         else {
             return;
         };
+        let mut transaction_id: Option<String> = None;
         if let Some(outputs) = doc["outputs"].as_array_mut() {
-            outputs.retain(|o| o.get("job_id").and_then(|v| v.as_str()) != Some(attempt_id));
+            for o in outputs.iter() {
+                if o.get("id").and_then(|v| v.as_str()) == Some(attempt_id) {
+                    transaction_id = o
+                        .get("transaction_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                }
+            }
+            outputs.retain(|o| o.get("id").and_then(|v| v.as_str()) != Some(attempt_id));
         }
         let _ = std::fs::write(&path, serde_json::to_string(&doc).unwrap());
+        if let Some(tx) = transaction_id {
+            if let Ok(intent_path) = narration_intent_path(&tx) {
+                let _ = std::fs::remove_file(&intent_path);
+            }
+        }
     }
 
     #[test]
     fn reconciled_late_publish_result_accepts_a_real_late_published_file_confirmed_in_the_registry() {
-        let tmp = std::env::temp_dir().join(format!(
-            "pptx-test-reconcile-ok-{}.wav",
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
-        ));
+        // The take lives at its real store-owned destination:
+        // PptxVideos/<project>/takes/<step>/<attempt>.wav (fix round 7).
+        let project_id = "test-reconcile-ok";
+        let step_id = "step-1";
+        let attempt_id = format!(
+            "att-reconcile-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        ensure_project_dir(project_id);
+        let out_wav = resolve_attempt_wav_path(project_id, step_id, &attempt_id).unwrap();
         let (bytes, expected_duration) = real_wav_bytes(16000);
-        std::fs::write(&tmp, &bytes).unwrap();
+        std::fs::write(&out_wav, &bytes).unwrap();
         use sha2::{Digest, Sha256};
         let digest = format!("{:x}", Sha256::digest(&bytes));
-        let attempt_id = format!("att-reconcile-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
-        write_registry_entry(&attempt_id, PRESENTER, &tmp, &digest);
+        write_registry_entry(
+            &attempt_id,
+            PRESENTER,
+            project_id,
+            step_id,
+            &out_wav,
+            &digest,
+        );
 
-        let r = reconciled_late_publish_result(&tmp, &attempt_id, PRESENTER);
+        let r =
+            reconciled_late_publish_result(&out_wav, &attempt_id, PRESENTER, project_id, step_id);
         assert_eq!(r.status, "ok");
         assert_eq!(r.attempt_id, Some(attempt_id.clone()));
         assert_eq!(r.presenter_id, Some(PRESENTER.to_string()));
@@ -2741,7 +2953,8 @@ mod tests {
         assert_eq!(r.audio_sha256, Some(digest));
 
         remove_registry_entry(&attempt_id);
-        std::fs::remove_file(&tmp).ok();
+        std::fs::remove_file(&out_wav).ok();
+        std::fs::remove_dir_all(crate::pptx_video::pptx_videos_root().unwrap().join(project_id)).ok();
     }
 
     #[test]
@@ -2760,7 +2973,7 @@ mod tests {
         let attempt_id = format!("att-noreg-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
         // Deliberately no write_registry_entry call for this attempt_id.
 
-        let r = reconciled_late_publish_result(&tmp, &attempt_id, PRESENTER);
+        let r = reconciled_late_publish_result(&tmp, &attempt_id, PRESENTER, "test-reconcile-noreg", "step-1");
         assert_eq!(r.status, "failed");
         assert!(
             r.failure_reason.unwrap().contains("uncertain"),
@@ -2774,7 +2987,7 @@ mod tests {
     fn reconciled_late_publish_result_fails_closed_on_a_missing_file() {
         let tmp = std::env::temp_dir().join("pptx-test-reconcile-missing-does-not-exist.wav");
         std::fs::remove_file(&tmp).ok();
-        let r = reconciled_late_publish_result(&tmp, "att-1", PRESENTER);
+        let r = reconciled_late_publish_result(&tmp, "att-1", PRESENTER, "test-reconcile-missing", "step-1");
         assert_eq!(r.status, "failed");
     }
 
@@ -2785,7 +2998,7 @@ mod tests {
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
         ));
         std::fs::write(&tmp, header_only_wav_bytes()).unwrap();
-        let r = reconciled_late_publish_result(&tmp, "att-1", PRESENTER);
+        let r = reconciled_late_publish_result(&tmp, "att-1", PRESENTER, "test-reconcile-header", "step-1");
         assert_eq!(r.status, "failed");
         std::fs::remove_file(&tmp).ok();
     }
@@ -2823,26 +3036,202 @@ mod tests {
 
     // --- registry_confirms_publication: pure unit coverage -----------------
 
+    // The new `registry_confirms_publication` also reads the store
+    // intent file the row names, so these "pure" tests write a real
+    // intent fixture next to the real registry path (the same file
+    // `narration_intent_path` resolves to) and remove it afterward.
+    // The out_wav path must end with the store-owned destination tail
+    // `PptxVideos/<project>/takes/<step>/<attempt>.wav`.
+
+    fn write_intent_fixture(transaction_id: &str, state: &str) {
+        let intent_path = narration_intent_path(transaction_id).unwrap();
+        std::fs::create_dir_all(intent_path.parent().unwrap()).unwrap();
+        let intent = serde_json::json!({
+            "version": 1, "transaction_id": transaction_id,
+            "kind": "pptx", "id": "att-1", "presenter_id": PRESENTER,
+            "project_id": "proj-1", "step_id": "step-1",
+            "destination": "PptxVideos/proj-1/takes/step-1/att-1.wav",
+            "content_sha256": "a".repeat(64),
+            "state": state,
+        });
+        std::fs::write(&intent_path, serde_json::to_string(&intent).unwrap()).unwrap();
+    }
+
+    fn remove_intent_fixture(transaction_id: &str) {
+        if let Ok(intent_path) = narration_intent_path(transaction_id) {
+            let _ = std::fs::remove_file(&intent_path);
+        }
+    }
+
+    fn v2_registry_row() -> Value {
+        serde_json::json!({"outputs": [
+            {"id": "att-1", "kind": "pptx", "presenter_id": PRESENTER,
+             "project_id": "proj-1", "step_id": "step-1",
+             "destination": "PptxVideos/proj-1/takes/step-1/att-1.wav",
+             "content_sha256": "a".repeat(64), "transaction_id": "tx-test-att-1",
+             "status": "active"},
+        ]})
+    }
+
+    fn v2_out_wav() -> &'static Path {
+        Path::new(
+            r"C:\Users\x\AppData\Local\FORGE Capture\PptxVideos\proj-1\takes\step-1\att-1.wav",
+        )
+    }
+
     #[test]
     fn registry_confirms_publication_requires_every_field_to_match_exactly() {
-        let reg = serde_json::json!({"outputs": [
-            {"job_id": "att-1", "kind": "pptx_step", "presenter_id": PRESENTER,
-             "output_file": "C:\\x.wav", "output_sha256": "a".repeat(64), "status": "active"},
-        ]});
-        assert!(registry_confirms_publication(&reg, "att-1", PRESENTER, Path::new("C:\\x.wav"), &"a".repeat(64)));
-        assert!(!registry_confirms_publication(&reg, "att-DIFFERENT", PRESENTER, Path::new("C:\\x.wav"), &"a".repeat(64)), "wrong attempt_id must not match");
-        assert!(!registry_confirms_publication(&reg, "att-1", "someone-else", Path::new("C:\\x.wav"), &"a".repeat(64)), "wrong presenter must not match");
-        assert!(!registry_confirms_publication(&reg, "att-1", PRESENTER, Path::new("C:\\y.wav"), &"a".repeat(64)), "wrong output path must not match");
-        assert!(!registry_confirms_publication(&reg, "att-1", PRESENTER, Path::new("C:\\x.wav"), &"b".repeat(64)), "wrong hash must not match");
+        let reg = v2_registry_row();
+        write_intent_fixture("tx-test-att-1", "COMMITTED");
+        let hash = "a".repeat(64);
+        assert!(registry_confirms_publication(
+            &reg,
+            "att-1",
+            PRESENTER,
+            "proj-1",
+            "step-1",
+            v2_out_wav(),
+            &hash
+        ));
+        assert!(
+            !registry_confirms_publication(
+                &reg,
+                "att-DIFFERENT",
+                PRESENTER,
+                "proj-1",
+                "step-1",
+                v2_out_wav(),
+                &hash
+            ),
+            "wrong attempt_id must not match"
+        );
+        assert!(
+            !registry_confirms_publication(
+                &reg,
+                "att-1",
+                "someone-else",
+                "proj-1",
+                "step-1",
+                v2_out_wav(),
+                &hash
+            ),
+            "wrong presenter must not match"
+        );
+        assert!(
+            !registry_confirms_publication(
+                &reg,
+                "att-1",
+                PRESENTER,
+                "proj-OTHER",
+                "step-1",
+                v2_out_wav(),
+                &hash
+            ),
+            "wrong project must not match"
+        );
+        assert!(
+            !registry_confirms_publication(
+                &reg,
+                "att-1",
+                PRESENTER,
+                "proj-1",
+                "step-OTHER",
+                v2_out_wav(),
+                &hash
+            ),
+            "wrong step must not match"
+        );
+        assert!(
+            !registry_confirms_publication(
+                &reg,
+                "att-1",
+                PRESENTER,
+                "proj-1",
+                "step-1",
+                Path::new(r"C:\y.wav"),
+                &hash
+            ),
+            "wrong output path must not match"
+        );
+        assert!(
+            !registry_confirms_publication(
+                &reg,
+                "att-1",
+                PRESENTER,
+                "proj-1",
+                "step-1",
+                v2_out_wav(),
+                &"b".repeat(64)
+            ),
+            "wrong hash must not match"
+        );
+        remove_intent_fixture("tx-test-att-1");
     }
 
     #[test]
     fn registry_confirms_publication_rejects_an_inactive_status() {
         let reg = serde_json::json!({"outputs": [
-            {"job_id": "att-1", "kind": "pptx_step", "presenter_id": PRESENTER,
-             "output_file": "C:\\x.wav", "output_sha256": "a".repeat(64), "status": "revoked"},
+            {"id": "att-1", "kind": "pptx", "presenter_id": PRESENTER,
+             "project_id": "proj-1", "step_id": "step-1",
+             "destination": "PptxVideos/proj-1/takes/step-1/att-1.wav",
+             "content_sha256": "a".repeat(64), "transaction_id": "tx-test-att-1",
+             "status": "revoked"},
         ]});
-        assert!(!registry_confirms_publication(&reg, "att-1", PRESENTER, Path::new("C:\\x.wav"), &"a".repeat(64)));
+        assert!(!registry_confirms_publication(
+            &reg,
+            "att-1",
+            PRESENTER,
+            "proj-1",
+            "step-1",
+            v2_out_wav(),
+            &"a".repeat(64)
+        ));
+    }
+
+    #[test]
+    fn registry_confirms_publication_rejects_a_row_without_a_committed_intent() {
+        // Fix round 7: the row alone is not proof -- its
+        // `publication_state` is written at REGISTERED, before the audit
+        // event and the COMMITTED flip. A PREPARED (or missing) intent
+        // must not confirm the publication.
+        let reg = v2_registry_row();
+        write_intent_fixture("tx-test-att-1", "PREPARED");
+        assert!(
+            !registry_confirms_publication(
+                &reg,
+                "att-1",
+                PRESENTER,
+                "proj-1",
+                "step-1",
+                v2_out_wav(),
+                &"a".repeat(64)
+            ),
+            "a PREPARED intent must not confirm"
+        );
+        remove_intent_fixture("tx-test-att-1");
+        assert!(
+            !registry_confirms_publication(
+                &reg,
+                "att-1",
+                PRESENTER,
+                "proj-1",
+                "step-1",
+                v2_out_wav(),
+                &"a".repeat(64)
+            ),
+            "a missing intent must not confirm"
+        );
+    }
+
+    #[test]
+    fn registry_confirms_publication_rejects_a_legacy_pptx_step_row() {
+        // Fix round 7: legacy `kind: "pptx_step"` rows (the pre-store
+        // local upsert's shape, no transaction) never confirm.
+        let reg = serde_json::json!({"outputs": [
+            {"job_id": "att-1", "kind": "pptx_step", "presenter_id": PRESENTER,
+             "output_file": r"C:\x.wav", "output_sha256": "a".repeat(64), "status": "active"},
+        ]});
+        assert!(!registry_confirms_publication(&reg, "att-1", PRESENTER, "proj-1", "step-1", v2_out_wav(), &"a".repeat(64)));
     }
 
     // --- run_synthesis_blocking's terminal-removal race, at the map/lock --

@@ -45,7 +45,6 @@ from narration_lib import (  # noqa: E402
     build_vtt,
     canonical_script_sha256,
     marker_path,
-    output_authority_lock,
     presenter_id_valid,
     presenter_lock,
     resolve_contained_path,
@@ -1688,112 +1687,64 @@ def _generate_segments(root, job_dir, script, presenter_id, checkpoints_dir,
     return segment_results, segment_wavs
 
 
-def _load_managed_outputs_registry(root: Path) -> dict:
-    path = root / "managed-outputs.json"
-    doc = {"version": 1, "outputs": []}
-    if path.is_file():
-        # Fix round 4 (P1.2 residual): a malformed registry file used to
-        # be silently reset to empty here, which would durably DELETE
-        # every other presenter's/job's previously-recorded output the
-        # instant any single PPTX attempt happened to publish next --
-        # real data loss masquerading as a no-op. Fail loudly instead;
-        # the caller is inside `presenter_lock` and this exception
-        # propagates up to `synthesize_text`'s caller as a genuine
-        # failure, never a silently-accepted "ok" over a corrupted
-        # registry. (Full cross-writer registry coordination --
-        # `upsert_managed_output`'s job-render path writes the same file
-        # under no shared lock at all -- is broader than this fix round;
-        # not attempted here.)
-        doc = load_json(path)
-    return doc
-
-
-def conflicting_pptx_managed_output(doc: dict, attempt_id: str, output_file: str) -> dict | None:
-    """Fix round 5 (P1.1 residual #2, direction-reversal from fix round
-    4): round 4 keyed registry dedup on `(job_id, output_file)`
-    specifically so a colliding attempt_id across two DIFFERENT
-    destinations would no longer drop the other destination's row -- but
-    the reviewer was explicit that this "converts an identity collision
-    into two active rows instead of refusing it." Attempt identity must
-    be globally unambiguous within this managed-output authority domain:
-    the SAME attempt_id is only ever allowed to refer to the SAME
-    output_file (an idempotent re-publish of the same take); the same
-    attempt_id appearing with a DIFFERENT output_file is a genuine
-    conflict. Returns the conflicting existing row, or ``None`` if there
-    is none. Extracted as its own function (fix round 5) so
-    ``_publish_synthesis_output`` can run this check BEFORE the
-    irreversible ``os.replace``, not only inside the registry write that
-    follows it -- raising only after the file was already renamed into
-    place would both leave an unregistered orphan final file on disk and
-    break ``synthesize_text``'s documented "never raises" contract."""
-    existing = [o for o in doc.get("outputs", [])
-                if isinstance(o, dict) and o.get("job_id") == attempt_id]
-    conflicting = [o for o in existing if o.get("output_file") != output_file]
-    return conflicting[0] if conflicting else None
-
-
-def upsert_pptx_managed_output(root: Path, presenter_id: str, attempt_id: str,
-                               output_file: str, output_sha256: str) -> None:
-    """Record a completed PPTX step-synthesis take in the SAME
-    ``managed-outputs.json`` registry ``upsert_managed_output`` writes for
-    job renders (fix round 2, P1 consent lifecycle: "ensure the revocation
-    inventory offers explicit deletion of project-owned derivatives" --
-    the revocation transaction must see PPTX takes in the one place it
-    already reads, not a second untracked registry). Keyed by
-    ``attempt_id`` (the PPTX equivalent of ``job_id`` -- there is no job
-    for an ad-hoc text synthesis), tagged ``kind: "pptx_step"`` so a
-    consumer can tell the two shapes apart without guessing from the
-    output path. Raises ``RuntimeError`` if `attempt_id` already names a
-    different destination (see ``conflicting_pptx_managed_output``) --
-    callers that must not raise past a well-defined boundary (e.g.
-    ``_publish_synthesis_output``) check that function themselves first,
-    before taking any irreversible action, rather than relying on this
-    raise as their only guard."""
-    doc = _load_managed_outputs_registry(root)
-    conflicting = conflicting_pptx_managed_output(doc, attempt_id, output_file)
-    if conflicting:
-        raise RuntimeError(
-            f"attempt_id {attempt_id!r} is already registered against a "
-            f"different output_file ({conflicting.get('output_file')!r}); "
-            f"refusing to register it again against {output_file!r}"
-        )
-    outputs = [o for o in doc.get("outputs", [])
-               if not (isinstance(o, dict) and o.get("job_id") == attempt_id
-                       and o.get("output_file") == output_file)]
-    outputs.append({
-        "job_id": attempt_id,
-        "kind": "pptx_step",
-        "presenter_id": presenter_id,
-        "output_file": output_file,
-        "output_sha256": output_sha256,
-        "status": "active",
-        "published_at": utc_now(),
-        "saved_to_forge": False,
-    })
-    doc["version"] = 1
-    doc["outputs"] = outputs
-    write_json(root / "managed-outputs.json", doc)
-
-
 def _publish_synthesis_output(root: Path, presenter_id: str, attempt_id: str,
                               partial_wav: Path, final_wav: Path,
-                              ffprobe_bin: str) -> tuple[bool, str | None, str | None, float | None]:
-    """Fix round 2, P1 consent lifecycle: stage-then-publish under the
-    SAME presenter lock ``process_job`` uses for its own completion gate,
-    with a LIVE consent re-check inside that lock -- a revocation that
-    lands during the (unlocked, seconds-long) model work above must still
-    close the gate before anything reaches ``final_wav`` or the managed
-    inventory. Returns ``(published, failure_reason, audio_sha256,
-    duration_sec)``. On any failure this deletes only ``partial_wav``
-    (this attempt's own private file) and never touches ``final_wav`` or
-    any other attempt's bytes -- a revoked/failed publish leaves the
-    cache exactly as it was before this call, never a half-written take.
+                              ffprobe_bin: str, *, project_id: str,
+                              step_id: str, authorization: dict
+                              ) -> tuple[bool, str | None, str | None, float | None]:
+    """Fix round 7 (integrated review, P1 publication authority): the PPTX
+    take is now published through the SHARED durable publication store
+    (``managed_output_store.publish_output(kind="pptx", ...)``, merged
+    #873). The local ``upsert_pptx_managed_output`` that rewrote
+    ``managed-outputs.json`` directly, the local conflict check, and the
+    bare ``os.replace`` that exposed the final WAV before any registry
+    write are all gone -- this function no longer touches the registry
+    file itself at all.
 
-    Fix round 3, P1.2 residual: also re-checks that ENROLLMENT is still
-    active inside this same lock -- consent alone does not prove the
-    presenter remains a qualified, enrolled voice (a revoked/expired
-    enrollment with consent still nominally active must not publish
-    either).
+    Contract, in the store's own terms:
+    - The caller holds the presenter lock; ``publish_output`` takes the
+      shared registry lock (legal order presenter -> registry), so this
+      publication serializes against every other managed-output writer,
+      not just other PPTX attempts.
+    - ``authorization`` is the EXACT snapshot ``capture_authorization``
+      took at dispatch (before any model work, in ``synthesize_text``);
+      the store re-verifies it -- consent receipt version/artifact/scope,
+      enrollment, model id/version/code commit, weights, reference
+      audio, preprocessing, speaker embedding -- under the registry
+      guard, so a revocation, re-grant, or model-identity change that
+      lands mid-synthesis invalidates the work at publish time. The
+      project fence is re-checked under the same guard.
+    - The final WAV's destination is the store-owned
+      ``PptxVideos/<project_id>/takes/<step_id>/<attempt_id>.wav`` -- the
+      take now lives in the project tree the store owns, not in the
+      ``pptx-narration-audio`` cache the store cannot own. The rename
+      into that destination happens inside ``write_finals`` -- after the
+      durable PREPARED intent is persisted and under the registry lock --
+      so a crash after the rename leaves an unresolved intent recovery
+      owns (commit when the bytes + row agree, abort + delete when the
+      publication provably never completed), never a visible
+      unregistered output.
+    - The committed marker is the store's COMMITTED intent state: no
+      consumer may treat the WAV as published on file existence alone.
+      The Rust side (``registry_confirms_publication``) requires the
+      registry row AND the intent in state COMMITTED AND live bytes
+      matching the row -- the same gate the store's own ``check_access``
+      enforces. There is deliberately no separate marker file to
+      disagree with the intent: a crash between the audit step and the
+      COMMITTED flip is finished idempotently by recovery, which a
+      sidecar-owned marker file could not be.
+    - Every store failure maps to the documented never-raises failure
+      tuple ``(False, "publish_failed: ...", None, None)``. On refusal
+      the registry has no row for this attempt and the final path is
+      untouched: only this attempt's own private partial is deleted,
+      and ``final_wav`` is never deleted -- after an intent exists it
+      belongs to recovery, before one exists it belongs to whoever
+      published it. The exact-replay case (same attempt, same bytes,
+      same authorization, already COMMITTED) returns success without
+      touching the finals.
+
+    Returns ``(published, failure_reason, audio_sha256, duration_sec)``.
+    Never raises.
     """
     if not presenter_id_valid(presenter_id):
         partial_wav.unlink(missing_ok=True)
@@ -1820,50 +1771,85 @@ def _publish_synthesis_output(root: Path, presenter_id: str, attempt_id: str,
         if duration_sec is None or duration_sec <= 0:
             partial_wav.unlink(missing_ok=True)
             return False, f"could not measure duration of {partial_wav}", None, None
-        # Fix round 4 (P1.1 residual): the existence check callers run
-        # before invoking synthesis at all is preflight-only and races
-        # against a second concurrent caller targeting the same
-        # destination.
-        #
-        # Fix round 5 (P1.1 residual #3): `presenter_lock` alone does NOT
-        # make this section race-free -- it is keyed by `presenter_id`,
-        # so two DIFFERENT presenters racing to publish to the exact same
-        # `final_wav` each hold a DIFFERENT lock and neither excludes the
-        # other; both could observe "absent" and both `os.replace`, the
-        # second silently clobbering the first. `output_authority_lock`
-        # is keyed by the destination path itself, so it genuinely
-        # serializes this check-then-replace against ANY other caller
-        # racing on the SAME destination, regardless of presenter.
-        with output_authority_lock(root, str(final_wav)):
-            if final_wav.is_file():
-                partial_wav.unlink(missing_ok=True)
-                return False, "final_already_published", None, None
-            # Fix round 5 (P1.1 residual #2): check the registry for a
-            # conflicting attempt_id BEFORE the irreversible os.replace
-            # below, not only inside the write that follows it -- raising
-            # only after the rename would leave an unregistered orphan
-            # final file on disk AND break this function's/`synthesize_
-            # text`'s documented never-raises contract. A real conflict
-            # is reported as a normal failure tuple, exactly like every
-            # other check in this gated section.
-            registry_doc = _load_managed_outputs_registry(root)
-            conflict = conflicting_pptx_managed_output(registry_doc, attempt_id, str(final_wav))
-            if conflict:
-                partial_wav.unlink(missing_ok=True)
-                return False, "attempt_id_conflicts_with_different_destination", None, None
+        # The store destination is derived from the attempt identity, not
+        # from whatever path string the caller handed in: the final WAV
+        # must be exactly the store-owned path for this (project, step,
+        # attempt), or the store's destination verification would fail
+        # AFTER the rename -- leaving a stray file at a path recovery
+        # does not own. Refuse up front instead.
+        destination = (f"PptxVideos/{project_id}/takes/{step_id}/"
+                       f"{attempt_id}.wav")
+        if (final_wav.name != f"{attempt_id}.wav"
+                or final_wav.parent.name != step_id
+                or final_wav.parent.parent.name != "takes"
+                or final_wav.parent.parent.parent.name != project_id):
+            partial_wav.unlink(missing_ok=True)
+            return False, "final_wav_does_not_match_store_destination", None, None
+        try:
             audio_sha256 = sha256_file(partial_wav)
-            # Atomic publish: same filesystem rename, never a copy -- the
-            # take is either fully absent or fully present at final_wav,
-            # never partially written there.
-            os.replace(partial_wav, final_wav)
-            upsert_pptx_managed_output(root, presenter_id, attempt_id,
-                                       str(final_wav), audio_sha256)
-            append_audit(root, {"event": "pptx_step_synthesized",
-                                "presenter_id": presenter_id,
-                                "attempt_id": attempt_id,
-                                "audio_sha256": audio_sha256,
-                                "duration_sec": round(duration_sec, 3)})
-            return True, None, audio_sha256, round(duration_sec, 3)
+            content_bytes = partial_wav.stat().st_size
+        except OSError:
+            partial_wav.unlink(missing_ok=True)
+            return False, "synthesis_output_missing", None, None
+
+        def write_finals():
+            # Runs under the registry lock, after the durable PREPARED
+            # intent exists. A final already sitting at the destination
+            # is a conflict, not something to overwrite: raise, and the
+            # intent stays PREPARED for recovery (which quarantines it
+            # against the committed take that owns those bytes rather
+            # than deleting either).
+            if final_wav.is_file():
+                raise store.RegistryError(
+                    "final_already_published: a final take already sits "
+                    f"at {final_wav}")
+            try:
+                os.replace(partial_wav, final_wav)
+            except OSError as exc:
+                raise store.RegistryError(
+                    f"could not move staged take to {final_wav}: {exc}")
+
+        def mark_committed():
+            # No separate marker file: the store's COMMITTED intent state
+            # IS the committed marker (see the docstring). Nothing to
+            # flip here -- the store transitions the intent to COMMITTED
+            # immediately after this callback returns.
+            return None
+
+        try:
+            store.publish_output(
+                root, kind="pptx", row_id=attempt_id,
+                presenter_id=presenter_id,
+                project_id=project_id, step_id=step_id,
+                destination=destination,
+                content_sha256=audio_sha256,
+                content_bytes=content_bytes,
+                authorization=authorization,
+                write_finals=write_finals,
+                mark_committed=mark_committed,
+                audit_event={"event": "pptx_step_synthesized",
+                             "presenter_id": presenter_id,
+                             "attempt_id": attempt_id,
+                             "audio_sha256": audio_sha256,
+                             "duration_sec": round(duration_sec, 3)})
+        except store.RegistryError as exc:
+            # Never raises: every store refusal -- fence, authorization
+            # mismatch/unavailable, conflict, finals failure, registry
+            # HOLD -- maps to the failure tuple. The registry has no row
+            # for this attempt and the final path is untouched (see the
+            # docstring); only this attempt's own private partial is
+            # cleaned up. The partial may already be gone (moved by a
+            # write_finals that ran before a later store step failed) --
+            # missing_ok covers that, and any file at the destination
+            # belongs to the unresolved intent recovery owns.
+            partial_wav.unlink(missing_ok=True)
+            return False, f"publish_failed: {exc}", None, None
+        # Success -- including an exact replay, where publish_output
+        # returned the existing row without moving anything. A replay
+        # leaves this attempt's redundant partial behind (its bytes are
+        # already the published take); remove it.
+        partial_wav.unlink(missing_ok=True)
+        return True, None, audio_sha256, round(duration_sec, 3)
 
 
 def synthesize_text(root: Path, presenter_id: str, text: str, out_wav: Path,
@@ -1933,41 +1919,47 @@ def synthesize_text(root: Path, presenter_id: str, text: str, out_wav: Path,
     # point.
     if not attempt_id or not attempt_id_valid(attempt_id):
         return {"status": "failed", "failure_reason": "invalid_attempt_id"}
-    cache_root_env = os.environ.get("LOCALAPPDATA")
-    if not cache_root_env:
-        return {"status": "failed", "failure_reason": "synthesis_cache_root_unavailable"}
-    cache_root = Path(cache_root_env) / "FORGE Capture" / "pptx-narration-audio"
-    contained_parent = resolve_contained_path(out_wav, cache_root)
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if not local_app_data:
+        return {"status": "failed", "failure_reason": "synthesis_takes_root_unavailable"}
+    # Fix round 7 (integrated review, P1 publication authority): the
+    # final WAV now lives in the project tree the shared store owns --
+    # <LOCALAPPDATA>/FORGE Capture/PptxVideos/<project>/takes/<step>/
+    # <attempt>.wav -- not in the pptx-narration-audio cache the store
+    # cannot own (see `_publish_synthesis_output`). The containment +
+    # shape checks below enforce exactly that tree.
+    takes_root = Path(local_app_data) / "FORGE Capture" / "PptxVideos"
+    contained_parent = resolve_contained_path(out_wav, takes_root)
     if contained_parent is None:
         return {"status": "failed",
-                "failure_reason": "out_wav_escapes_synthesis_cache_root"}
+                "failure_reason": "out_wav_escapes_pptx_takes_root"}
     if out_wav.name != f"{attempt_id}.wav":
         return {"status": "failed",
                 "failure_reason": "out_wav_name_does_not_match_attempt_id"}
     # Fix round 4 (P1.1 residual): containment alone only proves out_wav is
-    # SOMEWHERE under the cache root -- it says nothing about the SHAPE of
+    # SOMEWHERE under the takes root -- it says nothing about the SHAPE of
     # that location. Without this, a direct (non-Rust-mediated) CLI caller
     # could point --out-wav at an arbitrary in-root hierarchy (too shallow,
     # too deep, or with a non-identity-shaped segment), which the
     # containment check alone would happily accept. The Rust layer only
-    # ever constructs `<cache_root>/<project_id>/<step_id>/<attempt_id>.wav`
-    # (see `resolve_attempt_wav_path`); require that exact, fixed shape
-    # here too, so the standalone CLI path enforces the same structural
-    # ownership boundary rather than trusting whatever path string it is
-    # handed.
+    # ever constructs `<takes_root>/<project_id>/takes/<step_id>/
+    # <attempt_id>.wav` (see `resolve_attempt_wav_path`); require that
+    # exact, fixed shape here too, so the standalone CLI path enforces
+    # the same structural ownership boundary rather than trusting whatever
+    # path string it is handed.
     try:
         # `contained_parent` is the resolved FULL FILE path (parent dir +
         # filename, see `resolve_contained_path`'s return value) -- drop
         # the filename itself before measuring the directory depth, or
         # every real, correctly-shaped call would be off by one component.
-        rel_parts = contained_parent.parent.relative_to(cache_root.resolve()).parts
+        rel_parts = contained_parent.parent.relative_to(takes_root.resolve()).parts
     except (OSError, ValueError):
         return {"status": "failed",
-                "failure_reason": "out_wav_escapes_synthesis_cache_root"}
-    if len(rel_parts) != 2:
+                "failure_reason": "out_wav_escapes_pptx_takes_root"}
+    if len(rel_parts) != 3 or rel_parts[1] != "takes":
         return {"status": "failed",
                 "failure_reason": "out_wav_hierarchy_shape_invalid"}
-    project_id, step_id = rel_parts
+    project_id, _takes, step_id = rel_parts
     if not attempt_id_valid(project_id) or not attempt_id_valid(step_id):
         return {"status": "failed",
                 "failure_reason": "out_wav_hierarchy_shape_invalid"}
@@ -1981,7 +1973,7 @@ def synthesize_text(root: Path, presenter_id: str, text: str, out_wav: Path,
     # (same on-disk project.json, same structural/membership rules -- see
     # narration_lib.verify_project_owns_step) rather than trusting path
     # shape as a stand-in for real membership.
-    if not verify_project_owns_step(cache_root_env, project_id, step_id):
+    if not verify_project_owns_step(local_app_data, project_id, step_id):
         return {"status": "failed",
                 "failure_reason": "out_wav_hierarchy_not_owned"}
     # No-clobber: an existing FINAL take at this exact path is never
@@ -1991,6 +1983,21 @@ def synthesize_text(root: Path, presenter_id: str, text: str, out_wav: Path,
     # rather than trusting that guarantee blindly.
     if out_wav.is_file():
         return {"status": "failed", "failure_reason": "out_wav_already_exists"}
+    # Fix round 7 (integrated review, P1 publication authority):
+    # capture/bind the exact authorization + model provenance at
+    # dispatch, BEFORE any model work (and before the tmp/partial
+    # reservation below) -- this snapshot is what
+    # ``_publish_synthesis_output`` hands to the shared store, which
+    # re-verifies it under the registry guard at publish time. A
+    # snapshot that cannot be captured (consent artifact replaced,
+    # enrollment/model identity changed or unreadable) refuses the
+    # synthesis outright, never starts model work on an authorization
+    # it cannot prove.
+    try:
+        authorization = store.capture_authorization(root, presenter_id)
+    except store.RegistryError as exc:
+        return {"status": "failed",
+                "failure_reason": f"authorization_capture_failed: {exc}"}
     out_wav.parent.mkdir(parents=True, exist_ok=True)
     # Private working area, keyed by attempt_id (fix round 4: attempt_id
     # is now always present, validated above -- no more "manual CLI run
@@ -2087,7 +2094,8 @@ def synthesize_text(root: Path, presenter_id: str, text: str, out_wav: Path,
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
     published, pub_reason, audio_sha256, duration_sec = _publish_synthesis_output(
-        root, presenter_id, attempt_key, partial_wav, out_wav, ffprobe_bin)
+        root, presenter_id, attempt_key, partial_wav, out_wav, ffprobe_bin,
+        project_id=project_id, step_id=step_id, authorization=authorization)
     if not published:
         return {"status": "failed", "failure_reason": pub_reason}
     rtf = gen_sec / duration_sec

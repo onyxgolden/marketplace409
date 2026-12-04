@@ -1,0 +1,550 @@
+// Fix round 7 (integrated review, P1 request correlation): the synthetic
+// IPC test for the production handler layer
+// (ui/pptx-narration-handlers.js). The Rust command and its
+// `pptx-synthesis-started` event are real, but no browser or sidecar
+// runs here — the transport is faked (`listen`/`invoke` spies) and the
+// test drives the full handler sequence through them: listener
+// registration before dispatch, started-event binding, result
+// application, and cancellation. Every case asserts on the MANIFEST the
+// handler publishes (via `onManifest`), never on a helper called
+// directly — a helper-only test is exactly what this fix round closes.
+//
+// The fake `invoke` is deferred per call (a `{ promise, resolve,
+// reject }` triple), so the test controls the exact interleaving of
+// started event vs. result — including a result that arrives BEFORE
+// any started event, and a started event that arrives AFTER the result
+// already settled.
+import { describe, it, expect } from "vitest";
+import { createPptxSynthesisHandler } from "../pptx-narration-handlers.js";
+import { createProjectManifest, slideIdForIndex } from "../pptx-project-core.js";
+import {
+  buildInitialSteps,
+  findStep,
+  setInitialSteps,
+} from "../pptx-narration-core.js";
+
+const PROJECT_ID = "proj-1";
+const PRESENTER = "tyler";
+
+function slide({ index, title, text, speakerNotes, selected = true }) {
+  return {
+    id: slideIdForIndex(index),
+    index,
+    partPath: `ppt/slides/slide${index + 1}.xml`,
+    title: title || "",
+    text: text || [],
+    speakerNotes: speakerNotes || "",
+    selected,
+    render: null,
+    warnings: [],
+  };
+}
+
+function fixtureManifest() {
+  const manifest = createProjectManifest({
+    id: PROJECT_ID,
+    title: "Q3 Deck",
+    source: { fileName: "q3.pptx", sha256: "a".repeat(64), sizeBytes: 100, slideCount: 1 },
+    slides: [slide({ index: 0, title: "Cover slide", text: ["Welcome"], speakerNotes: "Say hello warmly." })],
+  });
+  return setInitialSteps(manifest, buildInitialSteps(manifest));
+}
+
+function okResult(attemptId) {
+  return {
+    status: "ok",
+    attemptId,
+    presenterId: PRESENTER,
+    audioPath: `C:\\FORGE Capture\\PptxVideos\\${PROJECT_ID}\\takes\\step-x\\${attemptId}.wav`,
+    audioSha256: "a".repeat(64),
+    durationSec: 2.5,
+    realTimeFactor: 0.5,
+    failureReason: null,
+  };
+}
+
+/** A fake Tauri transport: `listen` captures the started-event handler
+ * (and a spy unlisten), `invoke` records calls and resolves/rejects
+ * them only when the test says so, via `deferInvoke`. */
+function makeTransport() {
+  const listenCalls = [];
+  const unlistenCalls = [];
+  const invokeCalls = [];
+  const deferred = [];
+  let startedHandler = null;
+  let invokeImpl = null;
+  const listen = (event, handler) => {
+    listenCalls.push(event);
+    startedHandler = handler;
+    return () => {
+      unlistenCalls.push(event);
+    };
+  };
+  const invoke = (cmd, args) => {
+    invokeCalls.push({ cmd, args });
+    if (invokeImpl) return invokeImpl(cmd, args);
+    let resolve;
+    let reject;
+    const promise = new Promise((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    deferred.push({ cmd, args, resolve, reject });
+    return promise;
+  };
+  const emitStarted = (payload, raw = false) =>
+    startedHandler(raw ? payload : { event: "pptx-synthesis-started", id: 1, payload });
+  return {
+    listen,
+    invoke,
+    listenCalls,
+    unlistenCalls,
+    invokeCalls,
+    deferred,
+    emitStarted,
+    setInvokeImpl(fn) {
+      invokeImpl = fn;
+    },
+  };
+}
+
+function makeHarness() {
+  let manifest = fixtureManifest();
+  const stepId = manifest.steps.find((s) => s.kind === "slide").id;
+  const transport = makeTransport();
+  const handler = createPptxSynthesisHandler({
+    projectId: PROJECT_ID,
+    listen: transport.listen,
+    invoke: transport.invoke,
+    getManifest: () => manifest,
+    onManifest: (next) => {
+      manifest = next;
+    },
+  });
+  return {
+    handler,
+    transport,
+    stepId,
+    get manifest() {
+      return manifest;
+    },
+    step() {
+      return findStep(manifest, stepId);
+    },
+  };
+}
+
+function synthesizeDeferred(h, presenterId = PRESENTER) {
+  const promise = h.handler.synthesize(h.stepId, presenterId);
+  const call = h.transport.invokeCalls.find((c) => c.cmd === "pptx_video_synthesize_step");
+  const token = h.step().synthesisRequestToken;
+  return { promise, call, token };
+}
+
+describe("createPptxSynthesisHandler", () => {
+  it("registers the pptx-synthesis-started listener before any dispatch", () => {
+    const h = makeHarness();
+    expect(h.transport.listenCalls).toEqual(["pptx-synthesis-started"]);
+    expect(h.transport.invokeCalls).toEqual([]);
+    h.handler.dispose();
+  });
+
+  it("runs the happy path: dispatch, started-event binding, ok result applied", async () => {
+    const h = makeHarness();
+    const { promise, call, token } = synthesizeDeferred(h);
+    expect(call.args).toEqual({
+      dto: {
+        projectId: PROJECT_ID,
+        stepId: h.stepId,
+        presenterId: PRESENTER,
+        text: "Say hello warmly.",
+        requestToken: token,
+      },
+    });
+    // The started event binds the backend-minted attemptId into the
+    // dispatch-time snapshot before the result lands.
+    h.transport.emitStarted({
+      projectId: PROJECT_ID,
+      stepId: h.stepId,
+      attemptId: "att-1",
+      requestToken: token,
+    });
+    expect(h.step().synthesisRequestSnapshot.attemptId).toBe("att-1");
+    h.transport.deferred[0].resolve(okResult("att-1"));
+    await promise;
+    const step = h.step();
+    expect(step.audio).toMatchObject({
+      attemptId: "att-1",
+      presenterId: PRESENTER,
+      audioSha256: "a".repeat(64),
+      durationSec: 2.5,
+      synthesizedText: "Say hello warmly.",
+    });
+    expect(step.needsSynthesis).toBe(false);
+    expect(step.synthesisRequestToken).toBeNull();
+    expect(step.synthesisError).toBeNull();
+    h.handler.dispose();
+  });
+
+  it("accepts a started event delivered as a bare payload (no envelope)", async () => {
+    const h = makeHarness();
+    const { promise, token } = synthesizeDeferred(h);
+    h.transport.emitStarted(
+      { projectId: PROJECT_ID, stepId: h.stepId, attemptId: "att-1", requestToken: token },
+      true,
+    );
+    expect(h.step().synthesisRequestSnapshot.attemptId).toBe("att-1");
+    h.transport.deferred[0].resolve(okResult("att-1"));
+    await promise;
+    expect(h.step().audio.attemptId).toBe("att-1");
+    h.handler.dispose();
+  });
+
+  it("ignores a started event for a foreign project", async () => {
+    const h = makeHarness();
+    const before = h.manifest;
+    h.transport.emitStarted({
+      projectId: "proj-OTHER",
+      stepId: h.stepId,
+      attemptId: "att-1",
+      requestToken: "req-foreign",
+    });
+    expect(h.manifest).toBe(before);
+    h.handler.dispose();
+  });
+
+  it("ignores a started event for a foreign step", async () => {
+    const h = makeHarness();
+    const { promise, token } = synthesizeDeferred(h);
+    const before = h.manifest;
+    h.transport.emitStarted({
+      projectId: PROJECT_ID,
+      stepId: "step-nope",
+      attemptId: "att-1",
+      requestToken: token,
+    });
+    expect(h.manifest).toBe(before);
+    h.transport.deferred[0].resolve(okResult("att-1"));
+    // No start was ever bound for this request, so the result must
+    // fail closed rather than apply on file existence alone.
+    await promise;
+    expect(h.step().audio).toBeNull();
+    expect(h.step().synthesisError).toMatch(/no synthesis-started event/);
+    h.handler.dispose();
+  });
+
+  it("ignores a stale token: an old start and an old result never touch the current request", async () => {
+    const h = makeHarness();
+    const first = synthesizeDeferred(h);
+    const firstToken = first.token;
+    // A second request supersedes the first before either settles.
+    const second = synthesizeDeferred(h);
+    expect(second.token).not.toBe(firstToken);
+    // The first request's started event arrives late: stale, ignored.
+    const beforeStaleStart = h.manifest;
+    h.transport.emitStarted({
+      projectId: PROJECT_ID,
+      stepId: h.stepId,
+      attemptId: "att-STALE",
+      requestToken: firstToken,
+    });
+    expect(h.manifest).toBe(beforeStaleStart);
+    expect(h.step().synthesisRequestSnapshot.attemptId).toBeUndefined();
+    // The current request's own start binds.
+    h.transport.emitStarted({
+      projectId: PROJECT_ID,
+      stepId: h.stepId,
+      attemptId: "att-2",
+      requestToken: second.token,
+    });
+    expect(h.step().synthesisRequestSnapshot.attemptId).toBe("att-2");
+    // The stale request's ok result arrives: ignored (stale token).
+    h.transport.deferred[0].resolve(okResult("att-STALE"));
+    await first.promise;
+    expect(h.step().audio).toBeNull();
+    expect(h.step().synthesisRequestToken).toBe(second.token);
+    // The current request's result applies.
+    h.transport.deferred[1].resolve(okResult("att-2"));
+    await second.promise;
+    expect(h.step().audio.attemptId).toBe("att-2");
+    h.handler.dispose();
+  });
+
+  it("rejects a result that arrives with no started event, and ignores the late start after it", async () => {
+    const h = makeHarness();
+    const { promise, token } = synthesizeDeferred(h);
+    // Reordered: the result arrives BEFORE any started event.
+    h.transport.deferred[0].resolve(okResult("att-1"));
+    await promise;
+    const step = h.step();
+    expect(step.audio).toBeNull();
+    expect(step.synthesisError).toMatch(/no synthesis-started event/);
+    expect(step.synthesisRequestToken).toBeNull();
+    // The started event arrives late, after the terminal outcome: the
+    // token is already cleared, so it is ignored (no resurrection, no
+    // error overwrite).
+    const beforeLateStart = h.manifest;
+    h.transport.emitStarted({
+      projectId: PROJECT_ID,
+      stepId: h.stepId,
+      attemptId: "att-1",
+      requestToken: token,
+    });
+    expect(h.manifest).toBe(beforeLateStart);
+    expect(h.step().synthesisError).toMatch(/no synthesis-started event/);
+    h.handler.dispose();
+  });
+
+  it("rejects a conflicting second start for the same token", async () => {
+    const h = makeHarness();
+    const { promise, token } = synthesizeDeferred(h);
+    h.transport.emitStarted({
+      projectId: PROJECT_ID,
+      stepId: h.stepId,
+      attemptId: "att-1",
+      requestToken: token,
+    });
+    // A duplicate of the SAME start is a no-op, not a conflict.
+    const beforeDuplicate = h.manifest;
+    h.transport.emitStarted({
+      projectId: PROJECT_ID,
+      stepId: h.stepId,
+      attemptId: "att-1",
+      requestToken: token,
+    });
+    expect(h.manifest).toBe(beforeDuplicate);
+    // A DIFFERENT attemptId for the same token is a conflict: failure,
+    // token consumed.
+    h.transport.emitStarted({
+      projectId: PROJECT_ID,
+      stepId: h.stepId,
+      attemptId: "att-2",
+      requestToken: token,
+    });
+    expect(h.step().synthesisError).toMatch(/conflicting start/);
+    expect(h.step().synthesisRequestToken).toBeNull();
+    // The original invoke still settles, but its result is now stale.
+    h.transport.deferred[0].resolve(okResult("att-1"));
+    await promise;
+    expect(h.step().audio).toBeNull();
+    h.handler.dispose();
+  });
+
+  it("cancels after the start: backend cancel invoked, cancelled result preserves prior audio", async () => {
+    const h = makeHarness();
+    // A prior take exists; cancelling a regenerate must not lose it.
+    const priorAudio = {
+      presenterId: PRESENTER,
+      attemptId: "att-0",
+      audioPath: "C:\\old\\att-0.wav",
+      audioSha256: "b".repeat(64),
+      durationSec: 1.5,
+      realTimeFactor: 0.4,
+      synthesizedText: "Say hello warmly.",
+      at: new Date().toISOString(),
+    };
+    h.step().audio = priorAudio;
+    const { promise, token } = synthesizeDeferred(h);
+    h.transport.emitStarted({
+      projectId: PROJECT_ID,
+      stepId: h.stepId,
+      attemptId: "att-1",
+      requestToken: token,
+    });
+    expect(h.handler.cancel(h.stepId)).toBe(true);
+    expect(h.transport.invokeCalls).toContainEqual({
+      cmd: "pptx_video_cancel_synthesis_step",
+      args: { project_id: PROJECT_ID, step_id: h.stepId, attempt_id: "att-1" },
+    });
+    h.transport.deferred[0].resolve({
+      status: "cancelled",
+      attemptId: "att-1",
+      presenterId: PRESENTER,
+      audioPath: null,
+      audioSha256: null,
+      durationSec: null,
+      realTimeFactor: null,
+      failureReason: null,
+    });
+    await promise;
+    const step = h.step();
+    expect(step.audio).toEqual(priorAudio);
+    expect(step.synthesisError).toBeNull();
+    expect(step.needsSynthesis).toBe(false);
+    expect(step.synthesisRequestToken).toBeNull();
+    h.handler.dispose();
+  });
+
+  it("queues a cancel issued before the start and fires it on bind", async () => {
+    const h = makeHarness();
+    const { promise, token } = synthesizeDeferred(h);
+    // No started event yet: nothing to target, so no cancel invoke.
+    expect(h.handler.cancel(h.stepId)).toBe(true);
+    expect(
+      h.transport.invokeCalls.filter((c) => c.cmd === "pptx_video_cancel_synthesis_step"),
+    ).toEqual([]);
+    // The start arrives: the queued cancel fires with the bound id.
+    h.transport.emitStarted({
+      projectId: PROJECT_ID,
+      stepId: h.stepId,
+      attemptId: "att-1",
+      requestToken: token,
+    });
+    // fireCancel is async; let its invoke land.
+    await Promise.resolve();
+    expect(h.transport.invokeCalls).toContainEqual({
+      cmd: "pptx_video_cancel_synthesis_step",
+      args: { project_id: PROJECT_ID, step_id: h.stepId, attempt_id: "att-1" },
+    });
+    h.transport.deferred[0].resolve({
+      status: "cancelled",
+      attemptId: "att-1",
+      presenterId: PRESENTER,
+      audioPath: null,
+      audioSha256: null,
+      durationSec: null,
+      realTimeFactor: null,
+      failureReason: null,
+    });
+    await promise;
+    expect(h.step().needsSynthesis).toBe(false);
+    h.handler.dispose();
+  });
+
+  it("does not fire a queued cancel for a superseded request", async () => {
+    const h = makeHarness();
+    const first = synthesizeDeferred(h);
+    expect(h.handler.cancel(h.stepId)).toBe(true); // queued for first
+    const second = synthesizeDeferred(h); // supersedes first
+    // The second request's start arrives: the queued cancel belonged
+    // to the first request and must not cancel the second.
+    h.transport.emitStarted({
+      projectId: PROJECT_ID,
+      stepId: h.stepId,
+      attemptId: "att-2",
+      requestToken: second.token,
+    });
+    await Promise.resolve();
+    expect(
+      h.transport.invokeCalls.filter((c) => c.cmd === "pptx_video_cancel_synthesis_step"),
+    ).toEqual([]);
+    // Settle both: first is stale-ignored, second applies.
+    h.transport.deferred[0].resolve(okResult("att-STALE"));
+    await first.promise;
+    expect(h.step().audio).toBeNull();
+    h.transport.deferred[1].resolve(okResult("att-2"));
+    await second.promise;
+    expect(h.step().audio.attemptId).toBe("att-2");
+    h.handler.dispose();
+  });
+
+  it("returns false from cancel when nothing is in flight", () => {
+    const h = makeHarness();
+    expect(h.handler.cancel(h.stepId)).toBe(false);
+    expect(h.transport.invokeCalls).toEqual([]);
+    h.handler.dispose();
+  });
+
+  it("records an invoke rejection as a synthesis failure, not a throw", async () => {
+    const h = makeHarness();
+    const { promise } = synthesizeDeferred(h);
+    h.transport.deferred[0].reject(new Error("sidecar crashed"));
+    await expect(promise).resolves.toBeUndefined();
+    const step = h.step();
+    expect(step.audio).toBeNull();
+    expect(step.synthesisError).toMatch(/sidecar crashed/);
+    expect(step.synthesisRequestToken).toBeNull();
+    h.handler.dispose();
+  });
+
+  it("records a failed-status result with the backend failure reason", async () => {
+    const h = makeHarness();
+    const { promise, token } = synthesizeDeferred(h);
+    h.transport.emitStarted({
+      projectId: PROJECT_ID,
+      stepId: h.stepId,
+      attemptId: "att-1",
+      requestToken: token,
+    });
+    h.transport.deferred[0].resolve({
+      status: "failed",
+      attemptId: "att-1",
+      presenterId: PRESENTER,
+      audioPath: null,
+      audioSha256: null,
+      durationSec: null,
+      realTimeFactor: null,
+      failureReason: "consent_revoked_at_publish: tyler",
+    });
+    await promise;
+    expect(h.step().synthesisError).toMatch(/consent_revoked_at_publish: tyler/);
+    expect(h.step().synthesisRequestToken).toBeNull();
+    h.handler.dispose();
+  });
+
+  it("ignores a duplicate started event after the request already completed", async () => {
+    const h = makeHarness();
+    const { promise, token } = synthesizeDeferred(h);
+    h.transport.emitStarted({
+      projectId: PROJECT_ID,
+      stepId: h.stepId,
+      attemptId: "att-1",
+      requestToken: token,
+    });
+    h.transport.deferred[0].resolve(okResult("att-1"));
+    await promise;
+    expect(h.step().audio.attemptId).toBe("att-1");
+    // Late duplicate delivery of the same start: token cleared, ignored.
+    const before = h.manifest;
+    h.transport.emitStarted({
+      projectId: PROJECT_ID,
+      stepId: h.stepId,
+      attemptId: "att-1",
+      requestToken: token,
+    });
+    expect(h.manifest).toBe(before);
+    expect(h.step().audio.attemptId).toBe("att-1");
+    h.handler.dispose();
+  });
+
+  it("dispose unlistens exactly once", () => {
+    const h = makeHarness();
+    h.handler.dispose();
+    h.handler.dispose();
+    expect(h.transport.unlistenCalls).toEqual(["pptx-synthesis-started"]);
+  });
+
+  it("dispose before an async listen resolves still unlistens once", async () => {
+    let manifest = fixtureManifest();
+    const unlistenCalls = [];
+    const asyncListen = () =>
+      Promise.resolve(() => {
+        unlistenCalls.push("pptx-synthesis-started");
+      });
+    const handler = createPptxSynthesisHandler({
+      projectId: PROJECT_ID,
+      listen: asyncListen,
+      invoke: makeTransport().invoke,
+      getManifest: () => manifest,
+      onManifest: (next) => {
+        manifest = next;
+      },
+    });
+    handler.dispose();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(unlistenCalls).toEqual(["pptx-synthesis-started"]);
+    handler.dispose();
+    expect(unlistenCalls).toEqual(["pptx-synthesis-started"]);
+  });
+
+  it("rejects dispatch for an unknown step and a missing voice", async () => {
+    const h = makeHarness();
+    await expect(h.handler.synthesize("step-nope", PRESENTER)).rejects.toThrow(
+      /There is no narration step called step-nope/,
+    );
+    await expect(h.handler.synthesize(h.stepId, "")).rejects.toThrow(/Choose a voice/);
+    expect(h.transport.invokeCalls).toEqual([]);
+    h.handler.dispose();
+  });
+});
