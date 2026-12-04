@@ -1714,8 +1714,16 @@ def upsert_pptx_managed_output(root: Path, presenter_id: str, attempt_id: str,
         # under no shared lock at all -- is broader than this fix round;
         # not attempted here.)
         doc = load_json(path)
+    # Fix round 4 (P1.1 residual): dedup was keyed on `job_id` alone, so a
+    # colliding attempt_id across two DIFFERENT destinations (a real risk
+    # for a direct/manual CLI caller that does not get the Rust layer's
+    # own per-call uniqueness guarantee) would silently drop the OTHER
+    # destination's entry when upserting this one. A row is now only ever
+    # replaced when it is genuinely the SAME take (same attempt_id AND
+    # same output_file), never merely the same attempt_id string.
     outputs = [o for o in doc.get("outputs", [])
-               if isinstance(o, dict) and o.get("job_id") != attempt_id]
+               if not (isinstance(o, dict) and o.get("job_id") == attempt_id
+                       and o.get("output_file") == output_file)]
     outputs.append({
         "job_id": attempt_id,
         "kind": "pptx_step",
@@ -1880,6 +1888,33 @@ def synthesize_text(root: Path, presenter_id: str, text: str, out_wav: Path,
     if out_wav.name != f"{attempt_id}.wav":
         return {"status": "failed",
                 "failure_reason": "out_wav_name_does_not_match_attempt_id"}
+    # Fix round 4 (P1.1 residual): containment alone only proves out_wav is
+    # SOMEWHERE under the cache root -- it says nothing about the SHAPE of
+    # that location. Without this, a direct (non-Rust-mediated) CLI caller
+    # could point --out-wav at an arbitrary in-root hierarchy (too shallow,
+    # too deep, or with a non-identity-shaped segment), which the
+    # containment check alone would happily accept. The Rust layer only
+    # ever constructs `<cache_root>/<project_id>/<step_id>/<attempt_id>.wav`
+    # (see `resolve_attempt_wav_path`); require that exact, fixed shape
+    # here too, so the standalone CLI path enforces the same structural
+    # ownership boundary rather than trusting whatever path string it is
+    # handed.
+    try:
+        # `contained_parent` is the resolved FULL FILE path (parent dir +
+        # filename, see `resolve_contained_path`'s return value) -- drop
+        # the filename itself before measuring the directory depth, or
+        # every real, correctly-shaped call would be off by one component.
+        rel_parts = contained_parent.parent.relative_to(cache_root.resolve()).parts
+    except (OSError, ValueError):
+        return {"status": "failed",
+                "failure_reason": "out_wav_escapes_synthesis_cache_root"}
+    if len(rel_parts) != 2:
+        return {"status": "failed",
+                "failure_reason": "out_wav_hierarchy_shape_invalid"}
+    project_id, step_id = rel_parts
+    if not attempt_id_valid(project_id) or not attempt_id_valid(step_id):
+        return {"status": "failed",
+                "failure_reason": "out_wav_hierarchy_shape_invalid"}
     # No-clobber: an existing FINAL take at this exact path is never
     # silently overwritten, even by a caller that (incorrectly) reused an
     # attempt id -- the Rust layer already guarantees uniqueness via its

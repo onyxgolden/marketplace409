@@ -343,6 +343,27 @@ fn validate_id_component(kind: &str, raw: &str) -> Result<String, String> {
 /// still be contained under `cache_dir` (defense in depth against a
 /// reparse point or symlink planted at any level) before being handed to
 /// the sidecar.
+/// True if `meta` describes a reparse point (Windows: symlink, junction, or
+/// any other reparse tag; off Windows: a symlink). Checked via
+/// [`std::fs::symlink_metadata`] (never [`std::fs::metadata`], which would
+/// itself follow the link before this function ever saw it) — mirrors
+/// `sop_workspace::is_reparse_point`'s raw-attribute check rather than
+/// `FileType::is_symlink()`, since on Windows the latter does not reliably
+/// recognize a directory junction (`IO_REPARSE_TAG_MOUNT_POINT`), only a
+/// true symbolic link.
+fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
 fn resolve_attempt_wav_path(
     project_id: &str,
     step_id: &str,
@@ -351,13 +372,39 @@ fn resolve_attempt_wav_path(
     let project_id = validate_id_component("project_id", project_id)?;
     let step_id = validate_id_component("step_id", step_id)?;
     let cache_dir = pptx_synthesis_cache_dir()?;
-    let step_dir = cache_dir.join(&project_id).join(&step_id);
-    std::fs::create_dir_all(&step_dir)
-        .map_err(|e| format!("cannot create synthesis cache dir: {e}"))?;
-    let canonical_step_dir = std::fs::canonicalize(&step_dir)
-        .map_err(|e| format!("cannot resolve synthesis cache dir: {e}"))?;
     let canonical_cache_root = std::fs::canonicalize(&cache_dir)
         .map_err(|e| format!("cannot resolve synthesis cache root: {e}"))?;
+    // Fix round 4, P1.1 residual: the prior code built the full
+    // `<project_id>/<step_id>` path and called `create_dir_all` on it in one
+    // shot, only canonicalizing and checking containment AFTER both levels
+    // were created -- so a reparse point planted at either level (by
+    // whatever created the cache tree, or by another process racing this
+    // one) would already have been traversed into and written through
+    // before the escape was ever detected. Walk one level at a time instead:
+    // before creating or descending into each level, confirm it doesn't
+    // already exist as a reparse point. This closes the gap without
+    // requiring the level to already exist (a real project's first
+    // synthesis attempt legitimately needs both levels created fresh).
+    let mut dir = canonical_cache_root.clone();
+    for component in [project_id.as_str(), step_id.as_str()] {
+        dir.push(component);
+        match std::fs::symlink_metadata(&dir) {
+            Ok(meta) => {
+                if is_reparse_point(&meta) || !meta.is_dir() {
+                    return Err(
+                        "resolved synthesis cache path escapes the cache root (reparse point?)"
+                            .to_string(),
+                    );
+                }
+            }
+            Err(_) => {
+                std::fs::create_dir(&dir)
+                    .map_err(|e| format!("cannot create synthesis cache dir: {e}"))?;
+            }
+        }
+    }
+    let canonical_step_dir = std::fs::canonicalize(&dir)
+        .map_err(|e| format!("cannot resolve synthesis cache dir: {e}"))?;
     if !canonical_step_dir.starts_with(&canonical_cache_root) {
         return Err(
             "resolved synthesis cache path escapes the cache root (reparse point?)".to_string(),
@@ -388,6 +435,15 @@ fn resolve_attempt_wav_path(
 /// retroactively "unowned").
 fn verify_project_owns_step(project_id: &str, step_id: &str) -> Result<(), String> {
     let manifest = crate::pptx_video::read_manifest(project_id)
+        .map_err(|e| format!("project {project_id:?} could not be verified: {e}"))?;
+    // Fix round 4, P1.1 residual: `read_manifest` only parses JSON -- it does
+    // not check that the manifest is actually well-formed or that its own
+    // `id` field matches the project_id it was read under. Reuse the same
+    // structural gate `pptx_video` itself enforces before trusting its own
+    // manifests, so a malformed manifest or one whose embedded `id` doesn't
+    // match `project_id` (e.g. copied/renamed on disk) is rejected here too,
+    // not silently treated as owning whatever step was asked about.
+    crate::pptx_video::check_manifest_shape(project_id, &manifest)
         .map_err(|e| format!("project {project_id:?} could not be verified: {e}"))?;
     if step_id == "step-cover" || step_id == "step-ending" {
         return Ok(());
@@ -1256,14 +1312,30 @@ fn compute_wav_duration_sec(bytes: &[u8]) -> Result<f64, String> {
     if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         return Err("missing RIFF/WAVE header".to_string());
     }
-    // Fix round 3 (P1.4 residual, strict validator): PCM format tag 1
-    // (integer PCM) or 0xFFFE (WAVE_FORMAT_EXTENSIBLE, used by some
-    // encoders for >16-bit/float PCM) only -- this module never claims to
-    // play back compressed WAV-container formats (ADPCM, MP3-in-WAV,
-    // etc.), so one is rejected outright rather than silently measured as
-    // if it were raw PCM.
+    // Fix round 4 (P1.4 residual): the outer RIFF chunk's own declared size
+    // (bytes[4..8]) was never checked against the file's real length -- a
+    // file could declare any RIFF size at all and this function would
+    // still happily walk whatever subchunks were physically present. The
+    // RIFF size is defined as the total file length minus the 8 bytes of
+    // the RIFF header itself (the ChunkID + ChunkSize fields it does not
+    // count); require it to match exactly.
+    let riff_declared_size = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    let riff_actual_size = bytes.len() - 8;
+    if riff_declared_size != riff_actual_size {
+        return Err(format!(
+            "RIFF chunk declares {riff_declared_size} bytes but the file is {riff_actual_size} \
+             bytes after the RIFF header (wrong or truncated file)"
+        ));
+    }
+    // Fix round 4 (P1.4 residual): restrict to plain integer PCM only. The
+    // prior version also accepted WAVE_FORMAT_EXTENSIBLE (0xFFFE) without
+    // validating the fields that make it meaningful (extension length,
+    // valid-bits-per-sample, channel mask, SubFormat GUID), so a malformed
+    // 16-byte extensible fmt chunk could pass as long as the ordinary
+    // fields happened to look internally consistent. This module never
+    // produces or needs extensible-format output; narrowing to the one tag
+    // it actually supports is safer than a half-validated second one.
     const WAVE_FORMAT_PCM: u16 = 1;
-    const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
     let mut pos = 12usize;
     let mut sample_rate: Option<u32> = None;
     let mut channels: Option<u16> = None;
@@ -1310,9 +1382,9 @@ fn compute_wav_duration_sec(bytes: &[u8]) -> Result<f64, String> {
             }
             let fmt = &bytes[body_start..body_end];
             let tag = u16::from_le_bytes(fmt[0..2].try_into().unwrap());
-            if tag != WAVE_FORMAT_PCM && tag != WAVE_FORMAT_EXTENSIBLE {
+            if tag != WAVE_FORMAT_PCM {
                 return Err(format!(
-                    "unsupported WAV format tag {tag:#06x} (only PCM/extensible-PCM is accepted)"
+                    "unsupported WAV format tag {tag:#06x} (only PCM is accepted)"
                 ));
             }
             format_tag = Some(tag);
@@ -1331,14 +1403,41 @@ fn compute_wav_duration_sec(bytes: &[u8]) -> Result<f64, String> {
             saw_data = true;
             data_len = Some(body_end - body_start);
         }
-        // RIFF chunks are padded to an even byte boundary.
-        let advance = chunk_size + (chunk_size % 2);
-        pos = body_start.saturating_add(advance);
-        if chunk_size == 0 && chunk_id != b"data" {
-            // Defend against a zero-size non-data chunk causing no
-            // forward progress (a malformed/adversarial file).
-            break;
+        // RIFF chunks are padded to an even byte boundary. Fix round 4
+        // (P1.4 residual): the prior code added the padding byte to
+        // `advance` unconditionally, assuming it was present, without ever
+        // checking that the buffer actually extends far enough to contain
+        // it -- an odd-sized final chunk with no real padding byte just
+        // walked `pos` silently past `bytes.len()`, which the loop
+        // condition then quietly treated as "nothing more to parse"
+        // instead of the truncation it actually was.
+        let needs_padding = chunk_size % 2 == 1;
+        if needs_padding && body_end >= bytes.len() {
+            return Err(format!(
+                "{} chunk has an odd size ({chunk_size}) but no padding byte follows it \
+                 (truncated file)",
+                String::from_utf8_lossy(chunk_id)
+            ));
         }
+        pos = body_end + if needs_padding { 1 } else { 0 };
+        // Note: a zero-size chunk still advances `pos` by the 8-byte
+        // header it already consumed (`body_end == body_start == pos_old +
+        // 8`), so there is no infinite-loop risk and no need to break out
+        // early -- doing so (as the prior version did) left every byte
+        // after a zero-size chunk completely unvalidated instead of
+        // continuing to walk them.
+    }
+    // Fix round 4 (P1.4 residual): every byte of the file must be accounted
+    // for by a complete, padding-included chunk. If the loop stopped
+    // because fewer than 8 bytes remained, those leftover bytes are a
+    // partial chunk header, not a legitimately-ended file -- reject rather
+    // than silently ignore them.
+    if pos != bytes.len() {
+        return Err(format!(
+            "{} trailing byte(s) after the last chunk do not form a complete chunk header \
+             (truncated file)",
+            bytes.len() - pos
+        ));
     }
 
     let _format_tag = format_tag.ok_or("no fmt chunk found")?;
@@ -1547,16 +1646,26 @@ mod tests {
         fmt_chunk.extend_from_slice(&block_align.to_le_bytes());
         fmt_chunk.extend_from_slice(&BITS_PER_SAMPLE.to_le_bytes());
 
+        let mut body = Vec::new();
+        body.extend_from_slice(b"WAVE");
+        body.extend_from_slice(b"fmt ");
+        body.extend_from_slice(&(fmt_chunk.len() as u32).to_le_bytes());
+        body.extend_from_slice(&fmt_chunk);
+        body.extend_from_slice(b"data");
+        body.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        body.extend_from_slice(&data);
+        // Fix round 4 (P1.4 residual): the RIFF chunk's own declared size
+        // must now match the file's real length (bytes.len() - 8) -- this
+        // helper previously wrote a literal zero here with a comment
+        // admitting the parser didn't check it. `body.len()` is always the
+        // file's REAL total size regardless of parity (some existing tests
+        // deliberately pass an odd `num_pcm_bytes` to build a malformed,
+        // unpadded trailing `data` chunk on purpose), so no separate
+        // padding adjustment is needed here -- this just reports the truth.
         let mut v = Vec::new();
         v.extend_from_slice(b"RIFF");
-        v.extend_from_slice(&[0, 0, 0, 0]); // overall size not checked by our parser
-        v.extend_from_slice(b"WAVE");
-        v.extend_from_slice(b"fmt ");
-        v.extend_from_slice(&(fmt_chunk.len() as u32).to_le_bytes());
-        v.extend_from_slice(&fmt_chunk);
-        v.extend_from_slice(b"data");
-        v.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        v.extend_from_slice(&data);
+        v.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        v.extend_from_slice(&body);
         (v, duration)
     }
 
@@ -1596,8 +1705,15 @@ mod tests {
                 serde_json::json!({"id": id, "index": 0, "selected": true, "title": "t"})
             })
             .collect();
+        // Fix round 4 (P1.1 residual): this previously hardcoded a guessed
+        // `schemaVersion` literal ("pptx-video-v1") that never matched the
+        // real `PPTX_VIDEO_SCHEMA` constant -- harmless before this round,
+        // since nothing here called `check_manifest_shape` yet, but it
+        // would make every one of these tests fail now that
+        // `verify_project_owns_step` actually enforces it. Use the real
+        // constant so this fixture is a genuinely schema-valid manifest.
         let manifest = serde_json::json!({
-            "schemaVersion": "pptx-video-v1",
+            "schemaVersion": crate::pptx_video::PPTX_VIDEO_SCHEMA,
             "id": project_id,
             "title": "test project",
             "source": {"sha256": "a".repeat(64)},
@@ -1647,6 +1763,57 @@ mod tests {
         let err = verify_project_owns_step("test-own-nonexistent-project-xyz", "step-cover")
             .unwrap_err();
         assert!(err.contains("could not be verified"), "expected a not-found rejection, got: {err}");
+    }
+
+    /// Writes a `project.json` directly, bypassing `write_real_test_project`'s
+    /// always-valid manifest, so a genuinely malformed/mismatched manifest
+    /// can be tested against the real read path.
+    fn write_raw_test_manifest(project_id: &str, manifest: &Value) {
+        let root = crate::pptx_video::pptx_videos_root().unwrap();
+        let dir = root.join(project_id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("project.json"), serde_json::to_string(manifest).unwrap())
+            .unwrap();
+    }
+
+    #[test]
+    fn verify_project_owns_step_rejects_a_manifest_with_no_slides_array() {
+        // Fix round 4, P1.1 residual: `verify_project_owns_step` called raw
+        // `read_manifest` (parses JSON only) without `check_manifest_shape`
+        // (the structural gate `pptx_video` enforces on itself), so a
+        // manifest missing required fields entirely still "verified".
+        let pid = "test-own-malformed-manifest";
+        write_raw_test_manifest(pid, &serde_json::json!({"not": "a real manifest"}));
+        let err = verify_project_owns_step(pid, "step-cover").unwrap_err();
+        assert!(err.contains("could not be verified"), "expected a shape rejection, got: {err}");
+        remove_real_test_project(pid);
+    }
+
+    #[test]
+    fn verify_project_owns_step_rejects_a_manifest_whose_embedded_id_does_not_match() {
+        // A manifest copied/renamed on disk so its own `id` field no longer
+        // matches the directory (project_id) it's read under must not be
+        // treated as owning whatever step was asked about.
+        let pid = "test-own-id-mismatch";
+        write_raw_test_manifest(
+            pid,
+            &serde_json::json!({
+                "schemaVersion": crate::pptx_video::PPTX_VIDEO_SCHEMA,
+                "id": "a-totally-different-project",
+                "title": "t",
+                "source": {"sha256": "a".repeat(64)},
+                "slides": [{"id": "s1", "index": 0, "selected": true, "title": "t"}],
+            }),
+        );
+        let err = verify_project_owns_step(pid, "step-cover").unwrap_err();
+        // A real schema match isolates this test to the id-mismatch check
+        // specifically, rather than passing coincidentally via whichever
+        // `check_manifest_shape` validation happens to fire first.
+        assert!(
+            err.contains("does not belong to this project"),
+            "expected an id-mismatch rejection specifically, got: {err}"
+        );
+        remove_real_test_project(pid);
     }
 
     // --- validate_id_component: P1 ownership -------------------------------
@@ -1707,6 +1874,48 @@ mod tests {
     #[test]
     fn resolve_attempt_wav_path_rejects_a_traversal_project_id() {
         assert!(resolve_attempt_wav_path("../escape", "slide-2", "att-1").is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_attempt_wav_path_rejects_a_real_junction_planted_at_the_project_level() {
+        // Fix round 4, P1.1 residual: the prior code created both
+        // `<project_id>/<step_id>` levels in one `create_dir_all` call and
+        // only checked containment afterward -- so a reparse point already
+        // planted at the project level would be traversed into (and the
+        // step directory created THROUGH it, outside the cache root) before
+        // the escape was ever detected. This plants a real Windows junction
+        // (`mklink /J`, no elevation required, unlike a symlink) and proves
+        // the new level-by-level check refuses to descend into it.
+        let cache_dir = pptx_synthesis_cache_dir().unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let project_id = "test-resolve-junction-escape";
+        let link = cache_dir.join(project_id);
+        let outside = std::env::temp_dir().join("pptx-synth-junction-escape-target");
+        std::fs::create_dir_all(&outside).unwrap();
+        let _ = std::fs::remove_dir(&link); // in case a prior run left it
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J", &link.to_string_lossy(), &outside.to_string_lossy()])
+            .status();
+        match status {
+            Ok(s) if s.success() => {
+                let err = resolve_attempt_wav_path(project_id, "slide-9", "att-1").unwrap_err();
+                assert!(
+                    err.contains("escapes the cache root"),
+                    "expected the junction to be refused, got: {err}"
+                );
+                // The step directory must never have been created THROUGH
+                // the junction, outside the real cache root.
+                assert!(!outside.join("slide-9").exists());
+                let _ = std::fs::remove_dir(&link);
+                let _ = std::fs::remove_dir_all(&outside);
+            }
+            _ => {
+                // mklink itself unavailable/denied in this environment
+                // (locked-down CI image) -- skip rather than false-fail.
+                let _ = std::fs::remove_dir_all(&outside);
+            }
+        }
     }
 
     // --- parse_sidecar_result: P1 result protocol --------------------------
@@ -2254,8 +2463,10 @@ mod tests {
         let (mut bytes, _) = real_wav_bytes(8000);
         // The fmt chunk's format-tag field is the first two bytes of the
         // fmt chunk body, at offset 20 (12 header + 8 fmt-chunk-header).
-        // 0x0002 is WAVE_FORMAT_ADPCM -- a real, non-PCM tag, not PCM
-        // (1) or extensible-PCM (0xFFFE).
+        // 0x0002 is WAVE_FORMAT_ADPCM -- a real, non-PCM tag. Fix round 4:
+        // WAVE_FORMAT_EXTENSIBLE (0xFFFE) is no longer accepted either
+        // (see compute_wav_duration_sec's own comment); only tag 1 (PCM)
+        // passes now.
         bytes[20..22].copy_from_slice(&0x0002u16.to_le_bytes());
         let err = compute_wav_duration_sec(&bytes).unwrap_err();
         assert!(err.contains("format tag"), "expected a format-tag rejection, got: {err}");
@@ -2299,13 +2510,20 @@ mod tests {
     #[test]
     fn compute_wav_duration_sec_rejects_an_incomplete_trailing_frame() {
         // 16-bit mono: each frame is 2 bytes. An odd data length can never
-        // be a whole number of frames.
+        // be a whole number of frames -- and, being the final (odd-sized)
+        // chunk with no padding byte after it, this file is now ALSO
+        // caught one step earlier by the fix-round-4 missing-padding check
+        // (both are correct, independent rejections of the same genuinely
+        // malformed file; whichever fires first, this must still error).
         let (mut bytes, _) = real_wav_bytes(8001);
         // `real_wav_bytes` wrote the real (odd) length into the data
         // chunk's own size field already; nothing else to corrupt.
         let _ = &mut bytes; // keep as constructed by real_wav_bytes(8001)
         let err = compute_wav_duration_sec(&bytes).unwrap_err();
-        assert!(err.contains("whole number"), "expected an incomplete-frame rejection, got: {err}");
+        assert!(
+            err.contains("whole number") || err.contains("padding"),
+            "expected an incomplete-frame or missing-padding rejection, got: {err}"
+        );
     }
 
     #[test]
@@ -2319,6 +2537,12 @@ mod tests {
         let mut spliced = bytes[..first_fmt_end].to_vec();
         spliced.extend_from_slice(&bytes[12..first_fmt_end]); // duplicate fmt chunk
         spliced.extend_from_slice(&bytes[first_fmt_end..]); // original data chunk
+        // Fix round 4: keep the RIFF declared size honest for the now-
+        // longer file, same reasoning as the duplicate-data-chunk test
+        // above -- this test is about the duplicate fmt chunk, not RIFF
+        // size validation.
+        let new_riff_size = (spliced.len() - 8) as u32;
+        spliced[4..8].copy_from_slice(&new_riff_size.to_le_bytes());
         let err = compute_wav_duration_sec(&spliced).unwrap_err();
         assert!(err.contains("duplicate fmt"), "expected a duplicate-fmt rejection, got: {err}");
     }
@@ -2332,8 +2556,111 @@ mod tests {
         let second_data_chunk = bytes[first_fmt_end..].to_vec();
         let mut spliced = bytes.clone();
         spliced.extend_from_slice(&second_data_chunk);
+        // Fix round 4: the RIFF chunk's declared size must match the
+        // (now longer) real file length, or the new RIFF-size check would
+        // reject this file for the wrong reason before the chunk walk
+        // ever reaches the duplicate `data` chunk this test is actually
+        // exercising.
+        let new_riff_size = (spliced.len() - 8) as u32;
+        spliced[4..8].copy_from_slice(&new_riff_size.to_le_bytes());
         let err = compute_wav_duration_sec(&spliced).unwrap_err();
         assert!(err.contains("duplicate data"), "expected a duplicate-data rejection, got: {err}");
+    }
+
+    // --- compute_wav_duration_sec: fix round 4, P1.4 residual (RIFF size, --
+    // padding, trailing bytes, extensible format) -------------------------
+
+    #[test]
+    fn compute_wav_duration_sec_rejects_a_wrong_riff_declared_size() {
+        let (mut bytes, _) = real_wav_bytes(8000);
+        // Claim a RIFF size that doesn't match the real file length at
+        // all (previously never checked -- a file could declare anything
+        // here and still be walked as if it were correctly sized).
+        let wrong_size = (bytes.len() as u32).wrapping_add(1000); // off from the real bytes.len()-8
+        bytes[4..8].copy_from_slice(&wrong_size.to_le_bytes());
+        let err = compute_wav_duration_sec(&bytes).unwrap_err();
+        assert!(err.contains("RIFF chunk declares"), "expected a RIFF-size rejection, got: {err}");
+    }
+
+    #[test]
+    fn compute_wav_duration_sec_rejects_a_missing_odd_pad_byte() {
+        // Build a file whose `data` chunk is deliberately odd-sized (one
+        // PCM byte, not a whole 16-bit-mono frame -- so it would also fail
+        // the later frame-alignment check) AND with no padding byte after
+        // it, with the RIFF size kept honest so the RIFF-size check itself
+        // does not mask what this test is actually exercising.
+        let mut fmt_chunk = Vec::new();
+        fmt_chunk.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        fmt_chunk.extend_from_slice(&1u16.to_le_bytes()); // mono
+        fmt_chunk.extend_from_slice(&8000u32.to_le_bytes()); // sample_rate
+        fmt_chunk.extend_from_slice(&16000u32.to_le_bytes()); // byte_rate = 8000*1*2
+        fmt_chunk.extend_from_slice(&2u16.to_le_bytes()); // block_align
+        fmt_chunk.extend_from_slice(&16u16.to_le_bytes()); // bits_per_sample
+        let mut body = Vec::new();
+        body.extend_from_slice(b"WAVE");
+        body.extend_from_slice(b"fmt ");
+        body.extend_from_slice(&(fmt_chunk.len() as u32).to_le_bytes());
+        body.extend_from_slice(&fmt_chunk);
+        body.extend_from_slice(b"data");
+        body.extend_from_slice(&1u32.to_le_bytes()); // odd size: 1 byte
+        body.push(0x11); // the single data byte, no padding byte after it
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&body);
+        let err = compute_wav_duration_sec(&bytes).unwrap_err();
+        assert!(err.contains("padding byte"), "expected a missing-padding rejection, got: {err}");
+    }
+
+    #[test]
+    fn compute_wav_duration_sec_rejects_a_partial_trailing_chunk_header() {
+        let (mut bytes, _) = real_wav_bytes(8000);
+        // Append 3 stray bytes after an otherwise-complete, correctly-
+        // sized file -- not enough to form another 8-byte chunk header,
+        // and (with the RIFF size kept honest for the new total length)
+        // must be rejected as trailing garbage, not silently ignored.
+        bytes.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
+        let new_riff_size = (bytes.len() - 8) as u32;
+        bytes[4..8].copy_from_slice(&new_riff_size.to_le_bytes());
+        let err = compute_wav_duration_sec(&bytes).unwrap_err();
+        assert!(
+            err.contains("do not form a complete chunk header"),
+            "expected a trailing-bytes rejection, got: {err}"
+        );
+    }
+
+    #[test]
+    fn compute_wav_duration_sec_rejects_a_zero_size_unknown_chunk_followed_by_a_malformed_tail() {
+        // A zero-size chunk of an unrecognized id must not cause early
+        // termination that leaves whatever comes after it unvalidated --
+        // here, a malformed 3-byte tail that can never be a real chunk.
+        let (bytes, _) = real_wav_bytes(8000);
+        let mut extended = bytes.clone();
+        extended.extend_from_slice(b"junk"); // unknown 4-byte chunk id
+        extended.extend_from_slice(&0u32.to_le_bytes()); // declared size 0
+        extended.extend_from_slice(&[0xAA, 0xBB, 0xCC]); // malformed tail, not a full header
+        let new_riff_size = (extended.len() - 8) as u32;
+        extended[4..8].copy_from_slice(&new_riff_size.to_le_bytes());
+        let err = compute_wav_duration_sec(&extended).unwrap_err();
+        assert!(
+            err.contains("do not form a complete chunk header"),
+            "expected the tail after the zero-size chunk to be validated and rejected, got: {err}"
+        );
+    }
+
+    #[test]
+    fn compute_wav_duration_sec_rejects_wave_format_extensible() {
+        // Fix round 4: WAVE_FORMAT_EXTENSIBLE (0xFFFE) is no longer
+        // accepted at all -- this module never validated its extension
+        // fields (cbSize/validBitsPerSample/channelMask/SubFormat GUID),
+        // so a malformed extensible fmt chunk could previously pass as
+        // long as the ordinary fields looked consistent. A real-shaped
+        // 16-byte fmt chunk claiming the extensible tag must now be
+        // rejected outright, with no attempt to partially validate it.
+        let (mut bytes, _) = real_wav_bytes(8000);
+        bytes[20..22].copy_from_slice(&0xFFFEu16.to_le_bytes());
+        let err = compute_wav_duration_sec(&bytes).unwrap_err();
+        assert!(err.contains("format tag"), "expected a format-tag rejection, got: {err}");
     }
 
     // --- reconciled_late_publish_result: fix round 3, P1.3 residual -------

@@ -406,7 +406,7 @@ pub(crate) fn read_manifest(project_id: &str) -> Result<serde_json::Value, Strin
 /// (The JS side runs the full `validateProjectManifest`; the backend
 /// re-checks the safety-critical shape: schema, id match, fingerprint
 /// format, non-empty slides with unique ids and boolean selections.)
-fn check_manifest_shape(project_id: &str, manifest: &serde_json::Value) -> Result<(), String> {
+pub(crate) fn check_manifest_shape(project_id: &str, manifest: &serde_json::Value) -> Result<(), String> {
     let schema = manifest
         .get("schemaVersion")
         .and_then(|v| v.as_str())

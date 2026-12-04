@@ -346,6 +346,7 @@ describe("applySynthesizedAudio", () => {
     const req = requestSynthesis(manifest, "step-slide-2", "tyler-welch");
     manifest = applySynthesizedAudio(req.manifest, "step-slide-2", {
       presenterId: "tyler-welch",
+      attemptId: "att-1",
       audioPath: "C:\\audio\\step-slide-2.wav",
       audioSha256: "a".repeat(64),
       durationSec: 3.4,
@@ -395,6 +396,7 @@ describe("applySynthesizedAudio", () => {
     const req1 = requestSynthesis(manifest, "step-slide-2", "tyler-welch");
     manifest = applySynthesizedAudio(req1.manifest, "step-slide-2", {
       presenterId: "tyler-welch",
+      attemptId: "att-1",
       audioPath: "take-1.wav",
       audioSha256: "a".repeat(64),
       durationSec: 3.0,
@@ -402,6 +404,7 @@ describe("applySynthesizedAudio", () => {
     const req2 = requestSynthesis(manifest, "step-slide-2", "tyler-welch");
     manifest = applySynthesizedAudio(req2.manifest, "step-slide-2", {
       presenterId: "tyler-welch",
+      attemptId: "att-2",
       audioPath: "take-2.wav",
       audioSha256: "b".repeat(64),
       durationSec: 3.2,
@@ -418,7 +421,7 @@ describe("applySynthesizedAudio", () => {
     manifest = applySynthesizedAudio(req.manifest, "step-slide-2", { presenterId: "tyler-welch" }, req.requestToken);
     const step = findStep(manifest, "step-slide-2");
     expect(step.needsSynthesis).toBe(false);
-    expect(step.synthesisError).toMatch(/audioPath|audioSha256|durationSec/);
+    expect(step.synthesisError).toMatch(/attemptId|audioPath|audioSha256|durationSec/);
     expect(step.synthesisRequestToken).toBeNull(); // the token was consumed, not left dangling
     expect(step.audio).toBeNull();
   });
@@ -444,6 +447,7 @@ describe("applySynthesizedAudio", () => {
     manifest = setStepText(req.manifest, "step-slide-2", "Revenue is up a lot.");
     manifest = applySynthesizedAudio(manifest, "step-slide-2", {
       presenterId: "tyler-welch",
+      attemptId: "att-1",
       audioPath: "take.wav",
       audioSha256: "a".repeat(64),
       durationSec: 2.0,
@@ -458,6 +462,7 @@ describe("applySynthesizedAudio", () => {
     const req = requestSynthesis(manifest, "step-slide-2", "tyler-welch");
     const resultPayload = {
       presenterId: "tyler-welch",
+      attemptId: "att-1",
       audioPath: "take-1.wav",
       audioSha256: "a".repeat(64),
       durationSec: 3.0,
@@ -476,6 +481,7 @@ describe("applySynthesizedAudio", () => {
     const req = requestSynthesis(manifest, "step-slide-2", "tyler-welch");
     manifest = applySynthesizedAudio(req.manifest, "step-slide-2", {
       presenterId: "tyler-welch",
+      attemptId: "att-1",
       audioPath: "take-1.wav",
       audioSha256: "a".repeat(64),
       durationSec: 3.0,
@@ -492,6 +498,7 @@ describe("applySynthesizedAudio", () => {
     const req = requestSynthesis(manifest, "step-slide-2", "tyler-welch");
     manifest = applySynthesizedAudio(req.manifest, "step-slide-2", {
       presenterId: "tyler-welch",
+      attemptId: "att-1",
       audioPath: "take-1.wav",
       audioSha256: "a".repeat(64),
       durationSec: 3.0,
@@ -546,6 +553,65 @@ describe("applySynthesizedAudio", () => {
     }, req.requestToken);
     expect(findStep(manifest, "step-slide-2").audio.attemptId).toBe("att-xyz-123");
   });
+
+  it("fix round 4 (P1.1 residual): rejects a result with no attemptId at all (previously silently stored as null)", () => {
+    let manifest = setInitialSteps(fourSlideManifest(), buildInitialSteps(fourSlideManifest()));
+    const req = requestSynthesis(manifest, "step-slide-2", "tyler-welch");
+    manifest = applySynthesizedAudio(req.manifest, "step-slide-2", {
+      presenterId: "tyler-welch",
+      audioPath: "take.wav",
+      audioSha256: "a".repeat(64),
+      durationSec: 2.0,
+    }, req.requestToken);
+    const step = findStep(manifest, "step-slide-2");
+    expect(step.synthesisError).toMatch(/attemptId/);
+    expect(step.audio).toBeNull();
+  });
+
+  it("fix round 4 (P1.1 residual): rejects a non-finite durationSec", () => {
+    let manifest = setInitialSteps(fourSlideManifest(), buildInitialSteps(fourSlideManifest()));
+    const req = requestSynthesis(manifest, "step-slide-2", "tyler-welch");
+    manifest = applySynthesizedAudio(req.manifest, "step-slide-2", {
+      presenterId: "tyler-welch",
+      attemptId: "att-1",
+      audioPath: "take.wav",
+      audioSha256: "a".repeat(64),
+      durationSec: Infinity,
+    }, req.requestToken);
+    const step = findStep(manifest, "step-slide-2");
+    expect(step.synthesisError).toMatch(/durationSec/);
+    expect(step.audio).toBeNull();
+  });
+
+  it("fix round 4 (P1.1 residual): rejects a zero or negative durationSec", () => {
+    let manifest = setInitialSteps(fourSlideManifest(), buildInitialSteps(fourSlideManifest()));
+    const req = requestSynthesis(manifest, "step-slide-2", "tyler-welch");
+    manifest = applySynthesizedAudio(req.manifest, "step-slide-2", {
+      presenterId: "tyler-welch",
+      attemptId: "att-1",
+      audioPath: "take.wav",
+      audioSha256: "a".repeat(64),
+      durationSec: 0,
+    }, req.requestToken);
+    const step = findStep(manifest, "step-slide-2");
+    expect(step.synthesisError).toMatch(/durationSec/);
+    expect(step.audio).toBeNull();
+  });
+
+  it("fix round 4 (P1.1 residual): rejects a non-string audioSha256", () => {
+    let manifest = setInitialSteps(fourSlideManifest(), buildInitialSteps(fourSlideManifest()));
+    const req = requestSynthesis(manifest, "step-slide-2", "tyler-welch");
+    manifest = applySynthesizedAudio(req.manifest, "step-slide-2", {
+      presenterId: "tyler-welch",
+      attemptId: "att-1",
+      audioPath: "take.wav",
+      audioSha256: 12345,
+      durationSec: 2.0,
+    }, req.requestToken);
+    const step = findStep(manifest, "step-slide-2");
+    expect(step.synthesisError).toMatch(/audioSha256/);
+    expect(step.audio).toBeNull();
+  });
 });
 
 describe("markSynthesisFailed", () => {
@@ -554,6 +620,7 @@ describe("markSynthesisFailed", () => {
     const req1 = requestSynthesis(manifest, "step-slide-2", "tyler-welch");
     manifest = applySynthesizedAudio(req1.manifest, "step-slide-2", {
       presenterId: "tyler-welch",
+      attemptId: "att-1",
       audioPath: "take-1.wav",
       audioSha256: "a".repeat(64),
       durationSec: 3.0,
@@ -583,6 +650,7 @@ describe("markSynthesisCancelled", () => {
     const req1 = requestSynthesis(manifest, "step-slide-2", "tyler-welch");
     manifest = applySynthesizedAudio(req1.manifest, "step-slide-2", {
       presenterId: "tyler-welch",
+      attemptId: "att-1",
       audioPath: "take-1.wav",
       audioSha256: "a".repeat(64),
       durationSec: 3.0,
@@ -617,6 +685,7 @@ describe("isAudioStale", () => {
     const req = requestSynthesis(manifest, "step-slide-2", "tyler-welch");
     manifest = applySynthesizedAudio(req.manifest, "step-slide-2", {
       presenterId: "tyler-welch",
+      attemptId: "att-1",
       audioPath: "take.wav",
       audioSha256: "a".repeat(64),
       durationSec: 2.0,
@@ -630,6 +699,7 @@ describe("isAudioStale", () => {
     const req = requestSynthesis(manifest, "step-slide-2", "tyler-welch");
     manifest = applySynthesizedAudio(req.manifest, "step-slide-2", {
       presenterId: "tyler-welch",
+      attemptId: "att-1",
       audioPath: "take.wav",
       audioSha256: "a".repeat(64),
       durationSec: 2.0,
@@ -644,6 +714,7 @@ describe("isAudioStale", () => {
     const req = requestSynthesis(manifest, "step-slide-2", "tyler-welch");
     manifest = applySynthesizedAudio(req.manifest, "step-slide-2", {
       presenterId: "tyler-welch",
+      attemptId: "att-1",
       audioPath: "take.wav",
       audioSha256: "a".repeat(64),
       durationSec: 2.0,

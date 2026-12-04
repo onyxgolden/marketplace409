@@ -403,6 +403,87 @@ def test_synthesize_text_refuses_to_clobber_an_existing_final_take(tmp_path, mon
     assert out_wav.read_bytes() == b"an existing published take"
 
 
+def test_synthesize_text_rejects_an_out_wav_hierarchy_that_is_too_shallow(tmp_path, monkeypatch):
+    # Fix round 4 (P1.1 residual): containment alone accepted ANY in-root
+    # hierarchy, including one with no project/step nesting at all. The
+    # Rust layer only ever constructs <cache_root>/<project>/<step>/<attempt>.wav;
+    # a direct CLI caller pointing straight at the cache root must be
+    # refused the same way.
+    root = tmp_path
+    _active_voice(root)
+    cache_root = tmp_path / "AppData" / "Local" / "FORGE Capture" / "pptx-narration-audio"
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "AppData" / "Local"))
+    out_wav = cache_root / "att-1.wav"
+    result = runner.synthesize_text(root, "tyler-welch", "hello world",
+                                    out_wav, root / "checkpoints", "ffprobe",
+                                    attempt_id="att-1")
+    assert result == {"status": "failed", "failure_reason": "out_wav_hierarchy_shape_invalid"}
+    assert not out_wav.exists()
+
+
+def test_synthesize_text_rejects_an_out_wav_hierarchy_that_is_too_deep(tmp_path, monkeypatch):
+    root = tmp_path
+    _active_voice(root)
+    cache_root = tmp_path / "AppData" / "Local" / "FORGE Capture" / "pptx-narration-audio"
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "AppData" / "Local"))
+    out_wav = cache_root / "project-a" / "step-1" / "extra-level" / "att-1.wav"
+    result = runner.synthesize_text(root, "tyler-welch", "hello world",
+                                    out_wav, root / "checkpoints", "ffprobe",
+                                    attempt_id="att-1")
+    assert result == {"status": "failed", "failure_reason": "out_wav_hierarchy_shape_invalid"}
+    assert not out_wav.exists()
+
+
+def test_synthesize_text_rejects_an_out_wav_hierarchy_with_a_reserved_device_name_component(tmp_path, monkeypatch):
+    # A project/step segment shaped like a Windows reserved device name
+    # must be refused the same way attempt_id itself already is.
+    root = tmp_path
+    _active_voice(root)
+    cache_root = tmp_path / "AppData" / "Local" / "FORGE Capture" / "pptx-narration-audio"
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "AppData" / "Local"))
+    out_wav = cache_root / "con" / "step-1" / "att-1.wav"
+    result = runner.synthesize_text(root, "tyler-welch", "hello world",
+                                    out_wav, root / "checkpoints", "ffprobe",
+                                    attempt_id="att-1")
+    assert result == {"status": "failed", "failure_reason": "out_wav_hierarchy_shape_invalid"}
+    assert not out_wav.exists()
+
+
+def test_upsert_pptx_managed_output_does_not_clobber_a_different_destination_sharing_the_same_attempt_id(tmp_path):
+    # Fix round 4 (P1.1 residual): dedup used to be keyed on attempt_id
+    # (job_id) alone -- a direct CLI caller that (incorrectly, or
+    # maliciously) reused the same attempt_id for a second, DIFFERENT
+    # out_wav destination would silently erase the first destination's
+    # registry row. The two rows must now coexist since they are genuinely
+    # different takes (different output_file), even though their job_id
+    # collides.
+    root = tmp_path
+    runner.upsert_pptx_managed_output(root, "tyler-welch", "att-1",
+                                      str(root / "project-a" / "step-1" / "att-1.wav"), "a" * 64)
+    runner.upsert_pptx_managed_output(root, "tyler-welch", "att-1",
+                                      str(root / "project-b" / "step-9" / "att-1.wav"), "b" * 64)
+    doc = json.loads((root / "managed-outputs.json").read_text())
+    output_files = {o["output_file"] for o in doc["outputs"]}
+    assert output_files == {
+        str(root / "project-a" / "step-1" / "att-1.wav"),
+        str(root / "project-b" / "step-9" / "att-1.wav"),
+    }, "both destinations must be preserved, not clobbered by the colliding attempt_id"
+
+
+def test_upsert_pptx_managed_output_replaces_the_same_destination_on_re_publish(tmp_path):
+    # The SAME take (same attempt_id AND same output_file) republished
+    # must still correctly replace its own prior row, not accumulate
+    # duplicates.
+    root = tmp_path
+    out_path = str(root / "project-a" / "step-1" / "att-1.wav")
+    runner.upsert_pptx_managed_output(root, "tyler-welch", "att-1", out_path, "a" * 64)
+    runner.upsert_pptx_managed_output(root, "tyler-welch", "att-1", out_path, "b" * 64)
+    doc = json.loads((root / "managed-outputs.json").read_text())
+    matching = [o for o in doc["outputs"] if o["output_file"] == out_path]
+    assert len(matching) == 1
+    assert matching[0]["output_sha256"] == "b" * 64
+
+
 # --- _publish_synthesis_output: fix round 2, P1.2 residual -- enrollment --
 # must be re-checked live under the lock too, same discipline as consent.
 

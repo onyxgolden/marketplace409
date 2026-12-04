@@ -439,6 +439,18 @@ export function applySynthesizedAudio(manifest, stepId, result, requestToken) {
   // explicit failure that still consumes the token (mirrors
   // `markSynthesisFailed`), never an uncaught throw that could leave the
   // token dangling.
+  // Fix round 4 (P1.1 residual): tightened from "truthy"/"is a number" to
+  // actually typed, non-empty checks -- `attemptId ?? null` previously let
+  // a missing/empty attempt id through silently (it was only ever read
+  // back out, never required), and `typeof durationSec !== "number"` alone
+  // accepted `NaN`, `Infinity`, `0`, or a negative value, none of which is
+  // a real recorded take's duration. Exact binding of `attemptId` to the
+  // Rust-minted id this dispatch-time request actually expected is a
+  // separate, larger wire-protocol gap -- the Tauri command never returns
+  // that id synchronously at dispatch time, so there is nothing in
+  // `snapshot` yet to compare it against (same shape of cross-layer
+  // dependency as the already-escalated P1.2/P1.3 groups, not something
+  // this file alone can close).
   const invalidReason =
     !snapshot || !snapshot.presenterId
       ? "the pending request has no dispatch-time snapshot to verify against"
@@ -446,9 +458,15 @@ export function applySynthesizedAudio(manifest, stepId, result, requestToken) {
         ? "the synthesis result is missing presenterId"
         : presenterId !== snapshot.presenterId
           ? `the synthesis result's voice “${presenterId}” does not match the requested voice “${snapshot.presenterId}”`
-          : !audioPath || !audioSha256 || typeof durationSec !== "number"
-            ? "the synthesis result is missing audioPath, audioSha256, or durationSec"
-            : null;
+          : typeof attemptId !== "string" || attemptId.length === 0
+            ? "the synthesis result is missing a valid attemptId"
+            : typeof audioPath !== "string" || audioPath.length === 0
+              ? "the synthesis result is missing a valid audioPath"
+              : typeof audioSha256 !== "string" || audioSha256.length === 0
+                ? "the synthesis result is missing a valid audioSha256"
+                : typeof durationSec !== "number" || !Number.isFinite(durationSec) || durationSec <= 0
+                  ? "the synthesis result's durationSec is not a finite positive number"
+                  : null;
   if (invalidReason) {
     const next = updateStep(manifest, stepId, (s) => ({
       ...clearSynthesisRequest(s),
@@ -468,8 +486,9 @@ export function applySynthesizedAudio(manifest, stepId, result, requestToken) {
       // the Rust result's `attemptId` is the only provenance identity
       // currently carried over the wire (no model-identity field exists
       // in `SynthesizeStepResult` yet; that remains a real gap, not
-      // fabricated here).
-      attemptId: attemptId ?? null,
+      // fabricated here). Guaranteed a non-empty string by the
+      // `invalidReason` check above; no more silent `?? null` fallback.
+      attemptId,
       audioPath,
       audioSha256,
       durationSec,
