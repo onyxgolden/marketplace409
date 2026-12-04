@@ -21,10 +21,24 @@ const CONFIRMATION_MS = 4000;
 // (a name change on the focused button is not announced by screen readers),
 // and a visually hidden polite status region announces the result while
 // focus stays on the button. Cancellation leaves both empty, so nothing
-// is announced.
+// is announced. Each invocation first clears any prior confirmation, so a
+// cancelled retry inside the window never re-presents the previous
+// success, and a repeated equal success is a fresh status event.
 export default function ShareSiteButton({ fullWidth = false }) {
   const [confirmation, setConfirmation] = useState("");
   const timerRef = useRef(null);
+
+  // Every invocation starts fresh: cancel the prior timer and clear the
+  // prior confirmation/status before awaiting the share sheet or the
+  // clipboard. Otherwise cancelling a second attempt inside the window
+  // would leave the first action's success on the button and in the status
+  // region, and two equal successes in a row would not produce a fresh
+  // status event for assistive technology.
+  function clearConfirmation() {
+    if (timerRef.current) clearTimeout(timerRef.current);
+    timerRef.current = null;
+    setConfirmation("");
+  }
 
   function showConfirmation(message) {
     setConfirmation(message);
@@ -45,6 +59,10 @@ export default function ShareSiteButton({ fullWidth = false }) {
   }
 
   async function handleShare() {
+    // Start from the resting state, so a cancelled retry never re-presents
+    // the previous action's success and a repeated success is a fresh event.
+    clearConfirmation();
+
     // A cancelled share sheet is not an error -- the user simply closed it,
     // so it shows nothing. Any other share failure falls back to copying.
     if (typeof navigator !== "undefined" && typeof navigator.share === "function") {

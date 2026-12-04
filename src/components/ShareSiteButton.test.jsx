@@ -282,4 +282,86 @@ describe("ShareSiteButton", () => {
     expect(button.getAttribute("aria-label")).toBe("Share 409 Marketplace");
     expect(getStatus(container).textContent).toBe("");
   });
+
+  it("clears the prior success when a second share is cancelled inside the window", async () => {
+    vi.useFakeTimers();
+    const abortError = Object.assign(new Error("Share cancelled"), {
+      name: "AbortError",
+    });
+    const share = vi
+      .fn()
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(abortError);
+    mockShare(share);
+    mockClipboard(vi.fn().mockResolvedValue(undefined));
+
+    const { container, button } = renderButton();
+    await clickButton(button);
+    expect(button.getAttribute("aria-label")).toBe("Link shared");
+    expect(getStatus(container).textContent).toBe("Link shared");
+
+    // Second attempt inside the 4s window, cancelled: the first action's
+    // success must not survive on the button or in the status region.
+    await clickButton(button);
+
+    expect(share).toHaveBeenCalledTimes(2);
+    expect(button.textContent).toBe("Share");
+    expect(button.getAttribute("aria-label")).toBe("Share 409 Marketplace");
+    expect(getStatus(container).textContent).toBe("");
+
+    // The first confirmation's timer was cancelled with it, so nothing
+    // re-appears when the window expires.
+    act(() => {
+      vi.advanceTimersByTime(4000);
+    });
+    expect(button.textContent).toBe("Share");
+    expect(getStatus(container).textContent).toBe("");
+  });
+
+  it("announces a fresh status event for two consecutive equal successes inside the window", async () => {
+    vi.useFakeTimers();
+    let resolveSecond;
+    const secondShare = new Promise((resolve) => {
+      resolveSecond = resolve;
+    });
+    const share = vi
+      .fn()
+      .mockResolvedValueOnce(undefined)
+      .mockReturnValueOnce(secondShare);
+    mockShare(share);
+    mockClipboard(vi.fn().mockResolvedValue(undefined));
+
+    const { container, button } = renderButton();
+    await clickButton(button);
+    expect(button.getAttribute("aria-label")).toBe("Link shared");
+    expect(getStatus(container).textContent).toBe("Link shared");
+
+    // Second attempt inside the 4s window: dispatch the click and let the
+    // handler run up to the pending share promise, so the intermediate
+    // cleared state is observable before the second success lands.
+    await act(async () => {
+      button.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    expect(button.textContent).toBe("Share");
+    expect(button.getAttribute("aria-label")).toBe("Share 409 Marketplace");
+    expect(getStatus(container).textContent).toBe("");
+
+    await act(async () => {
+      resolveSecond(undefined);
+    });
+    expect(share).toHaveBeenCalledTimes(2);
+    expect(button.getAttribute("aria-label")).toBe("Link shared");
+    expect(getStatus(container).textContent).toBe("Link shared");
+
+    // The second confirmation starts its own fresh 4s window.
+    act(() => {
+      vi.advanceTimersByTime(3999);
+    });
+    expect(button.getAttribute("aria-label")).toBe("Link shared");
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(button.getAttribute("aria-label")).toBe("Share 409 Marketplace");
+    expect(getStatus(container).textContent).toBe("");
+  });
 });
