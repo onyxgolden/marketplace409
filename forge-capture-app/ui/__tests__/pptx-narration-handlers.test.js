@@ -152,14 +152,16 @@ function makeDeferredHarness() {
   let liveManifest = fixtureManifest();
   const stepId = liveManifest.steps.find((s) => s.kind === "slide").id;
   let resolveListen;
+  let rejectListen;
   let startedHandler = null;
   const invokeCalls = [];
   const deferred = [];
   const abandoned = [];
   const listen = (event, handler) => {
     startedHandler = handler;
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
       resolveListen = resolve;
+      rejectListen = reject;
     });
   };
   const invoke = (cmd, args) => {
@@ -195,6 +197,7 @@ function makeDeferredHarness() {
       return liveManifest;
     },
     resolveListen,
+    rejectListen,
     switchProject(nextManifest) {
       liveManifest = nextManifest;
     },
@@ -757,6 +760,127 @@ describe("createPptxSynthesisHandler", () => {
     // through the normal onManifest path — no abandoned-manifest
     // callback was needed.
     expect(h.abandoned).toEqual([]);
+  });
+
+  it("dispose settles a pending-dispatch request even when the listener promise never resolves", async () => {
+    // Fix round 10 (FR9 review, P2 never-resolving readiness): the
+    // registration promise may stay pending indefinitely. Disposal
+    // itself must settle the request — the step must not be left
+    // stranded as pending/in-flight when the view re-opens, and the
+    // settlement must happen AT dispose time, not when (if ever) the
+    // registration resolves. A later resolution re-runs the
+    // post-readiness gate as a second line of defense and must not
+    // double-settle or overwrite the dispose-time outcome.
+    const h = makeDeferredHarness();
+    const promise = h.handler.synthesize(h.stepId, PRESENTER);
+    const token = findStep(h.manifest, h.stepId).synthesisRequestToken;
+    expect(token).toBeTruthy();
+    await flushTicks();
+    expect(h.invokeCalls).toEqual([]);
+    // Dispose while registration is STILL pending — no resolve.
+    h.handler.dispose();
+    // Settled synchronously at dispose: the token is cleared, the
+    // error names the closed view, and nothing was invoked. The
+    // owning project was still live, so the settlement went through
+    // the normal onManifest path.
+    const settled = findStep(h.manifest, h.stepId);
+    expect(settled.synthesisRequestToken).toBeNull();
+    expect(settled.needsSynthesis).toBe(false);
+    expect(settled.synthesisError).toBe(
+      "Narration synthesis was not started: the narration view was closed before the event listener was ready.",
+    );
+    expect(settled.audio).toBeNull();
+    expect(h.invokeCalls).toEqual([]);
+    expect(h.abandoned).toEqual([]);
+    expect(h.handler.cancel(h.stepId)).toBe(false);
+    const settledManifest = h.manifest;
+    // The registration resolves only AFTER disposal: the suspended
+    // synthesize wakes, the gate re-runs, and its settlement must be
+    // a no-op — same manifest object (no second publish), same error,
+    // still no invoke.
+    h.resolveListen(() => {});
+    await promise;
+    expect(h.invokeCalls).toEqual([]);
+    expect(h.manifest).toBe(settledManifest);
+    expect(findStep(h.manifest, h.stepId).synthesisError).toBe(
+      "Narration synthesis was not started: the narration view was closed before the event listener was ready.",
+    );
+  });
+
+  it("a late listener rejection after dispose cannot double-settle", async () => {
+    // Fix round 10: the registration promise may REJECT after
+    // disposal already settled the request. The rejection path's
+    // settlement must no-op on the cleared token — same manifest
+    // object, same dispose-time error, no invoke.
+    const h = makeDeferredHarness();
+    const promise = h.handler.synthesize(h.stepId, PRESENTER);
+    await flushTicks();
+    expect(h.invokeCalls).toEqual([]);
+    h.handler.dispose();
+    const settledManifest = h.manifest;
+    expect(findStep(settledManifest, h.stepId).synthesisRequestToken).toBeNull();
+    h.rejectListen(new Error("plugin:event|listen boom"));
+    await promise;
+    expect(h.invokeCalls).toEqual([]);
+    expect(h.manifest).toBe(settledManifest);
+    expect(findStep(h.manifest, h.stepId).synthesisError).toBe(
+      "Narration synthesis was not started: the narration view was closed before the event listener was ready.",
+    );
+  });
+
+  it("a late listener resolution after dispose cannot touch a newer request", async () => {
+    // Fix round 10: the panel re-opens the view after disposal and
+    // mints a NEW request with a fresh token. When the OLD handler's
+    // registration promise finally resolves, its suspended synthesize
+    // must not settle, cancel, or otherwise touch the newer request
+    // — the token-conditional settlement no-ops on the stale token.
+    const h = makeDeferredHarness();
+    const first = h.handler.synthesize(h.stepId, PRESENTER);
+    const firstToken = findStep(h.manifest, h.stepId).synthesisRequestToken;
+    await flushTicks();
+    h.handler.dispose();
+    expect(findStep(h.manifest, h.stepId).synthesisRequestToken).toBeNull();
+    // Reopen: a new handler for the same project, sharing the panel's
+    // live manifest, with an immediately-established listener.
+    const secondTransport = makeTransport();
+    const handler2 = createPptxSynthesisHandler({
+      projectId: PROJECT_ID,
+      listen: secondTransport.listen,
+      invoke: secondTransport.invoke,
+      getManifest: () => h.manifest,
+      onManifest: (next) => {
+        h.switchProject(next);
+      },
+    });
+    const second = handler2.synthesize(h.stepId, PRESENTER);
+    const secondToken = findStep(h.manifest, h.stepId).synthesisRequestToken;
+    expect(secondToken).toBeTruthy();
+    expect(secondToken).not.toBe(firstToken);
+    // The new request dispatches immediately (sync listener).
+    expect(secondTransport.invokeCalls).toHaveLength(1);
+    expect(secondTransport.invokeCalls[0].cmd).toBe("pptx_video_synthesize_step");
+    expect(h.invokeCalls).toEqual([]);
+    // The OLD registration resolves now: the old synthesize wakes and
+    // its gate settlement must no-op on the stale token.
+    h.resolveListen(() => {});
+    await first;
+    expect(h.invokeCalls).toEqual([]);
+    const step = findStep(h.manifest, h.stepId);
+    expect(step.synthesisRequestToken).toBe(secondToken);
+    expect(step.synthesisError).toBeNull();
+    // The newer request still completes normally through its own
+    // handler: started event binds, ok result applies.
+    secondTransport.emitStarted({
+      projectId: PROJECT_ID,
+      stepId: h.stepId,
+      attemptId: "att-2",
+      requestToken: secondToken,
+    });
+    secondTransport.deferred[0].resolve(okResult("att-2"));
+    await second;
+    expect(findStep(h.manifest, h.stepId).audio.attemptId).toBe("att-2");
+    expect(findStep(h.manifest, h.stepId).synthesisRequestToken).toBeNull();
+    handler2.dispose();
   });
 
   it("abandons dispatch on project switch and settles in the owning manifest without touching the new project", async () => {

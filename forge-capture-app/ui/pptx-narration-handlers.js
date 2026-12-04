@@ -68,6 +68,19 @@
 // outcome is still applied through the token-conditional helpers (a
 // result whose start was never bound still fails closed through the
 // core's missing-binding rule).
+//
+// Fix round 10 (FR9 review, P2 never-resolving readiness): `dispose()`
+// itself settles every request still PENDING DISPATCH — the listener
+// registration promise may never resolve, and a request left unsettled
+// would strand its token as pending/in-flight indefinitely with its
+// `synthesize()` promise unresolved. The pending-dispatch bookkeeping
+// therefore retains the OWNING manifest per entry (captured at mint
+// time), so disposal can settle token-conditionally through the same
+// live/abandoned path as the post-readiness gate, which is retained as
+// a second line of defense: a later resolution/rejection of the
+// registration promise re-runs the gate, and the token-conditional
+// settlement no-ops there, so it can never double-settle or touch a
+// newer token minted after the panel re-opens.
 
 import {
   applySynthesisStarted,
@@ -183,14 +196,20 @@ export function createPptxSynthesisHandler(options) {
   // have been superseded since dispatch); this map only tells `cancel`
   // whether a request is in flight at all.
   const inFlight = new Map();
-  // stepId -> requestToken for requests minted but NOT yet invoked —
-  // still pending dispatch, awaiting `listenerReady`. Fix round 9
-  // (FR8 review, P1 disposal-during-readiness-wait): this is the
-  // distinction the pre-dispatch gate needs — a request in this map
-  // has started no backend job, so abandoning it costs nothing and
-  // must never invoke; once the entry is deleted and the invoke has
-  // started, the request is dispatched and disposal no longer stops
-  // it (see `dispose`).
+  // stepId -> { requestToken, owningManifest } for requests minted
+  // but NOT yet invoked — still pending dispatch, awaiting
+  // `listenerReady`. Fix round 9 (FR8 review, P1
+  // disposal-during-readiness-wait): this is the distinction the
+  // pre-dispatch gate needs — a request in this map has started no
+  // backend job, so abandoning it costs nothing and must never invoke;
+  // once the entry is deleted and the invoke has started, the request
+  // is dispatched and disposal no longer stops it (see `dispose`).
+  // Fix round 10 (FR9 review, P2 never-resolving readiness): the entry
+  // retains the OWNING manifest (captured at mint time), because
+  // `dispose()` itself must be able to settle the request without
+  // waiting for listener registration — the registration promise may
+  // never resolve, and the settlement needs the manifest the request
+  // was minted in, not just its token.
   const pendingDispatch = new Map();
   // stepId -> requestToken for cancels requested before any attemptId
   // was bound (no started event yet). Fired with the bound attemptId as
@@ -318,7 +337,9 @@ export function createPptxSynthesisHandler(options) {
    */
   function cleanupPreDispatch(stepId, requestToken) {
     if (inFlight.get(stepId) === requestToken) inFlight.delete(stepId);
-    if (pendingDispatch.get(stepId) === requestToken) pendingDispatch.delete(stepId);
+    if (pendingDispatch.get(stepId)?.requestToken === requestToken) {
+      pendingDispatch.delete(stepId);
+    }
     if (pendingCancel.get(stepId) === requestToken) pendingCancel.delete(stepId);
   }
 
@@ -414,10 +435,14 @@ export function createPptxSynthesisHandler(options) {
    * suspension point — after it, disposal, project identity, and
    * token currency are re-checked immediately before the invoke, and
    * a request abandoned there is settled in its owning manifest
-   * (token-conditional) with no invoke at all. Once the invoke has
-   * started, the request is dispatched and disposal no longer stops
-   * it; its outcome still settles through the token-conditional
-   * helpers.
+   * (token-conditional) with no invoke at all. Fix round 10: disposal
+   * itself settles a still-pending request first (see `dispose`), so
+   * this gate is the second line of defense for a registration
+   * promise that resolves or rejects only after disposal — its
+   * settlement then no-ops on the already-cleared token. Once the
+   * invoke has started, the request is dispatched and disposal no
+   * longer stops it; its outcome still settles through the
+   * token-conditional helpers.
    */
   async function synthesize(stepId, presenterId) {
     const dispatched = requestSynthesis(getManifest(), stepId, presenterId);
@@ -429,7 +454,7 @@ export function createPptxSynthesisHandler(options) {
     const owningManifest = dispatched.manifest;
     publish(getManifest(), owningManifest);
     inFlight.set(stepId, requestToken);
-    pendingDispatch.set(stepId, requestToken);
+    pendingDispatch.set(stepId, { requestToken, owningManifest });
     const snapshot = findStep(owningManifest, stepId).synthesisRequestSnapshot;
     if (!listenerEstablished) {
       try {
@@ -470,7 +495,9 @@ export function createPptxSynthesisHandler(options) {
     // Dispatched from here on: the invoke below starts the backend
     // job, and disposal after this point no longer stops it — its
     // outcome still settles through the token-conditional helpers.
-    if (pendingDispatch.get(stepId) === requestToken) pendingDispatch.delete(stepId);
+    if (pendingDispatch.get(stepId)?.requestToken === requestToken) {
+      pendingDispatch.delete(stepId);
+    }
     let result;
     try {
       result = await invoke("pptx_video_synthesize_step", {
@@ -551,13 +578,44 @@ export function createPptxSynthesisHandler(options) {
    * cancel. An in-flight `synthesize` promise still settles and applies
    * its result through `onManifest` (see the module header). A request
    * still PENDING DISPATCH (minted, awaiting `listenerReady`) is
-   * abandoned by the pre-dispatch gate instead: it never invokes, and
-   * its token is settled in its owning manifest. A request already
-   * DISPATCHED keeps its existing semantics — disposal after the invoke
-   * does not stop it. */
+   * settled HERE, by disposal itself — fix round 10 (FR9 review, P2
+   * never-resolving readiness): the registration promise may never
+   * resolve, and waiting for it would strand the token as
+   * pending/in-flight indefinitely with the `synthesize()` promise
+   * unresolved. Each settlement is token-conditional in its owning
+   * manifest (live path when this project is still live, abandoned
+   * path when the panel moved on), so it persists through the panel's
+   * normal save queue and the step is not stuck "in flight" when the
+   * view re-opens. The post-readiness gate in `synthesize` is retained
+   * as a second line of defense: when the registration promise later
+   * resolves or rejects, the gate re-runs and its settlement no-ops
+   * on the already-cleared token, so it can never double-settle or
+   * touch a newer token. A request already DISPATCHED keeps its
+   * existing semantics — disposal after the invoke does not stop it. */
   function dispose() {
     disposeRequested = true;
     pendingCancel.clear();
+    // Settle every request still pending dispatch, without waiting for
+    // listener registration. Snapshot the entries first: settlement
+    // mutates this map (via cleanupPreDispatch). A settlement that
+    // cannot be applied (the step no longer exists in the owning
+    // manifest — not reachable in production, where the step was
+    // minted there) must neither stop the remaining requests from
+    // settling nor throw out of a synchronous dispose into the
+    // panel's navigation handler; the cleanup still runs for it.
+    for (const [stepId, entry] of [...pendingDispatch.entries()]) {
+      try {
+        settlePreDispatch(
+          stepId,
+          entry.requestToken,
+          entry.owningManifest,
+          "Narration synthesis was not started: the narration view was closed before the event listener was ready.",
+        );
+      } catch {
+        /* the token stays unsettled only if the step is gone; keep going */
+      }
+      cleanupPreDispatch(stepId, entry.requestToken);
+    }
     if (unlisten) {
       const u = unlisten;
       unlisten = null;
