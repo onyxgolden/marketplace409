@@ -419,6 +419,55 @@ def presenter_id_valid(presenter_id) -> bool:
     )
 
 
+# Fix round 2 (P1.1 residual): the standalone CLI's ``--out-wav``/
+# ``--attempt-id`` arguments were never validated at all before this round
+# -- a direct (non-Rust-mediated) invocation could point ``out_wav``
+# anywhere and ``os.replace`` over an existing final take. This mirrors
+# the Rust side's own ``WINDOWS_RESERVED_NAMES``/ASCII-component rule
+# exactly, so the CLI stops trusting the caller the way the Rust layer
+# already refuses to.
+WINDOWS_RESERVED_NAMES = frozenset(
+    ["con", "prn", "aux", "nul"]
+    + [f"com{d}" for d in "123456789"]
+    + [f"lpt{d}" for d in "123456789"]
+)
+
+
+def attempt_id_valid(attempt_id) -> bool:
+    """Strict ASCII-alnum/hyphen/underscore identity-component check, 1-128
+    chars, never ``.``/``..``, never a Windows-reserved device name (with
+    or without an extension) -- same bar as the Rust side's
+    ``validate_id_component``, applied independently here so the
+    standalone CLI path cannot be tricked by a crafted ``--attempt-id``
+    into writing outside the cache directory it is given."""
+    if not isinstance(attempt_id, str) or not (0 < len(attempt_id) <= 128):
+        return False
+    if attempt_id in (".", ".."):
+        return False
+    if not all(c.isascii() and (c.isalnum() or c in "-_") for c in attempt_id):
+        return False
+    stem = attempt_id.split(".", 1)[0]
+    return stem.lower() not in WINDOWS_RESERVED_NAMES
+
+
+def resolve_contained_path(candidate: Path, root: Path) -> Path | None:
+    """Resolves ``candidate`` and confirms it is contained under
+    ``root`` (both resolved) -- defense in depth against a crafted
+    ``--out-wav`` pointing outside the intended cache tree, or a reparse
+    point/symlink planted at any level. Returns the resolved path on
+    success, ``None`` on any resolution failure or escape. ``root`` need
+    not exist yet; ``candidate``'s PARENT is what gets resolved, since
+    the file itself is not written yet when this check runs."""
+    try:
+        root_resolved = root.resolve()
+        parent_resolved = candidate.parent.resolve()
+    except OSError:
+        return None
+    if parent_resolved != root_resolved and root_resolved not in parent_resolved.parents:
+        return None
+    return parent_resolved / candidate.name
+
+
 def _acquire_lock_fd(fd, timeout, presenter_id) -> None:
     """Block until the advisory lock on ``fd`` is held or ``timeout``
     seconds pass (then raise TimeoutError — fail closed)."""

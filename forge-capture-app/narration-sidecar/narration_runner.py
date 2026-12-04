@@ -40,12 +40,14 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from narration_lib import (  # noqa: E402
+    attempt_id_valid,
     build_ffmpeg_command,
     build_vtt,
     canonical_script_sha256,
     marker_path,
     presenter_id_valid,
     presenter_lock,
+    resolve_contained_path,
     resolve_marker,
     sha256_file,
     validate_result_dict,
@@ -1733,6 +1735,12 @@ def _publish_synthesis_output(root: Path, presenter_id: str, attempt_id: str,
     (this attempt's own private file) and never touches ``final_wav`` or
     any other attempt's bytes -- a revoked/failed publish leaves the
     cache exactly as it was before this call, never a half-written take.
+
+    Fix round 3, P1.2 residual: also re-checks that ENROLLMENT is still
+    active inside this same lock -- consent alone does not prove the
+    presenter remains a qualified, enrolled voice (a revoked/expired
+    enrollment with consent still nominally active must not publish
+    either).
     """
     if not presenter_id_valid(presenter_id):
         partial_wav.unlink(missing_ok=True)
@@ -1742,6 +1750,16 @@ def _publish_synthesis_output(root: Path, presenter_id: str, attempt_id: str,
         if not consent_ok:
             partial_wav.unlink(missing_ok=True)
             return False, f"consent_revoked_at_publish:{reason}", None, None
+        enrollment_path = root / "presenters" / presenter_id / "enrollment.json"
+        enrollment_at_publish = None
+        if enrollment_path.is_file():
+            try:
+                enrollment_at_publish = load_json(enrollment_path)
+            except Exception:
+                enrollment_at_publish = None
+        if not enrollment_at_publish or enrollment_at_publish.get("status") != "active":
+            partial_wav.unlink(missing_ok=True)
+            return False, "enrollment_not_active_at_publish", None, None
         if not partial_wav.is_file():
             return False, "synthesis_output_missing", None, None
         duration_sec = probe_audio_duration_sec(ffprobe_bin, partial_wav) \
@@ -1777,9 +1795,12 @@ def synthesize_text(root: Path, presenter_id: str, text: str, out_wav: Path,
     render -- the per-segment TTS + tone-color-conversion path is
     otherwise identical to ``_generate_segments``, and every
     preflight/model-provenance gate ``process_job`` enforces (consent,
-    weights, MeloTTS, BERT) runs here too, before any model work. Reuses
-    the presenter's existing enrollment if active; lazily enrolls (same
-    gate ``--enroll-only`` uses) if not. The synthesized audio is
+    weights, MeloTTS, BERT) runs here too, before any model work. Fix
+    round 3 (P1.2 residual, closing an explicit prior blocker): requires
+    an ALREADY-active enrollment and refuses (``not_enrolled``) rather
+    than lazily enrolling on demand -- enrollment is a separate,
+    deliberate, human-initiated action (``--enroll-only``), never a side
+    effect of asking for synthesized text. The synthesized audio is
     published to ``out_wav`` only via ``_publish_synthesis_output``, which
     re-checks consent live under the presenter lock immediately before
     publication (fix round 2, P1 consent lifecycle) -- a mid-synthesis
@@ -1792,6 +1813,53 @@ def synthesize_text(root: Path, presenter_id: str, text: str, out_wav: Path,
     consent_ok, reason, _consent = check_consent(root, presenter_id)
     if not consent_ok:
         return {"status": "failed", "failure_reason": reason}
+    # Fix round 3, P1.2 residual (explicit prior blocker, now actually
+    # closed): standalone text synthesis must NEVER have the side effect
+    # of enrolling a new voice. Enrollment is a separate, deliberate,
+    # human-initiated action (``--enroll-only``) with its own consent/
+    # weights/model gates; a direct-text-synthesis caller that happens to
+    # name a not-yet-enrolled presenter gets a clear refusal here, never
+    # a surprise first-time enrollment as a side effect of asking for
+    # audio. Checked AFTER consent (consent is the more fundamental gate
+    # -- a missing consent record should surface as consent_missing, not
+    # a confusing not_enrolled, when both are absent).
+    enrollment_path = root / "presenters" / presenter_id / "enrollment.json"
+    enrollment = None
+    if enrollment_path.is_file():
+        try:
+            enrollment = load_json(enrollment_path)
+        except Exception:
+            enrollment = None
+    if not enrollment or enrollment.get("status") != "active":
+        return {"status": "failed", "failure_reason": "not_enrolled"}
+    # Fix round 3, P1.1 residual: the standalone CLI path never validated
+    # ``--attempt-id``/``--out-wav`` at all before this round -- a direct
+    # (non-Rust-mediated) invocation could point ``out_wav`` anywhere and
+    # overwrite an existing final take. Enforced here, inside
+    # ``synthesize_text`` itself, so the defense applies regardless of
+    # caller (CLI or any future in-process caller), not only when the
+    # Rust layer happens to be the one invoking this.
+    if attempt_id is not None and not attempt_id_valid(attempt_id):
+        return {"status": "failed", "failure_reason": "invalid_attempt_id"}
+    cache_root_env = os.environ.get("LOCALAPPDATA")
+    if cache_root_env:
+        cache_root = Path(cache_root_env) / "FORGE Capture" / "pptx-narration-audio"
+        contained_parent = resolve_contained_path(out_wav, cache_root)
+        if contained_parent is None:
+            return {"status": "failed",
+                    "failure_reason": "out_wav_escapes_synthesis_cache_root"}
+    if attempt_id is not None and out_wav.name != f"{attempt_id}.wav":
+        return {"status": "failed",
+                "failure_reason": "out_wav_name_does_not_match_attempt_id"}
+    # No-clobber: an existing FINAL take at this exact path is never
+    # silently overwritten, even by a caller that (incorrectly) reused an
+    # attempt id -- the Rust layer already guarantees uniqueness via its
+    # own generated ids, but the standalone CLI enforces this itself
+    # rather than trusting that guarantee blindly.
+    if out_wav.is_file():
+        return {"status": "failed", "failure_reason": "out_wav_already_exists"}
+    out_wav.parent.mkdir(parents=True, exist_ok=True)
+    # Consent was already re-checked above, before the enrollment gate.
     try:
         weights = validate_weights_receipt(receipt_path, checkpoints_dir)
     except RuntimeError as exc:
@@ -1806,20 +1874,8 @@ def synthesize_text(root: Path, presenter_id: str, text: str, out_wav: Path,
         validate_bert_model(receipt_path)
     except RuntimeError as exc:
         return {"status": "failed", "failure_reason": str(exc)}
-
-    enrollment_path = root / "presenters" / presenter_id / "enrollment.json"
-    enrollment = None
-    if enrollment_path.is_file():
-        try:
-            enrollment = load_json(enrollment_path)
-        except Exception:
-            enrollment = None
-    if not enrollment or enrollment.get("status") != "active":
-        try:
-            enrollment = enroll_presenter(root, presenter_id, checkpoints_dir,
-                                          receipt_path, silero_dir)
-        except Exception as exc:
-            return {"status": "failed", "failure_reason": f"enrollment_failed: {exc}"}
+    # Enrollment itself was already validated as active, above, before any
+    # of this preflight ran (fix round 3, P1.2: no lazy auto-enroll here).
 
     os.environ["HF_HUB_OFFLINE"] = "1"
     import torch  # lazy
@@ -1835,7 +1891,11 @@ def synthesize_text(root: Path, presenter_id: str, text: str, out_wav: Path,
     # Rust side's unique attempt paths).
     attempt_key = attempt_id or out_wav.stem
     tmp_dir = out_wav.parent / f".tmp-{attempt_key}"
-    partial_wav = out_wav.parent / f"{out_wav.name}.{attempt_key}.partial"
+    # Fix round 3, P1.2 residual: ``.partial.wav``, not a bare ``.partial``
+    # extension, so any real converter that infers format from the file
+    # extension (rather than content) still sees WAV, not an unrecognized
+    # extension.
+    partial_wav = out_wav.parent / f"{out_wav.name}.{attempt_key}.partial.wav"
     tmp_dir.mkdir(parents=True, exist_ok=True)
     try:
         converter = ToneColorConverter(
@@ -2050,7 +2110,12 @@ def main(argv=None) -> int:
             print(json.dumps({"status": "failed", "failure_reason": "checkpoints_missing"}))
             return 2
         out_wav = Path(args.out_wav)
-        out_wav.parent.mkdir(parents=True, exist_ok=True)
+        # Fix round 3, P1.1 residual: no longer blindly creates the
+        # parent directory for a raw, unvalidated path here -- the
+        # containment/no-clobber checks and the actual directory
+        # creation both now live inside `synthesize_text` itself, after
+        # `out_wav`/`attempt_id` have been validated, so the CLI cannot
+        # be tricked into creating directories anywhere a caller points.
         result = synthesize_text(root, args.presenter_id, args.text, out_wav,
                                  checkpoints_dir, ffprobe_bin, args.receipt_path,
                                  melotts_dir, silero_dir, args.attempt_id)

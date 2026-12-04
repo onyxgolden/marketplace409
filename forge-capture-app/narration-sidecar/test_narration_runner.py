@@ -38,12 +38,24 @@ def _stub_duration(monkeypatch, seconds=3.4):
                         lambda ffprobe_bin, path: seconds)
 
 
+def _write_active_enrollment(pdir: Path):
+    """Fix round 2 (P1.2 residual): _publish_synthesis_output now
+    re-checks enrollment is active under the presenter lock, same as it
+    already re-checked consent -- any test exercising the publish gate
+    for something OTHER than that new check must set this up too."""
+    pdir.mkdir(parents=True, exist_ok=True)
+    (pdir / "enrollment.json").write_text(json.dumps({
+        "version": 1, "presenter_id": pdir.name, "status": "active",
+    }))
+
+
 # --- _publish_synthesis_output: the P1 consent-lifecycle fix ---------------
 
 def test_publish_succeeds_and_renames_atomically_when_consent_is_active(tmp_path, monkeypatch):
     root = tmp_path
     pdir = root / "presenters" / "tyler-welch"
     _write_consent(pdir)
+    _write_active_enrollment(pdir)
     _stub_duration(monkeypatch)
     partial = root / "out.wav.attempt-1.partial"
     partial.write_bytes(b"RIFF....WAVEfake")
@@ -87,6 +99,7 @@ def test_publish_records_the_take_in_the_same_managed_outputs_registry(tmp_path,
     root = tmp_path
     pdir = root / "presenters" / "tyler-welch"
     _write_consent(pdir)
+    _write_active_enrollment(pdir)
     _stub_duration(monkeypatch)
     partial = root / "out.wav.attempt-3.partial"
     partial.write_bytes(b"RIFF....WAVEfake")
@@ -127,6 +140,7 @@ def test_publish_fails_closed_when_the_partial_file_is_missing(tmp_path, monkeyp
     root = tmp_path
     pdir = root / "presenters" / "tyler-welch"
     _write_consent(pdir)
+    _write_active_enrollment(pdir)
     _stub_duration(monkeypatch)
     partial = root / "never-written.wav.partial"
     final = root / "out.wav"
@@ -143,6 +157,7 @@ def test_publish_fails_closed_on_zero_duration_audio(tmp_path, monkeypatch):
     root = tmp_path
     pdir = root / "presenters" / "tyler-welch"
     _write_consent(pdir)
+    _write_active_enrollment(pdir)
     monkeypatch.setattr(runner, "probe_audio_duration_sec",
                         lambda ffprobe_bin, path: 0.0)
     partial = root / "out.wav.attempt-6.partial"
@@ -185,3 +200,146 @@ def test_synthesize_text_rejects_without_consent_before_any_model_import(tmp_pat
     assert result["status"] == "failed"
     assert result["failure_reason"] == "consent_missing"
     assert not out_wav.exists()
+
+
+# --- synthesize_text: fix round 2, P1.2 residual -- no lazy auto-enroll ----
+
+def test_synthesize_text_refuses_rather_than_lazily_enrolling_a_missing_voice(tmp_path):
+    # Consent is active, but there is no enrollment.json at all. The
+    # explicit prior blocker: this must NEVER trigger enroll_presenter()
+    # as a side effect -- it must fail closed with a clear reason.
+    root = tmp_path
+    pdir = root / "presenters" / "tyler-welch"
+    _write_consent(pdir)
+    out_wav = root / "out.wav"
+    result = runner.synthesize_text(root, "tyler-welch", "hello world",
+                                    out_wav, root / "checkpoints", "ffprobe")
+    assert result == {"status": "failed", "failure_reason": "not_enrolled"}
+    assert not out_wav.exists()
+    # No enrollment.json must have been created as a side effect.
+    assert not (pdir / "enrollment.json").is_file()
+
+
+def test_synthesize_text_refuses_an_inactive_enrollment_without_reactivating_it(tmp_path):
+    root = tmp_path
+    pdir = root / "presenters" / "tyler-welch"
+    _write_consent(pdir)
+    (pdir / "enrollment.json").write_text(json.dumps(
+        {"version": 1, "presenter_id": "tyler-welch", "status": "revoked"}))
+    out_wav = root / "out.wav"
+    result = runner.synthesize_text(root, "tyler-welch", "hello world",
+                                    out_wav, root / "checkpoints", "ffprobe")
+    assert result == {"status": "failed", "failure_reason": "not_enrolled"}
+    assert not out_wav.exists()
+
+
+# --- synthesize_text: fix round 2, P1.1 residual -- standalone-CLI path ----
+# validation (attempt_id grammar, cache-root containment, no-clobber), all
+# enforced INSIDE synthesize_text so the standalone CLI can never bypass
+# it the way the Rust-mediated path never could.
+
+def _active_voice(root: Path, presenter_id="tyler-welch"):
+    pdir = root / "presenters" / presenter_id
+    _write_consent(pdir)
+    _write_active_enrollment(pdir)
+    return pdir
+
+
+def test_synthesize_text_rejects_an_invalid_attempt_id(tmp_path, monkeypatch):
+    root = tmp_path
+    _active_voice(root)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "AppData" / "Local"))
+    out_wav = (tmp_path / "AppData" / "Local" / "FORGE Capture"
+               / "pptx-narration-audio" / "../../evil.wav")
+    result = runner.synthesize_text(root, "tyler-welch", "hello world",
+                                    out_wav, root / "checkpoints", "ffprobe",
+                                    attempt_id="../../evil")
+    assert result["status"] == "failed"
+    assert result["failure_reason"] == "invalid_attempt_id"
+    assert not out_wav.exists()
+
+
+def test_synthesize_text_rejects_an_out_wav_outside_the_synthesis_cache_root(tmp_path, monkeypatch):
+    root = tmp_path
+    _active_voice(root)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "AppData" / "Local"))
+    # Entirely outside the FORGE Capture / pptx-narration-audio tree.
+    out_wav = tmp_path / "somewhere-else" / "att-1.wav"
+    result = runner.synthesize_text(root, "tyler-welch", "hello world",
+                                    out_wav, root / "checkpoints", "ffprobe",
+                                    attempt_id="att-1")
+    assert result["status"] == "failed"
+    assert result["failure_reason"] == "out_wav_escapes_synthesis_cache_root"
+    assert not out_wav.exists()
+
+
+def test_synthesize_text_rejects_an_out_wav_name_that_does_not_match_the_attempt_id(tmp_path, monkeypatch):
+    root = tmp_path
+    _active_voice(root)
+    cache_root = tmp_path / "AppData" / "Local" / "FORGE Capture" / "pptx-narration-audio"
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "AppData" / "Local"))
+    out_wav = cache_root / "project-a" / "step-1" / "att-1.wav"
+    result = runner.synthesize_text(root, "tyler-welch", "hello world",
+                                    out_wav, root / "checkpoints", "ffprobe",
+                                    attempt_id="att-DIFFERENT")
+    assert result["status"] == "failed"
+    assert result["failure_reason"] == "out_wav_name_does_not_match_attempt_id"
+    assert not out_wav.exists()
+
+
+def test_synthesize_text_refuses_to_clobber_an_existing_final_take(tmp_path, monkeypatch):
+    root = tmp_path
+    _active_voice(root)
+    cache_root = tmp_path / "AppData" / "Local" / "FORGE Capture" / "pptx-narration-audio"
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "AppData" / "Local"))
+    out_dir = cache_root / "project-a" / "step-1"
+    out_dir.mkdir(parents=True)
+    out_wav = out_dir / "att-1.wav"
+    out_wav.write_bytes(b"an existing published take")
+    result = runner.synthesize_text(root, "tyler-welch", "hello world",
+                                    out_wav, root / "checkpoints", "ffprobe",
+                                    attempt_id="att-1")
+    assert result["status"] == "failed"
+    assert result["failure_reason"] == "out_wav_already_exists"
+    # The existing file must be completely untouched.
+    assert out_wav.read_bytes() == b"an existing published take"
+
+
+# --- _publish_synthesis_output: fix round 2, P1.2 residual -- enrollment --
+# must be re-checked live under the lock too, same discipline as consent.
+
+def test_publish_fails_closed_when_enrollment_is_missing_even_with_active_consent(tmp_path, monkeypatch):
+    root = tmp_path
+    pdir = root / "presenters" / "tyler-welch"
+    _write_consent(pdir)  # consent active, but no enrollment.json at all
+    _stub_duration(monkeypatch)
+    partial = root / "out.wav.attempt-9.partial"
+    partial.write_bytes(b"RIFF....WAVEfake")
+    final = root / "out.wav"
+
+    published, reason, audio_sha256, duration_sec = runner._publish_synthesis_output(
+        root, "tyler-welch", "attempt-9", partial, final, "ffprobe")
+
+    assert published is False
+    assert reason == "enrollment_not_active_at_publish"
+    assert not final.exists()
+    assert not partial.exists(), "a failed publish must clean up its own private partial file"
+
+
+def test_publish_fails_closed_when_enrollment_was_revoked_during_synthesis(tmp_path, monkeypatch):
+    root = tmp_path
+    pdir = root / "presenters" / "tyler-welch"
+    _write_consent(pdir)
+    (pdir / "enrollment.json").write_text(json.dumps(
+        {"version": 1, "presenter_id": "tyler-welch", "status": "revoked"}))
+    _stub_duration(monkeypatch)
+    partial = root / "out.wav.attempt-10.partial"
+    partial.write_bytes(b"RIFF....WAVEfake")
+    final = root / "out.wav"
+
+    published, reason, audio_sha256, duration_sec = runner._publish_synthesis_output(
+        root, "tyler-welch", "attempt-10", partial, final, "ffprobe")
+
+    assert published is False
+    assert reason == "enrollment_not_active_at_publish"
+    assert not final.exists()

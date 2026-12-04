@@ -95,8 +95,19 @@ function makeStep({ id, kind, slideId, title, sourceKind, currentText, needsGene
     // that has since been superseded by a newer regenerate/retry is
     // stale and is silently ignored rather than overwriting a result
     // from a request the user issued later. `null` until the first
-    // `requestSynthesis` call.
+    // `requestSynthesis` call, and cleared back to `null` on every
+    // terminal outcome (fix round 2, P1.1 residual) so a duplicate
+    // delivery of the same completion, or a late failure/cancel arriving
+    // after an already-accepted success, can no longer match and get
+    // applied a second time.
     synthesisRequestToken: null,
+    // Fix round 2 (P1.1 residual): the immutable (text, voice, token)
+    // snapshot taken the instant `requestSynthesis` was called — never
+    // re-read from `currentText` at response time, which is what let an
+    // edit made between request and response silently relabel the audio
+    // as matching text it was never actually synthesized from. Cleared
+    // alongside `synthesisRequestToken` on every terminal outcome.
+    synthesisRequestSnapshot: null,
   };
 }
 
@@ -340,12 +351,20 @@ export function requestSynthesis(manifest, stepId, presenterId) {
     throw new Error(`Choose a voice for “${step.title}” before synthesizing.`);
   }
   const requestToken = mintSynthesisRequestToken();
+  // Fix round 2 (P1.1 residual): snapshot the exact text this request is
+  // FOR, right now, at dispatch time — not at whatever `currentText`
+  // happens to be when the response eventually arrives. Without this, an
+  // edit made while synthesis is in flight (with no new request issued)
+  // got the finished audio mislabeled as matching the NEW text, and
+  // `isAudioStale` then wrongly reported it as fresh.
+  const requestSnapshot = { text: step.currentText, presenterId, requestToken };
   const next = updateStep(manifest, stepId, (s) => ({
     ...s,
     needsSynthesis: true,
     synthesisVoicePresenterId: presenterId,
     synthesisError: null,
     synthesisRequestToken: requestToken,
+    synthesisRequestSnapshot: requestSnapshot,
   }));
   return {
     manifest: touchManifest(next, "narration-synthesis-requested", `Requested narration audio for “${step.title}.”`),
@@ -365,6 +384,17 @@ export function requestSynthesis(manifest, stepId, presenterId) {
  * as stale) rather than fail open (always applied). */
 function isCurrentSynthesisRequest(step, requestToken) {
   return !!requestToken && step.synthesisRequestToken === requestToken;
+}
+
+/** Clears a step's request token and dispatch-time snapshot together —
+ * every terminal handler (success, failure, cancel) calls this exactly
+ * once it has decided to act on a response, so a SECOND delivery of that
+ * same terminal outcome (a duplicated event, a retried IPC message, or a
+ * late failure/cancel arriving after a success already landed) finds
+ * `synthesisRequestToken` already `null` and is correctly treated as
+ * stale by `isCurrentSynthesisRequest` (fix round 2, P1.1 residual). */
+function clearSynthesisRequest(step) {
+  return { ...step, synthesisRequestToken: null, synthesisRequestSnapshot: null };
 }
 
 /** Applies a successful synthesis result from
@@ -388,8 +418,19 @@ export function applySynthesizedAudio(manifest, stepId, result, requestToken) {
   if (!isCurrentSynthesisRequest(step, requestToken)) {
     return manifest;
   }
+  // Fix round 2 (P1.1 residual): a response claiming a voice other than
+  // the one THIS request actually asked for is a caller-protocol
+  // violation (the Rust layer always echoes back the presenter it was
+  // given) — reject it outright rather than silently recording the
+  // wrong voice against this step's audio.
+  const snapshot = step.synthesisRequestSnapshot;
+  if (snapshot && presenterId && presenterId !== snapshot.presenterId) {
+    throw new Error(
+      `Synthesis result voice “${presenterId}” does not match the requested voice “${snapshot.presenterId}”.`
+    );
+  }
   const next = updateStep(manifest, stepId, (s) => ({
-    ...s,
+    ...clearSynthesisRequest(s),
     needsSynthesis: false,
     synthesisError: null,
     audio: {
@@ -398,7 +439,10 @@ export function applySynthesizedAudio(manifest, stepId, result, requestToken) {
       audioSha256,
       durationSec,
       realTimeFactor: realTimeFactor ?? null,
-      synthesizedText: s.currentText,
+      // Fix round 2 (P1.1 residual): the text this audio was actually
+      // synthesized from is the DISPATCH-TIME snapshot, never
+      // `s.currentText` read now — see `requestSynthesis`.
+      synthesizedText: snapshot ? snapshot.text : s.currentText,
       at: new Date().toISOString(),
     },
     audioHistory: s.audio ? [...s.audioHistory, s.audio] : s.audioHistory,
@@ -420,7 +464,7 @@ export function markSynthesisFailed(manifest, stepId, plainErrorMessage, request
     return manifest;
   }
   const next = updateStep(manifest, stepId, (s) => ({
-    ...s,
+    ...clearSynthesisRequest(s),
     needsSynthesis: false,
     synthesisError: plainErrorMessage || "Narration audio could not be synthesized.",
   }));
@@ -440,7 +484,7 @@ export function markSynthesisCancelled(manifest, stepId, requestToken) {
   if (!isCurrentSynthesisRequest(step, requestToken)) {
     return manifest;
   }
-  const next = updateStep(manifest, stepId, (s) => ({ ...s, needsSynthesis: false }));
+  const next = updateStep(manifest, stepId, (s) => ({ ...clearSynthesisRequest(s), needsSynthesis: false }));
   return touchManifest(next, "narration-synthesis-cancelled", `Cancelled narration audio synthesis for “${step.title}.”`);
 }
 

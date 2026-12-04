@@ -419,6 +419,84 @@ describe("applySynthesizedAudio", () => {
       applySynthesizedAudio(req.manifest, "step-slide-2", { presenterId: "tyler-welch" }, req.requestToken)
     ).toThrow(/audioPath|audioSha256|durationSec/);
   });
+
+  it("fix round 2 (P1.1 residual): labels the audio with the text as it was AT DISPATCH TIME, not text edited afterward, so it is correctly stale immediately", () => {
+    let manifest = setInitialSteps(fourSlideManifest(), buildInitialSteps(fourSlideManifest()));
+    manifest = applyGeneratedDraft(manifest, "step-slide-2", "Revenue is up.");
+    const req = requestSynthesis(manifest, "step-slide-2", "tyler-welch");
+    // The user edits the text AFTER dispatching the request, WITHOUT issuing a new one.
+    manifest = setStepText(req.manifest, "step-slide-2", "Revenue is up a lot.");
+    manifest = applySynthesizedAudio(manifest, "step-slide-2", {
+      presenterId: "tyler-welch",
+      audioPath: "take.wav",
+      audioSha256: "a".repeat(64),
+      durationSec: 2.0,
+    }, req.requestToken);
+    const step = findStep(manifest, "step-slide-2");
+    expect(step.audio.synthesizedText).toBe("Revenue is up."); // what it was ACTUALLY synthesized from
+    expect(isAudioStale(step)).toBe(true); // currentText has since moved on
+  });
+
+  it("fix round 2 (P1.1 residual): a duplicate completion for an already-accepted request is ignored, not re-applied", () => {
+    let manifest = setInitialSteps(fourSlideManifest(), buildInitialSteps(fourSlideManifest()));
+    const req = requestSynthesis(manifest, "step-slide-2", "tyler-welch");
+    const resultPayload = {
+      presenterId: "tyler-welch",
+      audioPath: "take-1.wav",
+      audioSha256: "a".repeat(64),
+      durationSec: 3.0,
+    };
+    manifest = applySynthesizedAudio(req.manifest, "step-slide-2", resultPayload, req.requestToken);
+    const afterFirst = manifest;
+    // The exact same completion is delivered a second time (a duplicated
+    // event or a retried IPC message) with the SAME token.
+    manifest = applySynthesizedAudio(manifest, "step-slide-2", { ...resultPayload, audioPath: "duplicate.wav" }, req.requestToken);
+    expect(manifest).toBe(afterFirst);
+    expect(findStep(manifest, "step-slide-2").audio.audioPath).toBe("take-1.wav");
+  });
+
+  it("fix round 2 (P1.1 residual): a late failure arriving after an already-accepted success for the same token is ignored", () => {
+    let manifest = setInitialSteps(fourSlideManifest(), buildInitialSteps(fourSlideManifest()));
+    const req = requestSynthesis(manifest, "step-slide-2", "tyler-welch");
+    manifest = applySynthesizedAudio(req.manifest, "step-slide-2", {
+      presenterId: "tyler-welch",
+      audioPath: "take-1.wav",
+      audioSha256: "a".repeat(64),
+      durationSec: 3.0,
+    }, req.requestToken);
+    const afterSuccess = manifest;
+    manifest = markSynthesisFailed(manifest, "step-slide-2", "late failure after success", req.requestToken);
+    expect(manifest).toBe(afterSuccess);
+    expect(findStep(manifest, "step-slide-2").audio.audioPath).toBe("take-1.wav");
+    expect(findStep(manifest, "step-slide-2").synthesisError).toBeNull();
+  });
+
+  it("fix round 2 (P1.1 residual): a late cancellation confirmation arriving after an already-accepted success is ignored", () => {
+    let manifest = setInitialSteps(fourSlideManifest(), buildInitialSteps(fourSlideManifest()));
+    const req = requestSynthesis(manifest, "step-slide-2", "tyler-welch");
+    manifest = applySynthesizedAudio(req.manifest, "step-slide-2", {
+      presenterId: "tyler-welch",
+      audioPath: "take-1.wav",
+      audioSha256: "a".repeat(64),
+      durationSec: 3.0,
+    }, req.requestToken);
+    const afterSuccess = manifest;
+    manifest = markSynthesisCancelled(manifest, "step-slide-2", req.requestToken);
+    expect(manifest).toBe(afterSuccess);
+  });
+
+  it("fix round 2 (P1.1 residual): rejects a result whose voice does not match the one actually requested", () => {
+    let manifest = setInitialSteps(fourSlideManifest(), buildInitialSteps(fourSlideManifest()));
+    const req = requestSynthesis(manifest, "step-slide-2", "tyler-welch");
+    expect(() =>
+      applySynthesizedAudio(req.manifest, "step-slide-2", {
+        presenterId: "someone-else",
+        audioPath: "take.wav",
+        audioSha256: "a".repeat(64),
+        durationSec: 2.0,
+      }, req.requestToken)
+    ).toThrow(/does not match the requested voice/);
+  });
 });
 
 describe("markSynthesisFailed", () => {

@@ -104,6 +104,15 @@ const SYNTHESIS_TIMEOUT: Duration = Duration::from_secs(180);
 /// matters).
 const MAX_CAPTURED_STREAM_BYTES: usize = 1024 * 1024;
 
+/// Fix round 3 (P1.3 residual): a `RESULT::` sentinel line that would
+/// otherwise fall past `MAX_CAPTURED_STREAM_BYTES` (a noisy sidecar
+/// filling the general cap with other stdout output before the real
+/// result line arrives) is retained here instead, in a small, separately
+/// bounded buffer independent of the general log cap — so draining never
+/// silently discards the one line that actually matters.
+const MAX_RETAINED_SENTINEL_BYTES: usize = 64 * 1024;
+const MAX_RETAINED_SENTINEL_LINES: usize = 16;
+
 /// Monotonic per-process counter used (together with wall-clock
 /// nanoseconds) to generate unique attempt ids without pulling in a new
 /// crate — unique within this process's lifetime, and the timestamp
@@ -120,8 +129,8 @@ fn new_attempt_id() -> String {
 }
 
 /// State of one in-flight (or just-finished-but-not-yet-removed) synthesis
-/// attempt, keyed by `step_id` in `SynthesisJobs` — see the module doc for
-/// the ownership rules this enforces.
+/// attempt, keyed by `(project_id, step_id)` in `SynthesisJobs` — see the
+/// module doc for the ownership rules this enforces.
 enum SlotState {
     /// Reserved before the child process is spawned. A cancel that
     /// arrives while still `Reserved` has nothing to kill yet; it is
@@ -137,16 +146,26 @@ struct Slot {
     state: SlotState,
 }
 
+/// The jobs-map key: `(project_id, step_id)`. Fix round 3 (P1.3
+/// residual): the map was previously keyed by `step_id` alone, so two
+/// DIFFERENT projects that both happened to use a step id like
+/// `slide-2` would collide — a synthesis in project B would be rejected
+/// as "already running" by an unrelated in-flight attempt in project A.
+/// Keying on the pair makes each project's steps independent, matching
+/// the same project-scoping fix round 1 already applied to the on-disk
+/// cache path.
+type JobKey = (String, String);
+
 /// Per-process registry of in-flight synthesis attempts, keyed by
-/// caller-supplied `step_id`. At most one attempt per `step_id` may exist
-/// at a time — a second concurrent request for the same step is REJECTED
-/// outright (fix round 1, P1 child ownership: "no replacement") rather
-/// than silently superseding the first and losing track of its child
-/// process. `Arc`-wrapped so the blocking synthesis task (run on
+/// `(project_id, step_id)`. At most one attempt per key may exist at a
+/// time — a second concurrent request for the same (project, step) is
+/// REJECTED outright (fix round 1, P1 child ownership: "no replacement")
+/// rather than silently superseding the first and losing track of its
+/// child process. `Arc`-wrapped so the blocking synthesis task (run on
 /// `tauri::async_runtime::spawn_blocking`) can share it with the async
 /// command handler that services concurrent cancel requests.
 #[derive(Default, Clone)]
-pub struct SynthesisJobs(pub Arc<Mutex<HashMap<String, Slot>>>);
+pub struct SynthesisJobs(pub Arc<Mutex<HashMap<JobKey, Slot>>>);
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -196,6 +215,10 @@ pub struct VoiceOption {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SynthesisStartedEvent {
+    /// Fix round 3 (P1.3 residual): the event previously lacked project
+    /// identity, so a UI observing multiple open projects could not tell
+    /// which project's step this attempt belongs to.
+    project_id: String,
     step_id: String,
     attempt_id: String,
 }
@@ -435,6 +458,63 @@ fn spawn_bounded_reader<R: Read + Send + 'static>(
     })
 }
 
+/// Stdout-specific drain: same general cap as `spawn_bounded_reader`, but
+/// additionally scans every byte of the stream (even past the general
+/// cap) for complete lines starting with `RESULT::`, retaining any such
+/// line THAT WOULD OTHERWISE HAVE BEEN TRUNCATED AWAY in a small,
+/// separately bounded buffer (fix round 3, P1.3 residual). A line fully
+/// within the general cap is already present in the first return value
+/// and is deliberately not duplicated into the second.
+fn spawn_stdout_reader(mut reader: ChildStdout) -> std::thread::JoinHandle<(Vec<u8>, Vec<u8>)> {
+    std::thread::spawn(move || {
+        let mut buf = vec![0u8; 8192];
+        let mut out = Vec::new();
+        let mut retained = Vec::new();
+        let mut retained_lines = 0usize;
+        let mut line_acc: Vec<u8> = Vec::new();
+        let mut total_pos: usize = 0;
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let chunk = &buf[..n];
+                    if out.len() < MAX_CAPTURED_STREAM_BYTES {
+                        let remaining = MAX_CAPTURED_STREAM_BYTES - out.len();
+                        out.extend_from_slice(&chunk[..n.min(remaining)]);
+                    }
+                    for &b in chunk {
+                        total_pos += 1;
+                        if b == b'\n' {
+                            let fully_within_cap = total_pos <= MAX_CAPTURED_STREAM_BYTES;
+                            if !fully_within_cap
+                                && line_acc.starts_with(b"RESULT::")
+                                && retained_lines < MAX_RETAINED_SENTINEL_LINES
+                                && retained.len() + line_acc.len() + 1 < MAX_RETAINED_SENTINEL_BYTES
+                            {
+                                retained.extend_from_slice(&line_acc);
+                                retained.push(b'\n');
+                                retained_lines += 1;
+                            }
+                            line_acc.clear();
+                        } else if line_acc.len() < MAX_RETAINED_SENTINEL_BYTES {
+                            line_acc.push(b);
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        if total_pos > MAX_CAPTURED_STREAM_BYTES
+            && line_acc.starts_with(b"RESULT::")
+            && retained_lines < MAX_RETAINED_SENTINEL_LINES
+        {
+            retained.extend_from_slice(&line_acc);
+            retained.push(b'\n');
+        }
+        (out, retained)
+    })
+}
+
 /// Synthesize one PPTX narration step. Reserves a unique `attempt_id`
 /// atomically before spawning anything (a second concurrent request for
 /// the same `step_id` is rejected, never silently superseding the first),
@@ -461,18 +541,22 @@ pub async fn pptx_video_synthesize_step(
 
     let attempt_id = new_attempt_id();
     let out_wav = resolve_attempt_wav_path(&project_id, &step_id, &attempt_id)?;
+    // Fix round 3 (P1.3 residual): keyed by (project_id, step_id), not
+    // step_id alone — two different projects sharing a step id (e.g.
+    // both calling it "slide-2") must never collide or block each other.
+    let key: JobKey = (project_id.clone(), step_id.clone());
 
     let jobs_arc = jobs.0.clone();
     {
         let mut guard = jobs_arc.lock().unwrap();
-        if guard.contains_key(&step_id) {
+        if guard.contains_key(&key) {
             return Err(format!(
-                "a synthesis attempt is already running for step {step_id:?}; \
-                 cancel it before starting another"
+                "a synthesis attempt is already running for step {step_id:?} \
+                 in project {project_id:?}; cancel it before starting another"
             ));
         }
         guard.insert(
-            step_id.clone(),
+            key.clone(),
             Slot {
                 attempt_id: attempt_id.clone(),
                 state: SlotState::Reserved,
@@ -485,21 +569,21 @@ pub async fn pptx_video_synthesize_step(
     let _ = app.emit(
         "pptx-synthesis-started",
         SynthesisStartedEvent {
+            project_id: project_id.clone(),
             step_id: step_id.clone(),
             attempt_id: attempt_id.clone(),
         },
     );
 
-    let presenter_id_for_result = presenter_id.clone();
     let text = dto.text.clone();
-    let step_id_for_task = step_id.clone();
+    let key_for_task = key.clone();
     let attempt_id_for_task = attempt_id.clone();
     let out_wav_for_task = out_wav.clone();
 
     let join = tauri::async_runtime::spawn_blocking(move || {
         run_synthesis_blocking(
             jobs_arc,
-            step_id_for_task,
+            key_for_task,
             attempt_id_for_task,
             presenter_id,
             text,
@@ -508,11 +592,16 @@ pub async fn pptx_video_synthesize_step(
     })
     .await;
 
+    // Fix round 3 (P1.4 residual): this no longer blindly overwrites
+    // `result.presenter_id` with the requested id -- `parse_sidecar_result`
+    // now validates the sidecar's claimed presenter against exactly this
+    // requested id itself and fails the attempt on any mismatch, so by
+    // the time a result reaches here `presenter_id` is either genuinely
+    // confirmed (on an "ok" status) or correctly `None` (failed/cancelled).
+    // Overwriting it here would have concealed exactly the kind of
+    // mismatch this validation exists to catch.
     match join {
-        Ok(mut result) => {
-            result.presenter_id = Some(presenter_id_for_result);
-            Ok(result)
-        }
+        Ok(result) => Ok(result),
         Err(e) => Err(format!("synthesis worker thread panicked: {e}")),
     }
 }
@@ -523,8 +612,8 @@ pub async fn pptx_video_synthesize_step(
 /// `jobs` before returning, on every path (success, failure, timeout, or
 /// cancellation) — no exit path ever leaves a stale entry behind.
 fn run_synthesis_blocking(
-    jobs: Arc<Mutex<HashMap<String, Slot>>>,
-    step_id: String,
+    jobs: Arc<Mutex<HashMap<JobKey, Slot>>>,
+    key: JobKey,
     attempt_id: String,
     presenter_id: String,
     text: String,
@@ -549,7 +638,7 @@ fn run_synthesis_blocking(
     let mut child = match spawned {
         Ok(c) => c,
         Err(e) => {
-            remove_slot(&jobs, &step_id, &attempt_id);
+            remove_slot(&jobs, &key, &attempt_id);
             return failed_result(format!("cannot spawn narration sidecar: {e}"));
         }
     };
@@ -558,8 +647,8 @@ fn run_synthesis_blocking(
     // attempt's Child is handed to the jobs map for ownership/kill
     // purposes — the reader threads keep running against the taken
     // handles regardless of what the map later holds.
-    let stdout_handle: Option<std::thread::JoinHandle<Vec<u8>>> =
-        child.stdout.take().map(spawn_bounded_reader::<ChildStdout>);
+    let stdout_handle: Option<std::thread::JoinHandle<(Vec<u8>, Vec<u8>)>> =
+        child.stdout.take().map(spawn_stdout_reader);
     let stderr_handle: Option<std::thread::JoinHandle<Vec<u8>>> =
         child.stderr.take().map(spawn_bounded_reader::<ChildStderr>);
 
@@ -568,20 +657,24 @@ fn run_synthesis_blocking(
     // only `Reserved`.
     {
         let mut guard = jobs.lock().unwrap();
-        match guard.get(&step_id) {
+        match guard.get(&key) {
             Some(slot) if slot.attempt_id == attempt_id => match &slot.state {
                 SlotState::CancelRequested => {
                     let _ = child.kill();
                     let _ = child.wait();
+                    // Linearized: the removal happens in THIS SAME lock
+                    // acquisition that observed CancelRequested, so a
+                    // concurrent retry can never see a half-torn-down
+                    // slot (fix round 3, P1.3 residual).
+                    guard.remove(&key);
                     drop(guard);
-                    remove_slot(&jobs, &step_id, &attempt_id);
                     let _ = stdout_handle.map(|h| h.join());
                     let _ = stderr_handle.map(|h| h.join());
                     return cancelled_result();
                 }
                 _ => {
                     guard.insert(
-                        step_id.clone(),
+                        key.clone(),
                         Slot {
                             attempt_id: attempt_id.clone(),
                             state: SlotState::Running(child),
@@ -605,9 +698,18 @@ fn run_synthesis_blocking(
     }
 
     let start = Instant::now();
+    // Fix round 3 (P1.3 residual): every terminal observation below
+    // removes this attempt's own slot INSIDE the same lock acquisition
+    // that made the observation, so there is no gap in which a
+    // concurrent cancel could act on a slot whose child has already
+    // exited (or vice versa). Every removal is also conditional on
+    // `s.attempt_id == attempt_id`, including the timeout branch, which
+    // previously removed unconditionally and could delete a newer
+    // attempt's reservation if a cancel+retry raced in during the same
+    // timeout window.
     let exit_status = loop {
         let mut guard = jobs.lock().unwrap();
-        let slot = match guard.get_mut(&step_id) {
+        let slot = match guard.get_mut(&key) {
             Some(s) if s.attempt_id == attempt_id => s,
             _ => {
                 // Removed or superseded under us — treat as cancelled;
@@ -620,30 +722,64 @@ fn run_synthesis_blocking(
         };
         match &mut slot.state {
             SlotState::Running(child_ref) => match child_ref.try_wait() {
-                Ok(Some(status)) => break Some(Ok(status)),
-                Ok(None) => {
+                Ok(Some(status)) => {
+                    guard.remove(&key);
                     drop(guard);
+                    break Some(Ok(status));
+                }
+                Ok(None) => {
                     if start.elapsed() > SYNTHESIS_TIMEOUT {
-                        let mut guard = jobs.lock().unwrap();
-                        if let Some(slot) = guard.get_mut(&step_id) {
-                            if slot.attempt_id == attempt_id {
-                                if let SlotState::Running(c) = &mut slot.state {
-                                    let _ = c.kill();
-                                    let _ = c.wait();
-                                }
-                            }
+                        let killed = if let SlotState::Running(c) = &mut slot.state {
+                            let k = c.kill();
+                            let _ = c.wait();
+                            k
+                        } else {
+                            unreachable!("just matched Running above");
+                        };
+                        if let Err(e) = killed {
+                            eprintln!(
+                                "pptx narration: failed to kill timed-out sidecar \
+                                 (attempt {attempt_id}): {e}"
+                            );
                         }
-                        guard.remove(&step_id);
+                        // Conditional on the SAME attempt_id match already
+                        // established by `guard.get_mut` above, and done
+                        // inside this same lock acquisition -- no longer
+                        // an unconditional remove that could delete a
+                        // newer attempt's slot.
+                        guard.remove(&key);
                         drop(guard);
                         let _ = stdout_handle.map(|h| h.join());
                         let _ = stderr_handle.map(|h| h.join());
+                        // Reconciliation: the sidecar publishes the final
+                        // WAV atomically (stage-then-rename) and could
+                        // have completed that rename an instant before
+                        // the kill signal landed. Never report a timeout
+                        // over a take that is actually sitting on disk,
+                        // durably published (fix round 3, P1.3 residual).
+                        if out_wav.is_file() {
+                            return reconciled_late_publish_result(&out_wav, &attempt_id);
+                        }
                         return failed_result(format!(
                             "synthesis exceeded {SYNTHESIS_TIMEOUT:?}"
                         ));
                     }
+                    drop(guard);
                     std::thread::sleep(Duration::from_millis(150));
                 }
-                Err(e) => break Some(Err(e.to_string())),
+                Err(e) => {
+                    // Fix round 3 (P1.3 residual): a poll error no longer
+                    // drops the Child without an explicit kill+wait --
+                    // its exact state after a poll error is unknown, so
+                    // it is reaped defensively rather than assumed dead.
+                    if let SlotState::Running(c) = &mut slot.state {
+                        let _ = c.kill();
+                        let _ = c.wait();
+                    }
+                    guard.remove(&key);
+                    drop(guard);
+                    break Some(Err(e.to_string()));
+                }
             },
             SlotState::CancelRequested => {
                 // A cancel landed after we installed Running but before
@@ -657,26 +793,52 @@ fn run_synthesis_blocking(
         }
     };
 
-    remove_slot(&jobs, &step_id, &attempt_id);
-    let stdout_bytes = stdout_handle.map(|h| h.join().unwrap_or_default()).unwrap_or_default();
+    // Any removal that still needed to happen (the `None` breaks above,
+    // where ownership was already someone else's) is a safe no-op here:
+    // `remove_slot` only removes a slot whose attempt_id still matches
+    // ours, and the Ok(Some)/Err paths above already removed their own
+    // slot inline.
+    remove_slot(&jobs, &key, &attempt_id);
+    let (stdout_capped, stdout_retained_sentinel) =
+        stdout_handle.map(|h| h.join().unwrap_or_default()).unwrap_or_default();
+    // The retained-sentinel buffer only ever holds lines that were NOT
+    // already fully captured in `stdout_capped` (see `spawn_stdout_reader`),
+    // so concatenating the two can never double-count a sentinel line.
+    let mut stdout_bytes = stdout_capped;
+    stdout_bytes.extend_from_slice(&stdout_retained_sentinel);
     let stderr_bytes = stderr_handle.map(|h| h.join().unwrap_or_default()).unwrap_or_default();
 
     match exit_status {
-        None => cancelled_result(),
+        None => {
+            // Same late-publish reconciliation as the timeout path: a
+            // cancel's kill+wait can still lose a race against the
+            // sidecar's own atomic rename.
+            if out_wav.is_file() {
+                return reconciled_late_publish_result(&out_wav, &attempt_id);
+            }
+            cancelled_result()
+        }
         Some(Err(e)) => failed_result(format!("cannot poll sidecar process: {e}")),
         Some(Ok(status)) => {
-            parse_sidecar_result(status.success(), &stdout_bytes, &stderr_bytes, &attempt_id, &out_wav)
+            parse_sidecar_result(
+                status.success(),
+                &stdout_bytes,
+                &stderr_bytes,
+                &attempt_id,
+                &presenter_id,
+                &out_wav,
+            )
         }
     }
 }
 
-fn remove_slot(jobs: &Arc<Mutex<HashMap<String, Slot>>>, step_id: &str, attempt_id: &str) {
+fn remove_slot(jobs: &Arc<Mutex<HashMap<JobKey, Slot>>>, key: &JobKey, attempt_id: &str) {
     let mut guard = jobs.lock().unwrap();
-    if let Some(slot) = guard.get(step_id) {
+    if let Some(slot) = guard.get(key) {
         if slot.attempt_id == attempt_id {
-            guard.remove(step_id);
+            guard.remove(key);
         }
-        // else: a different (newer) attempt now owns this step_id —
+        // else: a different (newer) attempt now owns this key —
         // never remove someone else's slot.
     }
 }
@@ -722,6 +884,7 @@ fn parse_sidecar_result(
     stdout_bytes: &[u8],
     stderr_bytes: &[u8],
     expected_attempt_id: &str,
+    expected_presenter_id: &str,
     expected_out_wav: &Path,
 ) -> SynthesizeStepResult {
     let prefix = format!("RESULT::{expected_attempt_id}::");
@@ -774,7 +937,34 @@ fn parse_sidecar_result(
         return failed_result(reason);
     }
 
-    let claimed_presenter_id = v.get("presenter_id").and_then(|s| s.as_str());
+    // Fix round 3 (P1.4 residual): the claimed presenter is now actually
+    // compared against the presenter this attempt was started for,
+    // instead of being read-but-never-checked (the wrapper used to then
+    // unconditionally overwrite this field with the requested id,
+    // concealing any mismatch or missing identity entirely).
+    let claimed_presenter_id = match v.get("presenter_id").and_then(|s| s.as_str()) {
+        Some(p) => p,
+        None => return failed_result("RESULT ok but presenter_id is missing".to_string()),
+    };
+    if claimed_presenter_id != expected_presenter_id {
+        return failed_result(format!(
+            "RESULT ok but claimed presenter_id {claimed_presenter_id:?} does not match \
+             the requested presenter {expected_presenter_id:?}"
+        ));
+    }
+    // Fix round 3 (P1.4 residual): the JSON body's own `attempt_id` field
+    // (distinct from the sentinel line's `RESULT::<attempt_id>::` prefix,
+    // which is already checked above) is also validated, if present --
+    // closing the gap where the prefix matched but the JSON payload
+    // itself claimed a different attempt.
+    if let Some(json_attempt_id) = v.get("attempt_id").and_then(|s| s.as_str()) {
+        if json_attempt_id != expected_attempt_id {
+            return failed_result(format!(
+                "RESULT ok but the JSON body's attempt_id {json_attempt_id:?} does not \
+                 match the expected attempt {expected_attempt_id:?}"
+            ));
+        }
+    }
     let claimed_digest = match v.get("audio_sha256").and_then(|s| s.as_str()) {
         Some(d) => d,
         None => return failed_result("RESULT ok but audio_sha256 is missing".to_string()),
@@ -821,6 +1011,31 @@ fn parse_sidecar_result(
             "published file does not have a valid RIFF/WAVE header".to_string(),
         );
     }
+    // Fix round 3 (P1.4 residual): a 12-byte RIFF/WAVE header alone is
+    // not a playable WAV -- a header-only file with no real `data` chunk
+    // previously passed as long as a matching (also-fake) digest and a
+    // claimed duration were supplied. The actual PCM `data` chunk is now
+    // parsed and its real, positive duration is computed and compared
+    // against the claimed one.
+    let real_duration = match compute_wav_duration_sec(&real_bytes) {
+        Ok(d) if d > 0.0 => d,
+        Ok(_) => {
+            return failed_result(
+                "published file's data chunk yields zero duration -- no real audio".to_string(),
+            )
+        }
+        Err(e) => return failed_result(format!("published file is not a valid WAV: {e}")),
+    };
+    // Rounding tolerance: encoder/measurement rounding plus the fixed
+    // VAD/padding frame size (OpenVoice/MeloTTS output), generous enough
+    // to absorb that without letting a grossly wrong claim through.
+    let tolerance = (claimed_duration * 0.05).max(0.2);
+    if (real_duration - claimed_duration).abs() > tolerance {
+        return failed_result(format!(
+            "published file's real duration {real_duration:.3}s does not match the \
+             claimed duration_sec {claimed_duration:.3}s (tolerance {tolerance:.3}s)"
+        ));
+    }
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     hasher.update(&real_bytes);
@@ -836,11 +1051,111 @@ fn parse_sidecar_result(
     SynthesizeStepResult {
         status: "ok".to_string(),
         attempt_id: Some(expected_attempt_id.to_string()),
-        presenter_id: claimed_presenter_id.map(|s| s.to_string()),
+        presenter_id: Some(claimed_presenter_id.to_string()),
         audio_path: Some(expected_out_wav.to_string_lossy().into_owned()),
         audio_sha256: Some(real_digest),
-        duration_sec: Some(claimed_duration),
+        // The independently-verified real duration, not the sidecar's
+        // bare claim -- they are only ever within `tolerance` of each
+        // other at this point, but the real one is authoritative.
+        duration_sec: Some(real_duration),
         real_time_factor,
+        failure_reason: None,
+    }
+}
+
+/// Walks a WAV file's RIFF subchunks to find `fmt ` and `data`, and
+/// computes the real playback duration from the actual PCM data size
+/// (fix round 3, P1.4 residual: a RIFF/WAVE 12-byte header alone proves
+/// nothing about whether real audio data follows it).
+fn compute_wav_duration_sec(bytes: &[u8]) -> Result<f64, String> {
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err("missing RIFF/WAVE header".to_string());
+    }
+    let mut pos = 12usize;
+    let mut sample_rate: Option<u32> = None;
+    let mut channels: Option<u16> = None;
+    let mut bits_per_sample: Option<u16> = None;
+    let mut data_len: Option<usize> = None;
+
+    while pos + 8 <= bytes.len() {
+        let chunk_id = &bytes[pos..pos + 4];
+        let chunk_size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        let body_start = pos + 8;
+        let body_end = body_start.saturating_add(chunk_size).min(bytes.len());
+        if chunk_id == b"fmt " {
+            if body_end - body_start < 16 {
+                return Err("fmt chunk is too short".to_string());
+            }
+            let fmt = &bytes[body_start..body_end];
+            channels = Some(u16::from_le_bytes(fmt[2..4].try_into().unwrap()));
+            sample_rate = Some(u32::from_le_bytes(fmt[4..8].try_into().unwrap()));
+            bits_per_sample = Some(u16::from_le_bytes(fmt[14..16].try_into().unwrap()));
+        } else if chunk_id == b"data" {
+            // The actual available byte count, in case a truncated file
+            // claims a chunk_size larger than what is really there.
+            data_len = Some(body_end - body_start);
+        }
+        // RIFF chunks are padded to an even byte boundary.
+        let advance = chunk_size + (chunk_size % 2);
+        pos = body_start.saturating_add(advance);
+        if chunk_size == 0 && chunk_id != b"data" {
+            // Defend against a zero-size non-data chunk causing no
+            // forward progress (a malformed/adversarial file).
+            break;
+        }
+    }
+
+    let sample_rate = sample_rate.ok_or("no fmt chunk found")?;
+    let channels = channels.ok_or("no fmt chunk found")? as usize;
+    let bits_per_sample = bits_per_sample.ok_or("no fmt chunk found")? as usize;
+    let data_len = data_len.ok_or("no data chunk found")?;
+    if sample_rate == 0 || channels == 0 || bits_per_sample == 0 {
+        return Err("fmt chunk has a zero field".to_string());
+    }
+    if data_len == 0 {
+        return Err("data chunk is empty".to_string());
+    }
+    let bytes_per_frame = channels * (bits_per_sample / 8).max(1);
+    Ok(data_len as f64 / (sample_rate as f64 * bytes_per_frame as f64))
+}
+
+/// Built when a cancel or timeout kill lost a race against the
+/// sidecar's own atomic publish (fix round 3, P1.3 residual: "do not
+/// report cancelled after durable publication without reconciliation").
+/// Re-reads and re-verifies the file exactly as `parse_sidecar_result`
+/// would for a normal success, rather than trusting that its mere
+/// existence means it is valid -- the same independent-hash/duration
+/// discipline applies here too.
+fn reconciled_late_publish_result(out_wav: &Path, attempt_id: &str) -> SynthesizeStepResult {
+    let real_bytes = match std::fs::read(out_wav) {
+        Ok(b) => b,
+        Err(e) => return failed_result(format!(
+            "cancelled/timed out, and the late-published file could not be read: {e}"
+        )),
+    };
+    if real_bytes.len() < 12 || &real_bytes[0..4] != b"RIFF" || &real_bytes[8..12] != b"WAVE" {
+        return failed_result(
+            "cancelled/timed out, and the late-published file is not a valid WAV".to_string(),
+        );
+    }
+    let real_duration = match compute_wav_duration_sec(&real_bytes) {
+        Ok(d) if d > 0.0 => d,
+        _ => return failed_result(
+            "cancelled/timed out, and the late-published file has no real audio data".to_string(),
+        ),
+    };
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(&real_bytes);
+    let real_digest = format!("{:x}", hasher.finalize());
+    SynthesizeStepResult {
+        status: "ok".to_string(),
+        attempt_id: Some(attempt_id.to_string()),
+        presenter_id: None,
+        audio_path: Some(out_wav.to_string_lossy().into_owned()),
+        audio_sha256: Some(real_digest),
+        duration_sec: Some(real_duration),
+        real_time_factor: None,
         failure_reason: None,
     }
 }
@@ -857,23 +1172,25 @@ fn parse_sidecar_result(
 /// superseded) — a `false` result is not an error.
 #[tauri::command]
 pub fn pptx_video_cancel_synthesis_step(
+    project_id: String,
     step_id: String,
     attempt_id: String,
     jobs: tauri::State<'_, SynthesisJobs>,
 ) -> Result<bool, String> {
+    let key: JobKey = (project_id, step_id);
     let mut guard = jobs.0.lock().unwrap();
     let matches = guard
-        .get(&step_id)
+        .get(&key)
         .map(|slot| slot.attempt_id == attempt_id)
         .unwrap_or(false);
     if !matches {
         return Ok(false);
     }
-    match guard.get_mut(&step_id).map(|slot| &mut slot.state) {
+    match guard.get_mut(&key).map(|slot| &mut slot.state) {
         Some(SlotState::Running(child)) => {
             let killed = child.kill();
             let _ = child.wait();
-            guard.remove(&step_id);
+            guard.remove(&key);
             drop(guard);
             Ok(killed.is_ok())
         }
@@ -894,17 +1211,58 @@ pub fn pptx_video_cancel_synthesis_step(
 mod tests {
     use super::*;
 
-    fn wav_bytes(payload: &[u8]) -> Vec<u8> {
+    /// A header-only, no-data "WAV" -- valid RIFF/WAVE magic bytes, no
+    /// `fmt `/`data` chunks at all. Fix round 3, P1.4 residual: this must
+    /// never again be accepted just because a digest/duration happen to
+    /// be claimed to match it.
+    fn header_only_wav_bytes() -> Vec<u8> {
         let mut v = b"RIFF".to_vec();
         v.extend_from_slice(&[0, 0, 0, 0]);
         v.extend_from_slice(b"WAVE");
-        v.extend_from_slice(payload);
         v
+    }
+
+    /// A real, minimal, parseable mono 16-bit PCM WAV at 8000 Hz,
+    /// containing `num_pcm_bytes` of (arbitrary, non-silent) sample
+    /// data. Returns the file bytes and the REAL duration those bytes
+    /// actually encode, so callers can set a matching (or deliberately
+    /// mismatched) `duration_sec` claim.
+    fn real_wav_bytes(num_pcm_bytes: usize) -> (Vec<u8>, f64) {
+        const SAMPLE_RATE: u32 = 8000;
+        const CHANNELS: u16 = 1;
+        const BITS_PER_SAMPLE: u16 = 16;
+        let data = vec![0x11u8; num_pcm_bytes];
+        let duration = num_pcm_bytes as f64
+            / (SAMPLE_RATE as f64 * CHANNELS as f64 * (BITS_PER_SAMPLE as f64 / 8.0));
+
+        let mut fmt_chunk = Vec::new();
+        fmt_chunk.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        fmt_chunk.extend_from_slice(&CHANNELS.to_le_bytes());
+        fmt_chunk.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+        let byte_rate = SAMPLE_RATE * CHANNELS as u32 * (BITS_PER_SAMPLE as u32 / 8);
+        fmt_chunk.extend_from_slice(&byte_rate.to_le_bytes());
+        let block_align: u16 = CHANNELS * (BITS_PER_SAMPLE / 8);
+        fmt_chunk.extend_from_slice(&block_align.to_le_bytes());
+        fmt_chunk.extend_from_slice(&BITS_PER_SAMPLE.to_le_bytes());
+
+        let mut v = Vec::new();
+        v.extend_from_slice(b"RIFF");
+        v.extend_from_slice(&[0, 0, 0, 0]); // overall size not checked by our parser
+        v.extend_from_slice(b"WAVE");
+        v.extend_from_slice(b"fmt ");
+        v.extend_from_slice(&(fmt_chunk.len() as u32).to_le_bytes());
+        v.extend_from_slice(&fmt_chunk);
+        v.extend_from_slice(b"data");
+        v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        v.extend_from_slice(&data);
+        (v, duration)
     }
 
     fn sentinel_result_line(attempt_id: &str, json: &Value) -> String {
         format!("RESULT::{attempt_id}::{json}")
     }
+
+    const PRESENTER: &str = "tyler-welch";
 
     // --- validate_id_component: P1 ownership -------------------------------
 
@@ -977,7 +1335,7 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        let bytes = wav_bytes(b"fake-audio-payload");
+        let (bytes, real_duration) = real_wav_bytes(27200);
         std::fs::write(&tmp, &bytes).unwrap();
         use sha2::{Digest, Sha256};
         let mut hasher = Sha256::new();
@@ -986,17 +1344,19 @@ mod tests {
 
         let json = serde_json::json!({
             "status": "ok",
-            "presenter_id": "tyler-welch",
+            "presenter_id": PRESENTER,
+            "attempt_id": "att-1",
             "audio_file": tmp.to_string_lossy(),
             "audio_sha256": digest,
-            "duration_sec": 3.4,
+            "duration_sec": real_duration,
             "real_time_factor": 1.2,
         });
         let line = sentinel_result_line("att-1", &json);
-        let r = parse_sidecar_result(true, line.as_bytes(), b"", "att-1", &tmp);
+        let r = parse_sidecar_result(true, line.as_bytes(), b"", "att-1", PRESENTER, &tmp);
         assert_eq!(r.status, "ok");
         assert_eq!(r.audio_sha256, Some(digest));
-        assert_eq!(r.presenter_id, Some("tyler-welch".to_string()));
+        assert_eq!(r.presenter_id, Some(PRESENTER.to_string()));
+        assert!((r.duration_sec.unwrap() - real_duration).abs() < 1e-9);
         std::fs::remove_file(&tmp).ok();
     }
 
@@ -1009,15 +1369,17 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        std::fs::write(&tmp, wav_bytes(b"real-bytes")).unwrap();
+        let (bytes, real_duration) = real_wav_bytes(8000);
+        std::fs::write(&tmp, &bytes).unwrap();
         let json = serde_json::json!({
             "status": "ok",
+            "presenter_id": PRESENTER,
             "audio_file": tmp.to_string_lossy(),
             "audio_sha256": "a".repeat(64),
-            "duration_sec": 1.0,
+            "duration_sec": real_duration,
         });
         let line = sentinel_result_line("att-1", &json);
-        let r = parse_sidecar_result(true, line.as_bytes(), b"", "att-1", &tmp);
+        let r = parse_sidecar_result(true, line.as_bytes(), b"", "att-1", PRESENTER, &tmp);
         assert_eq!(r.status, "failed");
         assert!(r.failure_reason.unwrap().contains("does not match"));
         std::fs::remove_file(&tmp).ok();
@@ -1025,66 +1387,89 @@ mod tests {
 
     #[test]
     fn parse_sidecar_result_rejects_a_nonzero_exit_claiming_ok() {
-        let json = serde_json::json!({"status": "ok", "audio_sha256": "a".repeat(64), "duration_sec": 1.0, "audio_file": "x.wav"});
+        let json = serde_json::json!({"status": "ok", "presenter_id": PRESENTER, "audio_sha256": "a".repeat(64), "duration_sec": 1.0, "audio_file": "x.wav"});
         let line = sentinel_result_line("att-1", &json);
-        let r = parse_sidecar_result(false, line.as_bytes(), b"some stderr noise", "att-1", Path::new("x.wav"));
+        let r = parse_sidecar_result(false, line.as_bytes(), b"some stderr noise", "att-1", PRESENTER, Path::new("x.wav"));
         assert_eq!(r.status, "failed");
     }
 
     #[test]
     fn parse_sidecar_result_rejects_zero_sentinel_lines() {
-        let r = parse_sidecar_result(true, b"just some warning noise\nno sentinel here\n", b"", "att-1", Path::new("x.wav"));
+        let r = parse_sidecar_result(true, b"just some warning noise\nno sentinel here\n", b"", "att-1", PRESENTER, Path::new("x.wav"));
         assert_eq!(r.status, "failed");
         assert!(r.failure_reason.unwrap().contains("found 0"));
     }
 
     #[test]
     fn parse_sidecar_result_rejects_two_sentinel_lines_for_the_same_attempt() {
-        let json = serde_json::json!({"status": "ok", "audio_sha256": "a".repeat(64), "duration_sec": 1.0, "audio_file": "x.wav"});
+        let json = serde_json::json!({"status": "ok", "presenter_id": PRESENTER, "audio_sha256": "a".repeat(64), "duration_sec": 1.0, "audio_file": "x.wav"});
         let line = sentinel_result_line("att-1", &json);
         let noisy = format!("{line}\nsome noise\n{line}\n");
-        let r = parse_sidecar_result(true, noisy.as_bytes(), b"", "att-1", Path::new("x.wav"));
+        let r = parse_sidecar_result(true, noisy.as_bytes(), b"", "att-1", PRESENTER, Path::new("x.wav"));
         assert_eq!(r.status, "failed");
         assert!(r.failure_reason.unwrap().contains("found 2"));
     }
 
     #[test]
     fn parse_sidecar_result_ignores_a_sentinel_for_a_different_attempt_id() {
-        let json = serde_json::json!({"status": "ok", "audio_sha256": "a".repeat(64), "duration_sec": 1.0, "audio_file": "x.wav"});
+        let json = serde_json::json!({"status": "ok", "presenter_id": PRESENTER, "audio_sha256": "a".repeat(64), "duration_sec": 1.0, "audio_file": "x.wav"});
         // A stray/leaked line from a DIFFERENT attempt must never be
         // mistaken for this attempt's own result.
         let foreign_line = sentinel_result_line("att-OTHER", &json);
-        let r = parse_sidecar_result(true, foreign_line.as_bytes(), b"", "att-1", Path::new("x.wav"));
+        let r = parse_sidecar_result(true, foreign_line.as_bytes(), b"", "att-1", PRESENTER, Path::new("x.wav"));
         assert_eq!(r.status, "failed");
         assert!(r.failure_reason.unwrap().contains("found 0"));
     }
 
     #[test]
+    fn parse_sidecar_result_rejects_mixed_legitimate_and_foreign_frames() {
+        // Fix round 3 (P1.4 residual, explicit test): a legitimate
+        // sentinel for OUR attempt mixed in among foreign-attempt
+        // sentinel lines must still be found and used correctly -- the
+        // foreign lines must never contaminate or multiply-match.
+        let ours = serde_json::json!({"status": "ok", "presenter_id": PRESENTER, "audio_sha256": "a".repeat(64), "duration_sec": 1.0, "audio_file": "x.wav"});
+        let foreign = serde_json::json!({"status": "ok", "presenter_id": "someone-else", "audio_sha256": "b".repeat(64), "duration_sec": 9.0, "audio_file": "y.wav"});
+        let mixed = format!(
+            "{}\nsome unrelated log noise\n{}\n",
+            sentinel_result_line("att-OTHER-1", &foreign),
+            sentinel_result_line("att-1", &ours),
+        );
+        let r = parse_sidecar_result(true, mixed.as_bytes(), b"", "att-1", PRESENTER, Path::new("x.wav"));
+        // x.wav does not exist, so this still fails -- but on the
+        // "file does not exist" path, never on sentinel-count confusion
+        // or the foreign attempt's claims leaking through.
+        assert_eq!(r.status, "failed");
+        let reason = r.failure_reason.unwrap();
+        assert!(!reason.contains("found 0"), "the matching sentinel must have been found: {reason}");
+        assert!(!reason.contains("found 2"), "the foreign line must not be counted as a second match: {reason}");
+    }
+
+    #[test]
     fn parse_sidecar_result_rejects_an_audio_file_path_that_does_not_match_the_expected_attempt_path() {
         let json = serde_json::json!({
-            "status": "ok", "audio_sha256": "a".repeat(64), "duration_sec": 1.0,
+            "status": "ok", "presenter_id": PRESENTER, "audio_sha256": "a".repeat(64), "duration_sec": 1.0,
             "audio_file": "C:\\somewhere\\else\\sneaky.wav",
         });
         let line = sentinel_result_line("att-1", &json);
-        let r = parse_sidecar_result(true, line.as_bytes(), b"", "att-1", Path::new("C:\\expected\\att-1.wav"));
+        let r = parse_sidecar_result(true, line.as_bytes(), b"", "att-1", PRESENTER, Path::new("C:\\expected\\att-1.wav"));
         assert_eq!(r.status, "failed");
         assert!(r.failure_reason.unwrap().contains("does not match"));
     }
 
     #[test]
     fn parse_sidecar_result_rejects_malformed_digest_shape() {
-        let json = serde_json::json!({"status": "ok", "audio_sha256": "not-hex", "duration_sec": 1.0, "audio_file": "x.wav"});
+        let json = serde_json::json!({"status": "ok", "presenter_id": PRESENTER, "audio_sha256": "not-hex", "duration_sec": 1.0, "audio_file": "x.wav"});
         let line = sentinel_result_line("att-1", &json);
-        let r = parse_sidecar_result(true, line.as_bytes(), b"", "att-1", Path::new("x.wav"));
+        let r = parse_sidecar_result(true, line.as_bytes(), b"", "att-1", PRESENTER, Path::new("x.wav"));
         assert_eq!(r.status, "failed");
     }
 
     #[test]
     fn parse_sidecar_result_rejects_zero_and_negative_duration() {
         for bad_duration in [0.0, -1.0] {
-            let json = serde_json::json!({"status": "ok", "audio_sha256": "a".repeat(64), "duration_sec": bad_duration, "audio_file": "x.wav"});
+            let json = serde_json::json!({"status": "ok", "presenter_id": PRESENTER, "audio_sha256": "a".repeat(64), "duration_sec": bad_duration, "audio_file": "x.wav"});
             let line = sentinel_result_line("att-1", &json);
-            let r = parse_sidecar_result(true, line.as_bytes(), b"", "att-1", Path::new("x.wav"));
+            let r = parse_sidecar_result(true, line.as_bytes(), b"", "att-1", PRESENTER, Path::new("x.wav"));
             assert_eq!(r.status, "failed", "duration {bad_duration} must be rejected");
         }
     }
@@ -1093,10 +1478,100 @@ mod tests {
     fn parse_sidecar_result_surfaces_a_failed_status_with_its_reason() {
         let json = serde_json::json!({"status": "failed", "failure_reason": "consent_revoked"});
         let line = sentinel_result_line("att-1", &json);
-        let r = parse_sidecar_result(true, line.as_bytes(), b"", "att-1", Path::new("x.wav"));
+        let r = parse_sidecar_result(true, line.as_bytes(), b"", "att-1", PRESENTER, Path::new("x.wav"));
         assert_eq!(r.status, "failed");
         assert_eq!(r.failure_reason, Some("consent_revoked".to_string()));
         assert!(r.audio_sha256.is_none());
+    }
+
+    // --- parse_sidecar_result: fix round 3, P1.4 residual tests -----------
+
+    #[test]
+    fn parse_sidecar_result_rejects_a_missing_presenter_id() {
+        let json = serde_json::json!({"status": "ok", "audio_sha256": "a".repeat(64), "duration_sec": 1.0, "audio_file": "x.wav"});
+        let line = sentinel_result_line("att-1", &json);
+        let r = parse_sidecar_result(true, line.as_bytes(), b"", "att-1", PRESENTER, Path::new("x.wav"));
+        assert_eq!(r.status, "failed");
+        assert!(r.failure_reason.unwrap().contains("presenter_id is missing"));
+    }
+
+    #[test]
+    fn parse_sidecar_result_rejects_a_wrong_presenter_id() {
+        let json = serde_json::json!({"status": "ok", "presenter_id": "someone-else", "audio_sha256": "a".repeat(64), "duration_sec": 1.0, "audio_file": "x.wav"});
+        let line = sentinel_result_line("att-1", &json);
+        let r = parse_sidecar_result(true, line.as_bytes(), b"", "att-1", PRESENTER, Path::new("x.wav"));
+        assert_eq!(r.status, "failed");
+        let reason = r.failure_reason.unwrap();
+        assert!(reason.contains("someone-else") && reason.contains(PRESENTER));
+    }
+
+    #[test]
+    fn parse_sidecar_result_rejects_a_wrong_json_body_attempt_id() {
+        // The sentinel line's PREFIX says att-1 (so the line is found),
+        // but the JSON body's own `attempt_id` field disagrees -- this
+        // must be caught, not just the prefix match.
+        let json = serde_json::json!({
+            "status": "ok", "presenter_id": PRESENTER, "attempt_id": "att-DIFFERENT",
+            "audio_sha256": "a".repeat(64), "duration_sec": 1.0, "audio_file": "x.wav",
+        });
+        let line = sentinel_result_line("att-1", &json);
+        let r = parse_sidecar_result(true, line.as_bytes(), b"", "att-1", PRESENTER, Path::new("x.wav"));
+        assert_eq!(r.status, "failed");
+        assert!(r.failure_reason.unwrap().contains("does not match the expected attempt"));
+    }
+
+    #[test]
+    fn parse_sidecar_result_rejects_a_header_only_wav_with_no_real_data() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pptx-test-headeronly-{}.wav",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let bytes = header_only_wav_bytes();
+        std::fs::write(&tmp, &bytes).unwrap();
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(&bytes);
+        let digest = format!("{:x}", hasher.finalize());
+        let json = serde_json::json!({
+            "status": "ok", "presenter_id": PRESENTER,
+            "audio_file": tmp.to_string_lossy(), "audio_sha256": digest, "duration_sec": 3.4,
+        });
+        let line = sentinel_result_line("att-1", &json);
+        let r = parse_sidecar_result(true, line.as_bytes(), b"", "att-1", PRESENTER, &tmp);
+        assert_eq!(r.status, "failed");
+        assert!(r.failure_reason.unwrap().contains("not a valid WAV"));
+        std::fs::remove_file(&tmp).ok();
+    }
+
+    #[test]
+    fn parse_sidecar_result_rejects_a_duration_that_does_not_match_the_real_audio() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pptx-test-durmismatch-{}.wav",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let (bytes, real_duration) = real_wav_bytes(8000); // real_duration == 0.5s
+        std::fs::write(&tmp, &bytes).unwrap();
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(&bytes);
+        let digest = format!("{:x}", hasher.finalize());
+        // Claims a wildly different duration than the real 0.5s of PCM.
+        let claimed_duration = real_duration + 30.0;
+        let json = serde_json::json!({
+            "status": "ok", "presenter_id": PRESENTER,
+            "audio_file": tmp.to_string_lossy(), "audio_sha256": digest, "duration_sec": claimed_duration,
+        });
+        let line = sentinel_result_line("att-1", &json);
+        let r = parse_sidecar_result(true, line.as_bytes(), b"", "att-1", PRESENTER, &tmp);
+        assert_eq!(r.status, "failed");
+        assert!(r.failure_reason.unwrap().contains("does not match the claimed duration_sec"));
+        std::fs::remove_file(&tmp).ok();
     }
 
     // --- child ownership / cancellation (real fake child processes) -------
@@ -1131,17 +1606,17 @@ mod tests {
 
     #[test]
     fn cancel_on_a_reserved_slot_kills_the_child_the_instant_it_is_installed() {
-        let jobs = Arc::new(Mutex::new(HashMap::<String, Slot>::new()));
-        let step_id = "step-cancel-reserved".to_string();
+        let jobs = Arc::new(Mutex::new(HashMap::<JobKey, Slot>::new()));
+        let key: JobKey = ("proj-1".to_string(), "step-cancel-reserved".to_string());
         let attempt_id = "att-cancel-reserved".to_string();
         jobs.lock().unwrap().insert(
-            step_id.clone(),
+            key.clone(),
             Slot { attempt_id: attempt_id.clone(), state: SlotState::Reserved },
         );
         // Simulate the cancel API's own logic directly against the Reserved slot.
         {
             let mut guard = jobs.lock().unwrap();
-            if let Some(slot) = guard.get_mut(&step_id) {
+            if let Some(slot) = guard.get_mut(&key) {
                 assert_eq!(slot.attempt_id, attempt_id);
                 slot.state = SlotState::CancelRequested;
             }
@@ -1149,7 +1624,7 @@ mod tests {
         let mut child = spawn_sleeper(30);
         // Mirror run_synthesis_blocking's own post-spawn check.
         let mut guard = jobs.lock().unwrap();
-        let slot = guard.get(&step_id).unwrap();
+        let slot = guard.get(&key).unwrap();
         assert!(matches!(slot.state, SlotState::CancelRequested));
         let _ = child.kill();
         let status = child.wait();
@@ -1159,28 +1634,28 @@ mod tests {
 
     #[test]
     fn cancel_with_the_wrong_attempt_id_never_touches_a_newer_attempts_child() {
-        let jobs = Arc::new(Mutex::new(HashMap::<String, Slot>::new()));
-        let step_id = "step-shared".to_string();
+        let jobs = Arc::new(Mutex::new(HashMap::<JobKey, Slot>::new()));
+        let key: JobKey = ("proj-1".to_string(), "step-shared".to_string());
         let old_attempt = "att-old".to_string();
         let new_attempt = "att-new".to_string();
         let mut new_child = spawn_sleeper(30);
         jobs.lock().unwrap().insert(
-            step_id.clone(),
+            key.clone(),
             Slot { attempt_id: new_attempt.clone(), state: SlotState::Running(new_child) },
         );
 
         // A stale cancel for the OLD (already-finished) attempt arrives
-        // after a NEW attempt has already taken over the same step_id.
+        // after a NEW attempt has already taken over the same key.
         let jobs_state = SynthesisJobs(jobs.clone());
         let cancelled = {
             let guard = jobs_state.0.lock().unwrap();
-            guard.get(&step_id).map(|s| s.attempt_id == old_attempt).unwrap_or(false)
+            guard.get(&key).map(|s| s.attempt_id == old_attempt).unwrap_or(false)
         };
         assert!(!cancelled, "the stale attempt id must not match the new attempt");
 
         // The real child (new_attempt's) must still be alive and owned.
         let mut guard = jobs.lock().unwrap();
-        match guard.get_mut(&step_id) {
+        match guard.get_mut(&key) {
             Some(slot) => {
                 assert_eq!(slot.attempt_id, new_attempt);
                 if let SlotState::Running(c) = &mut slot.state {
@@ -1194,7 +1669,7 @@ mod tests {
             None => panic!("new attempt's slot must still be present"),
         }
         drop(guard);
-        new_child = match jobs.lock().unwrap().remove(&step_id) {
+        new_child = match jobs.lock().unwrap().remove(&key) {
             Some(Slot { state: SlotState::Running(c), .. }) => c,
             _ => return,
         };
@@ -1204,12 +1679,12 @@ mod tests {
 
     #[test]
     fn reservation_rejects_a_second_concurrent_attempt_for_the_same_step() {
-        let jobs: Arc<Mutex<HashMap<String, Slot>>> = Arc::new(Mutex::new(HashMap::new()));
-        let step_id = "step-dup".to_string();
+        let jobs: Arc<Mutex<HashMap<JobKey, Slot>>> = Arc::new(Mutex::new(HashMap::new()));
+        let key: JobKey = ("proj-1".to_string(), "step-dup".to_string());
         {
             let mut guard = jobs.lock().unwrap();
             guard.insert(
-                step_id.clone(),
+                key.clone(),
                 Slot { attempt_id: "att-first".to_string(), state: SlotState::Reserved },
             );
         }
@@ -1217,24 +1692,46 @@ mod tests {
         // before ever reserving a slot.
         let guard = jobs.lock().unwrap();
         assert!(
-            guard.contains_key(&step_id),
+            guard.contains_key(&key),
             "a second attempt for the same step must see the first reservation and be rejected, never silently replace it"
         );
     }
 
     #[test]
+    fn reservation_allows_the_same_step_id_in_a_different_project() {
+        // Fix round 3 (P1.3 residual): the jobs map is keyed by
+        // (project_id, step_id), not step_id alone -- two unrelated
+        // projects that both happen to use "step-dup" must not collide.
+        let jobs: Arc<Mutex<HashMap<JobKey, Slot>>> = Arc::new(Mutex::new(HashMap::new()));
+        let key_a: JobKey = ("proj-a".to_string(), "step-dup".to_string());
+        let key_b: JobKey = ("proj-b".to_string(), "step-dup".to_string());
+        {
+            let mut guard = jobs.lock().unwrap();
+            guard.insert(
+                key_a.clone(),
+                Slot { attempt_id: "att-a".to_string(), state: SlotState::Reserved },
+            );
+        }
+        let guard = jobs.lock().unwrap();
+        assert!(
+            !guard.contains_key(&key_b),
+            "project B's identical step id must not be blocked by project A's in-flight attempt"
+        );
+    }
+
+    #[test]
     fn remove_slot_never_removes_a_different_attempts_slot() {
-        let jobs: Arc<Mutex<HashMap<String, Slot>>> = Arc::new(Mutex::new(HashMap::new()));
-        let step_id = "step-x".to_string();
+        let jobs: Arc<Mutex<HashMap<JobKey, Slot>>> = Arc::new(Mutex::new(HashMap::new()));
+        let key: JobKey = ("proj-1".to_string(), "step-x".to_string());
         jobs.lock().unwrap().insert(
-            step_id.clone(),
+            key.clone(),
             Slot { attempt_id: "att-newer".to_string(), state: SlotState::Reserved },
         );
         // An older attempt's own cleanup call must not remove the newer
-        // attempt's slot just because it shares a step_id.
-        remove_slot(&jobs, &step_id, "att-older-finished-already");
+        // attempt's slot just because it shares a key.
+        remove_slot(&jobs, &key, "att-older-finished-already");
         assert!(
-            jobs.lock().unwrap().contains_key(&step_id),
+            jobs.lock().unwrap().contains_key(&key),
             "removing by a mismatched attempt_id must be a no-op"
         );
     }
@@ -1286,5 +1783,116 @@ mod tests {
             reason,
             Some("consent scope does not include voice".to_string())
         );
+    }
+
+    // --- compute_wav_duration_sec: fix round 3, P1.4 residual --------------
+
+    #[test]
+    fn compute_wav_duration_sec_matches_a_real_minimal_wav() {
+        let (bytes, expected) = real_wav_bytes(16000);
+        let got = compute_wav_duration_sec(&bytes).unwrap();
+        assert!((got - expected).abs() < 1e-9);
+    }
+
+    #[test]
+    fn compute_wav_duration_sec_rejects_a_header_only_file() {
+        assert!(compute_wav_duration_sec(&header_only_wav_bytes()).is_err());
+    }
+
+    #[test]
+    fn compute_wav_duration_sec_rejects_a_fmt_chunk_with_zero_sample_rate() {
+        let (mut bytes, _) = real_wav_bytes(8000);
+        // The fmt chunk's sample_rate field starts at byte offset 24
+        // (12 header + 8 fmt-chunk-header + 4 audio_format/channels).
+        bytes[24..28].copy_from_slice(&0u32.to_le_bytes());
+        assert!(compute_wav_duration_sec(&bytes).is_err());
+    }
+
+    // --- reconciled_late_publish_result: fix round 3, P1.3 residual -------
+    // "do not report cancelled after durable publication without
+    // reconciliation" -- a cancel/timeout that loses the race against
+    // the sidecar's own atomic rename must still surface the real,
+    // independently-reverified take, not a false cancellation/timeout.
+
+    #[test]
+    fn reconciled_late_publish_result_accepts_a_real_late_published_file() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pptx-test-reconcile-ok-{}.wav",
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let (bytes, expected_duration) = real_wav_bytes(16000);
+        std::fs::write(&tmp, &bytes).unwrap();
+        let r = reconciled_late_publish_result(&tmp, "att-1");
+        assert_eq!(r.status, "ok");
+        assert_eq!(r.attempt_id, Some("att-1".to_string()));
+        assert!((r.duration_sec.unwrap() - expected_duration).abs() < 1e-9);
+        assert!(r.audio_sha256.is_some());
+        std::fs::remove_file(&tmp).ok();
+    }
+
+    #[test]
+    fn reconciled_late_publish_result_fails_closed_on_a_missing_file() {
+        let tmp = std::env::temp_dir().join("pptx-test-reconcile-missing-does-not-exist.wav");
+        std::fs::remove_file(&tmp).ok();
+        let r = reconciled_late_publish_result(&tmp, "att-1");
+        assert_eq!(r.status, "failed");
+    }
+
+    #[test]
+    fn reconciled_late_publish_result_fails_closed_on_a_header_only_file() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pptx-test-reconcile-headeronly-{}.wav",
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::write(&tmp, header_only_wav_bytes()).unwrap();
+        let r = reconciled_late_publish_result(&tmp, "att-1");
+        assert_eq!(r.status, "failed");
+        std::fs::remove_file(&tmp).ok();
+    }
+
+    // --- run_synthesis_blocking's terminal-removal race, at the map/lock --
+    // level (fix round 3, P1.3 residual) -- mirrors the exact fixed logic
+    // using real child processes, the same established pattern the
+    // existing cancel/ownership tests above use (run_synthesis_blocking
+    // itself hardcodes the real Python venv sidecar path and is not
+    // independently invokable with a fake process in this test module).
+
+    #[test]
+    fn a_cancel_arriving_after_try_wait_observes_exit_must_not_touch_the_removed_slot() {
+        // Mirrors the fixed ordering: the poller observes Ok(Some(status))
+        // and removes the slot INSIDE that same lock acquisition, before
+        // a concurrent cancel can ever run. This proves that once removed,
+        // a subsequent cancel attempt for the same attempt_id is correctly
+        // a no-op rather than silently "succeeding" against a slot that no
+        // longer represents a live child.
+        let jobs = Arc::new(Mutex::new(HashMap::<JobKey, Slot>::new()));
+        let key: JobKey = ("proj-1".to_string(), "step-race".to_string());
+        let attempt_id = "att-race".to_string();
+        let child = spawn_sleeper(0); // exits almost immediately
+        jobs.lock().unwrap().insert(
+            key.clone(),
+            Slot { attempt_id: attempt_id.clone(), state: SlotState::Running(child) },
+        );
+        // Wait for the real child to actually exit.
+        loop {
+            let mut guard = jobs.lock().unwrap();
+            if let Some(Slot { state: SlotState::Running(c), .. }) = guard.get_mut(&key) {
+                if c.try_wait().unwrap().is_some() {
+                    // Fixed behavior: remove inside this same lock
+                    // acquisition, atomically with the observation.
+                    guard.remove(&key);
+                    break;
+                }
+            }
+            drop(guard);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // A "cancel" for this exact attempt, arriving after the above,
+        // must see nothing to cancel -- the race window the old code left
+        // open (separate lock acquisitions for try_wait vs remove_slot) no
+        // longer exists.
+        let guard = jobs.lock().unwrap();
+        let still_matches = guard.get(&key).map(|s| s.attempt_id == attempt_id).unwrap_or(false);
+        assert!(!still_matches, "the slot must already be gone, atomically, by the time any cancel could run");
     }
 }

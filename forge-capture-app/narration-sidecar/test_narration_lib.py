@@ -820,6 +820,65 @@ def test_presenter_lock_acquire_release(tmp_path):
         pass
 
 
+# --- attempt_id_valid / resolve_contained_path (fix round 2/3, P1.1) -------
+
+def test_attempt_id_valid_accepts_good_ids():
+    for good in ("att-1", "att_2", "ATTEMPT123", "a", "a" * 128):
+        assert lib.attempt_id_valid(good), good
+
+
+def test_attempt_id_valid_rejects_bad_ids():
+    for bad in ("", ".", "..", "../../evil", "a/b", "a\\b", "a" * 129,
+                "con", "CON", "con.wav", "NUL", "com1", "lpt9.wav", "a b"):
+        assert not lib.attempt_id_valid(bad), bad
+
+
+def test_attempt_id_valid_rejects_non_string_input():
+    assert not lib.attempt_id_valid(None)
+    assert not lib.attempt_id_valid(123)
+
+
+def test_resolve_contained_path_accepts_a_path_inside_root(tmp_path):
+    root = tmp_path / "cache-root"
+    root.mkdir()
+    candidate = root / "project-a" / "step-1" / "att-1.wav"
+    candidate.parent.mkdir(parents=True)
+    resolved = lib.resolve_contained_path(candidate, root)
+    assert resolved is not None
+    assert resolved == candidate.resolve()
+
+
+def test_resolve_contained_path_rejects_a_path_outside_root(tmp_path):
+    root = tmp_path / "cache-root"
+    root.mkdir()
+    outside = tmp_path / "somewhere-else" / "att-1.wav"
+    outside.parent.mkdir(parents=True)
+    assert lib.resolve_contained_path(outside, root) is None
+
+
+def test_resolve_contained_path_rejects_a_traversal_escape(tmp_path):
+    root = tmp_path / "cache-root"
+    root.mkdir()
+    # Looks like it's under root textually, but ../.. walks back out.
+    escaping = root / "project-a" / ".." / ".." / "escape" / "att-1.wav"
+    escaping.parent.mkdir(parents=True)
+    assert lib.resolve_contained_path(escaping, root) is None
+
+
+def test_resolve_contained_path_rejects_a_symlinked_escape(tmp_path):
+    root = tmp_path / "cache-root"
+    root.mkdir()
+    outside_real = tmp_path / "real-outside-dir"
+    outside_real.mkdir()
+    link = root / "project-a"
+    try:
+        link.symlink_to(outside_real, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink creation not permitted in this environment")
+    candidate = link / "att-1.wav"
+    assert lib.resolve_contained_path(candidate, root) is None
+
+
 def test_presenter_lock_rejects_invalid_id(tmp_path):
     with pytest.raises(ValueError, match="invalid presenter id"):
         with lib.presenter_lock(tmp_path, "../escape"):
