@@ -2764,6 +2764,40 @@ impl AttemptRecord {
         }
     }
 
+    /// The durable live-proof-owner claim (fix round 16): written
+    /// by a finalizer or reconciler the moment it takes the tree
+    /// owner outside the slot — before the owner leaves the slot —
+    /// so a second Capture process restoring the store sees the
+    /// claim and refuses operator release (and reservation) while
+    /// the first process still holds the live proof owner. Phase
+    /// "ProofClaimed", disposition "proof_claimed". Unresolved
+    /// (see [`is_unresolved_disposition`]) and never releasable by
+    /// an operator: only a terminal disposition for the same
+    /// attempt supersedes it, or a fresh "uncertain" record when
+    /// the owner is put back in the slot without proving the tree.
+    /// The `reason` is the uncertainty that made the owner live
+    /// (the same reason the in-memory record carries).
+    pub fn proof_claimed(identity: &AttemptIdentity, reason: &str) -> Self {
+        let recorded_unix_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        Self {
+            project_id: identity.project_id.clone(),
+            step_id: identity.step_id.clone(),
+            attempt_id: identity.attempt_id.clone(),
+            request_token: identity.request_token.clone(),
+            phase: "ProofClaimed".to_string(),
+            disposition: "proof_claimed".to_string(),
+            reason: truncate_reason(reason),
+            publication_proof: None,
+            late_commit: false,
+            recorded_unix_secs,
+            generation: 0,
+            reconciliation_evidence: None,
+        }
+    }
+
     /// Stamp this record with a terminal authority generation
     /// (FR4 P1.3). The terminal installer stamps its claimed
     /// generation; a takeover stamps the bumped generation; an
@@ -2904,10 +2938,20 @@ fn append_reconciled_record_locked(
 /// with no terminal record after it, or a `cleanup_pending` record
 /// whose cleanup was never verified. Every other disposition
 /// (including `reconciled`) resolves the key.
-fn is_unresolved_disposition(disposition: &str) -> bool {
+/// True for a durable disposition that leaves its key unresolved
+/// (fix round 15; "proof_claimed" added in fix round 16): a live
+/// proof owner holds the tree outside the slot, so the key stays
+/// blocked exactly like an uncertain record — and, unlike the
+/// other unresolved dispositions, it is NOT releasable by an
+/// operator (only a terminal decision supersedes it).
+///
+/// Crate-visible since fix round 16: the synthesis module's
+/// `is_unresolved_durable_disposition` delegates to this one, so
+/// the two can never drift apart again.
+pub(crate) fn is_unresolved_disposition(disposition: &str) -> bool {
     matches!(
         disposition,
-        "uncertain" | "reserved" | "cleanup_pending"
+        "uncertain" | "reserved" | "cleanup_pending" | "proof_claimed"
     )
 }
 
@@ -3235,7 +3279,18 @@ static RECORD_STORE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// the OS lock. `None` when the store has no record dir (or the
 /// file lock could not be opened): the process mutex alone still
 /// serializes within this process.
-struct StoreLockGuard {
+///
+/// Fix round 16: crate-visible, so the synthesis module can run
+/// its reservation / proof-claim / terminal / release transactions
+/// under the SAME shared fence (the #874 lifecycle authority's
+/// cross-process project/attempt fence) instead of its own
+/// process-local coordination plus a file lock held only around
+/// each append. A synthesis transaction acquires the guard once
+/// and calls the `_locked` variants below while holding it; the
+/// guard is not re-entrant, so a held guard must never be
+/// re-acquired (the public load/append entry points acquire it
+/// themselves — never call those while holding it).
+pub(crate) struct StoreLockGuard {
     _process: std::sync::MutexGuard<'static, ()>,
     _file: Option<std::fs::File>,
 }
@@ -3286,6 +3341,18 @@ fn record_store_lock_for(dir: Option<&Path>) -> Result<StoreLockGuard, StoreLock
         _process: process,
         _file: file,
     })
+}
+
+/// Acquire the shared record-store guard for a synthesis
+/// transaction (fix round 16): the cross-process fence the
+/// synthesis module holds across a whole read → validate → append
+/// sequence (reservation admission, proof-claim install, terminal
+/// commit, operator release). Blocking, like the durable worker's
+/// own acquisition. A lock failure is a plain error string — the
+/// caller fails closed (zero writes, zero releases), never
+/// degrades to process-only exclusion.
+pub(crate) fn acquire_record_store_guard(dir: &Path) -> Result<StoreLockGuard, String> {
+    record_store_lock_for(Some(dir)).map_err(|e| e.to_string())
 }
 
 /// Acquire the shared record-store guard with no store directory
@@ -3709,7 +3776,12 @@ pub fn append_attempt_record(record_dir: &Path, record: &AttemptRecord) -> Resul
 /// record-store lock. A test-injected delay stalls here WITH the
 /// lock held, so a concurrent writer or release is sequenced
 /// strictly after this append.
-fn append_attempt_record_locked(
+///
+/// Fix round 16: crate-visible, so a synthesis transaction that
+/// already holds the guard (reservation, proof claim, terminal
+/// commit, operator release) appends without re-acquiring it —
+/// the lock is not re-entrant.
+pub(crate) fn append_attempt_record_locked(
     record_dir: &Path,
     record: &AttemptRecord,
 ) -> Result<PathBuf, String> {
@@ -4063,6 +4135,10 @@ pub fn load_attempt_records(record_dir: &Path) -> (Vec<AttemptRecord>, Vec<Strin
 /// The locked loader (FR5 P1.2): the caller holds the shared
 /// record-store lock.
 ///
+/// Fix round 16: crate-visible, so a synthesis transaction that
+/// already holds the guard reads the store without re-acquiring
+/// it — the lock is not re-entrant.
+///
 /// The store is fail-closed: an unreadable directory (anything other
 /// than "not found", which is the fresh-store case) warns; a
 /// directory entry that cannot be read warns; a symlink or any other
@@ -4071,7 +4147,7 @@ pub fn load_attempt_records(record_dir: &Path) -> (Vec<AttemptRecord>, Vec<Strin
 /// component) is skipped with a warning — the filename is the
 /// identity, so a mismatched record cannot be trusted to belong to
 /// the attempt it names.
-fn load_attempt_records_locked(record_dir: &Path) -> (Vec<AttemptRecord>, Vec<String>) {
+pub(crate) fn load_attempt_records_locked(record_dir: &Path) -> (Vec<AttemptRecord>, Vec<String>) {
     let mut records = Vec::new();
     let mut warnings = Vec::new();
     let entries = match std::fs::read_dir(record_dir) {
@@ -5848,6 +5924,32 @@ mod windows_impl {
         }
     }
 
+    /// Whether a process id is still alive (fix round 16): the
+    /// staleness check for a "proof_claimed" record, whose claimant
+    /// may have crashed — or exited normally after the shutdown
+    /// sweep converted its marker. Opens the process and reads its
+    /// exit code: alive while the code is STILL_ACTIVE. An
+    /// access-denied open means a process exists but cannot be
+    /// queried — fail closed (alive). Any other open failure means
+    /// no such process. PID reuse can make a stale claim look live
+    /// until the unrelated holder exits; that fails closed (a
+    /// refused release), never the reverse.
+    pub fn is_process_alive(pid: u32) -> bool {
+        use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
+        use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
+        else {
+            // Distinguish "no such process" from "exists but
+            // unqueryable": only access-denied fails closed.
+            return unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
+        };
+        let mut code = 0u32;
+        let alive = (unsafe { GetExitCodeProcess(handle, &mut code) }).is_ok()
+            && code == STILL_ACTIVE.0 as u32;
+        let _ = unsafe { CloseHandle(handle) };
+        alive
+    }
+
     /// Count of threads in the current process (diagnostics for W10).
     /// Uses a ToolHelp snapshot filtered to this process id.
     pub fn current_process_thread_count() -> Option<u32> {
@@ -5878,7 +5980,8 @@ mod windows_impl {
 
 #[cfg(windows)]
 pub use windows_impl::{
-    current_process_thread_count, JobObject, LaunchFailure, OwnedHandle, OwnedProcess,
+    current_process_thread_count, is_process_alive, JobObject, LaunchFailure, OwnedHandle,
+    OwnedProcess,
 };
 
 /// Non-Windows: every launch fails explicitly. There is no silent
@@ -6191,10 +6294,20 @@ pub mod windows_impl {
     pub fn current_process_thread_count() -> Option<u32> {
         None
     }
+
+    /// Whether a process id is still alive (fix round 16): the
+    /// non-Windows fallback reads `/proc` (Linux test builds).
+    /// The shipped app is Windows-only; this path never gates a
+    /// production release.
+    pub fn is_process_alive(pid: u32) -> bool {
+        std::path::Path::new(&format!("/proc/{pid}")).exists()
+    }
 }
 
 #[cfg(not(windows))]
-pub use windows_impl::{current_process_thread_count, LaunchFailure, OwnedProcess};
+pub use windows_impl::{
+    current_process_thread_count, is_process_alive, LaunchFailure, OwnedProcess,
+};
 
 // ---------------------------------------------------------------------------
 // OwnedAttempt — the terminal state machine over one owned process

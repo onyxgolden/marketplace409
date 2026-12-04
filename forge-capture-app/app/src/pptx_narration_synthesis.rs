@@ -174,6 +174,49 @@
 // record (same durable-first protocol), and reconcile never removes
 // another attempt's slot. Kill-on-close remains a crash backstop
 // only — never proof, especially for an unassigned suspended child.
+//
+// --- Fix round 16 (cross-process lifecycle transaction; verdict on
+// the FR15 head 99d13b35 — one P1 residual) ------------------------
+// P1: reservation and proof-owner exclusion were process-local, not
+// a single shared lifecycle transaction. The jobs mutex and the
+// `SynthesisDurableStore` mutex are ordinary process-local `Mutex`
+// values, and the durable read/check/append was not one
+// interprocess transaction: `persist_prelaunch_record` loaded the
+// directory and computed the generation before calling
+// `append_attempt_record`, which acquires the shared OS record-store
+// lock only inside the append call; the preceding load and the
+// per-key admission check ran outside that lock. Two running Capture
+// processes could each restore an empty store, each reserve the same
+// (project, step) under different attempt ids, and both launch —
+// the later startup restore would poison the key, but only after
+// the duplicate trees had already run concurrently. The operator
+// fence had the same boundary: `proof_owner_live` / `release_claimed`
+// are in-memory fields, so a second process could restore the
+// durable uncertain record as ownerless and release it while the
+// first process still held the live proof owner outside its slot.
+// This round runs every durable decision as ONE transaction under
+// the #874 lifecycle authority's shared record-store guard
+// (`acquire_record_store_guard`, held across load → validate →
+// append — the same fence the registry's own restore/release/
+// takeover paths use): the prelaunch reservation admits against the
+// records re-read under the guard; a live proof owner is claimed
+// DURABLY ("proof_claimed" record, appended before the owner leaves
+// the slot) so a second process sees it and refuses operator release
+// and reservation; terminal commits and operator releases re-read
+// under the guard and refuse when another party already decided,
+// so exactly one ordered terminal decision lands per attempt. A
+// claim names its claimant process id in its reason, and is only
+// live while that process is alive — a stale claim (crashed
+// claimant, or one that exited normally after the shutdown sweep
+// converted its marker) is releasable by the operator, or a normal
+// shutdown would brick the key forever. A file lock held only
+// around the append is no longer anywhere in this module's paths —
+// every persist/release helper acquires the guard first and calls
+// the `_locked` variants while holding it.
+// The in-memory `proof_owner_live` / `release_claimed` fences stay
+// as the same-process optimization; the durable record is the
+// cross-process authority. Kill-on-close remains a crash backstop
+// only — never proof, especially for an unassigned suspended child.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -187,9 +230,10 @@ use serde_json::Value;
 use tauri::Emitter;
 
 use forge_capture_app::owned_process::{
-    append_attempt_record, load_attempt_records, truncate_reason, AttemptDisposition,
-    AttemptIdentity, AttemptPhase, AttemptRecord, Deadlines, LaunchFailure, LaunchSpec,
-    OwnedProcess,
+    acquire_record_store_guard, append_attempt_record, append_attempt_record_locked,
+    is_process_alive, is_unresolved_disposition, load_attempt_records, load_attempt_records_locked,
+    truncate_reason, AttemptDisposition, AttemptIdentity, AttemptPhase, AttemptRecord, Deadlines,
+    LaunchFailure, LaunchSpec, OwnedProcess,
 };
 use forge_capture_core::narration::{ConsentReceipt, VoiceEnrollment};
 
@@ -611,16 +655,22 @@ fn release_record(
 /// round 14). Called FIRST whenever an uncertain record is
 /// installed in memory — the durable record survives even when the
 /// in-memory install is refused (a newer attempt owns the key) or
-/// the process restarts. The store mutex is held across the
-/// load-generation-append sequence, so two concurrent persists for
-/// the same attempt can never allocate the same generation. On
+/// the process restarts.
+///
+/// Fix round 16: the load → validate → append runs as ONE
+/// transaction under the shared record-store guard, so a terminal
+/// decision by another process cannot land between the check and
+/// the append. Returns `Ok(true)` when the record was appended,
+/// `Ok(false)` when the attempt was already terminally decided (no
+/// append — the caller must not install uncertainty over a terminal
+/// decision), and `Err` on a dirty store or a failed append. On
 /// failure the caller logs loudly and keeps the in-memory block;
 /// the failure is recorded in `last_write_error`.
 fn persist_uncertain_record(
     store: &Arc<Mutex<SynthesisDurableStore>>,
     identity: &AttemptIdentity,
     reason: &str,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let mut guard = store.lock().unwrap();
     let Some(dir) = guard.dir.clone() else {
         let e =
@@ -628,7 +678,14 @@ fn persist_uncertain_record(
         guard.last_write_error = Some(e.clone());
         return Err(e);
     };
-    let (records, warnings) = load_attempt_records(&dir);
+    // Fix round 16: hold the shared record-store guard across the
+    // whole load → validate → append, so no other process can
+    // decide this attempt between the read and the write. The
+    // `_locked` variants below must be used while it is held — the
+    // public load/append entry points re-acquire the guard and
+    // would deadlock (the lock is not re-entrant).
+    let _store_guard = acquire_record_store_guard(&dir)?;
+    let (records, warnings) = load_attempt_records_locked(&dir);
     if !warnings.is_empty() {
         let e = format!(
             "synthesis attempt record store {} is not clean ({} warning(s); first: {})",
@@ -640,6 +697,14 @@ fn persist_uncertain_record(
         guard.last_write_error = Some(e.clone());
         return Err(e);
     }
+    if let Some(latest) = latest_durable_record(&records, identity) {
+        if !is_unresolved_durable_disposition(&latest.disposition) {
+            // Already terminally decided by another party (an
+            // operator release, a reconcile, or another terminal
+            // commit) — do not append uncertainty over it.
+            return Ok(false);
+        }
+    }
     let generation = next_record_generation(&records, identity);
     let record = AttemptRecord::from_disposition(
         identity,
@@ -650,7 +715,7 @@ fn persist_uncertain_record(
         },
     )
     .with_generation(generation);
-    if let Err(e) = append_attempt_record(&dir, &record) {
+    if let Err(e) = append_attempt_record_locked(&dir, &record) {
         guard.last_write_error = Some(e.clone());
         return Err(e);
     }
@@ -659,24 +724,110 @@ fn persist_uncertain_record(
         .entry(identity.key())
         .or_default()
         .insert(identity.attempt_id.clone(), "uncertain".to_string());
-    Ok(())
+    Ok(true)
+}
+
+/// Append the durable live-proof-owner claim for this exact attempt
+/// (fix round 16): the "proof_claimed" record a finalizer or
+/// reconciler commits the moment it takes the tree owner outside
+/// the slot — BEFORE the owner leaves the slot — so a second
+/// Capture process restoring the store sees the claim and refuses
+/// operator release (and reservation) while the first process still
+/// holds the live proof owner. Runs as ONE transaction under the
+/// shared record-store guard (load → validate → append). Returns
+/// `Ok(true)` when the claim was appended — or already stands (a
+/// previous take-out claimed and the claim is still the latest
+/// record, so the durable state already says a live owner holds
+/// this attempt), `Ok(false)` when the attempt was already
+/// terminally decided (no claim — the caller must not take the
+/// owner out), and `Err` on a dirty store or a failed append.
+fn persist_proof_claim_record(
+    store: &Arc<Mutex<SynthesisDurableStore>>,
+    identity: &AttemptIdentity,
+    reason: &str,
+) -> Result<bool, String> {
+    let mut guard = store.lock().unwrap();
+    let Some(dir) = guard.dir.clone() else {
+        let e =
+            "synthesis attempt record store is not bound (LOCALAPPDATA is not set)".to_string();
+        guard.last_write_error = Some(e.clone());
+        return Err(e);
+    };
+    let _store_guard = acquire_record_store_guard(&dir)?;
+    let (records, warnings) = load_attempt_records_locked(&dir);
+    if !warnings.is_empty() {
+        let e = format!(
+            "synthesis attempt record store {} is not clean ({} warning(s); first: {})",
+            dir.display(),
+            warnings.len(),
+            warnings[0]
+        );
+        guard.unavailable = Some(e.clone());
+        guard.last_write_error = Some(e.clone());
+        return Err(e);
+    }
+    if let Some(latest) = latest_durable_record(&records, identity) {
+        if latest.disposition == "proof_claimed" {
+            // The claim already stands — the durable state already
+            // says a live owner holds this attempt.
+            return Ok(true);
+        }
+        if !is_unresolved_durable_disposition(&latest.disposition) {
+            // Already terminally decided — do not claim an owner
+            // for a decided attempt.
+            return Ok(false);
+        }
+    }
+    let generation = next_record_generation(&records, identity);
+    // Fix round 16: the claim names its claimant process — the
+    // "(pid N)" suffix is the staleness discriminator. A claim is
+    // only live while its claimant is alive: a crashed claimant,
+    // or one that exited normally after the shutdown sweep
+    // converted its marker, leaves a stale claim the operator may
+    // release (see `proof_claim_pid` and the release path).
+    let record =
+        AttemptRecord::proof_claimed(identity, &format!("{reason} (pid {})", std::process::id()))
+            .with_generation(generation);
+    if let Err(e) = append_attempt_record_locked(&dir, &record) {
+        guard.last_write_error = Some(e.clone());
+        return Err(e);
+    }
+    guard
+        .durable_blocked
+        .entry(identity.key())
+        .or_default()
+        .insert(identity.attempt_id.clone(), "proof_claimed".to_string());
+    Ok(true)
+}
+
+/// The claimant process id embedded in a "proof_claimed" record's
+/// reason (fix round 16): `persist_proof_claim_record` appends
+/// "(pid N)". A claim is only live while its claimant is alive —
+/// a crashed claimant, or one that exited normally after the
+/// shutdown sweep converted its marker, leaves a stale claim the
+/// operator may release. Returns `None` when the reason carries no
+/// PID (a record written before this convention, or hand-built) —
+/// the release path fails closed on that (refuses), never open.
+fn proof_claim_pid(reason: &str) -> Option<u32> {
+    let start = reason.rfind("(pid ")? + "(pid ".len();
+    let rest = &reason[start..];
+    let end = rest.find(')')?;
+    rest[..end].parse().ok()
 }
 
 /// True for a durable disposition that leaves its key unresolved
-/// (fix round 15): an "uncertain" terminal record, a "reserved"
-/// prelaunch record with no terminal record after it, or a
-/// "cleanup_pending" record whose cleanup was never verified.
-/// Mirrors the shared `is_unresolved_disposition` in
-/// owned_process.rs, which is private to that module — the two
-/// must agree. Every other disposition ("succeeded", "failed",
-/// "cancelled", "reconciled", "released_proved",
-/// "operator_released") is a certified-terminal decision that
-/// resolves the key.
+/// (fix round 15; "proof_claimed" added in fix round 16 — see the
+/// shared `is_unresolved_disposition` in owned_process.rs, which
+/// this delegates to so the two can never drift apart again).
+/// Every other disposition ("succeeded", "failed", "cancelled",
+/// "reconciled", "released_proved", "operator_released") is a
+/// certified-terminal decision that resolves the key. Note:
+/// "proof_claimed" is unresolved and is releasable by an operator
+/// ONLY when its claimant process is dead (a stale claim — see
+/// `proof_claim_pid`); while the claimant is alive, only a terminal
+/// disposition supersedes it (see `release_durable_record`).
 fn is_unresolved_durable_disposition(disposition: &str) -> bool {
-    matches!(
-        disposition,
-        "uncertain" | "reserved" | "cleanup_pending"
-    )
+    is_unresolved_disposition(disposition)
 }
 
 /// The blocking reason for a record restored at startup (fix round
@@ -696,8 +847,30 @@ fn restored_block_reason(record: &AttemptRecord) -> String {
              the process tree state is unproved — see the app log",
             record.attempt_id
         ),
+        // Fix round 16: a live proof owner in another process
+        // holds this attempt — the interruption is the owner, not
+        // a missing record. (When the owning process has exited,
+        // the claim is stale and operator recovery can release
+        // it; a restart alone does not clear a live claim.)
+        "proof_claimed" => format!(
+            "a live proof owner in another process holds this attempt (attempt {}); \
+             the process tree state is unproved — wait for the owner to settle; if the \
+             owning process has exited, operator recovery can release it",
+            record.attempt_id
+        ),
         _ => record.reason.clone(),
     }
+}
+
+/// The outcome of the durable prelaunch commit (fix round 16):
+/// `Committed` when the prelaunch record landed and the
+/// reservation stands; `Blocked` when another attempt already
+/// blocks the key durably (its latest record is unresolved) — the
+/// reason names the blocking attempt, the reservation is refused,
+/// and the key stays blocked (never "free for retry").
+enum PrelaunchCommit {
+    Committed,
+    Blocked(String),
 }
 
 /// Append the durable prelaunch ownership record for this exact
@@ -707,19 +880,29 @@ fn restored_block_reason(record: &AttemptRecord) -> String {
 /// is inserted and BEFORE any process creation, so a crash at any
 /// later point — during the suspended/unassigned launch interval,
 /// while Running, while Finalizing — still leaves attempt evidence
-/// a restart can block on. The store mutex is held across the
-/// load-generation-append sequence, like `persist_uncertain_record`.
-/// On failure the caller refuses the reservation outright (no
-/// launch may proceed); the failure is recorded in
-/// `last_write_error`. The attempt is deliberately NOT entered in
-/// `durable_blocked` here — the live in-memory slot governs it,
-/// and entering it would misreport a running attempt as blocked
-/// pending reconciliation; restore enters it if the process
-/// restarts with no live slot.
+/// a restart can block on.
+///
+/// Fix round 16: the load → admit → append runs as ONE transaction
+/// under the shared record-store guard. The admission check reads
+/// the records re-loaded under the guard — any attempt for this key
+/// whose latest record is unresolved ("reserved",
+/// "cleanup_pending", "uncertain", "proof_claimed") refuses the
+/// reservation — so two Capture processes can no longer both
+/// reserve the same key: the second one's transaction re-reads the
+/// first one's prelaunch record and refuses, and its in-memory slot
+/// is removed again by the caller. The process-local
+/// `durable_blocked` map stays a fast path only; the durable
+/// records re-read under the guard are the authority. On failure
+/// the caller refuses the reservation outright (no launch may
+/// proceed); the failure is recorded in `last_write_error`. The
+/// attempt is deliberately NOT entered in `durable_blocked` here —
+/// the live in-memory slot governs it, and entering it would
+/// misreport a running attempt as blocked pending reconciliation;
+/// restore enters it if the process restarts with no live slot.
 fn persist_prelaunch_record(
     store: &Arc<Mutex<SynthesisDurableStore>>,
     identity: &AttemptIdentity,
-) -> Result<(), String> {
+) -> Result<PrelaunchCommit, String> {
     let mut guard = store.lock().unwrap();
     let Some(dir) = guard.dir.clone() else {
         let e =
@@ -727,7 +910,14 @@ fn persist_prelaunch_record(
         guard.last_write_error = Some(e.clone());
         return Err(e);
     };
-    let (records, warnings) = load_attempt_records(&dir);
+    // Fix round 16: hold the shared record-store guard across the
+    // whole load → admit → append, so no other process can reserve
+    // this key between the read and the write. The `_locked`
+    // variants below must be used while it is held — the public
+    // load/append entry points re-acquire the guard and would
+    // deadlock (the lock is not re-entrant).
+    let _store_guard = acquire_record_store_guard(&dir)?;
+    let (records, warnings) = load_attempt_records_locked(&dir);
     if !warnings.is_empty() {
         let e = format!(
             "synthesis attempt record store {} is not clean ({} warning(s); first: {})",
@@ -739,13 +929,42 @@ fn persist_prelaunch_record(
         guard.last_write_error = Some(e.clone());
         return Err(e);
     }
+    // Fix round 16: admit against the records re-read under the
+    // guard — not the process-local map. Any attempt for this key
+    // whose latest record is unresolved (a live prelaunch, an
+    // unproved cleanup, a live proof claim) refuses the
+    // reservation; the refusal names the blocking attempt.
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    for record in &records {
+        if record.project_id != identity.project_id || record.step_id != identity.step_id {
+            continue;
+        }
+        if !seen.insert((record.attempt_id.clone(), record.request_token.clone())) {
+            continue;
+        }
+        let other = AttemptIdentity::new(
+            &record.project_id,
+            &record.step_id,
+            &record.attempt_id,
+            &record.request_token,
+        );
+        if let Some(latest) = latest_durable_record(&records, &other) {
+            if is_unresolved_durable_disposition(&latest.disposition) {
+                return Ok(PrelaunchCommit::Blocked(format!(
+                    "step {:?} in project {:?} is blocked by attempt {:?} (durable record {:?}); \
+                     the step is blocked for retry pending reconciliation — see the app log",
+                    identity.step_id, identity.project_id, latest.attempt_id, latest.disposition
+                )));
+            }
+        }
+    }
     let generation = next_record_generation(&records, identity);
     let record = AttemptRecord::prelaunch(identity).with_generation(generation);
-    if let Err(e) = append_attempt_record(&dir, &record) {
+    if let Err(e) = append_attempt_record_locked(&dir, &record) {
         guard.last_write_error = Some(e.clone());
         return Err(e);
     }
-    Ok(())
+    Ok(PrelaunchCommit::Committed)
 }
 
 /// The proof-bound terminal disposition a finalizing worker commits
@@ -856,19 +1075,32 @@ fn terminal_record(
 /// Append a proof-bound terminal record for this exact attempt
 /// (fix round 15): the durable-first commit every proved terminal
 /// path makes BEFORE releasing the reservation (removing the slot
-/// or marker). Returns the committed generation, so the caller can
-/// tell a stale uncertainty written after this decision from an
-/// older one. The store mutex is held across the
-/// load-generation-append sequence. On success the attempt leaves
-/// `durable_blocked` (its latest record is now terminal); on
-/// failure the caller must NOT release the reservation — the
-/// prelaunch record still blocks the key, and the caller retains
-/// the block in memory (with the owner, when it holds one).
+/// or marker). Returns `Ok(Some(generation))` when the record
+/// committed, `Ok(None)` when the attempt was already terminally
+/// decided by another party (an operator release, a reconcile, or
+/// another terminal commit — no record is appended, and the caller
+/// must NOT report a clean outcome for this attempt), and `Err` on
+/// a dirty store or a failed append. EXCEPTION (fix round 15): a
+/// "cancelled" latest record is supersedeable — the canceller
+/// proved the tree dead, and a proved outcome (a confirmed late
+/// publication, or the worker's own terminal commit) supersedes it;
+/// `Ok(None)` never fires over "cancelled".
+///
+/// Fix round 16: the load → validate → append runs as ONE
+/// transaction under the shared record-store guard, so a terminal
+/// commit and an operator release cannot interleave: exactly one
+/// ordered terminal decision lands per attempt, and the loser
+/// observes the winner's record and stands down. On success the
+/// attempt leaves `durable_blocked` (its latest record is now
+/// terminal); on failure the caller must NOT release the
+/// reservation — the prelaunch record still blocks the key, and the
+/// caller retains the block in memory (with the owner, when it
+/// holds one).
 fn persist_terminal_record(
     store: &Arc<Mutex<SynthesisDurableStore>>,
     identity: &AttemptIdentity,
     terminal: &TerminalDisposition,
-) -> Result<u64, String> {
+) -> Result<Option<u64>, String> {
     let mut guard = store.lock().unwrap();
     let Some(dir) = guard.dir.clone() else {
         let e =
@@ -876,7 +1108,11 @@ fn persist_terminal_record(
         guard.last_write_error = Some(e.clone());
         return Err(e);
     };
-    let (records, warnings) = load_attempt_records(&dir);
+    // Fix round 16: hold the shared record-store guard across the
+    // whole load → validate → append, so no other process can
+    // decide this attempt between the read and the write.
+    let _store_guard = acquire_record_store_guard(&dir)?;
+    let (records, warnings) = load_attempt_records_locked(&dir);
     if !warnings.is_empty() {
         let e = format!(
             "synthesis attempt record store {} is not clean ({} warning(s); first: {})",
@@ -888,9 +1124,26 @@ fn persist_terminal_record(
         guard.last_write_error = Some(e.clone());
         return Err(e);
     }
+    if let Some(latest) = latest_durable_record(&records, identity) {
+        if !is_unresolved_durable_disposition(&latest.disposition) {
+            // Already terminally decided by another party — do not
+            // append a second terminal decision over it. EXCEPTION
+            // (fix round 15): a "cancelled" record is supersedeable
+            // — the canceller proved the tree dead, and a proved
+            // outcome (a confirmed late publication, or the
+            // worker's own terminal commit) supersedes it. Every
+            // other terminal disposition governs: an operator or
+            // reconciler release, or a recorded succeeded/failed/
+            // reconciled outcome — exactly one ordered terminal
+            // decision lands per attempt.
+            if latest.disposition != "cancelled" {
+                return Ok(None);
+            }
+        }
+    }
     let generation = next_record_generation(&records, identity);
     let record = terminal_record(identity, terminal, generation);
-    if let Err(e) = append_attempt_record(&dir, &record) {
+    if let Err(e) = append_attempt_record_locked(&dir, &record) {
         guard.last_write_error = Some(e.clone());
         return Err(e);
     }
@@ -900,7 +1153,7 @@ fn persist_terminal_record(
             guard.durable_blocked.remove(&identity.key());
         }
     }
-    Ok(generation)
+    Ok(Some(generation))
 }
 
 /// Release a stale uncertain record written AFTER a terminal
@@ -979,13 +1232,27 @@ fn clear_release_claim(
 /// release). Returns `Ok(true)` when a release record was
 /// appended, `Ok(false)` when there was nothing unresolved to
 /// release (already released, already terminal, or never
-/// recorded). The store mutex is held across the
-/// load-generation-append sequence.
-fn release_durable_record(
+/// recorded).
+///
+/// Fix round 16: the load → validate → append runs as ONE
+/// transaction under the shared record-store guard, so a release
+/// and a terminal commit (or a second release) cannot interleave:
+/// exactly one ordered terminal decision lands per attempt. The
+/// request token is validated against the latest record for the
+/// attempt under the guard — a mismatch is an error, never a silent
+/// no-op. `refuse_live_owner`: when true (the operator path), a
+/// latest "proof_claimed" record refuses with an error — a live
+/// proof owner in another process holds the tree, and the release
+/// must wait for it to settle. When false (reconciliation and
+/// stale-release paths), a "proof_claimed" latest is releasable:
+/// the caller itself holds the proof (its own claim) or proved the
+/// tree dead.
+fn release_durable_record_inner(
     store: &Arc<Mutex<SynthesisDurableStore>>,
     identity: &AttemptIdentity,
     disposition: &str,
     reason: &str,
+    refuse_live_owner: bool,
 ) -> Result<bool, String> {
     debug_assert!(disposition == "released_proved" || disposition == "operator_released");
     let mut guard = store.lock().unwrap();
@@ -994,7 +1261,11 @@ fn release_durable_record(
             "synthesis attempt record store is not bound (LOCALAPPDATA is not set)".to_string(),
         );
     };
-    let (records, warnings) = load_attempt_records(&dir);
+    // Fix round 16: hold the shared record-store guard across the
+    // whole load → validate → append, so no other process can
+    // decide this attempt between the read and the write.
+    let _store_guard = acquire_record_store_guard(&dir)?;
+    let (records, warnings) = load_attempt_records_locked(&dir);
     if !warnings.is_empty() {
         let e = format!(
             "synthesis attempt record store {} is not clean ({} warning(s); first: {})",
@@ -1005,13 +1276,47 @@ fn release_durable_record(
         guard.unavailable = Some(e.clone());
         return Err(e);
     }
-    match latest_durable_record(&records, identity) {
-        Some(record) if is_unresolved_durable_disposition(&record.disposition) => {}
-        _ => return Ok(false),
+    // Distinguish "no blocking record" from "wrong token": the
+    // token binds the release to the exact dispatch, and a token
+    // mismatch is an error, not a silent no-op.
+    let key = identity.key();
+    match latest_durable_record_for_attempt(&records, &key, &identity.attempt_id) {
+        None => return Ok(false),
+        Some(latest) if latest.request_token != identity.request_token => {
+            return Err(format!(
+                "request token does not match the blocked attempt {}; refusing the release",
+                identity.attempt_id
+            ));
+        }
+        Some(latest) if latest.disposition == "proof_claimed" => {
+            if refuse_live_owner {
+                // Fix round 16: a claim is only live while its
+                // claimant process is alive. A stale claim (the
+                // claimant crashed, or exited normally after the
+                // shutdown sweep converted its marker) is
+                // releasable — otherwise a normal shutdown would
+                // brick the key forever. A claim with no parseable
+                // PID fails closed (refused).
+                match proof_claim_pid(&latest.reason) {
+                    Some(pid) if !is_process_alive(pid) => {}
+                    _ => {
+                        return Err(format!(
+                            "attempt {} still has a live proof owner (a finalizer or reconciler \
+                             in another process holds its tree); wait for it to settle",
+                            identity.attempt_id
+                        ));
+                    }
+                }
+            }
+            // A proof claim the caller itself holds (its own claim,
+            // or a tree it just proved dead) — releasable.
+        }
+        Some(latest) if is_unresolved_durable_disposition(&latest.disposition) => {}
+        Some(_) => return Ok(false),
     }
     let generation = next_record_generation(&records, identity);
     let record = release_record(identity, disposition, reason, generation);
-    if let Err(e) = append_attempt_record(&dir, &record) {
+    if let Err(e) = append_attempt_record_locked(&dir, &record) {
         guard.last_write_error = Some(e.clone());
         return Err(e);
     }
@@ -1022,6 +1327,36 @@ fn release_durable_record(
         }
     }
     Ok(true)
+}
+
+/// Release a blocking durable record (reconciliation and
+/// stale-release paths): the latest record must be unresolved, and
+/// a "proof_claimed" latest is releasable — the caller holds the
+/// proof (its own claim) or proved the tree dead.
+fn release_durable_record(
+    store: &Arc<Mutex<SynthesisDurableStore>>,
+    identity: &AttemptIdentity,
+    disposition: &str,
+    reason: &str,
+) -> Result<bool, String> {
+    release_durable_record_inner(store, identity, disposition, reason, false)
+}
+
+/// Release a blocking durable record, refusing while a live proof
+/// owner holds the attempt in another process (fix round 16 — the
+/// operator path): a latest "proof_claimed" record whose claimant
+/// process is still alive is an error, never a release; a stale
+/// claim (claimant exited) IS releasable, or a normal shutdown
+/// would brick the key forever. A token mismatch is an error, never
+/// a silent no-op; anything else behaves as
+/// `release_durable_record`.
+fn release_durable_record_refusing_live_owner(
+    store: &Arc<Mutex<SynthesisDurableStore>>,
+    identity: &AttemptIdentity,
+    disposition: &str,
+    reason: &str,
+) -> Result<bool, String> {
+    release_durable_record_inner(store, identity, disposition, reason, true)
 }
 
 /// Restart gate (fix round 14): load the durable record store and
@@ -1100,7 +1435,12 @@ fn restore_durable_uncertainty(
                 // was interrupted during terminal cleanup. Both
                 // leave the tree state unproved, so both re-block
                 // the key until proof or typed operator recovery.
-                "uncertain" | "reserved" | "cleanup_pending" => {
+                // Fix round 16: a "proof_claimed" record means a
+                // live proof owner in another process holds the
+                // tree — the key stays blocked until the owner
+                // settles and the attempt reaches a terminal
+                // disposition.
+                "uncertain" | "reserved" | "cleanup_pending" | "proof_claimed" => {
                     by_key
                         .entry((r.project_id.clone(), r.step_id.clone()))
                         .or_default()
@@ -1309,6 +1649,15 @@ fn durable_blocked_reason(
                      reconciliation — see the app log",
                     key.1, key.0, attempt_id
                 ),
+                // Fix round 16: a live proof owner in another
+                // process holds this attempt.
+                "proof_claimed" => format!(
+                    "a previous synthesis attempt for step {:?} in project \
+                     {:?} is held by a live proof owner in another process \
+                     (attempt {:?}); the step is blocked for retry pending \
+                     reconciliation — see the app log",
+                    key.1, key.0, attempt_id
+                ),
                 _ => format!(
                     "a previous synthesis attempt for step {:?} in project \
                      {:?} ended with unproved process-tree cleanup \
@@ -1396,11 +1745,17 @@ fn try_reserve(
     // the "reserved" record is committed before any process
     // creation, so a crash at any later point still leaves attempt
     // evidence a restart can block on. The slot was inserted first
-    // (under the jobs lock) so two concurrent reservations for the
-    // same key cannot both append a record — the loser fails at
-    // the slot check above and leaves no dangling record — and a
-    // crash between the insert and this append is safe: no process
-    // exists yet, so a retry after restart is over no tree. A
+    // (under the jobs lock) so two concurrent reservations in THIS
+    // process for the same key cannot both append a record — the
+    // loser fails at the slot check above and leaves no dangling
+    // record — and a crash between the insert and this append is
+    // safe: no process exists yet, so a retry after restart is over
+    // no tree. Fix round 16: across processes the slot check
+    // cannot fence the race — the durable commit itself is the
+    // fence. Its admission check runs under the shared
+    // record-store guard, so the losing process is refused here
+    // with the blocking attempt's reason and its slot is removed
+    // again; the key stays blocked, never "free for retry". A
     // failed commit refuses the reservation outright: the slot is
     // removed again and no launch may proceed for this attempt.
     let identity = AttemptIdentity::new(
@@ -1409,15 +1764,21 @@ fn try_reserve(
         attempt_id,
         request_token,
     );
-    if let Err(e) = persist_prelaunch_record(store, &identity) {
-        remove_slot(jobs, key, attempt_id);
-        return Err(format!(
-            "synthesis cannot start: the durable prelaunch record for attempt \
-             {attempt_id} could not be committed ({e}); refusing the launch — \
-             the step stays free for retry"
-        ));
+    match persist_prelaunch_record(store, &identity) {
+        Ok(PrelaunchCommit::Committed) => Ok(()),
+        Ok(PrelaunchCommit::Blocked(reason)) => {
+            remove_slot(jobs, key, attempt_id);
+            Err(reason)
+        }
+        Err(e) => {
+            remove_slot(jobs, key, attempt_id);
+            Err(format!(
+                "synthesis cannot start: the durable prelaunch record for attempt \
+                 {attempt_id} could not be committed ({e}); refusing the launch — \
+                 the step stays free for retry"
+            ))
+        }
     }
-    Ok(())
 }
 
 #[derive(Debug, Deserialize)]
@@ -2398,7 +2759,12 @@ fn install_uncertain(
     attempt_id: &str,
     evidence: UncertainEvidence,
 ) {
-    if let Err(e) = persist_uncertain_record(
+    // Fix round 16: when the attempt was already terminally
+    // decided by another party, there is nothing to block — do NOT
+    // install an in-memory uncertain record over the terminal
+    // decision (it would re-block a key the durable record just
+    // freed).
+    match persist_uncertain_record(
         store,
         &AttemptIdentity::new(
             key.0.clone(),
@@ -2408,18 +2774,28 @@ fn install_uncertain(
         ),
         &evidence.reason,
     ) {
-        // Fix round 15: this is no longer a silent downgrade to
-        // session-only protection — the prelaunch "reserved" record
-        // committed at reservation still blocks the key durably on
-        // restart, so a failed uncertainty append cannot lose the
-        // block. The in-memory record still holds for this session,
-        // and the failure is loud (and in `last_write_error`) so an
-        // operator can see the store is unhealthy.
-        eprintln!(
-            "pptx narration: could not persist uncertain-cleanup record for attempt \
-             {attempt_id}: {e}; the prelaunch record still blocks the key durably, \
-             and it stays blocked in memory for this session"
-        );
+        Ok(false) => {
+            eprintln!(
+                "pptx narration: attempt {attempt_id} was already terminally decided by \
+                 another party; not installing an uncertain-cleanup record over it"
+            );
+            return;
+        }
+        Ok(true) => {}
+        Err(e) => {
+            // Fix round 15: this is no longer a silent downgrade to
+            // session-only protection — the prelaunch "reserved" record
+            // committed at reservation still blocks the key durably on
+            // restart, so a failed uncertainty append cannot lose the
+            // block. The in-memory record still holds for this session,
+            // and the failure is loud (and in `last_write_error`) so an
+            // operator can see the store is unhealthy.
+            eprintln!(
+                "pptx narration: could not persist uncertain-cleanup record for attempt \
+                 {attempt_id}: {e}; the prelaunch record still blocks the key durably, \
+                 and it stays blocked in memory for this session"
+            );
+        }
     }
     install_uncertain_in_memory(jobs, key, attempt_id, evidence);
 }
@@ -2519,18 +2895,40 @@ fn take_for_finalizing(
     }
 }
 
+/// The outcome of settling a `Finalizing` marker after proof
+/// (fix round 16): `Settled` when this call committed the terminal
+/// record and removed the marker; `NotPersisted` when the terminal
+/// commit failed (the key stays blocked in retained uncertainty and
+/// the caller must NOT report a clean result); `AlreadyDecided`
+/// when another party already decided the attempt terminally (an
+/// operator release, a reconcile, or another terminal commit) —
+/// the caller must NOT report the clean result it computed, even
+/// though the marker was removed (the durable terminal decision
+/// governs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FinalizeSettlement {
+    Settled,
+    NotPersisted,
+    AlreadyDecided,
+}
+
 /// Settle the worker's `Finalizing` marker after proof (fix round
 /// 14, durable-first in fix round 15): commit the proof-bound
 /// terminal disposition FIRST, and remove the marker only after
 /// that commit lands — never the reverse. The FR14 order removed
 /// the in-memory record and only then tried to release the durable
 /// one, so a failed durable write left the key free in memory over
-/// an unrecorded terminal disposition. Returns `true` when the
-/// terminal record committed and the marker was removed; `false`
-/// when the commit failed — the key then stays blocked in retained
-/// uncertainty (the owner is retained when the worker still holds
-/// it, so a later reconciliation can re-prove), and the caller must
-/// NOT report the clean result it computed. When shutdown (or a
+/// an unrecorded terminal disposition. Returns `Settled` when the
+/// terminal record committed and the marker was removed;
+/// `NotPersisted` when the commit failed — the key then stays
+/// blocked in retained uncertainty (the owner is retained when the
+/// worker still holds it, so a later reconciliation can re-prove),
+/// and the caller must NOT report the clean result it computed.
+/// `AlreadyDecided` when another party already decided the attempt
+/// terminally — the marker is removed (the durable terminal
+/// decision governs, so this process must not keep blocking the
+/// key over a decided attempt) and the caller must still NOT
+/// report the clean result it computed. When shutdown (or a
 /// timed-out canceller wait) already replaced the marker with an
 /// ownerless uncertain record for this same attempt, the worker's
 /// proof settles that record too — the terminal record supersedes
@@ -2552,7 +2950,7 @@ fn settle_finalizing_proved(
     owner: Option<OwnedProcess>,
     presenter_id: &str,
     request_token: &str,
-) -> bool {
+) -> FinalizeSettlement {
     let identity = AttemptIdentity::new(
         key.0.clone(),
         key.1.clone(),
@@ -2560,7 +2958,34 @@ fn settle_finalizing_proved(
         request_token,
     );
     let generation = match persist_terminal_record(store, &identity, terminal) {
-        Ok(generation) => generation,
+        Ok(Some(generation)) => generation,
+        Ok(None) => {
+            // Fix round 16: another party already decided this
+            // attempt terminally (an operator release, a
+            // reconcile, or another terminal commit) — there is
+            // nothing for this proof to commit. The durable
+            // terminal decision governs: remove the marker so
+            // this process does not keep blocking the key over a
+            // decided attempt, and return `AlreadyDecided` so the
+            // caller does NOT report the clean result it computed.
+            {
+                let mut guard = jobs.lock().unwrap();
+                let settle = match guard.get(key) {
+                    Some(slot) if slot.attempt_id == attempt_id => match &slot.state {
+                        SlotState::Finalizing => true,
+                        SlotState::UncertainCleanup(evidence) if evidence.owner.is_none() => {
+                            true
+                        }
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                if settle {
+                    guard.remove(key);
+                }
+            }
+            return FinalizeSettlement::AlreadyDecided;
+        }
         Err(e) => {
             eprintln!(
                 "pptx narration: proved finalization for attempt {attempt_id} could not persist \
@@ -2593,7 +3018,7 @@ fn settle_finalizing_proved(
                     },
                 ),
             }
-            return false;
+            return FinalizeSettlement::NotPersisted;
         }
     };
     // Decide and act under one lock acquisition: a second
@@ -2613,7 +3038,7 @@ fn settle_finalizing_proved(
         }
     }
     release_stale_uncertain_after_terminal(store, &identity, generation);
-    true
+    FinalizeSettlement::Settled
 }
 
 /// Settle the worker's `Finalizing` marker on failed proof (fix
@@ -2639,7 +3064,12 @@ fn settle_finalizing_uncertain(
     presenter_id: &str,
     request_token: &str,
 ) {
-    if let Err(e) = persist_uncertain_record(
+    // Fix round 16: when the attempt was already terminally
+    // decided by another party, there is nothing to block — do NOT
+    // install retained uncertainty over the terminal decision. The
+    // owner drops here (kill-on-close); the durable terminal
+    // record governs.
+    match persist_uncertain_record(
         store,
         &AttemptIdentity::new(
             key.0.clone(),
@@ -2649,15 +3079,25 @@ fn settle_finalizing_uncertain(
         ),
         &reason,
     ) {
-        // Fix round 15: the prelaunch "reserved" record committed
-        // at reservation still blocks the key durably on restart,
-        // so this failure cannot lose the block — it only means
-        // the uncertainty itself is not durably recorded.
-        eprintln!(
-            "pptx narration: could not persist uncertain-cleanup record for attempt \
-             {attempt_id}: {e}; the prelaunch record still blocks the key durably, \
-             and it stays blocked in memory for this session"
-        );
+        Ok(false) => {
+            eprintln!(
+                "pptx narration: attempt {attempt_id} was already terminally decided by \
+                 another party; not settling it into retained uncertainty"
+            );
+            return;
+        }
+        Ok(true) => {}
+        Err(e) => {
+            // Fix round 15: the prelaunch "reserved" record committed
+            // at reservation still blocks the key durably on restart,
+            // so this failure cannot lose the block — it only means
+            // the uncertainty itself is not durably recorded.
+            eprintln!(
+                "pptx narration: could not persist uncertain-cleanup record for attempt \
+                 {attempt_id}: {e}; the prelaunch record still blocks the key durably, \
+                 and it stays blocked in memory for this session"
+            );
+        }
     }
     let mut guard = jobs.lock().unwrap();
     let install = match guard.get(key) {
@@ -2747,6 +3187,37 @@ fn wait_for_proof_gate() {
     }
 }
 
+/// Test-only reconcile gate (fix round 16): lets a test pause
+/// `reconcile_synthesis_step` at the exact point where the durable
+/// proof claim has committed but the owner has not yet left the
+/// slot, attempt an operator release from a second instance, and
+/// assert it is refused. The gate tests take `GATE_TEST_LOCK` for
+/// their whole body, so two gate tests can never arm it
+/// concurrently (tests run in parallel in one process). Never
+/// compiled into the shipped binary.
+#[cfg(test)]
+static RECONCILE_GATE: Mutex<Option<ReconcileGate>> = Mutex::new(None);
+
+#[cfg(test)]
+struct ReconcileGate {
+    started: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+/// Test-only hook (fix round 16): when the reconcile gate is
+/// armed, signal that the claim committed and wait for the test to
+/// release it. Bounded at 60s, like the proof gate, so a test bug
+/// cannot hang the suite forever; on timeout reconciliation
+/// proceeds.
+#[cfg(test)]
+fn wait_for_reconcile_gate() {
+    let gate = RECONCILE_GATE.lock().unwrap().take();
+    if let Some(gate) = gate {
+        let _ = gate.started.send(());
+        let _ = gate.release.recv_timeout(Duration::from_secs(60));
+    }
+}
+
 /// Test-only: clear the injected proof fault on the owner retained
 /// in an `UncertainCleanup` record, so a test can prove that
 /// reconciliation releases the key once the fault clears (fix round
@@ -2823,34 +3294,26 @@ fn transition_marker_to_uncertain(
         attempt_id,
         request_token,
     );
-    // Fix round 15: when the attempt is already terminally decided
-    // (the latest durable record is a terminal disposition), there
-    // is nothing to block — the marker's owner already committed
-    // its disposition and is about to remove the marker. Persisting
-    // uncertainty over it would leave a stale blocking record
-    // behind the terminal decision. On a dirty store the check is
-    // skipped and the persist below fails closed, as before.
-    {
-        let guard = store.lock().unwrap();
-        if let Some(dir) = guard.dir.clone() {
-            let (records, warnings) = load_attempt_records(&dir);
-            if warnings.is_empty() {
-                if let Some(latest) = latest_durable_record(&records, &identity) {
-                    if !is_unresolved_durable_disposition(&latest.disposition) {
-                        return false;
-                    }
-                }
-            }
+    // Fix round 16: claim the live proof owner durably BEFORE
+    // converting the marker — the "proof_claimed" record IS the
+    // durable record for this uncertainty, not an "uncertain" one:
+    // a second Capture process restoring the store sees the claim
+    // and refuses operator release while this process still holds
+    // the live owner outside the slot. When the attempt was already
+    // terminally decided, do NOT convert — return false, the marker
+    // stays, and the owner settles it. On a failed claim append,
+    // fall through to the in-memory install below (the prelaunch
+    // record still blocks the key durably on restart).
+    match persist_proof_claim_record(store, &identity, reason) {
+        Ok(false) => return false,
+        Ok(true) => {}
+        Err(e) => {
+            eprintln!(
+                "pptx narration: could not persist proof-claim record for attempt \
+                 {attempt_id}: {e}; the prelaunch record still blocks the key durably, \
+                 and it stays blocked in memory for this session"
+            );
         }
-    }
-    if let Err(e) = persist_uncertain_record(store, &identity, reason) {
-        // Fix round 15: the prelaunch "reserved" record committed
-        // at reservation still blocks the key durably on restart.
-        eprintln!(
-            "pptx narration: could not persist uncertain-cleanup record for attempt \
-             {attempt_id}: {e}; the prelaunch record still blocks the key durably, \
-             and it stays blocked in memory for this session"
-        );
     }
     {
         let mut guard = jobs.lock().unwrap();
@@ -2897,7 +3360,7 @@ fn transition_marker_to_uncertain(
         }
     }
     // The marker is gone and no uncertain record replaced it: the
-    // owner settled with proof under us. Release the durable
+    // owner settled with proof under us. Release the proof-claim
     // record this call just persisted, so the key does not stay
     // blocked over a proved-dead tree.
     let _ = release_durable_record(
@@ -3117,9 +3580,29 @@ fn install_cancel_termination(
                 &identity,
                 &TerminalDisposition::cancelled(),
             ) {
-                Ok(_) => {
+                Ok(Some(_)) => {
                     remove_slot(jobs, key, attempt_id);
                     InstallOutcome::Terminal(cancelled_result())
+                }
+                Ok(None) => {
+                    // Fix round 16: another party already decided
+                    // this attempt terminally — do not report a
+                    // clean cancel over that decision. The durable
+                    // terminal decision governs, so the slot is
+                    // removed; the result is a failure naming the
+                    // race.
+                    eprintln!(
+                        "pptx narration: install-time cancel for attempt {attempt_id} proved the \
+                         tree dead but the attempt was already decided terminally by another \
+                         party; not reporting a clean cancel over that decision"
+                    );
+                    remove_slot(jobs, key, attempt_id);
+                    InstallOutcome::Terminal(failed_result(
+                        "cancellation proved the sidecar tree dead but the attempt was already \
+                         decided terminally by another party; not reporting a clean cancel \
+                         over that decision"
+                            .to_string(),
+                    ))
                 }
                 Err(e) => {
                     eprintln!(
@@ -3435,7 +3918,25 @@ fn finish_synthesis(
                         request_token,
                     );
                     match persist_terminal_record(store, &identity, &terminal) {
-                        Ok(_) => reconciled,
+                        Ok(Some(_)) => reconciled,
+                        Ok(None) => {
+                            // Fix round 16: another party already
+                            // decided this attempt terminally — do
+                            // not report the clean late-publication
+                            // result over that decision.
+                            eprintln!(
+                                "pptx narration: late publication confirmed for attempt \
+                                 {attempt_id} but the attempt was already decided terminally by \
+                                 another party; reporting a failure rather than an unrecorded \
+                                 success"
+                            );
+                            failed_result(
+                                "late publication confirmed but the attempt was already decided \
+                                 terminally by another party; not reporting the success over \
+                                 that decision"
+                                    .to_string(),
+                            )
+                        }
                         Err(e) => {
                             eprintln!(
                                 "pptx narration: late publication confirmed for attempt \
@@ -3506,7 +4007,7 @@ fn finish_synthesis(
             };
             let late_commit = out_wav.is_file() && result.status == "ok";
             let terminal = TerminalDisposition::from_result(&result, late_commit);
-            if settle_finalizing_proved(
+            match settle_finalizing_proved(
                 jobs,
                 store,
                 key,
@@ -3516,13 +4017,20 @@ fn finish_synthesis(
                 presenter_id,
                 request_token,
             ) {
-                result
-            } else {
-                failed_result(
+                FinalizeSettlement::Settled => result,
+                FinalizeSettlement::NotPersisted => failed_result(
                     "the terminal record could not be persisted; the step is blocked for retry \
                      pending reconciliation"
                         .to_string(),
-                )
+                ),
+                // Fix round 16: another party already decided this
+                // attempt terminally — the clean result computed
+                // here must NOT be reported over that decision.
+                FinalizeSettlement::AlreadyDecided => failed_result(
+                    "the attempt was already decided terminally by another party; the step is \
+                     blocked for retry pending reconciliation"
+                        .to_string(),
+                ),
             }
         }
         Some(Ok(code)) => {
@@ -3567,7 +4075,7 @@ fn finish_synthesis(
                 out_wav,
             );
             let terminal = TerminalDisposition::from_result(&result, false);
-            if settle_finalizing_proved(
+            match settle_finalizing_proved(
                 jobs,
                 store,
                 key,
@@ -3577,13 +4085,20 @@ fn finish_synthesis(
                 presenter_id,
                 request_token,
             ) {
-                result
-            } else {
-                failed_result(
+                FinalizeSettlement::Settled => result,
+                FinalizeSettlement::NotPersisted => failed_result(
                     "the terminal record could not be persisted; the step is blocked for retry \
                      pending reconciliation"
                         .to_string(),
-                )
+                ),
+                // Fix round 16: another party already decided this
+                // attempt terminally — the clean result computed
+                // here must NOT be reported over that decision.
+                FinalizeSettlement::AlreadyDecided => failed_result(
+                    "the attempt was already decided terminally by another party; the step is \
+                     blocked for retry pending reconciliation"
+                        .to_string(),
+                ),
             }
         }
     }
@@ -4225,40 +4740,51 @@ fn settle_taken_termination(
                 attempt_id,
                 request_token,
             );
-            let generation = persist_terminal_record(
+            let generation = match persist_terminal_record(
                 store,
                 &identity,
                 &TerminalDisposition::cancelled(),
-            )
-            .map_err(|e| {
-                eprintln!(
-                    "pptx narration: proved termination for attempt {attempt_id} could not \
-                     persist its terminal record: {e}; the key stays blocked"
-                );
-                install_uncertain(
-                    jobs,
-                    store,
-                    key,
-                    attempt_id,
-                    UncertainEvidence {
-                        owner: None,
-                        reason: format!(
-                            "termination proved the tree dead, but the terminal record could \
-                             not be persisted: {e}"
-                        ),
-                        presenter_id: presenter_id.to_string(),
-                        request_token: request_token.to_string(),
-                        proof_owner_live: false,
-                        release_claimed: false,
-                    },
-                );
-                format!(
-                    "termination proved the tree dead but the terminal record could not be \
-                     persisted ({e}); the step is blocked for retry pending reconciliation"
-                )
-            })?;
+            ) {
+                Ok(Some(generation)) => Some(generation),
+                // Fix round 16: another party already decided this
+                // attempt terminally — the termination was still
+                // proved, the tree is dead, and the durable
+                // terminal decision governs, so the marker is
+                // removed all the same (no stale release to run:
+                // the winner's record is already the latest).
+                Ok(None) => None,
+                Err(e) => {
+                    eprintln!(
+                        "pptx narration: proved termination for attempt {attempt_id} could not \
+                         persist its terminal record: {e}; the key stays blocked"
+                    );
+                    install_uncertain(
+                        jobs,
+                        store,
+                        key,
+                        attempt_id,
+                        UncertainEvidence {
+                            owner: None,
+                            reason: format!(
+                                "termination proved the tree dead, but the terminal record could \
+                                 not be persisted: {e}"
+                            ),
+                            presenter_id: presenter_id.to_string(),
+                            request_token: request_token.to_string(),
+                            proof_owner_live: false,
+                            release_claimed: false,
+                        },
+                    );
+                    return Err(format!(
+                        "termination proved the tree dead but the terminal record could not be \
+                         persisted ({e}); the step is blocked for retry pending reconciliation"
+                    ));
+                }
+            };
             remove_marker_or_uncertain(jobs, key, attempt_id);
-            release_stale_uncertain_after_terminal(store, &identity, generation);
+            if let Some(generation) = generation {
+                release_stale_uncertain_after_terminal(store, &identity, generation);
+            }
             Ok(())
         }
         TerminateTaken::Unproved(process, e) => {
@@ -4629,6 +5155,35 @@ fn settle_leftover_markers_at_shutdown(
     }
 }
 
+/// Supersede a proof claim with uncertainty (fix round 16): the
+/// reconcile's compensation when the take-out aborts after the
+/// claim committed, or when proof fails and the owner is put back
+/// in the slot — the claim says a live proof owner holds the
+/// attempt outside the slot, which is no longer true, so the
+/// durable state goes back to ownerless uncertainty and the key
+/// stays blocked pending operator recovery (or a later retry). A
+/// no-op when the attempt was already terminally decided (the
+/// worker settled it under us): the terminal record stands and
+/// nothing is appended. On a failed append the claim is left
+/// standing — the key stays blocked, fail closed, and the failure
+/// is loud so an operator can repair the store.
+fn supersede_claim_with_uncertainty(
+    store: &Arc<Mutex<SynthesisDurableStore>>,
+    identity: &AttemptIdentity,
+    reason: &str,
+) {
+    match persist_uncertain_record(store, identity, reason) {
+        Ok(_) => {}
+        Err(e) => {
+            eprintln!(
+                "pptx narration: could not supersede the proof claim for attempt {} with \
+                 uncertainty: {e}; the claim still blocks the key durably",
+                identity.attempt_id
+            );
+        }
+    }
+}
+
 /// Re-attempt tree proof on a retained uncertain attempt (fix round
 /// 13). Returns:
 /// - `Ok(true)` — the tree was proved dead and the blocking record
@@ -4655,6 +5210,59 @@ fn reconcile_synthesis_step(
     if !jobs.lock().unwrap().contains_key(key) {
         install_restored_slot(jobs, store, key, attempt_id)?;
     }
+    // Fix round 16 — claim-first: the durable proof claim is
+    // committed BEFORE the owner leaves the slot, so a second
+    // Capture process restoring the store sees the claim and
+    // refuses operator release (and reservation) while this
+    // reconciler still holds the live owner. The claim is the
+    // fence; the in-memory `proof_owner_live` flag is only the
+    // in-process half of it. The request token is read first (the
+    // claim binds to this exact dispatch), and an operator release
+    // already claimed in this process refuses the reconcile before
+    // the claim, so the two can never hold the same attempt at
+    // once.
+    let request_token = {
+        let guard = jobs.lock().unwrap();
+        match guard.get(key) {
+            Some(slot) if slot.attempt_id == attempt_id => match &slot.state {
+                SlotState::UncertainCleanup(evidence) => {
+                    if evidence.release_claimed {
+                        return Err(format!(
+                            "attempt {attempt_id} has an operator release in progress; \
+                             retry the reconciliation after it completes"
+                        ));
+                    }
+                    slot.request_token.clone()
+                }
+                _ => return Ok(false),
+            },
+            _ => return Ok(false),
+        }
+    };
+    match persist_proof_claim_record(
+        store,
+        &AttemptIdentity::new(key.0.clone(), key.1.clone(), attempt_id, &request_token),
+        "reconciliation: proof owner claimed",
+    ) {
+        Ok(true) => {}
+        // Already terminally decided by another party (an operator
+        // release, or a concurrent reconcile that committed
+        // first) — there is nothing to reconcile.
+        Ok(false) => return Ok(false),
+        Err(e) => {
+            return Err(format!(
+                "reconciliation could not claim the proof owner for attempt {attempt_id}: {e}; \
+                 the step stays blocked"
+            ));
+        }
+    }
+    // Test-only reconcile gate (fix round 16): when armed, signal
+    // that the claim committed and wait for the test to release it,
+    // so a test can attempt an operator release from a second
+    // instance while the claim stands. Never compiled into the
+    // shipped binary.
+    #[cfg(test)]
+    wait_for_reconcile_gate();
     // Take the owner out of the uncertain slot under the lock (the
     // slot stays as an ownerless uncertain record while the proof
     // runs, so a concurrent retry still fails closed); re-attempt
@@ -4662,15 +5270,21 @@ fn reconcile_synthesis_step(
     // sets `proof_owner_live` atomically with it, so an operator
     // release can tell this record still has a live proof owner
     // (the reconciler, holding the tree outside the slot) from a
-    // genuinely ownerless one — and a release already claimed by
-    // an operator refuses the take-out, so the two can never hold
-    // the same attempt at once.
+    // genuinely ownerless one.
     let owned = {
         let mut guard = jobs.lock().unwrap();
         match guard.get_mut(key) {
             Some(slot) if slot.attempt_id == attempt_id => match &mut slot.state {
                 SlotState::UncertainCleanup(evidence) => {
                     if evidence.release_claimed {
+                        // The operator claimed the release after
+                        // the claim committed: the operator's
+                        // durable release is refused while the
+                        // claim stands, so stand down and let a
+                        // retry re-claim once the release clears.
+                        // The claim is NOT superseded — the owner
+                        // is still in the slot, and the next
+                        // reconcile re-takes it.
                         return Err(format!(
                             "attempt {attempt_id} has an operator release in progress; \
                              retry the reconciliation after it completes"
@@ -4682,9 +5296,47 @@ fn reconcile_synthesis_step(
                     }
                     taken
                 }
-                _ => return Ok(false),
+                _ => {
+                    // The slot moved on under us (the worker
+                    // settled it terminally, or a newer attempt
+                    // owns the key): supersede the claim with
+                    // uncertainty when the attempt is still
+                    // unresolved — the owner is lost with the slot,
+                    // so the key must stay blocked pending operator
+                    // recovery — and stand down. When the attempt
+                    // was already terminally decided, the supersede
+                    // is a no-op and there is nothing to reconcile.
+                    drop(guard);
+                    supersede_claim_with_uncertainty(
+                        store,
+                        &AttemptIdentity::new(
+                            key.0.clone(),
+                            key.1.clone(),
+                            attempt_id,
+                            &request_token,
+                        ),
+                        "reconciliation aborted: the blocking record moved on while the proof \
+                         owner was being claimed; the owner is lost with the slot",
+                    );
+                    return Ok(false);
+                }
             },
-            _ => return Ok(false),
+            _ => {
+                // Same compensation as above: the slot is gone.
+                drop(guard);
+                supersede_claim_with_uncertainty(
+                    store,
+                    &AttemptIdentity::new(
+                        key.0.clone(),
+                        key.1.clone(),
+                        attempt_id,
+                        &request_token,
+                    ),
+                    "reconciliation aborted: the blocking record is gone; the owner is lost \
+                     with the slot",
+                );
+                return Ok(false);
+            }
         }
     };
     let Some(mut process) = owned else {
@@ -4713,6 +5365,24 @@ fn reconcile_synthesis_step(
                             // the slot, so no live proof owner
                             // holds it outside anymore.
                             evidence.proof_owner_live = false;
+                            // Fix round 16: supersede the claim
+                            // with uncertainty — the owner is back
+                            // in the slot, so the claim must not
+                            // keep refusing operator release. The
+                            // jobs lock is dropped first: the
+                            // supersede takes the store lock.
+                            drop(guard);
+                            supersede_claim_with_uncertainty(
+                                store,
+                                &AttemptIdentity::new(
+                                    key.0.clone(),
+                                    key.1.clone(),
+                                    attempt_id,
+                                    &request_token,
+                                ),
+                                "reconciliation could not prove the tree dead; the owner is \
+                                 retained for a later retry",
+                            );
                             return Err(format!(
                                 "reconciliation could not prove the process tree dead for \
                                  attempt {attempt_id}: {e}; the step stays blocked"
@@ -4723,7 +5393,22 @@ fn reconcile_synthesis_step(
                 // The record vanished under us (an operator or a
                 // concurrent settle removed it) — the owner drops
                 // here; its Job Object kill-on-close is the crash
-                // backstop, not proof.
+                // backstop, not proof. Supersede the claim first,
+                // so the key does not stay blocked under a claim
+                // no live owner holds (a no-op when the worker
+                // settled the attempt terminally under us).
+                drop(guard);
+                supersede_claim_with_uncertainty(
+                    store,
+                    &AttemptIdentity::new(
+                        key.0.clone(),
+                        key.1.clone(),
+                        attempt_id,
+                        &request_token,
+                    ),
+                    "reconciliation could not prove the tree dead and the blocking record is \
+                     gone; the owner is lost with the record",
+                );
                 return Err(format!(
                     "reconciliation could not prove the process tree dead for attempt \
                      {attempt_id}: {e}; the blocking record is gone, so the owner could \
@@ -4736,8 +5421,11 @@ fn reconcile_synthesis_step(
     // its durable record, so a restart does not re-block the key.
     // Fix round 14: when the durable release cannot be appended,
     // the key stays blocked and the in-memory record is retained,
-    // so a later reconcile can re-attempt the release.
-    let request_token = {
+    // so a later reconcile can re-attempt the release. The token is
+    // re-read from the slot (rather than reusing the claim's): the
+    // record must still be this attempt's uncertain record, and a
+    // vanished record means the proof still holds.
+    let slot_token = {
         let guard = jobs.lock().unwrap();
         match guard.get(key) {
             Some(slot)
@@ -4749,7 +5437,7 @@ fn reconcile_synthesis_step(
             _ => None,
         }
     };
-    let Some(request_token) = request_token else {
+    let Some(slot_token) = slot_token else {
         // The record vanished under us (an operator or a
         // concurrent settle removed it) — the proof still holds,
         // so this is a success.
@@ -4757,7 +5445,7 @@ fn reconcile_synthesis_step(
     };
     match release_durable_record(
         store,
-        &AttemptIdentity::new(key.0.clone(), key.1.clone(), attempt_id, request_token),
+        &AttemptIdentity::new(key.0.clone(), key.1.clone(), attempt_id, slot_token),
         "released_proved",
         "reconciliation proved the tree dead",
     ) {
@@ -4787,7 +5475,12 @@ fn reconcile_synthesis_step(
             // returning. Leaving it set would refuse operator
             // release forever over a tree nobody holds anymore;
             // the operator's typed recovery is the right path
-            // from here.
+            // from here. Fix round 16: supersede the stale claim
+            // with uncertainty too, or the claim would refuse that
+            // operator release durably. Best effort — when the
+            // store itself is broken the supersede fails the same
+            // way and the failure is loud, so an operator can
+            // repair the store.
             {
                 let mut guard = jobs.lock().unwrap();
                 if let Some(slot) = guard.get_mut(key) {
@@ -4798,6 +5491,12 @@ fn reconcile_synthesis_step(
                     }
                 }
             }
+            supersede_claim_with_uncertainty(
+                store,
+                &AttemptIdentity::new(key.0.clone(), key.1.clone(), attempt_id, &slot_token),
+                "reconciliation proved the tree dead, but the durable release failed; the \
+                 claim is superseded so operator recovery can proceed",
+            );
             Err(format!(
                 "reconciliation proved the tree dead for attempt {attempt_id}, but its durable \
                  uncertain record could not be released ({e}); the step stays blocked"
@@ -4928,8 +5627,7 @@ fn release_blocked_synthesis_step(
                     SlotState::UncertainCleanup(evidence) => {
                         if evidence.proof_owner_live {
                             return Err(format!(
-                                "attempt {attempt_id} still has a live proof owner; wait for it \
-                                 to settle, or restart the app to clear it"
+                                "attempt {attempt_id} still has a live proof owner; wait for it to settle"
                             ));
                         }
                         if evidence.release_claimed {
@@ -4954,43 +5652,16 @@ fn release_blocked_synthesis_step(
         attempt_id,
         request_token,
     );
-    // Distinguish "no blocking record" from "wrong token": the
-    // token binds the release to the exact dispatch, and a token
-    // mismatch is an error, not a silent no-op.
-    {
-        let guard = store.lock().unwrap();
-        let Some(dir) = guard.dir.clone() else {
-            return Err(
-                "synthesis attempt record store is not bound (LOCALAPPDATA is not set)"
-                    .to_string(),
-            );
-        };
-        let (records, warnings) = load_attempt_records(&dir);
-        if !warnings.is_empty() {
-            return Err(format!(
-                "synthesis attempt record store {} is not clean ({} warning(s); first: {})",
-                dir.display(),
-                warnings.len(),
-                warnings[0]
-            ));
-        }
-        match latest_durable_record_for_attempt(&records, key, attempt_id) {
-            None => return Ok(false),
-            Some(latest) if latest.request_token != request_token => {
-                return Err(format!(
-                    "request token does not match the blocked attempt {attempt_id}; refusing the release"
-                ));
-            }
-            // Fix round 15: any unresolved latest record blocks —
-            // "reserved" (interrupted before a terminal
-            // disposition) and "cleanup_pending" as well as
-            // "uncertain" — and any of them is releasable.
-            Some(latest) if !is_unresolved_durable_disposition(&latest.disposition) => {
-                return Ok(false)
-            }
-            Some(_) => {}
-        }
-    }
+    // Fix round 16: there is NO separate durable load-check here
+    // anymore — the token check and the live-proof-owner refusal
+    // run inside the guarded release below, under the shared
+    // record-store guard, as ONE transaction with the append. A
+    // load-check outside the guard could not fence a second
+    // process: the other process could claim the proof (or decide
+    // the attempt) between this check and the release. The release
+    // distinguishes "no blocking record" (Ok(false)) from "wrong
+    // token" (Err) and refuses while a "proof_claimed" record
+    // stands (Err naming the live proof owner).
     // Fix round 15: claim the release under the jobs lock,
     // atomically with a second liveness re-check — a worker or
     // reconciler may have taken ownership between the check above
@@ -5007,8 +5678,7 @@ fn release_blocked_synthesis_step(
                 SlotState::UncertainCleanup(evidence) => {
                     if evidence.proof_owner_live {
                         return Err(format!(
-                            "attempt {attempt_id} still has a live proof owner; wait for it to \
-                             settle, or restart the app to clear it"
+                            "attempt {attempt_id} still has a live proof owner; wait for it to settle"
                         ));
                     }
                     if evidence.release_claimed {
@@ -5029,7 +5699,12 @@ fn release_blocked_synthesis_step(
             _ => false,
         }
     };
-    let released = match release_durable_record(
+    // Fix round 16: the durable release runs as ONE transaction
+    // under the shared record-store guard and refuses while a live
+    // proof owner holds the attempt in another process (a
+    // "proof_claimed" latest record) — the in-memory claim above
+    // fences this process; the guarded release fences the others.
+    let released = match release_durable_record_refusing_live_owner(
         store,
         &identity,
         "operator_released",
@@ -5084,7 +5759,7 @@ fn latest_durable_record_for_attempt<'a>(
         .max_by_key(|r| r.generation)
 }
 
-/// Attempts for one key whose latest durable record is uncertain.
+/// Attempts for one key whose latest durable record is unresolved.
 fn unresolved_durable_attempts<'a>(
     records: &'a [AttemptRecord],
     key: &JobKey,
@@ -5101,7 +5776,12 @@ fn unresolved_durable_attempts<'a>(
         let identity =
             AttemptIdentity::new(&r.project_id, &r.step_id, &r.attempt_id, &r.request_token);
         if let Some(latest) = latest_durable_record(records, &identity) {
-            if latest.disposition == "uncertain" {
+            // Fix round 16: every unresolved disposition blocks —
+            // not just "uncertain" (a "proof_claimed" latest means
+            // a live proof owner in another process holds the
+            // tree; a "reserved" latest means the attempt was
+            // interrupted after reservation).
+            if is_unresolved_durable_disposition(&latest.disposition) {
                 out.push(latest);
             }
         }
@@ -7096,6 +7776,26 @@ mod tests {
         )
     }
 
+    /// A jobs pair bound to an EXISTING durable store directory
+    /// (fix round 16): two instances over one directory are two
+    /// Capture processes sharing one store, so a test can prove
+    /// the cross-process fence — one store, two `SynthesisJobs`,
+    /// the real OS record-store lock between them. The directory
+    /// must already exist (created by `test_jobs`); the instance
+    /// restores lazily through `ensure_durable_restored`, exactly
+    /// like a restarted process.
+    fn test_jobs_on_dir(
+        dir: &Path,
+    ) -> (
+        Arc<Mutex<HashMap<JobKey, Slot>>>,
+        Arc<Mutex<SynthesisDurableStore>>,
+    ) {
+        (
+            Arc::new(Mutex::new(HashMap::<JobKey, Slot>::new())),
+            Arc::new(Mutex::new(SynthesisDurableStore::for_dir(dir.to_path_buf()))),
+        )
+    }
+
     /// A `SynthesisJobs` bound to a fresh temporary durable store
     /// (fix round 14), for tests that drive the `SynthesisJobs`
     /// struct itself (shutdown, cancel commands).
@@ -7152,6 +7852,26 @@ mod tests {
 
     fn disarm_proof_gate() {
         *PROOF_GATE.lock().unwrap() = None;
+    }
+
+    /// Arm the reconcile gate. Returns `(started, release)`: the
+    /// test waits on `started` until `reconcile_synthesis_step`
+    /// commits its durable proof claim, asserts while the proof is
+    /// paused, then sends on `release` to let the proof run.
+    /// Takes `GATE_TEST_LOCK` in the test body, like the proof
+    /// gate — the gate is process-wide.
+    fn arm_reconcile_gate() -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *RECONCILE_GATE.lock().unwrap() = Some(ReconcileGate {
+            started: started_tx,
+            release: release_rx,
+        });
+        (started_rx, release_tx)
+    }
+
+    fn disarm_reconcile_gate() {
+        *RECONCILE_GATE.lock().unwrap() = None;
     }
 
     #[test]
@@ -8651,9 +9371,13 @@ mod tests {
         let identity = AttemptIdentity::new(key.0.clone(), key.1.clone(), &attempt_id, token);
         let record = latest_test_record(&store, &identity)
             .expect("the uncertainty must be recorded durably");
+        // Fix round 16: the sweep claims the live proof owner
+        // durably ("proof_claimed"), not an ownerless "uncertain"
+        // record — a second process restoring the store sees the
+        // claim and refuses operator release too.
         assert_eq!(
-            record.disposition, "uncertain",
-            "the durable record must be uncertain, got: {}",
+            record.disposition, "proof_claimed",
+            "the durable record must be proof_claimed, got: {}",
             record.disposition
         );
         // Once the finalizer settles with proof, the terminal
@@ -8669,10 +9393,11 @@ mod tests {
             failure_reason: None,
         };
         let terminal = TerminalDisposition::from_result(&ok_result, false);
-        assert!(
+        assert_eq!(
             settle_finalizing_proved(
                 &jobs, &store, &key, &attempt_id, &terminal, None, PRESENTER, token
             ),
+            FinalizeSettlement::Settled,
             "the finalizer's proved settlement must commit"
         );
         assert!(
@@ -8879,6 +9604,557 @@ mod tests {
                 "the newer attempt's slot must still be Reserved"
             );
         }
+    }
+
+    /// Fix round 16, P1 (test 1): two Capture processes reserving
+    /// the same (project, step) at once — exactly one
+    /// prelaunch/launch winner. Two independent `SynthesisJobs`
+    /// over one store directory (two processes), racing
+    /// `try_reserve` from two threads: one commits its prelaunch
+    /// record, the other is refused with the blocking attempt's
+    /// reason. Exactly one "reserved" record lands, and the
+    /// loser's slot is gone. (Two instances in one process share
+    /// the static mutex as well as the OS file lock; the guard's
+    /// transaction is what this proves — the OS lock is acquired
+    /// on every transaction either way.)
+    #[test]
+    fn cross_process_simultaneous_reservation_has_exactly_one_winner() {
+        let (jobs_a, store_a) = test_jobs();
+        let dir = test_store_dir(&store_a);
+        let (jobs_b, store_b) = test_jobs_on_dir(&dir);
+        let key: JobKey = ("proj-fr16-race".to_string(), "step-fr16-race".to_string());
+        let attempt_a = unique_attempt("att-fr16-race-a");
+        let attempt_b = unique_attempt("att-fr16-race-b");
+        let att_a = attempt_a.clone();
+        let att_b = attempt_b.clone();
+        let jobs_a2 = jobs_a.clone();
+        let store_a2 = store_a.clone();
+        let key_a = key.clone();
+        let handle_a = std::thread::spawn(move || {
+            try_reserve(
+                &jobs_a2,
+                &store_a2,
+                &key_a,
+                &att_a,
+                PRESENTER,
+                "req-fr16-race-a",
+            )
+        });
+        let jobs_b2 = jobs_b.clone();
+        let store_b2 = store_b.clone();
+        let key_b = key.clone();
+        let handle_b = std::thread::spawn(move || {
+            try_reserve(
+                &jobs_b2,
+                &store_b2,
+                &key_b,
+                &att_b,
+                PRESENTER,
+                "req-fr16-race-b",
+            )
+        });
+        let res_a = handle_a
+            .join()
+            .expect("reservation thread A must not panic");
+        let res_b = handle_b
+            .join()
+            .expect("reservation thread B must not panic");
+        assert!(
+            res_a.is_ok() ^ res_b.is_ok(),
+            "exactly one reservation must win, got A={res_a:?} B={res_b:?}"
+        );
+        // Exactly one prelaunch record landed, for the winner.
+        let (records, warnings) = load_attempt_records(&dir);
+        assert!(
+            warnings.is_empty(),
+            "the test store must load cleanly: {warnings:?}"
+        );
+        let reserved: Vec<&AttemptRecord> = records
+            .iter()
+            .filter(|r| r.disposition == "reserved")
+            .collect();
+        assert_eq!(
+            reserved.len(),
+            1,
+            "exactly one prelaunch record must land, got: {:?}",
+            reserved
+                .iter()
+                .map(|r| (&r.attempt_id, &r.disposition))
+                .collect::<Vec<_>>()
+        );
+        // The winner's slot stands; the loser's slot is gone; the
+        // loser's refusal names the blocking attempt.
+        let (winner_jobs, winner_attempt) = if res_a.is_ok() {
+            (&jobs_a, &attempt_a)
+        } else {
+            (&jobs_b, &attempt_b)
+        };
+        assert!(
+            winner_jobs.lock().unwrap().contains_key(&key),
+            "the winner must hold the slot"
+        );
+        let (loser_jobs, loser_err) = if res_a.is_ok() {
+            (&jobs_b, res_b)
+        } else {
+            (&jobs_a, res_a)
+        };
+        assert!(
+            !loser_jobs.lock().unwrap().contains_key(&key),
+            "the loser must not hold a slot"
+        );
+        let err = loser_err.expect_err("the loser must be refused");
+        assert!(
+            err.contains(winner_attempt.as_str()),
+            "the refusal must name the blocking attempt, got: {err}"
+        );
+    }
+
+    /// Fix round 16, P1 (test 2): an operator release from a second
+    /// instance is refused while the first instance's reconciler
+    /// holds the live proof owner — the reconciler is paused at the
+    /// gate after its durable claim committed, so instance B sees
+    /// the claim and refuses. Once the reconciler finishes, the
+    /// release commits and a retry finds nothing to release.
+    #[test]
+    fn cross_process_operator_release_refused_while_reconciler_holds_the_claim() {
+        let _gate_lock = GATE_TEST_LOCK.lock().unwrap();
+        let (jobs_a, store_a) = test_jobs();
+        let key: JobKey = (
+            "proj-fr16-xproc-rel".to_string(),
+            "step-fr16-xproc-rel".to_string(),
+        );
+        let attempt_id = unique_attempt("att-fr16-xproc-rel");
+        let token = "req-fr16-xproc-rel";
+        let owned = spawn_sleeper(30);
+        install_uncertain(
+            &jobs_a,
+            &store_a,
+            &key,
+            &attempt_id,
+            UncertainEvidence {
+                owner: Some(owned),
+                reason: "test: unproved tree".to_string(),
+                presenter_id: PRESENTER.to_string(),
+                request_token: token.to_string(),
+                proof_owner_live: false,
+                release_claimed: false,
+            },
+        );
+        let dir = test_store_dir(&store_a);
+        let (jobs_b, store_b) = test_jobs_on_dir(&dir);
+        let (started, release) = arm_reconcile_gate();
+        let jobs_a2 = jobs_a.clone();
+        let store_a2 = store_a.clone();
+        let key2 = key.clone();
+        let attempt2 = attempt_id.clone();
+        let handle = std::thread::spawn(move || {
+            reconcile_synthesis_step(&jobs_a2, &store_a2, &key2, &attempt2)
+        });
+        // The reconciler has claimed durably and is paused at the
+        // gate: instance B must refuse the operator release.
+        started
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the reconciler must reach the gate");
+        let auth = OperatorRecoveryAuthorization {
+            operator_confirmed: true,
+            reason: "test recovery".to_string(),
+        };
+        let err =
+            release_blocked_synthesis_step(&jobs_b, &store_b, &key, &attempt_id, token, &auth)
+                .expect_err(
+                    "an operator release from a second instance over a live claim must be refused",
+                );
+        assert!(
+            err.contains("live proof owner"),
+            "the refusal must name the live proof owner, got: {err}"
+        );
+        // Let the reconciler finish: it proves the tree dead and
+        // releases the key.
+        let _ = release.send(());
+        let reconciled = join_bounded(handle, Duration::from_secs(30))
+            .expect("the reconciler thread must finish within its bound")
+            .expect("the reconciler must prove the live tree dead");
+        assert!(
+            reconciled,
+            "the reconciler must release the key once the tree is proved dead"
+        );
+        let identity = AttemptIdentity::new(key.0.clone(), key.1.clone(), &attempt_id, token);
+        let record = latest_test_record(&store_a, &identity)
+            .expect("the reconciliation must be recorded durably");
+        assert_eq!(
+            record.disposition, "released_proved",
+            "the durable record must say released_proved, got: {}",
+            record.disposition
+        );
+        assert!(
+            !release_blocked_synthesis_step(&jobs_b, &store_b, &key, &attempt_id, token, &auth)
+                .expect("a retry after the release must not error"),
+            "a retry after the release must find nothing to release"
+        );
+        disarm_reconcile_gate();
+    }
+
+    /// Fix round 16, P1 (test 3): a terminal commit racing an
+    /// operator release — exactly one ordered terminal decision
+    /// lands, and no newer slot is deleted. Instance A finalizes
+    /// with proof paused at the gate; instance B operator-releases
+    /// the attempt (no claim stands — the finalizer has not
+    /// claimed yet) and reserves the freed key for a newer
+    /// attempt; A is released and settles. A's terminal commit
+    /// stands down (AlreadyDecided) so no "succeeded" record lands
+    /// over the release, A does not report its clean result, and
+    /// B's newer slot survives untouched.
+    #[test]
+    fn cross_process_terminal_commit_vs_operator_release_has_one_decision() {
+        let _gate_lock = GATE_TEST_LOCK.lock().unwrap();
+        let (jobs_a, store_a) = test_jobs();
+        let dir = test_store_dir(&store_a);
+        let (jobs_b, store_b) = test_jobs_on_dir(&dir);
+        let project_id = "proj-fr16-term-race";
+        let step_id = "step-fr16-term-race";
+        let key: JobKey = (project_id.to_string(), step_id.to_string());
+        let attempt_id = unique_attempt("att-fr16-term-race");
+        let token = "req-fr16-term-race";
+        try_reserve(&jobs_a, &store_a, &key, &attempt_id, PRESENTER, token)
+            .expect("reservation must succeed");
+        let owned = spawn_sleeper(30);
+        let outcome = install_launched(
+            &jobs_a,
+            &store_a,
+            &key,
+            &attempt_id,
+            PRESENTER,
+            token,
+            owned,
+        );
+        assert!(
+            matches!(outcome, InstallOutcome::Proceed),
+            "the install must proceed"
+        );
+        let out_wav = write_valid_late_publication(project_id, step_id, &attempt_id);
+        let (started, release) = arm_proof_gate();
+        let jobs_a2 = jobs_a.clone();
+        let store_a2 = store_a.clone();
+        let key2 = key.clone();
+        let attempt2 = attempt_id.clone();
+        let handle = std::thread::spawn(move || {
+            let taken = take_for_finalizing(&mut jobs_a2.lock().unwrap(), &key2, &attempt2)
+                .expect("the Running slot must transfer into a Finalizing marker");
+            // `None` exit status (cancelled/superseded under us):
+            // the confirmed late publication yields a genuinely
+            // clean `ok` result — which the settlement must refuse
+            // to report once B has already decided the attempt.
+            finish_synthesis(
+                &jobs_a2,
+                &store_a2,
+                &key2,
+                &attempt2,
+                PRESENTER,
+                token,
+                &out_wav,
+                None,
+                false,
+                Some(taken),
+            )
+        });
+        started
+            .recv_timeout(Duration::from_secs(30))
+            .expect("finish_synthesis must reach the proof gate");
+        // Instance B operator-releases while A's finalizer is
+        // paused in proof: no claim stands yet, so the release
+        // commits — the single terminal decision for this attempt.
+        let auth = OperatorRecoveryAuthorization {
+            operator_confirmed: true,
+            reason: "test recovery".to_string(),
+        };
+        assert!(
+            release_blocked_synthesis_step(&jobs_b, &store_b, &key, &attempt_id, token, &auth)
+                .expect("the operator release must not error"),
+            "the operator release must commit while no claim stands"
+        );
+        // B reserves the freed key for a newer attempt before A
+        // settles.
+        let attempt_b = unique_attempt("att-fr16-term-race-b");
+        try_reserve(
+            &jobs_b,
+            &store_b,
+            &key,
+            &attempt_b,
+            PRESENTER,
+            "req-fr16-term-race-b",
+        )
+        .expect("the newer attempt must be able to reserve the freed key");
+        // Release A's proof: its terminal commit must stand down
+        // (AlreadyDecided) and it must NOT report the clean result
+        // or touch B's slot.
+        let _ = release.send(());
+        let result = join_bounded(handle, Duration::from_secs(30))
+            .expect("the finalizer thread must finish within its bound");
+        assert_eq!(
+            result.status, "failed",
+            "the finalizer must not report its clean result over the operator release"
+        );
+        assert!(
+            result
+                .failure_reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("already decided terminally"),
+            "the failure must name the already-decided race, got: {:?}",
+            result.failure_reason
+        );
+        // Exactly one terminal decision: the operator release.
+        let identity = AttemptIdentity::new(key.0.clone(), key.1.clone(), &attempt_id, token);
+        let record =
+            latest_test_record(&store_a, &identity).expect("the decision must be recorded durably");
+        assert_eq!(
+            record.disposition, "operator_released",
+            "the durable record must say operator_released, got: {}",
+            record.disposition
+        );
+        let (records, warnings) = load_attempt_records(&dir);
+        assert!(
+            warnings.is_empty(),
+            "the test store must load cleanly: {warnings:?}"
+        );
+        assert!(
+            !records.iter().any(|r| r.attempt_id == attempt_id
+                && (r.disposition == "succeeded" || r.disposition == "failed")),
+            "no terminal commit may land over the operator release"
+        );
+        // B's newer slot survives untouched.
+        {
+            let guard = jobs_b.lock().unwrap();
+            let slot = guard
+                .get(&key)
+                .expect("the newer attempt's slot must survive the settlement");
+            assert_eq!(
+                slot.attempt_id, attempt_b,
+                "the slot must still belong to the newer attempt"
+            );
+            assert!(
+                matches!(slot.state, SlotState::Reserved),
+                "the newer slot must still be Reserved"
+            );
+        }
+        remove_registry_entry(&attempt_id);
+        disarm_proof_gate();
+    }
+
+    /// Fix round 16, P1 (test 4): restart after each interleaving
+    /// preserves the correct blocking/terminal disposition. (a)
+    /// After a lost reservation race, a restart still blocks the
+    /// key on the winner's prelaunch record. (b) After the winner
+    /// is operator-released (terminal), a restart frees the key.
+    /// (c) After a reconcile claims the proof owner, a restart
+    /// still blocks the key — and the operator release from the
+    /// restarted instance is refused while the claimant (this test
+    /// process) is alive — but once the reconcile commits its
+    /// release, a restart frees the key.
+    #[test]
+    fn cross_process_restart_preserves_blocking_and_terminal_disposition() {
+        let _gate_lock = GATE_TEST_LOCK.lock().unwrap();
+        let (jobs_a, store_a) = test_jobs();
+        let dir = test_store_dir(&store_a);
+        let key: JobKey = ("proj-fr16-restart".to_string(), "step-fr16-restart".to_string());
+        let attempt_a = unique_attempt("att-fr16-restart-a");
+        let token_a = "req-fr16-restart-a";
+        try_reserve(&jobs_a, &store_a, &key, &attempt_a, PRESENTER, token_a)
+            .expect("the first reservation must succeed");
+        // (a) A restart still blocks the key on the winner's
+        // prelaunch record.
+        let (jobs_r, store_r) = test_jobs_on_dir(&dir);
+        let reserve_err = try_reserve(
+            &jobs_r,
+            &store_r,
+            &key,
+            &unique_attempt("att-fr16-restart-rival"),
+            PRESENTER,
+            "req-fr16-restart-rival",
+        )
+        .expect_err("the key must stay blocked after a restart");
+        assert!(
+            reserve_err.contains("blocked for retry"),
+            "expected a blocked-retry error after restart, got: {reserve_err}"
+        );
+        // (b) The operator releases the winner; a restart frees
+        // the key.
+        let auth = OperatorRecoveryAuthorization {
+            operator_confirmed: true,
+            reason: "test recovery".to_string(),
+        };
+        assert!(
+            release_blocked_synthesis_step(&jobs_r, &store_r, &key, &attempt_a, token_a, &auth)
+                .expect("the operator release must not error"),
+            "the operator release must commit"
+        );
+        let (jobs_r2, store_r2) = test_jobs_on_dir(&dir);
+        try_reserve(
+            &jobs_r2,
+            &store_r2,
+            &key,
+            &unique_attempt("att-fr16-restart-next"),
+            PRESENTER,
+            "req-fr16-restart-next",
+        )
+        .expect("the key must be free after the terminal release and a restart");
+        // (c) A reconcile claims the proof owner on a second key;
+        // a restart still blocks it, and the operator release from
+        // the restarted instance is refused while the claimant is
+        // alive.
+        let key_b: JobKey = (
+            "proj-fr16-restart".to_string(),
+            "step-fr16-restart-b".to_string(),
+        );
+        let attempt_b = unique_attempt("att-fr16-restart-b");
+        let token_b = "req-fr16-restart-b";
+        try_reserve(&jobs_a, &store_a, &key_b, &attempt_b, PRESENTER, token_b)
+            .expect("the second reservation must succeed");
+        let owned = spawn_sleeper(30);
+        install_uncertain(
+            &jobs_a,
+            &store_a,
+            &key_b,
+            &attempt_b,
+            UncertainEvidence {
+                owner: Some(owned),
+                reason: "test: unproved tree".to_string(),
+                presenter_id: PRESENTER.to_string(),
+                request_token: token_b.to_string(),
+                proof_owner_live: false,
+                release_claimed: false,
+            },
+        );
+        let (started, release) = arm_reconcile_gate();
+        let jobs_a2 = jobs_a.clone();
+        let store_a2 = store_a.clone();
+        let key2 = key_b.clone();
+        let attempt2 = attempt_b.clone();
+        let handle = std::thread::spawn(move || {
+            reconcile_synthesis_step(&jobs_a2, &store_a2, &key2, &attempt2)
+        });
+        started
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the reconciler must reach the gate");
+        let (jobs_r3, store_r3) = test_jobs_on_dir(&dir);
+        let reserve_err = try_reserve(
+            &jobs_r3,
+            &store_r3,
+            &key_b,
+            &unique_attempt("att-fr16-restart-rival-b"),
+            PRESENTER,
+            "req-fr16-restart-rival-b",
+        )
+        .expect_err("the key must stay blocked after a restart while the claim stands");
+        assert!(
+            reserve_err.contains("blocked for retry"),
+            "expected a blocked-retry error after restart, got: {reserve_err}"
+        );
+        let err = release_blocked_synthesis_step(
+            &jobs_r3,
+            &store_r3,
+            &key_b,
+            &attempt_b,
+            token_b,
+            &auth,
+        )
+        .expect_err(
+            "the operator release from the restarted instance must be refused while the claimant is alive",
+        );
+        assert!(
+            err.contains("live proof owner"),
+            "the refusal must name the live proof owner, got: {err}"
+        );
+        // Let the reconcile finish, then a restart frees the key.
+        let _ = release.send(());
+        let reconciled = join_bounded(handle, Duration::from_secs(30))
+            .expect("the reconciler thread must finish within its bound")
+            .expect("the reconciler must prove the live tree dead");
+        assert!(
+            reconciled,
+            "the reconciler must release the key once the tree is proved dead"
+        );
+        let (jobs_r4, store_r4) = test_jobs_on_dir(&dir);
+        try_reserve(
+            &jobs_r4,
+            &store_r4,
+            &key_b,
+            &unique_attempt("att-fr16-restart-final"),
+            PRESENTER,
+            "req-fr16-restart-final",
+        )
+        .expect("the key must be free after the reconcile and a restart");
+        disarm_reconcile_gate();
+    }
+
+    /// Fix round 16: a "proof_claimed" record whose claimant
+    /// process has exited is stale — the operator may release it.
+    /// (Without this, a normal shutdown after the sweep converted
+    /// a marker would brick the key forever.) A claim naming a
+    /// dead pid releases; a claim naming a live pid refuses. The
+    /// pid parser itself is pinned down too.
+    #[test]
+    fn operator_release_releases_a_stale_claim_but_refuses_a_live_one() {
+        assert_eq!(
+            proof_claim_pid("reconciliation: proof owner claimed (pid 1234)"),
+            Some(1234)
+        );
+        assert_eq!(proof_claim_pid("no pid here"), None);
+        let (jobs, store) = test_jobs();
+        let dir = test_store_dir(&store);
+        let key: JobKey = (
+            "proj-fr16-stale-claim".to_string(),
+            "step-fr16-stale-claim".to_string(),
+        );
+        let auth = OperatorRecoveryAuthorization {
+            operator_confirmed: true,
+            reason: "test recovery".to_string(),
+        };
+        // A claim naming a dead pid: spawn a trivial child, reap
+        // it, and use its pid — certainly dead (modulo immediate
+        // reuse, vanishingly unlikely in a test).
+        #[cfg(windows)]
+        let mut cmd = std::process::Command::new("cmd");
+        #[cfg(windows)]
+        cmd.args(["/C", "exit", "0"]);
+        #[cfg(not(windows))]
+        let mut cmd = std::process::Command::new("/bin/true");
+        let mut child = cmd.spawn().expect("a trivial child must spawn");
+        let dead_pid = child.id();
+        child.wait().expect("the trivial child must exit");
+        let attempt_stale = unique_attempt("att-fr16-stale-claim");
+        let token_stale = "req-fr16-stale-claim";
+        let identity_stale =
+            AttemptIdentity::new(key.0.clone(), key.1.clone(), &attempt_stale, token_stale);
+        let stale_record = AttemptRecord::proof_claimed(
+            &identity_stale,
+            &format!("test stale claim (pid {dead_pid})"),
+        )
+        .with_generation(0);
+        append_attempt_record(&dir, &stale_record).expect("the stale claim record must append");
+        assert!(
+            release_blocked_synthesis_step(&jobs, &store, &key, &attempt_stale, token_stale, &auth)
+                .expect("the operator release over a stale claim must not error"),
+            "the operator release over a stale claim must commit"
+        );
+        // A claim naming a live pid (this test process): the
+        // release is refused.
+        let attempt_live = unique_attempt("att-fr16-live-claim");
+        let token_live = "req-fr16-live-claim";
+        let identity_live =
+            AttemptIdentity::new(key.0.clone(), key.1.clone(), &attempt_live, token_live);
+        assert!(
+            persist_proof_claim_record(&store, &identity_live, "test live claim")
+                .expect("the live claim must commit"),
+            "the live claim must commit"
+        );
+        let err =
+            release_blocked_synthesis_step(&jobs, &store, &key, &attempt_live, token_live, &auth)
+                .expect_err("the operator release over a live claim must be refused");
+        assert!(
+            err.contains("live proof owner"),
+            "the refusal must name the live proof owner, got: {err}"
+        );
     }
 
     /// Fix round 15, P1 #1 + P1 #2: a proved cancellation commits
