@@ -66,6 +66,7 @@ mod pptx_video;
 /// pinned llama.cpp + Qwen2.5-1.5B-Instruct model pack. See the module
 /// docs and `narration-draft/LICENSE-RECEIPT.md` for the provenance chain.
 mod narration_draft;
+mod pptx_narration_synthesis;
 
 // ---------------------------------------------------------------------------
 // App state
@@ -7178,6 +7179,7 @@ fn main() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .manage(pptx_narration_synthesis::SynthesisJobs::default())
         .manage(AppState {
             captures: Mutex::new(HashMap::new()),
             pending_overlay: Mutex::new(None),
@@ -7310,6 +7312,12 @@ fn main() {
             pptx_video::pptx_video_rename_project,
             pptx_video::pptx_video_delete_project,
             narration_draft::pptx_video_generate_narration_draft,
+            pptx_narration_synthesis::pptx_video_list_voices,
+            pptx_narration_synthesis::pptx_video_synthesize_step,
+            pptx_narration_synthesis::pptx_video_cancel_synthesis_step,
+            pptx_narration_synthesis::pptx_video_reconcile_synthesis_step,
+            pptx_narration_synthesis::pptx_video_release_blocked_synthesis_step,
+            pptx_narration_synthesis::pptx_video_clear_synthesis_store_block,
             session_store::forge_session_get,
             session_store::forge_session_set,
             session_store::forge_session_clear,
@@ -7345,6 +7353,23 @@ fn main() {
                     "owned_process: exit requested with {} unterminated attempt(s): {:?}; cleanup NOT proved",
                     unterminated.len(),
                     unterminated
+                );
+            }
+            // Fix round 12: the #872 narration synthesis jobs are a
+            // separate registry from the #874 attempts above — shut
+            // their owned trees down too, on the same bounded budget.
+            // Kill-on-close alone is only a crash backstop, not
+            // proved shutdown.
+            let synthesis_jobs = app.state::<pptx_narration_synthesis::SynthesisJobs>();
+            let synthesis_unproved = pptx_narration_synthesis::shutdown_all_synthesis_jobs(
+                &synthesis_jobs,
+                Duration::from_secs(10),
+            );
+            if !synthesis_unproved.is_empty() {
+                eprintln!(
+                    "pptx narration: exit requested with {} unterminated synthesis attempt(s): {:?}; cleanup NOT proved",
+                    synthesis_unproved.len(),
+                    synthesis_unproved
                 );
             }
         }

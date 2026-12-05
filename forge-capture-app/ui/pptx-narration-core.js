@@ -77,6 +77,37 @@ function makeStep({ id, kind, slideId, title, sourceKind, currentText, needsGene
     // audit trail, not an unbounded undo buffer.
     previousText: null,
     revisionHistory: [],
+    // Slice 3 (OpenVoice synthesis): no audio yet, nothing requested.
+    // `audio` holds the most recent successful synthesis result once one
+    // exists; `audioHistory` keeps every prior one (mirrors
+    // `revisionHistory` for text) so a regenerate is never a silent,
+    // unrecoverable overwrite.
+    audio: null,
+    audioHistory: [],
+    needsSynthesis: false,
+    synthesisVoicePresenterId: null,
+    synthesisError: null,
+    // Fix round 1 (safety review, P1 ownership): a unique token minted
+    // by `requestSynthesis` for THIS specific request. The caller
+    // threads it through to `applySynthesizedAudio` / `markSynthesisFailed`
+    // / `markSynthesisCancelled`, which compare it against the step's
+    // CURRENT token before applying anything — a response for a request
+    // that has since been superseded by a newer regenerate/retry is
+    // stale and is silently ignored rather than overwriting a result
+    // from a request the user issued later. `null` until the first
+    // `requestSynthesis` call, and cleared back to `null` on every
+    // terminal outcome (fix round 2, P1.1 residual) so a duplicate
+    // delivery of the same completion, or a late failure/cancel arriving
+    // after an already-accepted success, can no longer match and get
+    // applied a second time.
+    synthesisRequestToken: null,
+    // Fix round 2 (P1.1 residual): the immutable (text, voice, token)
+    // snapshot taken the instant `requestSynthesis` was called — never
+    // re-read from `currentText` at response time, which is what let an
+    // edit made between request and response silently relabel the audio
+    // as matching text it was never actually synthesized from. Cleared
+    // alongside `synthesisRequestToken` on every terminal outcome.
+    synthesisRequestSnapshot: null,
   };
 }
 
@@ -273,6 +304,332 @@ export function requestRegenerate(manifest, stepId) {
   }
   const next = updateStep(manifest, stepId, (s) => ({ ...s, needsGeneration: true, generationError: null }));
   return touchManifest(next, "narration-regenerate-requested", `Requested a new draft for “${step.title}.”`);
+}
+
+// ---------------------------------------------------------------------------
+// Slice 3: per-step OpenVoice narration synthesis (pure manifest helpers).
+//
+// These mirror the text-generation functions above exactly: pure,
+// immutable updates via `updateStep`/`touchManifest`, one call per
+// request/response, no Tauri `invoke` here — the caller (the event-
+// handler layer) does the actual `pptx_video_synthesize_step` call and
+// feeds this module the result. The Rust side (`pptx_narration_synthesis.rs`)
+// is the only place that talks to the OpenVoice sidecar; this module only
+// ever records what it was told.
+// ---------------------------------------------------------------------------
+
+// Fix round 1 (safety review, P1 ownership): a process-local monotonic
+// counter mints a unique, never-reused request token per `requestSynthesis`
+// call. Combined with `Date.now()` so tokens stay distinguishable across a
+// page reload too, though uniqueness within one session's lifetime (the
+// only case that matters for stale-result detection) is already
+// guaranteed by the counter alone.
+let _synthesisRequestCounter = 0;
+function mintSynthesisRequestToken() {
+  _synthesisRequestCounter += 1;
+  return `req-${Date.now()}-${_synthesisRequestCounter}`;
+}
+
+/** Marks a step as queued for synthesis with the given voice — the
+ * caller still owns deciding WHEN to actually call
+ * `pptx_video_synthesize_step` (first synthesis, an explicit "Regenerate",
+ * or a "Retry" after `synthesisError`); this function only records the
+ * request and clears any prior error, the same mechanical action in all
+ * three cases, so there is one function instead of three near-duplicates
+ * for "first time", "again", and "again after failing". Mints a fresh
+ * `synthesisRequestToken` every call (fix round 1, P1 ownership): the
+ * caller must pass this exact token back into `applySynthesizedAudio` /
+ * `markSynthesisFailed` / `markSynthesisCancelled` so a response for an
+ * earlier, now-superseded request can be told apart from the current
+ * one. Returns `{ manifest, requestToken }` rather than just the
+ * manifest, since the caller needs the minted token to make that later
+ * call — unlike every other function in this module, the caller cannot
+ * re-derive this value by reading the step back out of the manifest. */
+export function requestSynthesis(manifest, stepId, presenterId) {
+  const step = findStep(manifest, stepId);
+  if (!presenterId) {
+    throw new Error(`Choose a voice for “${step.title}” before synthesizing.`);
+  }
+  const requestToken = mintSynthesisRequestToken();
+  // Fix round 2 (P1.1 residual): snapshot the exact text this request is
+  // FOR, right now, at dispatch time — not at whatever `currentText`
+  // happens to be when the response eventually arrives. Without this, an
+  // edit made while synthesis is in flight (with no new request issued)
+  // got the finished audio mislabeled as matching the NEW text, and
+  // `isAudioStale` then wrongly reported it as fresh.
+  const requestSnapshot = { text: step.currentText, presenterId, requestToken };
+  const next = updateStep(manifest, stepId, (s) => ({
+    ...s,
+    needsSynthesis: true,
+    synthesisVoicePresenterId: presenterId,
+    synthesisError: null,
+    synthesisRequestToken: requestToken,
+    synthesisRequestSnapshot: requestSnapshot,
+  }));
+  return {
+    manifest: touchManifest(next, "narration-synthesis-requested", `Requested narration audio for “${step.title}.”`),
+    requestToken,
+  };
+}
+
+/** Fix round 5 (P1.1 residual #4): binds the backend-minted `attemptId`
+ * into the step's dispatch-time snapshot, as soon as it is known — the
+ * Rust side (`pptx_video_synthesize_step`) emits a `pptx-synthesis-started`
+ * event carrying the real `attempt_id` SYNCHRONOUSLY, before it ever
+ * spawns the model-work child process (see
+ * `app/src/pptx_narration_synthesis.rs`'s `pptx_video_synthesize_step`) —
+ * fix round 4's comment claiming "the Tauri command never returns that id
+ * synchronously at dispatch time" was wrong about this specific event;
+ * the handler layer just was not yet listening for it to feed it here.
+ * `requestSynthesis` cannot set this itself (it runs before the Tauri
+ * call exists at all), so the eventual event-handler layer calls this
+ * once the started event for this request arrives, then
+ * `applySynthesizedAudio` can require EXACT equality against it rather
+ * than merely checking the completion result's `attemptId` is a
+ * non-empty string. Only applies if `requestToken` still matches the
+ * step's CURRENT request — a started-event for an already-superseded
+ * request is silently ignored, same discipline as every other handler
+ * in this module. */
+export function applySynthesisStarted(manifest, stepId, requestToken, attemptId) {
+  const step = findStep(manifest, stepId);
+  if (!isCurrentSynthesisRequest(step, requestToken)) {
+    return manifest;
+  }
+  if (typeof attemptId !== "string" || attemptId.length === 0) {
+    return manifest;
+  }
+  // Fix round 6 (P1.1 residual #3): a binding, once made for this request
+  // token, is immutable -- a SECOND started event for the SAME token must
+  // either be the identical attemptId (a duplicated/retried event: a true
+  // no-op, not a fresh write) or it is a genuine conflict (two different
+  // backend attempts somehow both claiming to be the start of this one
+  // request) and must be rejected as a failure, never silently allowed to
+  // overwrite the first binding -- the exact gap that let a stale or
+  // foreign attemptId quietly replace the real one.
+  const existingAttemptId = step.synthesisRequestSnapshot?.attemptId;
+  if (existingAttemptId === attemptId) {
+    return manifest;
+  }
+  if (existingAttemptId) {
+    const next = updateStep(manifest, stepId, (s) => ({
+      ...clearSynthesisRequest(s),
+      needsSynthesis: false,
+      synthesisError: `Synthesis start rejected: a conflicting start (attemptId “${attemptId}”) arrived for a request already bound to attemptId “${existingAttemptId}”.`,
+    }));
+    return touchManifest(next, "narration-synthesis-failed", `Could not synthesize narration audio for “${step.title}.”`);
+  }
+  const next = updateStep(manifest, stepId, (s) => ({
+    ...s,
+    synthesisRequestSnapshot: { ...s.synthesisRequestSnapshot, attemptId },
+  }));
+  return touchManifest(next, "narration-synthesis-started", `Narration audio synthesis started for “${step.title}.”`);
+}
+
+/** True when `requestToken` matches the step's CURRENT
+ * `synthesisRequestToken` — the step has not since been superseded by a
+ * newer `requestSynthesis` call (a regenerate, a retry, or a second
+ * request issued before this one's response arrived). Fix round 1 (P1
+ * ownership): every completion/failure/cancel handler must check this
+ * before applying anything, so a late-arriving response for a request
+ * the user has already moved past can never silently overwrite (or
+ * silently fail to cancel) the one they are actually waiting on now. A
+ * missing/`null`/`undefined` token never matches — fail safe (ignored
+ * as stale) rather than fail open (always applied). */
+function isCurrentSynthesisRequest(step, requestToken) {
+  return !!requestToken && step.synthesisRequestToken === requestToken;
+}
+
+/** Clears a step's request token and dispatch-time snapshot together —
+ * every terminal handler (success, failure, cancel) calls this exactly
+ * once it has decided to act on a response, so a SECOND delivery of that
+ * same terminal outcome (a duplicated event, a retried IPC message, or a
+ * late failure/cancel arriving after a success already landed) finds
+ * `synthesisRequestToken` already `null` and is correctly treated as
+ * stale by `isCurrentSynthesisRequest` (fix round 2, P1.1 residual). */
+function clearSynthesisRequest(step) {
+  return { ...step, synthesisRequestToken: null, synthesisRequestSnapshot: null };
+}
+
+/** Applies a successful synthesis result from
+ * `pptx_video_synthesize_step` to a step, but ONLY if `requestToken`
+ * still matches the step's current request (fix round 1, P1 ownership —
+ * see `isCurrentSynthesisRequest`); a stale result is silently ignored
+ * and the manifest is returned unchanged, never applied over whatever
+ * the current, newer request is waiting for. A prior successful result
+ * (a regenerate) is archived into `audioHistory` first — every past take
+ * stays recoverable, never silently replaced, same discipline as
+ * `applyGeneratedDraft`'s `revisionHistory`. The applied `audio` entry
+ * also records the exact `synthesizedText`/voice it was produced from,
+ * so `isAudioStale` can later tell whether an edit or voice change has
+ * invalidated it. */
+export function applySynthesizedAudio(manifest, stepId, result, requestToken) {
+  const step = findStep(manifest, stepId);
+  // Fix round 4 (P1.1 residual): staleness is checked BEFORE any payload
+  // validation. The previous order ran the payload-shape check first, so
+  // a stale, malformed late result THREW instead of silently no-op'ing —
+  // worse, a stale result rejected before the staleness check could
+  // never reach `clearSynthesisRequest`, leaving a dangling token behind
+  // for whatever request actually IS current. A superseded response is
+  // uninteresting no matter what it contains.
+  if (!isCurrentSynthesisRequest(step, requestToken)) {
+    return manifest;
+  }
+  // The dispatch-time snapshot is the exact pending request this result
+  // claims to answer. `requestSynthesis` always writes one before minting
+  // a token (see above), so by the time `isCurrentSynthesisRequest` just
+  // matched, `snapshot` is never missing/falsy in practice — this check
+  // exists so a genuinely missing snapshot is an explicit protocol
+  // failure instead of `synthesizedText` silently falling back to
+  // whatever `currentText` happens to be right now (the exact mislabeling
+  // bug fix round 2 closed on the request side).
+  const snapshot = step.synthesisRequestSnapshot;
+  const { presenterId, attemptId, audioPath, audioSha256, durationSec, realTimeFactor } = result || {};
+  // Fix round 4 (P1.1 residual): the current request's own result is now
+  // held to the full contract — a nonempty expected presenter (from the
+  // snapshot `requestSynthesis` always sets), a PRESENT presenter_id in
+  // the result (previously optional: a missing presenter silently
+  // passed), and it must match. A current-but-invalid result is an
+  // explicit failure that still consumes the token (mirrors
+  // `markSynthesisFailed`), never an uncaught throw that could leave the
+  // token dangling.
+  // Fix round 4 (P1.1 residual): tightened from "truthy"/"is a number" to
+  // actually typed, non-empty checks -- `attemptId ?? null` previously let
+  // a missing/empty attempt id through silently (it was only ever read
+  // back out, never required), and `typeof durationSec !== "number"` alone
+  // accepted `NaN`, `Infinity`, `0`, or a negative value, none of which is
+  // a real recorded take's duration.
+  //
+  // Fix round 5 (P1.1 residual #4): exact attemptId binding IS available
+  // now via `applySynthesisStarted` (see above) -- round 4's claim that
+  // nothing exists to compare against was about a different, real gap
+  // (the Tauri `invoke` call itself is still deferred UI wiring, per the
+  // file-header comment), not about the backend-minted id itself, which
+  // the Rust side already emits synchronously before spawning the model
+  // work. Once a snapshot has a bound `attemptId`, the completion result
+  // MUST match it exactly -- a mismatch (not merely "missing") is now a
+  // rejected, token-consuming failure, the same way a voice mismatch
+  // already was.
+  const invalidReason =
+    !snapshot || !snapshot.presenterId
+      ? "the pending request has no dispatch-time snapshot to verify against"
+      : !presenterId
+        ? "the synthesis result is missing presenterId"
+        : presenterId !== snapshot.presenterId
+          ? `the synthesis result's voice “${presenterId}” does not match the requested voice “${snapshot.presenterId}”`
+          : typeof attemptId !== "string" || attemptId.length === 0
+            ? "the synthesis result is missing a valid attemptId"
+            // Fix round 6 (P1.1 residual #3): `snapshot.attemptId && ...`
+            // previously short-circuited to "no mismatch" whenever NO
+            // started event had ever bound an attemptId at all -- letting
+            // a completion with an arbitrary nonempty attemptId through
+            // with no prior start to answer for it. A completion can only
+            // ever be authorized by a matching start; a missing binding is
+            // now itself a rejection, not a free pass.
+            : !snapshot.attemptId
+              ? "the synthesis result arrived with no matching dispatched attemptId (no synthesis-started event was ever recorded for this request)"
+              : attemptId !== snapshot.attemptId
+                ? `the synthesis result's attemptId “${attemptId}” does not match the dispatched attemptId “${snapshot.attemptId}”`
+                : typeof audioPath !== "string" || audioPath.length === 0
+                  ? "the synthesis result is missing a valid audioPath"
+                  : typeof audioSha256 !== "string" || audioSha256.length === 0
+                    ? "the synthesis result is missing a valid audioSha256"
+                    : typeof durationSec !== "number" || !Number.isFinite(durationSec) || durationSec <= 0
+                      ? "the synthesis result's durationSec is not a finite positive number"
+                      : null;
+  if (invalidReason) {
+    const next = updateStep(manifest, stepId, (s) => ({
+      ...clearSynthesisRequest(s),
+      needsSynthesis: false,
+      synthesisError: `Synthesis result rejected: ${invalidReason}.`,
+    }));
+    return touchManifest(next, "narration-synthesis-failed", `Could not synthesize narration audio for “${step.title}.”`);
+  }
+  const next = updateStep(manifest, stepId, (s) => ({
+    ...clearSynthesisRequest(s),
+    needsSynthesis: false,
+    synthesisError: null,
+    audio: {
+      presenterId,
+      // Fix round 4 (P1.1 residual): the attempt that actually produced
+      // this audio, persisted as real provenance rather than discarded —
+      // the Rust result's `attemptId` is the only provenance identity
+      // currently carried over the wire (no model-identity field exists
+      // in `SynthesizeStepResult` yet; that remains a real gap, not
+      // fabricated here). Guaranteed a non-empty string by the
+      // `invalidReason` check above; no more silent `?? null` fallback.
+      attemptId,
+      audioPath,
+      audioSha256,
+      durationSec,
+      realTimeFactor: realTimeFactor ?? null,
+      // Fix round 2 (P1.1 residual): the text this audio was actually
+      // synthesized from is the DISPATCH-TIME snapshot, never
+      // `s.currentText` read now — see `requestSynthesis`.
+      synthesizedText: snapshot.text,
+      at: new Date().toISOString(),
+    },
+    audioHistory: s.audio ? [...s.audioHistory, s.audio] : s.audioHistory,
+  }));
+  return touchManifest(next, "narration-audio-synthesized", `Synthesized narration audio for “${step.title}.”`);
+}
+
+/** Records that synthesis failed (or was refused — a revoked/unavailable
+ * voice, a sidecar error) for a step, ONLY if `requestToken` still
+ * matches the step's current request (see `isCurrentSynthesisRequest`) —
+ * a stale failure is ignored exactly like a stale success, since the
+ * user has already moved on to a newer request this old one must not
+ * clobber. No auto-retry: `needsSynthesis` drops back to false, exactly
+ * like `markGenerationFailed` for text — the user explicitly retries via
+ * `requestSynthesis` once they've seen why. */
+export function markSynthesisFailed(manifest, stepId, plainErrorMessage, requestToken) {
+  const step = findStep(manifest, stepId);
+  if (!isCurrentSynthesisRequest(step, requestToken)) {
+    return manifest;
+  }
+  const next = updateStep(manifest, stepId, (s) => ({
+    ...clearSynthesisRequest(s),
+    needsSynthesis: false,
+    synthesisError: plainErrorMessage || "Narration audio could not be synthesized.",
+  }));
+  return touchManifest(next, "narration-synthesis-failed", `Could not synthesize narration audio for “${step.title}.”`);
+}
+
+/** Records that an in-flight synthesis was cancelled by the user (via
+ * `pptx_video_cancel_synthesis_step`), ONLY if `requestToken` still
+ * matches the step's current request — a cancel confirmation arriving
+ * for a request the user has already superseded with a new one must
+ * never clear THAT new request's `needsSynthesis` flag. This is NOT a
+ * failure — any existing prior `audio` is left exactly as it was
+ * (cancelling a regenerate must never lose the take it was about to
+ * replace), and no `synthesisError` is set. */
+export function markSynthesisCancelled(manifest, stepId, requestToken) {
+  const step = findStep(manifest, stepId);
+  if (!isCurrentSynthesisRequest(step, requestToken)) {
+    return manifest;
+  }
+  const next = updateStep(manifest, stepId, (s) => ({ ...clearSynthesisRequest(s), needsSynthesis: false }));
+  return touchManifest(next, "narration-synthesis-cancelled", `Cancelled narration audio synthesis for “${step.title}.”`);
+}
+
+/** True when a step's current `audio` take no longer matches the text it
+ * was synthesized from, or the voice the step is currently set to use —
+ * an edit or a voice change since the last successful synthesis has
+ * invalidated it (fix round 1, P1 ownership: "invalidate stale audio on
+ * edit/voice change"). A step with no audio yet is never "stale" (there
+ * is nothing to invalidate) — callers should check `step.audio` first. */
+export function isAudioStale(step) {
+  if (!step.audio) return false;
+  if (step.audio.synthesizedText !== step.currentText) return true;
+  if (step.synthesisVoicePresenterId && step.audio.presenterId !== step.synthesisVoicePresenterId) return true;
+  return false;
+}
+
+/** Steps whose synthesis has been requested but not yet run — what the
+ * caller should send to `pptx_video_synthesize_step`, one at a time (the
+ * sidecar is a fresh process per call; running several in parallel would
+ * just contend for the same GPU with no benefit). */
+export function stepsPendingSynthesis(manifest) {
+  return (manifest.steps || []).filter((s) => s.needsSynthesis);
 }
 
 export function findStep(manifest, stepId) {

@@ -820,6 +820,65 @@ def test_presenter_lock_acquire_release(tmp_path):
         pass
 
 
+# --- attempt_id_valid / resolve_contained_path (fix round 2/3, P1.1) -------
+
+def test_attempt_id_valid_accepts_good_ids():
+    for good in ("att-1", "att_2", "ATTEMPT123", "a", "a" * 128):
+        assert lib.attempt_id_valid(good), good
+
+
+def test_attempt_id_valid_rejects_bad_ids():
+    for bad in ("", ".", "..", "../../evil", "a/b", "a\\b", "a" * 129,
+                "con", "CON", "con.wav", "NUL", "com1", "lpt9.wav", "a b"):
+        assert not lib.attempt_id_valid(bad), bad
+
+
+def test_attempt_id_valid_rejects_non_string_input():
+    assert not lib.attempt_id_valid(None)
+    assert not lib.attempt_id_valid(123)
+
+
+def test_resolve_contained_path_accepts_a_path_inside_root(tmp_path):
+    root = tmp_path / "cache-root"
+    root.mkdir()
+    candidate = root / "project-a" / "step-1" / "att-1.wav"
+    candidate.parent.mkdir(parents=True)
+    resolved = lib.resolve_contained_path(candidate, root)
+    assert resolved is not None
+    assert resolved == candidate.resolve()
+
+
+def test_resolve_contained_path_rejects_a_path_outside_root(tmp_path):
+    root = tmp_path / "cache-root"
+    root.mkdir()
+    outside = tmp_path / "somewhere-else" / "att-1.wav"
+    outside.parent.mkdir(parents=True)
+    assert lib.resolve_contained_path(outside, root) is None
+
+
+def test_resolve_contained_path_rejects_a_traversal_escape(tmp_path):
+    root = tmp_path / "cache-root"
+    root.mkdir()
+    # Looks like it's under root textually, but ../.. walks back out.
+    escaping = root / "project-a" / ".." / ".." / "escape" / "att-1.wav"
+    escaping.parent.mkdir(parents=True)
+    assert lib.resolve_contained_path(escaping, root) is None
+
+
+def test_resolve_contained_path_rejects_a_symlinked_escape(tmp_path):
+    root = tmp_path / "cache-root"
+    root.mkdir()
+    outside_real = tmp_path / "real-outside-dir"
+    outside_real.mkdir()
+    link = root / "project-a"
+    try:
+        link.symlink_to(outside_real, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink creation not permitted in this environment")
+    candidate = link / "att-1.wav"
+    assert lib.resolve_contained_path(candidate, root) is None
+
+
 def test_presenter_lock_rejects_invalid_id(tmp_path):
     with pytest.raises(ValueError, match="invalid presenter id"):
         with lib.presenter_lock(tmp_path, "../escape"):
@@ -863,6 +922,54 @@ def test_presenter_lock_released_on_exception(tmp_path):
             raise RuntimeError("boom")
     # The lock is free again.
     with lib.presenter_lock(tmp_path, "tyler-welch", timeout=1):
+        pass
+
+
+# --- output_authority_lock: fix round 5, P1.1 residual #3 -----------------
+# (keyed by destination, not presenter, so two DIFFERENT presenters racing
+# on the SAME final path genuinely exclude each other).
+
+def test_output_authority_lock_times_out_when_held_for_the_same_destination(tmp_path):
+    import threading
+
+    dest = str(tmp_path / "out" / "att-1.wav")
+    acquired = threading.Event()
+    release = threading.Event()
+
+    def holder():
+        with lib.output_authority_lock(tmp_path, dest):
+            acquired.set()
+            release.wait(timeout=10)
+
+    t = threading.Thread(target=holder, daemon=True)
+    t.start()
+    try:
+        assert acquired.wait(timeout=5)
+        with pytest.raises(TimeoutError, match="timed out"):
+            with lib.output_authority_lock(tmp_path, dest, timeout=0.3):
+                pass
+    finally:
+        release.set()
+        t.join(timeout=5)
+
+
+def test_output_authority_lock_is_per_destination_not_per_presenter(tmp_path):
+    # The whole point of this lock (fix round 5, P1.1 residual #3): two
+    # callers racing on DIFFERENT destinations must never contend on it,
+    # even though `presenter_lock` alone cannot tell two presenters
+    # targeting the SAME destination apart from two presenters targeting
+    # different ones.
+    with lib.output_authority_lock(tmp_path, str(tmp_path / "out" / "att-1.wav")):
+        with lib.output_authority_lock(tmp_path, str(tmp_path / "out" / "att-2.wav")):
+            pass
+
+
+def test_output_authority_lock_released_on_exception(tmp_path):
+    dest = str(tmp_path / "out" / "att-1.wav")
+    with pytest.raises(RuntimeError, match="boom"):
+        with lib.output_authority_lock(tmp_path, dest):
+            raise RuntimeError("boom")
+    with lib.output_authority_lock(tmp_path, dest, timeout=1):
         pass
 
 
