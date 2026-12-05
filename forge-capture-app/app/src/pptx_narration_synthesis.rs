@@ -920,6 +920,36 @@ enum PrelaunchCommit {
 /// the live in-memory slot governs it, and entering it would
 /// misreport a running attempt as blocked pending reconciliation;
 /// restore enters it if the process restarts with no live slot.
+/// The fix-round-18 deterministic reservation rendezvous
+/// (test-only): when a helper was spawned for the rendezvous race,
+/// the env names the marker/go files. Returns
+/// `(acquiring, seam, go)`: `acquiring` is written just before
+/// this process contends for the shared record-store guard, `seam`
+/// is written when it reaches the seam inside the guarded
+/// transaction, and `go` is the file the parent writes to release
+/// both helpers together. `None` in every production path and
+/// every non-rendezvous test — the seam is inert unless the helper
+/// set these vars. Never compiled into the shipped binary.
+#[cfg(test)]
+fn rendezvous_seam_files() -> Option<(std::path::PathBuf, std::path::PathBuf, std::path::PathBuf)> {
+    if std::env::var("FORGE_SYNTHESIS_HELPER_RENDEZVOUS")
+        .ok()
+        .as_deref()
+        != Some("1")
+    {
+        return None;
+    }
+    let acquiring =
+        std::env::var("FORGE_SYNTHESIS_HELPER_RENDEZVOUS_ACQUIRING_FILE").ok()?;
+    let seam = std::env::var("FORGE_SYNTHESIS_HELPER_RENDEZVOUS_SEAM_FILE").ok()?;
+    let go = std::env::var("FORGE_SYNTHESIS_HELPER_RENDEZVOUS_GO_FILE").ok()?;
+    Some((
+        std::path::PathBuf::from(acquiring),
+        std::path::PathBuf::from(seam),
+        std::path::PathBuf::from(go),
+    ))
+}
+
 fn persist_prelaunch_record(
     store: &Arc<Mutex<SynthesisDurableStore>>,
     identity: &AttemptIdentity,
@@ -931,6 +961,16 @@ fn persist_prelaunch_record(
         guard.last_write_error = Some(e.clone());
         return Err(e);
     };
+    // Fix round 18: the deterministic reservation rendezvous —
+    // test-only. When this process was spawned for the rendezvous
+    // race, signal that it is about to contend for the shared
+    // record-store guard, so the parent can prove the other helper
+    // is in flight before releasing the seam. Inert in production
+    // and in every non-rendezvous test (the env is unset).
+    #[cfg(test)]
+    if let Some((acquiring, _, _)) = rendezvous_seam_files() {
+        let _ = std::fs::write(&acquiring, "acquiring");
+    }
     // Fix round 16: hold the shared record-store guard across the
     // whole load → admit → append, so no other process can reserve
     // this key between the read and the write. The `_locked`
@@ -977,6 +1017,34 @@ fn persist_prelaunch_record(
                     identity.step_id, identity.project_id, latest.attempt_id, latest.disposition
                 )));
             }
+        }
+    }
+    // Fix round 18: the rendezvous seam — test-only, inside the
+    // guarded transaction, after locked load/admission observed no
+    // blocker and before append. The helper signals it is at the
+    // seam and waits for the parent to release both helpers
+    // together, so both processes are provably inside the critical
+    // section when the race resolves: one holds the guard, the
+    // other is blocked on it, and the second re-loads and refuses
+    // after the winner's append. Without the production OS lock
+    // both helpers reach the seam and both append — the negative
+    // control. Bounded at 60s: on timeout the reservation fails
+    // closed (the guard drops, the caller removes the slot) and
+    // the helper reports the error — a forgotten parent can never
+    // wedge the store. Inert in production and in every
+    // non-rendezvous test (the env is unset).
+    #[cfg(test)]
+    if let Some((_, seam, go)) = rendezvous_seam_files() {
+        let _ = std::fs::write(&seam, "at-seam");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !go.exists() {
+            if std::time::Instant::now() > deadline {
+                return Err(
+                    "reservation rendezvous: the parent did not release the seam within 60s"
+                        .to_string(),
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
     let generation = next_record_generation(&records, identity);
@@ -6055,8 +6123,8 @@ mod tests {
     // real-process helper arm a fault in its own address space
     // and let the release-decision tests freeze `Unknown`.
     use forge_capture_app::owned_process::{
-        test_append_fault_set, test_append_fault_set_sync,
-        test_process_liveness_override_clear, test_process_liveness_override_set,
+        test_append_fault_set, test_append_fault_set_sync, test_process_liveness_override_clear,
+        test_process_liveness_override_set, test_store_lock_fault_set_bypass,
         test_store_lock_fault_set_lock, test_store_lock_fault_set_open,
     };
 
@@ -8069,6 +8137,16 @@ mod tests {
         ready_file: PathBuf,
         go_file: PathBuf,
         stderr_file: PathBuf,
+        /// Fix round 18: the rendezvous marker files (only for
+        /// the rendezvous race). `acquiring_file` is written by
+        /// the helper just before it contends for the shared
+        /// record-store guard; `seam_file` is written when it
+        /// reaches the seam inside the guarded transaction. The
+        /// parent releases the helper by writing its go file
+        /// (shared with the other hold actions). `None` for every
+        /// other action.
+        acquiring_file: Option<PathBuf>,
+        seam_file: Option<PathBuf>,
     }
 
     impl Drop for HelperChild {
@@ -8152,14 +8230,33 @@ mod tests {
                 .find_map(|line| line.strip_prefix("pid=")?.parse().ok())
                 .expect("the helper must report its pid")
         }
+
+        /// The helper has signalled it is about to contend for
+        /// the shared record-store guard (fix round 18 rendezvous
+        /// only; false for every other action).
+        fn is_acquiring(&self) -> bool {
+            self.acquiring_file
+                .as_ref()
+                .map(|f| f.exists())
+                .unwrap_or(false)
+        }
+
+        /// The helper has reached the rendezvous seam inside the
+        /// guarded reservation transaction (fix round 18
+        /// rendezvous only; false for every other action).
+        fn is_at_seam(&self) -> bool {
+            self.seam_file.as_ref().map(|f| f.exists()).unwrap_or(false)
+        }
     }
 
     /// Spawn the helper for one action against one record
     /// directory. `fault` selects the fault the helper arms for
     /// `transition_with_fault` (ignored by the other actions):
     /// `lock_open` | `lock` | `dirty` | `append` | `sync` |
-    /// `none`. The parent must call `wait_ready` before asserting
-    /// anything about the helper.
+    /// `none`; for `reserve_with_rendezvous` it also selects the
+    /// negative control (`bypass_lock` bypasses the OS lock in the
+    /// helper's own process). The parent must call `wait_ready`
+    /// before asserting anything about the helper.
     fn spawn_helper(
         action: &str,
         fault: &str,
@@ -8179,6 +8276,18 @@ mod tests {
         let go_file = base.join("go");
         let result_file = base.join("result");
         let stderr_file = base.join("stderr");
+        // Fix round 18: the rendezvous marker files, only for the
+        // rendezvous race. The helper writes `acquiring` just
+        // before it contends for the shared record-store guard and
+        // `seam` when it reaches the seam inside the guarded
+        // transaction; the parent releases it by writing its go
+        // file. Other actions never set the rendezvous env, so the
+        // seam stays inert for them.
+        let (acquiring_file, seam_file) = if action == "reserve_with_rendezvous" {
+            (Some(base.join("acquiring")), Some(base.join("seam")))
+        } else {
+            (None, None)
+        };
         let stderr_handle = std::fs::File::create(&stderr_file).unwrap();
         let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
         cmd.arg(HELPER_TEST_NAME)
@@ -8198,6 +8307,18 @@ mod tests {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::from(stderr_handle));
+        // Fix round 18: activate the rendezvous seam only for the
+        // rendezvous race. The seam files are the ones this parent
+        // polls; the go file is the release the parent writes.
+        if let (Some(acquiring), Some(seam)) = (&acquiring_file, &seam_file) {
+            cmd.env("FORGE_SYNTHESIS_HELPER_RENDEZVOUS", "1")
+                .env(
+                    "FORGE_SYNTHESIS_HELPER_RENDEZVOUS_ACQUIRING_FILE",
+                    acquiring,
+                )
+                .env("FORGE_SYNTHESIS_HELPER_RENDEZVOUS_SEAM_FILE", seam)
+                .env("FORGE_SYNTHESIS_HELPER_RENDEZVOUS_GO_FILE", &go_file);
+        }
         let child = cmd.spawn().expect("the helper process must spawn");
         HelperChild {
             child,
@@ -8205,6 +8326,8 @@ mod tests {
             ready_file,
             go_file,
             stderr_file,
+            acquiring_file,
+            seam_file,
         }
     }
 
@@ -8253,6 +8376,25 @@ mod tests {
             // Reserve once and exit: the reservation race (two
             // helpers, one key) and the restart tests.
             "reserve_and_exit" => {
+                match try_reserve(&jobs, &store, &key, &attempt, PRESENTER, &token) {
+                    Ok(()) => result.push("reserve=ok".to_string()),
+                    Err(e) => result.push(format!("reserve=err:{e}")),
+                }
+                write_result(&result);
+            }
+            // Reserve through the fix-round-18 rendezvous seam:
+            // the parent holds both helpers at the seam inside the
+            // guarded reservation transaction, then releases them
+            // together, so the one-winner property is proved by
+            // the OS lock, not by timing. With fault
+            // "bypass_lock" the OS lock is bypassed in this
+            // process (negative control): the helper reaches the
+            // seam and appends without exclusion, so both helpers
+            // win.
+            "reserve_with_rendezvous" => {
+                if helper_env("FORGE_SYNTHESIS_HELPER_FAULT") == "bypass_lock" {
+                    test_store_lock_fault_set_bypass(&dir, true);
+                }
                 match try_reserve(&jobs, &store, &key, &attempt, PRESENTER, &token) {
                     Ok(()) => result.push("reserve=ok".to_string()),
                     Err(e) => result.push(format!("reserve=err:{e}")),
@@ -8559,6 +8701,73 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
+    }
+
+    /// Wait until one rendezvous helper is at the seam and the
+    /// other has signalled it is about to contend for the shared
+    /// record-store guard (fix round 18). Bounded, so a stuck
+    /// race fails with both helpers' result and stderr files
+    /// named instead of hanging the suite; the `HelperChild`
+    /// drop-kill reaps the children. The formed rendezvous is
+    /// what makes the race deterministic: the helper at the seam
+    /// holds the guard, the other is provably blocked on the OS
+    /// lock, and the second re-loads only after the winner's
+    /// append.
+    fn wait_for_rendezvous(a: &mut HelperChild, b: &mut HelperChild, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if (a.is_at_seam() && b.is_acquiring()) || (b.is_at_seam() && a.is_acquiring()) {
+                return;
+            }
+            if a.child.try_wait().ok().flatten().is_some()
+                || b.child.try_wait().ok().flatten().is_some()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!(
+            "the reservation rendezvous did not form within {timeout:?}; A acquiring={} at-seam={} result={:?} stderr={:?}; B acquiring={} at-seam={} result={:?} stderr={:?}",
+            a.is_acquiring(),
+            a.is_at_seam(),
+            a.result(),
+            std::fs::read_to_string(&a.stderr_file).unwrap_or_default(),
+            b.is_acquiring(),
+            b.is_at_seam(),
+            b.result(),
+            std::fs::read_to_string(&b.stderr_file).unwrap_or_default(),
+        );
+    }
+
+    /// Wait until BOTH rendezvous helpers are at the seam (fix
+    /// round 18, negative control). Bounded like
+    /// `wait_for_rendezvous`: with the OS lock bypassed, both
+    /// helpers reach the seam — each loaded an empty store and
+    /// admitted — before either appends.
+    fn wait_for_both_at_seam(a: &mut HelperChild, b: &mut HelperChild, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if a.is_at_seam() && b.is_at_seam() {
+                return;
+            }
+            if a.child.try_wait().ok().flatten().is_some()
+                || b.child.try_wait().ok().flatten().is_some()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!(
+            "both helpers did not reach the reservation seam within {timeout:?}; A acquiring={} at-seam={} result={:?} stderr={:?}; B acquiring={} at-seam={} result={:?} stderr={:?}",
+            a.is_acquiring(),
+            a.is_at_seam(),
+            a.result(),
+            std::fs::read_to_string(&a.stderr_file).unwrap_or_default(),
+            b.is_acquiring(),
+            b.is_at_seam(),
+            b.result(),
+            std::fs::read_to_string(&b.stderr_file).unwrap_or_default(),
+        );
     }
 
     #[test]
@@ -11042,37 +11251,56 @@ mod tests {
     // address space, its own PID, the production OS file lock —
     // never two instances in this process.
 
-    /// Fix round 17, P1.2: two real helper processes racing the
-    /// same key — exactly one reservation wins, through the
-    /// production OS file lock. The loser's refusal names the
-    /// winner, and exactly one prelaunch record lands.
+    /// Fix round 18, P1.2: two real helper processes racing the
+    /// same key through the rendezvous seam — the parent holds
+    /// both at the seam inside the guarded reservation
+    /// transaction and releases them together, so exactly one
+    /// reservation wins BECAUSE the production OS lock serializes
+    /// the two transactions, not because one helper happened to
+    /// finish first. The parent releases only after one helper is
+    /// at the seam (holding the guard) and the other has
+    /// signalled it is about to contend for the guard — the
+    /// second process is provably blocked on the OS lock while the
+    /// first is inside the critical section, and its re-load
+    /// after the winner's append must see the winner's record.
+    /// The loser's refusal names the winner, the two helpers are
+    /// distinct processes, and exactly one prelaunch record
+    /// lands. (Fix round 17's version of this test spawned two
+    /// `reserve_and_exit` helpers with no barrier, so it could
+    /// pass sequentially even with the lock absent.)
     #[test]
     fn real_process_simultaneous_reservation_has_exactly_one_winner() {
         let (jobs, store) = test_jobs();
         let dir = test_store_dir(&store);
         drop(jobs);
         drop(store);
-        let key: JobKey = ("proj-fr17-race".to_string(), "step-fr17-race".to_string());
-        let attempt_a = unique_attempt("att-fr17-race-a");
-        let attempt_b = unique_attempt("att-fr17-race-b");
+        let key: JobKey = ("proj-fr18-race".to_string(), "step-fr18-race".to_string());
+        let attempt_a = unique_attempt("att-fr18-race-a");
+        let attempt_b = unique_attempt("att-fr18-race-b");
         let mut helper_a = spawn_helper(
-            "reserve_and_exit",
+            "reserve_with_rendezvous",
             "none",
             &dir,
             &key,
             &attempt_a,
-            "req-fr17-race-a",
-            "fr17-race-a",
+            "req-fr18-race-a",
+            "fr18-race-a",
         );
         let mut helper_b = spawn_helper(
-            "reserve_and_exit",
+            "reserve_with_rendezvous",
             "none",
             &dir,
             &key,
             &attempt_b,
-            "req-fr17-race-b",
-            "fr17-race-b",
+            "req-fr18-race-b",
+            "fr18-race-b",
         );
+        // Hold both at the seam, then release them together —
+        // the race resolves by the OS lock, never by scheduler
+        // luck.
+        wait_for_rendezvous(&mut helper_a, &mut helper_b, Duration::from_secs(30));
+        helper_a.go();
+        helper_b.go();
         helper_a.wait_exit(Duration::from_secs(30));
         helper_b.wait_exit(Duration::from_secs(30));
         let res_a = helper_a.result();
@@ -11082,6 +11310,11 @@ mod tests {
         assert!(
             a_won ^ b_won,
             "exactly one reservation must win, got A={res_a:?} B={res_b:?}"
+        );
+        assert_ne!(
+            helper_a.pid(),
+            helper_b.pid(),
+            "the two helpers must be distinct processes"
         );
         let (winner_attempt, loser_result) = if a_won {
             (&attempt_a, &res_b)
@@ -11113,6 +11346,96 @@ mod tests {
         assert_eq!(
             reserved[0].attempt_id, *winner_attempt,
             "the prelaunch record must belong to the winner"
+        );
+    }
+
+    /// Fix round 18, P1.2 (negative control): the same two-helper
+    /// race with the OS interprocess lock bypassed in both
+    /// helpers — only process-local serialization remains. Both
+    /// helpers reach the seam (each loaded an empty store and
+    /// admitted) and both append after the joint release, so TWO
+    /// prelaunch records land and both helpers report success.
+    /// This proves the deterministic race test is sensitive to
+    /// the OS lock: if the lock were irrelevant, this control
+    /// would show exactly one winner. It must keep showing two
+    /// winners as long as the bypass is armed — if it ever shows
+    /// one winner, the control is broken and the positive test's
+    /// evidence is suspect.
+    #[test]
+    fn real_process_reservation_race_without_os_lock_has_two_winners() {
+        let (jobs, store) = test_jobs();
+        let dir = test_store_dir(&store);
+        drop(jobs);
+        drop(store);
+        let key: JobKey = (
+            "proj-fr18-race-nolock".to_string(),
+            "step-fr18-race-nolock".to_string(),
+        );
+        let attempt_a = unique_attempt("att-fr18-race-nolock-a");
+        let attempt_b = unique_attempt("att-fr18-race-nolock-b");
+        let mut helper_a = spawn_helper(
+            "reserve_with_rendezvous",
+            "bypass_lock",
+            &dir,
+            &key,
+            &attempt_a,
+            "req-fr18-race-nolock-a",
+            "fr18-race-nolock-a",
+        );
+        let mut helper_b = spawn_helper(
+            "reserve_with_rendezvous",
+            "bypass_lock",
+            &dir,
+            &key,
+            &attempt_b,
+            "req-fr18-race-nolock-b",
+            "fr18-race-nolock-b",
+        );
+        // Both helpers must reach the seam before either appends
+        // — the parent releases only after BOTH are at the seam,
+        // so both provably loaded an empty store and admitted.
+        wait_for_both_at_seam(&mut helper_a, &mut helper_b, Duration::from_secs(30));
+        helper_a.go();
+        helper_b.go();
+        helper_a.wait_exit(Duration::from_secs(30));
+        helper_b.wait_exit(Duration::from_secs(30));
+        let res_a = helper_a.result();
+        let res_b = helper_b.result();
+        assert!(
+            res_a.contains("reserve=ok"),
+            "without the OS lock helper A must win its own race, got: {res_a:?}"
+        );
+        assert!(
+            res_b.contains("reserve=ok"),
+            "without the OS lock helper B must win its own race, got: {res_b:?}"
+        );
+        assert_ne!(
+            helper_a.pid(),
+            helper_b.pid(),
+            "the two helpers must be distinct processes"
+        );
+        let (records, warnings) = load_attempt_records(&dir);
+        assert!(
+            warnings.is_empty(),
+            "the test store must load cleanly: {warnings:?}"
+        );
+        let reserved: Vec<&AttemptRecord> = records
+            .iter()
+            .filter(|r| r.disposition == "reserved")
+            .collect();
+        assert_eq!(
+            reserved.len(),
+            2,
+            "without the OS lock both prelaunch records must land, got: {:?}",
+            reserved
+                .iter()
+                .map(|r| (&r.attempt_id, &r.disposition))
+                .collect::<Vec<_>>()
+        );
+        let attempts: Vec<&str> = reserved.iter().map(|r| r.attempt_id.as_str()).collect();
+        assert!(
+            attempts.contains(&attempt_a.as_str()) && attempts.contains(&attempt_b.as_str()),
+            "both attempts must have a prelaunch record, got: {attempts:?}"
         );
     }
 

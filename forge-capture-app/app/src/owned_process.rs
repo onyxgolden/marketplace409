@@ -3242,6 +3242,13 @@ struct TestStoreLockFault {
     /// Fail the OS lock call with a synthetic non-`WouldBlock`
     /// I/O error.
     fail_lock: bool,
+    /// Bypass the OS interprocess file lock entirely (fix round
+    /// 18): the guard holds only the process-local mutex, so two
+    /// processes for the same store no longer exclude each other.
+    /// The negative control for the deterministic reservation
+    /// race — it proves the race test fails when only
+    /// process-local serialization is available.
+    bypass_lock: bool,
     /// True while a lock-file open for this store is inside its
     /// stall. A test waits on this as a barrier — and, for the
     /// bounded timeout path, asserts it NEVER becomes true (the
@@ -3281,6 +3288,22 @@ pub fn test_store_lock_fault_set_lock(dir: &std::path::Path, fail_lock: bool) {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     faults.entry(dir.to_path_buf()).or_default().fail_lock = fail_lock;
+}
+
+/// Test-only: bypass the OS interprocess file lock for one store
+/// (fix round 18). The guard holds only the process-local mutex,
+/// so two processes for the same store no longer exclude each
+/// other — the negative control for the deterministic reservation
+/// race. `pub` (not `pub(crate)`) so the binary crate's tests can
+/// use it — the same `#[cfg(test)] pub` pattern as
+/// `test_store_lock_fault_set_open`. Never compiled into the
+/// shipped binary.
+#[cfg(test)]
+pub fn test_store_lock_fault_set_bypass(dir: &std::path::Path, bypass: bool) {
+    let mut faults = TEST_STORE_LOCK_FAULTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    faults.entry(dir.to_path_buf()).or_default().bypass_lock = bypass;
 }
 
 #[cfg(test)]
@@ -3552,6 +3575,18 @@ fn store_lock_file(dir: &Path) -> Result<std::fs::File, StoreLockError> {
         return Err(StoreLockError::LockFailed(
             "test-injected store lock failure".to_string(),
         ));
+    }
+    // Test-only (fix round 18): bypass the OS lock — return the
+    // file unlocked, so the guard holds only the process-local
+    // mutex. The negative control for the deterministic
+    // reservation race: with the lock bypassed, two processes can
+    // both pass admission and append, proving the race test fails
+    // when the OS lock is absent. The file is still opened (an
+    // open failure still surfaces); only the locking is skipped.
+    // Never compiled into the shipped binary.
+    #[cfg(test)]
+    if test_store_lock_fault_get(dir).bypass_lock {
+        return Ok(file);
     }
     file.lock_exclusive()
         .map(|()| file)
