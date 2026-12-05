@@ -3598,12 +3598,12 @@ fn transition_marker_to_uncertain(
                     key.clone(),
                     Slot {
                         attempt_id: attempt_id.to_string(),
-                        presenter_id,
+                        presenter_id: presenter_id.clone(),
                         request_token: request_token.clone(),
                         state: SlotState::UncertainCleanup(UncertainEvidence {
                             owner: None,
                             reason: reason.to_string(),
-                            presenter_id: slot.presenter_id.clone(),
+                            presenter_id,
                             request_token,
                             // Fix round 15: the marker's owner is
                             // still live outside the slot — it
@@ -5719,7 +5719,7 @@ fn reconcile_synthesis_step(
     };
     match release_durable_record(
         store,
-        &AttemptIdentity::new(key.0.clone(), key.1.clone(), attempt_id, slot_token),
+        &AttemptIdentity::new(key.0.clone(), key.1.clone(), attempt_id, &slot_token),
         "released_proved",
         "reconciliation proved the tree dead",
     ) {

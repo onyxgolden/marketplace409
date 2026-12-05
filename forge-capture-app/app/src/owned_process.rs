@@ -3019,7 +3019,11 @@ fn append_reconciled_record_locked(
 /// Crate-visible since fix round 16: the synthesis module's
 /// `is_unresolved_durable_disposition` delegates to this one, so
 /// the two can never drift apart again.
-pub(crate) fn is_unresolved_disposition(disposition: &str) -> bool {
+// FR20: `pub`, not `pub(crate)` — the binary crate's
+// `pptx_narration_synthesis` module imports this from the library
+// crate, and `pub(crate)` is invisible across the crate boundary
+// (E0603 on the Windows build).
+pub fn is_unresolved_disposition(disposition: &str) -> bool {
     matches!(
         disposition,
         "uncertain" | "reserved" | "cleanup_pending" | "proof_claimed"
@@ -3480,7 +3484,11 @@ fn record_store_lock_for(dir: Option<&Path>) -> Result<StoreLockGuard, StoreLock
 /// own acquisition. A lock failure is a plain error string — the
 /// caller fails closed (zero writes, zero releases), never
 /// degrades to process-only exclusion.
-pub(crate) fn acquire_record_store_guard(dir: &Path) -> Result<StoreLockGuard, String> {
+// FR20: `pub`, not `pub(crate)` — the binary crate's
+// `pptx_narration_synthesis` module imports this from the library
+// crate, and `pub(crate)` is invisible across the crate boundary
+// (E0603 on the Windows build).
+pub fn acquire_record_store_guard(dir: &Path) -> Result<StoreLockGuard, String> {
     record_store_lock_for(Some(dir)).map_err(|e| e.to_string())
 }
 
@@ -3994,7 +4002,11 @@ pub fn append_attempt_record(record_dir: &Path, record: &AttemptRecord) -> Resul
 /// already holds the guard (reservation, proof claim, terminal
 /// commit, operator release) appends without re-acquiring it —
 /// the lock is not re-entrant.
-pub(crate) fn append_attempt_record_locked(
+// FR20: `pub`, not `pub(crate)` — the binary crate's
+// `pptx_narration_synthesis` module imports this from the library
+// crate, and `pub(crate)` is invisible across the crate boundary
+// (E0603 on the Windows build).
+pub fn append_attempt_record_locked(
     record_dir: &Path,
     record: &AttemptRecord,
 ) -> Result<PathBuf, String> {
@@ -4360,7 +4372,11 @@ pub fn load_attempt_records(record_dir: &Path) -> (Vec<AttemptRecord>, Vec<Strin
 /// component) is skipped with a warning — the filename is the
 /// identity, so a mismatched record cannot be trusted to belong to
 /// the attempt it names.
-pub(crate) fn load_attempt_records_locked(record_dir: &Path) -> (Vec<AttemptRecord>, Vec<String>) {
+// FR20: `pub`, not `pub(crate)` — the binary crate's
+// `pptx_narration_synthesis` module imports this from the library
+// crate, and `pub(crate)` is invisible across the crate boundary
+// (E0603 on the Windows build).
+pub fn load_attempt_records_locked(record_dir: &Path) -> (Vec<AttemptRecord>, Vec<String>) {
     let mut records = Vec::new();
     let mut warnings = Vec::new();
     let entries = match std::fs::read_dir(record_dir) {
