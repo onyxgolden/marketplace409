@@ -245,10 +245,16 @@ use forge_capture_app::owned_process::{
     AttemptRecord, Deadlines, LaunchFailure, LaunchSpec, OwnedProcess, ProcessLiveness,
 };
 // Fix round 19: the test-only contention probe and the guard
-// constructor for a probed file (both `#[cfg(test)] pub` in the
+// constructor for a probed file (both `#[cfg(any(test, feature = "test-support"))] pub` in the
 // library crate, the same pattern as the fault setters). Used only
 // inside `#[cfg(test)]` blocks below; never compiled into the
 // shipped binary.
+// FR21: the library crate's test-only surface is feature-gated (see
+// `Cargo.toml`): a bare `#[cfg(test)]` in the library is invisible to
+// this binary crate's test build, so run the app crate's tests with
+// `cargo test --features forge-capture-app/test-support`.
+#[cfg(all(test, not(feature = "test-support")))]
+compile_error!("the app crate's tests need `--features forge-capture-app/test-support` (FR21: the lib's test-only surface is feature-gated, not cfg(test)-gated)");
 #[cfg(test)]
 use forge_capture_app::owned_process::{
     acquire_record_store_guard_with_file, probe_store_lock, StoreLockProbe,
@@ -6175,7 +6181,7 @@ mod tests {
     use super::*;
     use forge_capture_app::owned_process::OwnedProcessError;
     // Fix round 17: the fault-injection setters and the liveness
-    // override (all `#[cfg(test)] pub` in the library crate, the
+    // override (all `#[cfg(any(test, feature = "test-support"))] pub` in the library crate, the
     // same pattern as `OwnedProcess::set_fail_proof`) let the
     // real-process helper arm a fault in its own address space
     // and let the release-decision tests freeze `Unknown`.

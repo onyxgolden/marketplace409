@@ -1,5 +1,19 @@
 //! Owned Windows process lifecycle — Job Object ownership for Capture.
 //!
+//! ## Test-only surface (FR21)
+//!
+//! The fault-injection setters, the liveness overrides, the store-lock
+//! probe, and the `set_fail_proof` / `from_test_child` helpers are
+//! test-only, but they are used by the binary crate's tests, so a bare
+//! `#[cfg(test)]` does not reach them: `cfg(test)` is only active when
+//! this library crate itself is the test target, and the binary crate's
+//! test build compiles this crate as an ordinary dependency. Those items
+//! are therefore gated on `#[cfg(any(test, feature = "test-support"))]`
+//! instead. The feature is enabled only by passing
+//! `--features forge-capture-app/test-support` to `cargo test`; it is
+//! never enabled for release builds, so none of this surface compiles
+//! into the shipped binary.
+//!
 //! # Contract (scope: `results/chatgpt/capture-pptx-process-lifecycle-scope-2026-12-01.md`)
 //!
 //! Every synthesis attempt owns its complete Windows process tree from
@@ -2609,12 +2623,14 @@ pub enum ProcessLiveness {
 /// real Windows query failures (access denial, failed exit-code
 /// query) cannot be triggered deterministically. Never compiled
 /// into the shipped binary.
-#[cfg(test)]
+// FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+#[cfg(any(test, feature = "test-support"))]
 static TEST_PROCESS_LIVENESS_OVERRIDES: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<u32, ProcessLiveness>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
-#[cfg(test)]
+// FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn test_liveness_override(pid: u32) -> Option<ProcessLiveness> {
     TEST_PROCESS_LIVENESS_OVERRIDES
         .lock()
@@ -2623,7 +2639,8 @@ pub(crate) fn test_liveness_override(pid: u32) -> Option<ProcessLiveness> {
         .copied()
 }
 
-#[cfg(test)]
+// FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+#[cfg(any(test, feature = "test-support"))]
 pub fn test_process_liveness_override_set(pid: u32, liveness: ProcessLiveness) {
     TEST_PROCESS_LIVENESS_OVERRIDES
         .lock()
@@ -2631,7 +2648,8 @@ pub fn test_process_liveness_override_set(pid: u32, liveness: ProcessLiveness) {
         .insert(pid, liveness);
 }
 
-#[cfg(test)]
+// FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+#[cfg(any(test, feature = "test-support"))]
 pub fn test_process_liveness_override_clear(pid: u32) {
     TEST_PROCESS_LIVENESS_OVERRIDES
         .lock()
@@ -3052,13 +3070,15 @@ pub fn truncate_reason(reason: &str) -> String {
 /// on drop (see `AppendFaultGuard` in the tests). The setters are
 /// `pub` (fix round 17) so the binary crate's synthesis tests — and
 /// the real-process helper they spawn — can arm them; same
-/// `#[cfg(test)] pub` pattern as `OwnedProcess::set_fail_proof`.
-#[cfg(test)]
+/// `#[cfg(any(test, feature = "test-support"))] pub` pattern as `OwnedProcess::set_fail_proof`.
+// FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+#[cfg(any(test, feature = "test-support"))]
 static TEST_RECORD_APPEND_FAULTS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, TestAppendFault>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
-#[cfg(test)]
+// FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone, Copy, Default)]
 struct TestAppendFault {
     /// Stall the append this long (ms) after the fault is read.
@@ -3113,7 +3133,8 @@ struct TestAppendFault {
     entered_count: u64,
 }
 
-#[cfg(test)]
+// FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+#[cfg(any(test, feature = "test-support"))]
 pub fn test_append_fault_set(dir: &std::path::Path, delay_ms: u64, fail: bool) {
     let mut faults = TEST_RECORD_APPEND_FAULTS
         .lock()
@@ -3139,7 +3160,8 @@ pub fn test_append_fault_set(dir: &std::path::Path, delay_ms: u64, fail: bool) {
 
 /// Set only the fail_sync fault for a store (FR6 P1.3): the bytes
 /// are written, then the sync is reported failed.
-#[cfg(test)]
+// FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+#[cfg(any(test, feature = "test-support"))]
 pub fn test_append_fault_set_sync(dir: &std::path::Path, fail_sync: bool) {
     let mut faults = TEST_RECORD_APPEND_FAULTS
         .lock()
@@ -3236,12 +3258,14 @@ fn test_append_fault_set_recovery_readback(dir: &std::path::Path, fail_recovery_
 /// typed error — and the bounded timeout path must never open the
 /// lock file at all. Keyed by the record directory, like the
 /// append faults.
-#[cfg(test)]
+// FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+#[cfg(any(test, feature = "test-support"))]
 static TEST_STORE_LOCK_FAULTS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, TestStoreLockFault>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
-#[cfg(test)]
+// FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone, Copy, Default)]
 struct TestStoreLockFault {
     /// Stall the lock-file open this long (ms).
@@ -3277,10 +3301,11 @@ fn test_store_lock_fault_set(dir: &std::path::Path, fault: TestStoreLockFault) {
 /// 17). The synthesis helper arms this in its own process to
 /// prove a failed durable proof claim keeps the marker in place
 /// and the attempt unreleasable. `pub` (not `pub(crate)`) so the
-/// binary crate's tests can use it — the same `#[cfg(test)] pub`
+/// binary crate's tests can use it — the same `#[cfg(any(test, feature = "test-support"))] pub`
 /// pattern as `OwnedProcess::set_fail_proof`. Never compiled into
 /// the shipped binary.
-#[cfg(test)]
+// FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+#[cfg(any(test, feature = "test-support"))]
 pub fn test_store_lock_fault_set_open(dir: &std::path::Path, fail_open: bool) {
     let mut faults = TEST_STORE_LOCK_FAULTS
         .lock()
@@ -3291,7 +3316,8 @@ pub fn test_store_lock_fault_set_open(dir: &std::path::Path, fail_open: bool) {
 /// Test-only: fail the OS lock call for one store (fix round 17).
 /// Same visibility and purpose as
 /// `test_store_lock_fault_set_open`, for the lock-failure mode.
-#[cfg(test)]
+// FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+#[cfg(any(test, feature = "test-support"))]
 pub fn test_store_lock_fault_set_lock(dir: &std::path::Path, fail_lock: bool) {
     let mut faults = TEST_STORE_LOCK_FAULTS
         .lock()
@@ -3304,10 +3330,11 @@ pub fn test_store_lock_fault_set_lock(dir: &std::path::Path, fail_lock: bool) {
 /// so two processes for the same store no longer exclude each
 /// other — the negative control for the deterministic reservation
 /// race. `pub` (not `pub(crate)`) so the binary crate's tests can
-/// use it — the same `#[cfg(test)] pub` pattern as
+/// use it — the same `#[cfg(any(test, feature = "test-support"))] pub` pattern as
 /// `test_store_lock_fault_set_open`. Never compiled into the
 /// shipped binary.
-#[cfg(test)]
+// FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+#[cfg(any(test, feature = "test-support"))]
 pub fn test_store_lock_fault_set_bypass(dir: &std::path::Path, bypass: bool) {
     let mut faults = TEST_STORE_LOCK_FAULTS
         .lock()
@@ -3315,7 +3342,8 @@ pub fn test_store_lock_fault_set_bypass(dir: &std::path::Path, bypass: bool) {
     faults.entry(dir.to_path_buf()).or_default().bypass_lock = bypass;
 }
 
-#[cfg(test)]
+// FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+#[cfg(any(test, feature = "test-support"))]
 fn test_store_lock_fault_get(dir: &std::path::Path) -> TestStoreLockFault {
     let faults = TEST_STORE_LOCK_FAULTS
         .lock()
@@ -3323,7 +3351,8 @@ fn test_store_lock_fault_get(dir: &std::path::Path) -> TestStoreLockFault {
     faults.get(dir).copied().unwrap_or_default()
 }
 
-#[cfg(test)]
+// FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+#[cfg(any(test, feature = "test-support"))]
 fn test_store_lock_fault_mark_entered_open(dir: &std::path::Path) {
     let mut faults = TEST_STORE_LOCK_FAULTS
         .lock()
@@ -3420,7 +3449,7 @@ static RECORD_STORE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 ///
 /// Fix round 19: `pub` (not `pub(crate)`) so the binary crate's
 /// test-only contention probe can build a guard around a file it
-/// already locked — the same `#[cfg(test)] pub` pattern as the
+/// already locked — the same `#[cfg(any(test, feature = "test-support"))] pub` pattern as the
 /// fault setters. The fields stay private, so nothing outside
 /// this module can construct a guard.
 pub struct StoreLockGuard {
@@ -3494,7 +3523,8 @@ pub fn acquire_record_store_guard(dir: &Path) -> Result<StoreLockGuard, String> 
 
 /// The outcome of a nonblocking store-lock probe (fix round 19,
 /// test-only).
-#[cfg(test)]
+// FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug)]
 pub enum StoreLockProbe {
     /// The probe acquired the OS lock; the caller holds this file
@@ -3519,9 +3549,10 @@ pub enum StoreLockProbe {
 /// Returns `Contended` only when the OS reports `WouldBlock`.
 /// Any other failure is a plain error string — the caller fails
 /// closed. `pub` (not `pub(crate)`) so the binary crate's tests
-/// can use it — the same `#[cfg(test)] pub` pattern as the fault
+/// can use it — the same `#[cfg(any(test, feature = "test-support"))] pub` pattern as the fault
 /// setters. Never compiled into the shipped binary.
-#[cfg(test)]
+// FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+#[cfg(any(test, feature = "test-support"))]
 pub fn probe_store_lock(dir: &Path) -> Result<StoreLockProbe, String> {
     use fs2::FileExt;
     let file =
@@ -3555,7 +3586,8 @@ pub fn probe_store_lock(dir: &Path) -> Result<StoreLockProbe, String> {
 /// cross-process lock-order cycle is possible. `pub` (not
 /// `pub(crate)`) for the same reason as `probe_store_lock`.
 /// Never compiled into the shipped binary.
-#[cfg(test)]
+// FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+#[cfg(any(test, feature = "test-support"))]
 pub fn acquire_record_store_guard_with_file(file: std::fs::File) -> Result<StoreLockGuard, String> {
     let process = RECORD_STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     Ok(StoreLockGuard {
@@ -3614,7 +3646,8 @@ fn try_record_store_lock_for(
                     // Test-only (FR7 P1.1): a synthetic
                     // non-`WouldBlock` lock error. It is a typed
                     // error, never a degrade.
-                    #[cfg(test)]
+                    // FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+                    #[cfg(any(test, feature = "test-support"))]
                     if test_store_lock_fault_get(d).fail_lock {
                         return Err(StoreLockError::LockFailed(
                             "test-injected store lock failure".to_string(),
@@ -3661,7 +3694,8 @@ fn store_lock_file(dir: &Path) -> Result<std::fs::File, StoreLockError> {
     let file = open_store_lock_file(dir).map_err(|e| StoreLockError::OpenFailed(e.to_string()))?;
     // Test-only (FR7 P1.1): a synthetic non-`WouldBlock` lock
     // error. It is a typed error, never a degrade.
-    #[cfg(test)]
+    // FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+    #[cfg(any(test, feature = "test-support"))]
     if test_store_lock_fault_get(dir).fail_lock {
         return Err(StoreLockError::LockFailed(
             "test-injected store lock failure".to_string(),
@@ -3675,7 +3709,8 @@ fn store_lock_file(dir: &Path) -> Result<std::fs::File, StoreLockError> {
     // when the OS lock is absent. The file is still opened (an
     // open failure still surfaces); only the locking is skipped.
     // Never compiled into the shipped binary.
-    #[cfg(test)]
+    // FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+    #[cfg(any(test, feature = "test-support"))]
     if test_store_lock_fault_get(dir).bypass_lock {
         return Ok(file);
     }
@@ -3696,7 +3731,8 @@ fn open_store_lock_file(dir: &Path) -> std::io::Result<std::fs::File> {
     // The stall is a barrier: `entered_open` proves the open was
     // attempted, so a test can assert a path never touches the lock
     // file at all.
-    #[cfg(test)]
+    // FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+    #[cfg(any(test, feature = "test-support"))]
     {
         let fault = test_store_lock_fault_get(dir);
         if fault.stall_open_ms > 0 {
@@ -4025,7 +4061,8 @@ pub fn append_attempt_record_locked(
     // any I/O: a failing append writes nothing, and a delayed
     // append stalls before the write (on the fixed code, under
     // the store lock) while the caller waits on `entered`.
-    #[cfg(test)]
+    // FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+    #[cfg(any(test, feature = "test-support"))]
     {
         let fault = {
             let faults = TEST_RECORD_APPEND_FAULTS
@@ -4140,7 +4177,8 @@ pub fn append_attempt_record_locked(
     // so a battery can see it instead of silently passing an
     // uncertain append.
     let rollback = |file: &mut std::fs::File| -> bool {
-        #[cfg(test)]
+        // FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+        #[cfg(any(test, feature = "test-support"))]
         let truncate_failed = {
             let faults = TEST_RECORD_APPEND_FAULTS
                 .lock()
@@ -4150,7 +4188,8 @@ pub fn append_attempt_record_locked(
                 .map(|f| f.fail_truncate)
                 .unwrap_or(false)
         };
-        #[cfg(not(test))]
+        // FR21: the non-test arm of the test-support gate.
+        #[cfg(not(any(test, feature = "test-support")))]
         let truncate_failed = false;
         if !truncate_failed {
             let _ = file.set_len(prior_len);
@@ -4181,7 +4220,8 @@ pub fn append_attempt_record_locked(
     // mid-line; the reader sees whole lines or none.
     // Test-only (FR7 P1.3): a partial write — a prefix of the
     // frame line lands, then the write is reported failed.
-    #[cfg(test)]
+    // FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+    #[cfg(any(test, feature = "test-support"))]
     let write_result = {
         let partial_write = {
             let faults = TEST_RECORD_APPEND_FAULTS
@@ -4203,7 +4243,8 @@ pub fn append_attempt_record_locked(
             file.write_all(frame_bytes.as_bytes())
         }
     };
-    #[cfg(not(test))]
+    // FR21: the non-test arm of the test-support gate.
+    #[cfg(not(any(test, feature = "test-support")))]
     let write_result = file.write_all(frame_bytes.as_bytes());
     if let Err(e) = write_result {
         rollback(&mut file);
@@ -4217,14 +4258,16 @@ pub fn append_attempt_record_locked(
     // fails every sync). The `fail_second_sync` fault (FR8 P1)
     // fails only the commit sync below, so the frame sync
     // succeeds and a complete frame+commit can remain readable.
-    #[cfg(test)]
+    // FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+    #[cfg(any(test, feature = "test-support"))]
     let fail_sync = {
         let faults = TEST_RECORD_APPEND_FAULTS
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         faults.get(record_dir).map(|f| f.fail_sync).unwrap_or(false)
     };
-    #[cfg(test)]
+    // FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+    #[cfg(any(test, feature = "test-support"))]
     let fail_second_sync = {
         let faults = TEST_RECORD_APPEND_FAULTS
             .lock()
@@ -4235,7 +4278,8 @@ pub fn append_attempt_record_locked(
             .unwrap_or(false)
     };
     let sync_result = file.sync_all();
-    #[cfg(test)]
+    // FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+    #[cfg(any(test, feature = "test-support"))]
     let sync_result = if fail_sync {
         Err(std::io::Error::new(
             std::io::ErrorKind::Other,
@@ -4262,7 +4306,8 @@ pub fn append_attempt_record_locked(
         return Err(format!("cannot write record commit: {e}"));
     }
     let sync_result = file.sync_all();
-    #[cfg(test)]
+    // FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+    #[cfg(any(test, feature = "test-support"))]
     let sync_result = if fail_sync || fail_second_sync {
         Err(std::io::Error::new(
             std::io::ErrorKind::Other,
@@ -4280,7 +4325,8 @@ pub fn append_attempt_record_locked(
     // failure fails the append (with rollback), never a silent
     // success.
     let dir_sync_result = sync_record_dir(record_dir);
-    #[cfg(test)]
+    // FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+    #[cfg(any(test, feature = "test-support"))]
     let dir_sync_result = {
         let fail_dir_sync = {
             let faults = TEST_RECORD_APPEND_FAULTS
@@ -4699,7 +4745,8 @@ fn certify_recovered_file(
     let file = std::fs::File::open(path)
         .map_err(|e| format!("cannot open record file for recovery sync: {e}"))?;
     let sync_result = file.sync_all();
-    #[cfg(test)]
+    // FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+    #[cfg(any(test, feature = "test-support"))]
     let sync_result = {
         let fail_recovery_sync = {
             let faults = TEST_RECORD_APPEND_FAULTS
@@ -4722,7 +4769,8 @@ fn certify_recovered_file(
     sync_result.map_err(|e| format!("recovery file sync failed: {e}"))?;
     // (2) Re-sync the directory (required, not best-effort).
     let dir_result = sync_record_dir(record_dir);
-    #[cfg(test)]
+    // FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+    #[cfg(any(test, feature = "test-support"))]
     let dir_result = {
         let fail_recovery_dir_sync = {
             let faults = TEST_RECORD_APPEND_FAULTS
@@ -4749,7 +4797,8 @@ fn certify_recovered_file(
     // is not proven.
     let second_read = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot re-read record file for recovery: {e}"))?;
-    #[cfg(test)]
+    // FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+    #[cfg(any(test, feature = "test-support"))]
     let second_read = {
         let fail_recovery_readback = {
             let faults = TEST_RECORD_APPEND_FAULTS
@@ -5210,6 +5259,8 @@ mod windows_impl {
 
     /// A dedicated, noninheritable Job Object with
     /// `KILL_ON_JOB_CLOSE`. The only handle owner is this struct.
+    // FR21 (Group C): Debug so OwnedProcess can derive it (its only field has a manual Debug impl).
+    #[derive(Debug)]
     pub struct JobObject {
         handle: OwnedHandle,
     }
@@ -5416,6 +5467,8 @@ mod windows_impl {
     /// One owned Windows process tree: a Job Object, a direct child
     /// created suspended then assigned then resumed, and bounded
     /// reader threads for its stdout/stderr. Exactly one owner.
+    // FR21 (Group C): Debug so the bin crate's tests can unwrap Results involving this type.
+    #[derive(Debug)]
     pub struct OwnedProcess {
         identity: AttemptIdentity,
         job: JobObject,
@@ -5432,7 +5485,8 @@ mod windows_impl {
         /// proved dead. Lets the #872 module's fault tests
         /// exercise the blocking uncertain-cleanup paths
         /// deterministically. Never set in production code.
-        #[cfg(test)]
+        // FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+        #[cfg(any(test, feature = "test-support"))]
         fail_proof: std::sync::atomic::AtomicBool,
     }
 
@@ -5440,6 +5494,8 @@ mod windows_impl {
     /// live tree behind (suspended child terminated+reaped, or never
     /// created). When `no_tree_proved` is false the attempt must go
     /// to `UncertainCleanup`, never to a clean `Failed`.
+    // FR21 (Group C): Debug so the bin crate's tests can unwrap Results involving this type.
+    #[derive(Debug)]
     pub struct LaunchFailure {
         pub error: OwnedProcessError,
         pub no_tree_proved: bool,
@@ -5913,7 +5969,8 @@ mod windows_impl {
                 stderr_reader,
                 exit_code: None,
                 finalized: AtomicBool::new(false),
-                #[cfg(test)]
+                // FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+                #[cfg(any(test, feature = "test-support"))]
                 fail_proof: std::sync::atomic::AtomicBool::new(false),
             })
         }
@@ -5927,13 +5984,15 @@ mod windows_impl {
         /// uncertain-cleanup paths deterministically. The tree is
         /// left exactly as found; the `Drop` backstop still fires
         /// when the owner is dropped without finalize.
-        #[cfg(test)]
+        // FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+        #[cfg(any(test, feature = "test-support"))]
         pub fn set_fail_proof(&self, fail: bool) {
             self.fail_proof
                 .store(fail, std::sync::atomic::Ordering::SeqCst);
         }
 
-        #[cfg(test)]
+        // FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+        #[cfg(any(test, feature = "test-support"))]
         fn proof_fault(&self) -> bool {
             self.fail_proof.load(std::sync::atomic::Ordering::SeqCst)
         }
@@ -5981,7 +6040,8 @@ mod windows_impl {
         /// empty (or terminated). The signal is actually waited on
         /// — never constructed from an active-count snapshot alone.
         pub fn wait_tree_empty(&self, budget: Duration) -> Result<TreeZeroProof, OwnedProcessError> {
-            #[cfg(test)]
+            // FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+            #[cfg(any(test, feature = "test-support"))]
             if self.proof_fault() {
                 return Err(OwnedProcessError::Timeout(
                     "injected fault: tree proof refused".to_string(),
@@ -6026,7 +6086,8 @@ mod windows_impl {
             &mut self,
             budget: Duration,
         ) -> Result<TreeZeroProof, OwnedProcessError> {
-            #[cfg(test)]
+            // FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+            #[cfg(any(test, feature = "test-support"))]
             if self.proof_fault() {
                 return Err(OwnedProcessError::Timeout(
                     "injected fault: termination proof refused".to_string(),
@@ -6089,7 +6150,8 @@ mod windows_impl {
             &mut self,
             budget: Duration,
         ) -> Result<(DrainOutcome, DrainOutcome), OwnedProcessError> {
-            #[cfg(test)]
+            // FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+            #[cfg(any(test, feature = "test-support"))]
             if self.proof_fault() {
                 return Err(OwnedProcessError::Timeout(
                     "injected fault: reader drain refused".to_string(),
@@ -6170,7 +6232,8 @@ mod windows_impl {
     /// until the unrelated holder exits; that fails closed (a
     /// refused release), never the reverse.
     pub fn process_liveness(pid: u32) -> super::ProcessLiveness {
-        #[cfg(test)]
+        // FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(liveness) = super::test_liveness_override(pid) {
             return liveness;
         }
@@ -6253,6 +6316,8 @@ pub use windows_impl::{
 pub mod windows_impl {
     use super::*;
 
+    // FR21 (Group C): Debug so the bin crate's tests can unwrap Results involving this type.
+    #[derive(Debug)]
     pub struct OwnedProcess {
         identity: AttemptIdentity,
         exit_code: Option<i32>,
@@ -6264,7 +6329,8 @@ pub mod windows_impl {
         /// here, so no production path can construct one. The `Mutex`
         /// is interior mutability for the `&self` wait methods, which
         /// mirror the Windows handle-based API.
-        #[cfg(test)]
+        // FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+        #[cfg(any(test, feature = "test-support"))]
         child: Option<std::sync::Mutex<std::process::Child>>,
         /// Test-only proof fault (non-Windows test builds only):
         /// when set, `wait_tree_empty`, `terminate_and_reap`, and
@@ -6273,10 +6339,13 @@ pub mod windows_impl {
         /// tests exercise the blocking uncertain-cleanup paths
         /// deterministically, without a Job Object. Never present
         /// in production code.
-        #[cfg(test)]
+        // FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+        #[cfg(any(test, feature = "test-support"))]
         fail_proof: std::sync::atomic::AtomicBool,
     }
 
+    // FR21 (Group C): Debug so the bin crate's tests can unwrap Results involving this type.
+    #[derive(Debug)]
     pub struct LaunchFailure {
         pub error: OwnedProcessError,
         pub no_tree_proved: bool,
@@ -6291,7 +6360,8 @@ pub mod windows_impl {
         /// `terminate_and_reap` kills and reaps it and returns a
         /// test-only `TreeZeroProof` for it. Production code can never
         /// reach this: `launch` fails closed on this platform.
-        #[cfg(test)]
+        // FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+        #[cfg(any(test, feature = "test-support"))]
         pub fn from_test_child(identity: AttemptIdentity, child: std::process::Child) -> Self {
             Self {
                 identity,
@@ -6306,13 +6376,15 @@ pub mod windows_impl {
         /// uncertain-cleanup paths deterministically. The wrapped
         /// child is left exactly as found; the `Drop` backstop
         /// still reaps it when the owner is dropped.
-        #[cfg(test)]
+        // FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+        #[cfg(any(test, feature = "test-support"))]
         pub fn set_fail_proof(&self, fail: bool) {
             self.fail_proof
                 .store(fail, std::sync::atomic::Ordering::SeqCst);
         }
 
-        #[cfg(test)]
+        // FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+        #[cfg(any(test, feature = "test-support"))]
         fn proof_fault(&self) -> bool {
             self.fail_proof.load(std::sync::atomic::Ordering::SeqCst)
         }
@@ -6341,7 +6413,8 @@ pub mod windows_impl {
         }
 
         pub fn try_wait_exit(&self) -> Option<i32> {
-            #[cfg(test)]
+            // FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+            #[cfg(any(test, feature = "test-support"))]
             if let Some(child) = &self.child {
                 if let Ok(mut guard) = child.lock() {
                     return guard
@@ -6355,7 +6428,8 @@ pub mod windows_impl {
         }
 
         pub fn wait_exit(&self, budget: Duration) -> Option<i32> {
-            #[cfg(test)]
+            // FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+            #[cfg(any(test, feature = "test-support"))]
             {
                 let deadline = Instant::now() + budget;
                 while Instant::now() < deadline {
@@ -6366,7 +6440,8 @@ pub mod windows_impl {
                 }
                 return self.try_wait_exit();
             }
-            #[cfg(not(test))]
+            // FR21: the non-test arm of the test-support gate.
+            #[cfg(not(any(test, feature = "test-support")))]
             {
                 let _ = budget;
                 None
@@ -6374,7 +6449,8 @@ pub mod windows_impl {
         }
 
         pub fn active_processes(&self) -> Result<u32, OwnedProcessError> {
-            #[cfg(test)]
+            // FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+            #[cfg(any(test, feature = "test-support"))]
             {
                 if self.child.is_some() {
                     return Ok(if self.try_wait_exit().is_some() { 0 } else { 1 });
@@ -6386,7 +6462,8 @@ pub mod windows_impl {
         }
 
         pub fn wait_tree_empty(&self, _budget: Duration) -> Result<TreeZeroProof, OwnedProcessError> {
-            #[cfg(test)]
+            // FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+            #[cfg(any(test, feature = "test-support"))]
             {
                 if self.proof_fault() {
                     return Err(OwnedProcessError::Timeout(
@@ -6423,7 +6500,8 @@ pub mod windows_impl {
         }
 
         pub fn terminate_initiate(&self) -> Result<(), OwnedProcessError> {
-            #[cfg(test)]
+            // FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+            #[cfg(any(test, feature = "test-support"))]
             {
                 if let Some(child) = &self.child {
                     if let Ok(mut guard) = child.lock() {
@@ -6442,7 +6520,8 @@ pub mod windows_impl {
             &mut self,
             _budget: Duration,
         ) -> Result<TreeZeroProof, OwnedProcessError> {
-            #[cfg(test)]
+            // FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+            #[cfg(any(test, feature = "test-support"))]
             {
                 if self.proof_fault() {
                     return Err(OwnedProcessError::Timeout(
@@ -6512,7 +6591,8 @@ pub mod windows_impl {
             &mut self,
             _budget: Duration,
         ) -> Result<(DrainOutcome, DrainOutcome), OwnedProcessError> {
-            #[cfg(test)]
+            // FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+            #[cfg(any(test, feature = "test-support"))]
             {
                 if self.proof_fault() {
                     return Err(OwnedProcessError::Timeout(
@@ -6541,7 +6621,8 @@ pub mod windows_impl {
 
     /// Test-only backstop: kill and reap a wrapped test child a test
     /// forgot to terminate, so no sleeper survives the test process.
-    #[cfg(test)]
+    // FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+    #[cfg(any(test, feature = "test-support"))]
     impl Drop for OwnedProcess {
         fn drop(&mut self) {
             if let Some(child) = &self.child {
@@ -6564,7 +6645,8 @@ pub mod windows_impl {
     /// `Alive` (a zombie still has one — fail closed); a missing
     /// entry is `Dead`; any other metadata error is `Unknown`.
     pub fn process_liveness(pid: u32) -> super::ProcessLiveness {
-        #[cfg(test)]
+        // FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(liveness) = super::test_liveness_override(pid) {
             return liveness;
         }
