@@ -2581,7 +2581,6 @@ pub fn cleanup_attempt_dir(
 /// after a crash or restart. Opaque identity, phase, a bounded
 /// sanitized reason, and the publication proof reference — never raw
 /// narration text or secrets.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 /// Tri-state liveness of a process id (fix round 17, P1.3): only
 /// a positively observed non-`STILL_ACTIVE` exit state — or an
 /// open failure that positively means "no such process" — is
@@ -2640,6 +2639,12 @@ pub fn test_process_liveness_override_clear(pid: u32) {
         .remove(&pid);
 }
 
+// FR19: this derive belongs to `AttemptRecord` — it was stranded
+// above `ProcessLiveness` by the FR17 insertion (which left the
+// record with no derives and the enum with two, so the crate did
+// not compile). Restored to its FR16 placement; the enum keeps
+// only its own `#[derive(Debug, Clone, Copy, PartialEq, Eq)]`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct AttemptRecord {
     pub project_id: String,
     pub step_id: String,
@@ -3408,7 +3413,13 @@ static RECORD_STORE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// guard is not re-entrant, so a held guard must never be
 /// re-acquired (the public load/append entry points acquire it
 /// themselves — never call those while holding it).
-pub(crate) struct StoreLockGuard {
+///
+/// Fix round 19: `pub` (not `pub(crate)`) so the binary crate's
+/// test-only contention probe can build a guard around a file it
+/// already locked — the same `#[cfg(test)] pub` pattern as the
+/// fault setters. The fields stay private, so nothing outside
+/// this module can construct a guard.
+pub struct StoreLockGuard {
     _process: std::sync::MutexGuard<'static, ()>,
     _file: Option<std::fs::File>,
 }
@@ -3471,6 +3482,78 @@ fn record_store_lock_for(dir: Option<&Path>) -> Result<StoreLockGuard, StoreLock
 /// degrades to process-only exclusion.
 pub(crate) fn acquire_record_store_guard(dir: &Path) -> Result<StoreLockGuard, String> {
     record_store_lock_for(Some(dir)).map_err(|e| e.to_string())
+}
+
+/// The outcome of a nonblocking store-lock probe (fix round 19,
+/// test-only).
+#[cfg(test)]
+#[derive(Debug)]
+pub enum StoreLockProbe {
+    /// The probe acquired the OS lock; the caller holds this file
+    /// and must hand it to `acquire_record_store_guard_with_file`
+    /// — dropping it releases the lock. The process-local mutex
+    /// is NOT held yet; the guard constructor takes it.
+    Acquired(std::fs::File),
+    /// The OS reported `WouldBlock` — another process holds the
+    /// lock right now. This is observed contention, not an
+    /// intention to acquire.
+    Contended,
+}
+
+/// Test-only (fix round 19): probe the store lock without
+/// blocking. Opens the same lock file as production
+/// (`open_store_lock_file`) and attempts a nonblocking exclusive
+/// OS lock with the same primitive (`fs2`
+/// `try_lock_exclusive`) production uses. Honors the same test
+/// faults as `store_lock_file`: `fail_lock` is a typed error,
+/// `bypass_lock` returns the file unlocked as `Acquired` (no OS
+/// exclusion is in force, so there is nothing to contend with).
+/// Returns `Contended` only when the OS reports `WouldBlock`.
+/// Any other failure is a plain error string — the caller fails
+/// closed. `pub` (not `pub(crate)`) so the binary crate's tests
+/// can use it — the same `#[cfg(test)] pub` pattern as the fault
+/// setters. Never compiled into the shipped binary.
+#[cfg(test)]
+pub fn probe_store_lock(dir: &Path) -> Result<StoreLockProbe, String> {
+    use fs2::FileExt;
+    let file =
+        open_store_lock_file(dir).map_err(|e| format!("record store lock open failed: {e}"))?;
+    if test_store_lock_fault_get(dir).fail_lock {
+        return Err("test-injected store lock failure".to_string());
+    }
+    if test_store_lock_fault_get(dir).bypass_lock {
+        return Ok(StoreLockProbe::Acquired(file));
+    }
+    match file.try_lock_exclusive() {
+        Ok(()) => Ok(StoreLockProbe::Acquired(file)),
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(StoreLockProbe::Contended),
+        Err(e) => Err(format!("record store lock failed: {e}")),
+    }
+}
+
+/// Test-only (fix round 19): build the shared record-store guard
+/// around a file `probe_store_lock` already locked exclusively.
+/// Takes the process-local mutex exactly as
+/// `record_store_lock_for` does; the OS lock is already held on
+/// `file`, so no second lock call is made — the probe and the
+/// acquisition are one atomic step, and no other process can
+/// observe a free lock between them. Lock-order note: the probe
+/// takes the OS lock before this takes the process mutex, the
+/// reverse of the production order (mutex first, then OS lock).
+/// That is safe here because the probe runs only in a
+/// single-purpose helper process — no other thread in that
+/// process can hold the process mutex while waiting on the OS
+/// lock — and the process mutex is per-process, so no
+/// cross-process lock-order cycle is possible. `pub` (not
+/// `pub(crate)`) for the same reason as `probe_store_lock`.
+/// Never compiled into the shipped binary.
+#[cfg(test)]
+pub fn acquire_record_store_guard_with_file(file: std::fs::File) -> Result<StoreLockGuard, String> {
+    let process = RECORD_STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(StoreLockGuard {
+        _process: process,
+        _file: Some(file),
+    })
 }
 
 /// Acquire the shared record-store guard with no store directory
@@ -16475,6 +16558,84 @@ mod tests {
         let _guard =
             record_store_lock_for(Some(&dir)).expect("the lock must acquire after the child exits");
         let _ = std::fs::remove_file(&ready);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Fix round 19, P1.2: the nonblocking contention probe is
+    // the evidence the deterministic reservation race rests on,
+    // so its semantics are proved here in the lib suite (which
+    // runs in this VM), not only in the un-runnable app-crate
+    // real-process tests. A probe acquires the free lock; a
+    // second probe while the first file is held observes
+    // `Contended`; a guard built from the probed file keeps the
+    // lock held (dropping the guard frees it); and with the
+    // bypass fault armed the probe reports `Acquired` without
+    // any OS exclusion, so a second probe also acquires.
+    #[test]
+    fn fr19_store_lock_probe_reports_observed_contention() {
+        let dir = std::env::temp_dir().join("owned_process_fr19_probe_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Free lock: the probe acquires.
+        let StoreLockProbe::Acquired(probed_file) =
+            probe_store_lock(&dir).expect("a probe of a free lock must not error")
+        else {
+            panic!("a probe of a free lock must acquire, not report contention");
+        };
+        // While the probed file is held, a second probe observes
+        // contention — the OS reports WouldBlock.
+        assert!(
+            matches!(
+                probe_store_lock(&dir).expect("a contended probe must not error"),
+                StoreLockProbe::Contended
+            ),
+            "a second probe must observe contention while the first file is held"
+        );
+        // A guard built from the probed file keeps the lock held
+        // across the handoff (the probe and the acquisition are
+        // one atomic step — no free-lock window in between).
+        let guard = acquire_record_store_guard_with_file(probed_file)
+            .expect("a guard around a probed file must build");
+        assert!(
+            matches!(
+                probe_store_lock(&dir).expect("a contended probe must not error"),
+                StoreLockProbe::Contended
+            ),
+            "a probe must still observe contention while the guard holds the probed file"
+        );
+        drop(guard);
+        // Dropping the guard releases the lock: the next probe
+        // acquires again.
+        assert!(
+            matches!(
+                probe_store_lock(&dir).expect("a probe after release must not error"),
+                StoreLockProbe::Acquired(_)
+            ),
+            "a probe must acquire again once the guard is dropped"
+        );
+        // With the bypass fault armed there is no OS exclusion:
+        // both probes acquire.
+        let _bypass = StoreLockFaultGuard::set(
+            &dir,
+            TestStoreLockFault {
+                bypass_lock: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            matches!(
+                probe_store_lock(&dir).expect("a bypassed probe must not error"),
+                StoreLockProbe::Acquired(_)
+            ),
+            "a bypassed probe must acquire"
+        );
+        assert!(
+            matches!(
+                probe_store_lock(&dir).expect("a second bypassed probe must not error"),
+                StoreLockProbe::Acquired(_)
+            ),
+            "a second bypassed probe must also acquire — there is no exclusion to contend with"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

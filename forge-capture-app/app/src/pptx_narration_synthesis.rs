@@ -244,6 +244,15 @@ use forge_capture_app::owned_process::{
     process_liveness, truncate_reason, AttemptDisposition, AttemptIdentity, AttemptPhase,
     AttemptRecord, Deadlines, LaunchFailure, LaunchSpec, OwnedProcess, ProcessLiveness,
 };
+// Fix round 19: the test-only contention probe and the guard
+// constructor for a probed file (both `#[cfg(test)] pub` in the
+// library crate, the same pattern as the fault setters). Used only
+// inside `#[cfg(test)]` blocks below; never compiled into the
+// shipped binary.
+#[cfg(test)]
+use forge_capture_app::owned_process::{
+    acquire_record_store_guard_with_file, probe_store_lock, StoreLockProbe,
+};
 use forge_capture_core::narration::{ConsentReceipt, VoiceEnrollment};
 
 /// Deployed sidecar entry point — same convention as the rest of the
@@ -923,15 +932,26 @@ enum PrelaunchCommit {
 /// The fix-round-18 deterministic reservation rendezvous
 /// (test-only): when a helper was spawned for the rendezvous race,
 /// the env names the marker/go files. Returns
-/// `(acquiring, seam, go)`: `acquiring` is written just before
-/// this process contends for the shared record-store guard, `seam`
-/// is written when it reaches the seam inside the guarded
-/// transaction, and `go` is the file the parent writes to release
-/// both helpers together. `None` in every production path and
-/// every non-rendezvous test — the seam is inert unless the helper
-/// set these vars. Never compiled into the shipped binary.
+/// `(acquiring, seam, go, contended)`: `acquiring` is written just
+/// before this process probes for the shared record-store guard —
+/// diagnostic only, it is NEVER proof of contention (fix round
+/// 18's mistake was accepting it as such); `seam` is written when
+/// it reaches the seam inside the guarded transaction; `go` is the
+/// file the parent writes to release both helpers together; and
+/// `contended` is written only after the helper's nonblocking
+/// probe observes the OS lock-busy / `WouldBlock` result (fix
+/// round 19) — that observed busy result is the contention
+/// evidence, not the `acquiring` marker. `None` in every
+/// production path and every non-rendezvous test — the seam is
+/// inert unless the helper set these vars. Never compiled into
+/// the shipped binary.
 #[cfg(test)]
-fn rendezvous_seam_files() -> Option<(std::path::PathBuf, std::path::PathBuf, std::path::PathBuf)> {
+fn rendezvous_seam_files() -> Option<(
+    std::path::PathBuf,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    std::path::PathBuf,
+)> {
     if std::env::var("FORGE_SYNTHESIS_HELPER_RENDEZVOUS")
         .ok()
         .as_deref()
@@ -943,10 +963,13 @@ fn rendezvous_seam_files() -> Option<(std::path::PathBuf, std::path::PathBuf, st
         std::env::var("FORGE_SYNTHESIS_HELPER_RENDEZVOUS_ACQUIRING_FILE").ok()?;
     let seam = std::env::var("FORGE_SYNTHESIS_HELPER_RENDEZVOUS_SEAM_FILE").ok()?;
     let go = std::env::var("FORGE_SYNTHESIS_HELPER_RENDEZVOUS_GO_FILE").ok()?;
+    let contended =
+        std::env::var("FORGE_SYNTHESIS_HELPER_RENDEZVOUS_CONTENDED_FILE").ok()?;
     Some((
         std::path::PathBuf::from(acquiring),
         std::path::PathBuf::from(seam),
         std::path::PathBuf::from(go),
+        std::path::PathBuf::from(contended),
     ))
 }
 
@@ -961,22 +984,56 @@ fn persist_prelaunch_record(
         guard.last_write_error = Some(e.clone());
         return Err(e);
     };
-    // Fix round 18: the deterministic reservation rendezvous —
-    // test-only. When this process was spawned for the rendezvous
-    // race, signal that it is about to contend for the shared
-    // record-store guard, so the parent can prove the other helper
-    // is in flight before releasing the seam. Inert in production
-    // and in every non-rendezvous test (the env is unset).
+    // Fix round 19: the contention probe — test-only. Before the
+    // blocking guard acquisition, open the same lock file and make
+    // a nonblocking exclusive-lock probe with the same OS
+    // primitive as production. If the probe acquires the lock, keep
+    // the file: it becomes this transaction's guard file, so the
+    // probe and the acquisition are one atomic step and no other
+    // process can observe a free lock in between. If the OS
+    // reports WouldBlock, another process holds the lock right
+    // now — record the distinct `contended` marker (only after
+    // that result is observed) and fall through to the normal
+    // blocking acquisition, which proceeds once the holder releases
+    // and whose guarded reload then refuses the duplicate. Any
+    // other probe outcome is an error: the reservation fails
+    // closed, like every other lock failure here. The `acquiring`
+    // marker is diagnostic only and is never proof of contention.
+    // Inert in production and in every non-rendezvous test (the
+    // env is unset).
     #[cfg(test)]
-    if let Some((acquiring, _, _)) = rendezvous_seam_files() {
-        let _ = std::fs::write(&acquiring, "acquiring");
-    }
+    let rendezvous_probe_file = {
+        let mut probed: Option<std::fs::File> = None;
+        if let Some((acquiring, _, _, contended)) = rendezvous_seam_files() {
+            let _ = std::fs::write(&acquiring, "acquiring");
+            match probe_store_lock(&dir) {
+                Ok(StoreLockProbe::Acquired(file)) => probed = Some(file),
+                Ok(StoreLockProbe::Contended) => {
+                    let _ = std::fs::write(&contended, "contended");
+                }
+                Err(e) => {
+                    guard.last_write_error = Some(e.clone());
+                    return Err(e);
+                }
+            }
+        }
+        probed
+    };
     // Fix round 16: hold the shared record-store guard across the
     // whole load → admit → append, so no other process can reserve
     // this key between the read and the write. The `_locked`
     // variants below must be used while it is held — the public
     // load/append entry points re-acquire the guard and would
-    // deadlock (the lock is not re-entrant).
+    // deadlock (the lock is not re-entrant). Fix round 19: when
+    // the contention probe acquired the lock, the guard is built
+    // around the probed file instead of re-acquiring (see above);
+    // otherwise the normal blocking acquisition runs.
+    #[cfg(test)]
+    let _store_guard = match rendezvous_probe_file {
+        Some(file) => acquire_record_store_guard_with_file(file)?,
+        None => acquire_record_store_guard(&dir)?,
+    };
+    #[cfg(not(test))]
     let _store_guard = acquire_record_store_guard(&dir)?;
     let (records, warnings) = load_attempt_records_locked(&dir);
     if !warnings.is_empty() {
@@ -1034,7 +1091,7 @@ fn persist_prelaunch_record(
     // wedge the store. Inert in production and in every
     // non-rendezvous test (the env is unset).
     #[cfg(test)]
-    if let Some((_, seam, go)) = rendezvous_seam_files() {
+    if let Some((_, seam, go, _)) = rendezvous_seam_files() {
         let _ = std::fs::write(&seam, "at-seam");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while !go.exists() {
@@ -8140,13 +8197,18 @@ mod tests {
         /// Fix round 18: the rendezvous marker files (only for
         /// the rendezvous race). `acquiring_file` is written by
         /// the helper just before it contends for the shared
-        /// record-store guard; `seam_file` is written when it
-        /// reaches the seam inside the guarded transaction. The
-        /// parent releases the helper by writing its go file
-        /// (shared with the other hold actions). `None` for every
-        /// other action.
+        /// record-store guard — diagnostic only, never proof of
+        /// contention; `seam_file` is written when it reaches the
+        /// seam inside the guarded transaction. Fix round 19:
+        /// `contended_file` is written only after the helper's
+        /// nonblocking probe observes the OS lock-busy /
+        /// `WouldBlock` result — that observed busy result is the
+        /// contention evidence the parent waits for. The parent
+        /// releases the helper by writing its go file (shared with
+        /// the other hold actions). `None` for every other action.
         acquiring_file: Option<PathBuf>,
         seam_file: Option<PathBuf>,
+        contended_file: Option<PathBuf>,
     }
 
     impl Drop for HelperChild {
@@ -8247,6 +8309,20 @@ mod tests {
         fn is_at_seam(&self) -> bool {
             self.seam_file.as_ref().map(|f| f.exists()).unwrap_or(false)
         }
+
+        /// The helper's nonblocking probe observed the OS lock
+        /// busy — another process holds the record-store guard
+        /// right now (fix round 19 rendezvous only; false for
+        /// every other action). This is the contention evidence:
+        /// unlike `is_acquiring`, it cannot be true for a helper
+        /// that merely intended to acquire and was descheduled
+        /// before reaching the lock call.
+        fn is_contended(&self) -> bool {
+            self.contended_file
+                .as_ref()
+                .map(|f| f.exists())
+                .unwrap_or(false)
+        }
     }
 
     /// Spawn the helper for one action against one record
@@ -8280,13 +8356,19 @@ mod tests {
         // rendezvous race. The helper writes `acquiring` just
         // before it contends for the shared record-store guard and
         // `seam` when it reaches the seam inside the guarded
-        // transaction; the parent releases it by writing its go
-        // file. Other actions never set the rendezvous env, so the
-        // seam stays inert for them.
-        let (acquiring_file, seam_file) = if action == "reserve_with_rendezvous" {
-            (Some(base.join("acquiring")), Some(base.join("seam")))
+        // transaction; fix round 19 adds `contended`, written only
+        // after its nonblocking probe observes the OS lock busy.
+        // The parent releases it by writing its go file. Other
+        // actions never set the rendezvous env, so the seam stays
+        // inert for them.
+        let (acquiring_file, seam_file, contended_file) = if action == "reserve_with_rendezvous" {
+            (
+                Some(base.join("acquiring")),
+                Some(base.join("seam")),
+                Some(base.join("contended")),
+            )
         } else {
-            (None, None)
+            (None, None, None)
         };
         let stderr_handle = std::fs::File::create(&stderr_file).unwrap();
         let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
@@ -8310,14 +8392,24 @@ mod tests {
         // Fix round 18: activate the rendezvous seam only for the
         // rendezvous race. The seam files are the ones this parent
         // polls; the go file is the release the parent writes.
-        if let (Some(acquiring), Some(seam)) = (&acquiring_file, &seam_file) {
+        // Fix round 19 adds the contended file: the helper writes
+        // it only after its nonblocking probe observes the OS lock
+        // busy, and the parent waits for it (see
+        // `wait_for_rendezvous`).
+        if let (Some(acquiring), Some(seam), Some(contended)) =
+            (&acquiring_file, &seam_file, &contended_file)
+        {
             cmd.env("FORGE_SYNTHESIS_HELPER_RENDEZVOUS", "1")
                 .env(
                     "FORGE_SYNTHESIS_HELPER_RENDEZVOUS_ACQUIRING_FILE",
                     acquiring,
                 )
                 .env("FORGE_SYNTHESIS_HELPER_RENDEZVOUS_SEAM_FILE", seam)
-                .env("FORGE_SYNTHESIS_HELPER_RENDEZVOUS_GO_FILE", &go_file);
+                .env("FORGE_SYNTHESIS_HELPER_RENDEZVOUS_GO_FILE", &go_file)
+                .env(
+                    "FORGE_SYNTHESIS_HELPER_RENDEZVOUS_CONTENDED_FILE",
+                    contended,
+                );
         }
         let child = cmd.spawn().expect("the helper process must spawn");
         HelperChild {
@@ -8328,6 +8420,7 @@ mod tests {
             stderr_file,
             acquiring_file,
             seam_file,
+            contended_file,
         }
     }
 
@@ -8704,19 +8797,26 @@ mod tests {
     }
 
     /// Wait until one rendezvous helper is at the seam and the
-    /// other has signalled it is about to contend for the shared
-    /// record-store guard (fix round 18). Bounded, so a stuck
-    /// race fails with both helpers' result and stderr files
-    /// named instead of hanging the suite; the `HelperChild`
-    /// drop-kill reaps the children. The formed rendezvous is
-    /// what makes the race deterministic: the helper at the seam
-    /// holds the guard, the other is provably blocked on the OS
-    /// lock, and the second re-loads only after the winner's
-    /// append.
+    /// other has observed OS lock contention (fix round 19).
+    /// Bounded, so a stuck race fails with both helpers' result
+    /// and stderr files named instead of hanging the suite; the
+    /// `HelperChild` drop-kill reaps the children. The formed
+    /// rendezvous is what makes the race deterministic: the helper
+    /// at the seam holds the guard, and the other's `contended`
+    /// marker proves its nonblocking probe observed the OS
+    /// lock-busy / `WouldBlock` result while the seam holder held
+    /// the guard — so the second helper is provably contending
+    /// for the lock at release time, and its re-load happens only
+    /// after the winner's append. Fix round 18 accepted the
+    /// `acquiring` marker here instead, but that marker is
+    /// written before the lock call, so a helper could be
+    /// descheduled after writing it and the race could still
+    /// resolve sequentially; `acquiring` is diagnostic only and
+    /// is never accepted as proof of contention anymore.
     fn wait_for_rendezvous(a: &mut HelperChild, b: &mut HelperChild, timeout: Duration) {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
-            if (a.is_at_seam() && b.is_acquiring()) || (b.is_at_seam() && a.is_acquiring()) {
+            if (a.is_at_seam() && b.is_contended()) || (b.is_at_seam() && a.is_contended()) {
                 return;
             }
             if a.child.try_wait().ok().flatten().is_some()
@@ -8727,13 +8827,15 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         panic!(
-            "the reservation rendezvous did not form within {timeout:?}; A acquiring={} at-seam={} result={:?} stderr={:?}; B acquiring={} at-seam={} result={:?} stderr={:?}",
+            "the reservation rendezvous did not form within {timeout:?}; A acquiring={} at-seam={} contended={} result={:?} stderr={:?}; B acquiring={} at-seam={} contended={} result={:?} stderr={:?}",
             a.is_acquiring(),
             a.is_at_seam(),
+            a.is_contended(),
             a.result(),
             std::fs::read_to_string(&a.stderr_file).unwrap_or_default(),
             b.is_acquiring(),
             b.is_at_seam(),
+            b.is_contended(),
             b.result(),
             std::fs::read_to_string(&b.stderr_file).unwrap_or_default(),
         );
@@ -11257,17 +11359,22 @@ mod tests {
     /// transaction and releases them together, so exactly one
     /// reservation wins BECAUSE the production OS lock serializes
     /// the two transactions, not because one helper happened to
-    /// finish first. The parent releases only after one helper is
-    /// at the seam (holding the guard) and the other has
-    /// signalled it is about to contend for the guard — the
-    /// second process is provably blocked on the OS lock while the
-    /// first is inside the critical section, and its re-load
-    /// after the winner's append must see the winner's record.
-    /// The loser's refusal names the winner, the two helpers are
-    /// distinct processes, and exactly one prelaunch record
-    /// lands. (Fix round 17's version of this test spawned two
-    /// `reserve_and_exit` helpers with no barrier, so it could
-    /// pass sequentially even with the lock absent.)
+    /// finish first. Fix round 19: the parent releases only after
+    /// one helper is at the seam (holding the guard) AND the
+    /// other has observed lock contention — its nonblocking probe
+    /// returned the OS lock-busy / `WouldBlock` result while the
+    /// seam holder held the guard, recorded as the `contended`
+    /// marker. That observed busy result is what proves the
+    /// second process was contending for the lock at release time
+    /// (fix round 18 accepted the `acquiring` marker instead,
+    /// which is written before the lock call and could not prove
+    /// it). The second helper's re-load after the winner's
+    /// append must see the winner's record. The loser's refusal
+    /// names the winner, the two helpers are distinct processes,
+    /// and exactly one prelaunch record lands. (Fix round 17's
+    /// version of this test spawned two `reserve_and_exit`
+    /// helpers with no barrier, so it could pass sequentially
+    /// even with the lock absent.)
     #[test]
     fn real_process_simultaneous_reservation_has_exactly_one_winner() {
         let (jobs, store) = test_jobs();
@@ -11295,9 +11402,12 @@ mod tests {
             "req-fr18-race-b",
             "fr18-race-b",
         );
-        // Hold both at the seam, then release them together —
+        // Hold one helper at the seam and wait for the other to
+        // observe lock contention, then release them together —
         // the race resolves by the OS lock, never by scheduler
-        // luck.
+        // luck (fix round 19: `wait_for_rendezvous` requires the
+        // observed-busy `contended` marker, not the pre-lock
+        // `acquiring` marker).
         wait_for_rendezvous(&mut helper_a, &mut helper_b, Duration::from_secs(30));
         helper_a.go();
         helper_b.go();
