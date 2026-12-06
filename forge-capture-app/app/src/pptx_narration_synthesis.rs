@@ -9266,10 +9266,18 @@ mod tests {
 
         // Uncertain: the launch cleanup could not be proved, so the
         // failure must say so and the key stays blocked.
+        //
+        // Fix round 24: this scenario needs its own attempt id — the
+        // proved-empty scenario terminally decided "att-fr13-launch"
+        // durably (FR15 terminal record), and the FR16 guard rightly
+        // refuses to install uncertainty over a terminally-decided
+        // attempt. Reusing the id made the test assert on a
+        // transition production correctly refuses.
+        let attempt_id_uncertain = unique_attempt("att-fr13-launch-uncertain");
         jobs.lock().unwrap().insert(
             key.clone(),
             Slot {
-                attempt_id: attempt_id.clone(),
+                attempt_id: attempt_id_uncertain.clone(),
                 presenter_id: PRESENTER.to_string(),
                 request_token: "req-fr13-launch".to_string(),
                 state: SlotState::Reserved,
@@ -9279,7 +9287,7 @@ mod tests {
             &jobs,
             &store,
             &key,
-            &attempt_id,
+            &attempt_id_uncertain,
             PRESENTER,
             "req-fr13-launch",
             LaunchFailure {
@@ -9300,7 +9308,7 @@ mod tests {
             uncertain.failure_reason
         );
         assert!(
-            slot_is_uncertain_for(&jobs, &key, &attempt_id),
+            slot_is_uncertain_for(&jobs, &key, &attempt_id_uncertain),
             "an uncertain launch failure must block the key"
         );
         // Fix round 14: the ownerless uncertainty is persisted
@@ -9308,7 +9316,7 @@ mod tests {
         let identity = AttemptIdentity::new(
             key.0.clone(),
             key.1.clone(),
-            &attempt_id,
+            &attempt_id_uncertain,
             "req-fr13-launch",
         );
         let record = latest_test_record(&store, &identity)
@@ -9322,12 +9330,12 @@ mod tests {
         // An ownerless uncertain record has no tree handle to
         // re-prove, so reconcile keeps it blocked rather than
         // silently freeing it.
-        let reconciled = reconcile_synthesis_step(&jobs, &store, &key, &attempt_id);
+        let reconciled = reconcile_synthesis_step(&jobs, &store, &key, &attempt_id_uncertain);
         assert!(
             reconciled.is_err(),
             "an ownerless uncertain record must stay blocked: {reconciled:?}"
         );
-        assert!(slot_is_uncertain_for(&jobs, &key, &attempt_id));
+        assert!(slot_is_uncertain_for(&jobs, &key, &attempt_id_uncertain));
     }
 
     #[test]
@@ -9736,9 +9744,17 @@ mod tests {
         );
         let record = latest_test_record(&jobs.1, &identity)
             .expect("shutdown must persist the uncertainty durably");
+        // Fix round 24 (FR16 design): the marker conversion persists
+        // a "proof_claimed" record as the durable record for this
+        // uncertainty — not an "uncertain" one — so a second process
+        // sees the live-owner claim and refuses release while the
+        // owner is live. The key still stays blocked (in-memory
+        // UncertainCleanup + proof_owner_live), which is what this
+        // test proves; the FR14-era "uncertain" expectation is stale.
+        // "proof_claimed" is an unresolved, blocking disposition.
         assert_eq!(
-            record.disposition, "uncertain",
-            "the durable record must be uncertain, got: {}",
+            record.disposition, "proof_claimed",
+            "the durable record must be the proof claim, got: {}",
             record.disposition
         );
     }

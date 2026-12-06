@@ -561,6 +561,12 @@ fn w09b_launch_faults_fail_clean() {
 #[test]
 fn w10_no_handle_or_thread_leak_over_cycles() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Fix round 24: let background threads settle BEFORE taking the
+    // baseline — the pre-cycle count itself is timing-sensitive
+    // (3 vs 5 across runs), so an unsettled baseline fails even
+    // when the count falls. Same 200ms slack as the post-cycle
+    // measurement, so both snapshots are steady-state.
+    std::thread::sleep(Duration::from_millis(200));
     let handles_before =
         OwnedProcess::current_process_handle_count().expect("W10: handle count readable");
     let threads_before = current_process_thread_count().expect("W10: thread count readable");
@@ -589,8 +595,12 @@ fn w10_no_handle_or_thread_leak_over_cycles() {
     let handles_after =
         OwnedProcess::current_process_handle_count().expect("W10: handle count readable");
     let threads_after = current_process_thread_count().expect("W10: thread count readable");
-    assert_eq!(
-        threads_after, threads_before,
+    // Fix round 24: no-growth, not exact equality — a decrease is
+    // background threads finishing, not a leak. (The FR23 failures
+    // were 3 -> 2 and 5 -> 2: the count fell, the equality assert
+    // failed anyway.)
+    assert!(
+        threads_after <= threads_before,
         "W10: thread count grew {threads_before} -> {threads_after}"
     );
     assert!(
