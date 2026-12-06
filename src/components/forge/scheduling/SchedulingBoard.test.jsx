@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import SchedulingBoard from "./SchedulingBoard";
 import { defaultBoardState } from "./schedulingBoardState";
+import * as successorLookup from "./successorLookup";
 
 function projectBoardFixture(overrides = {}) {
   return { ...defaultBoardState("schedule_project_1"), boardRevision: 1, ...overrides };
@@ -70,6 +71,18 @@ describe("SchedulingBoard", () => {
   it("does not render the dependency drawer until a block is selected", () => {
     const markup = renderToStaticMarkup(<SchedulingBoard />);
     expect(markup).not.toContain("data-scheduling-drawer");
+  });
+
+  it("does not run the phone successor calculation on desktop (FR2)", () => {
+    // Desktop never consumes nextStartColumn -- the phone overflow-label
+    // branch is gated by readOnly, which is the compact view -- so the
+    // successor lookup must not be built there at all. The compact test
+    // below is the positive control: if the spy could not observe the call,
+    // this assertion would pass vacuously.
+    const spy = vi.spyOn(successorLookup, "buildNextStartColumnLookup");
+    renderToStaticMarkup(<SchedulingBoard />);
+    expect(spy).not.toHaveBeenCalled();
+    spy.mockRestore();
   });
 
   it("does not render the multi-select link bar until 2+ blocks are Ctrl-selected", () => {
@@ -867,6 +880,15 @@ describe("SchedulingBoard — phone compact view", () => {
     expect(label.classList.contains("whitespace-nowrap")).toBe(true);
     expect(label.getAttribute("title")).toBe("A1010 Lot / Land Search");
     expect(mounted.container.querySelector('[data-block-id="b3"]')).toBeTruthy();
+    unmount(mounted);
+  });
+
+  it("builds the successor lookup in compact view, where the overflow pill consumes it (FR2)", async () => {
+    // Positive control for the desktop test above: the spy must actually
+    // observe the call, or the desktop assertion would pass vacuously.
+    const spy = vi.spyOn(successorLookup, "buildNextStartColumnLookup");
+    const mounted = await mountCompact();
+    expect(spy).toHaveBeenCalled();
     unmount(mounted);
   });
 

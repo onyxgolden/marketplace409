@@ -16,6 +16,7 @@ import {
   serializeBoardState, setBlockTextStyle, setDefaultCalendar, setLaneCalendar, setProjectDates, suggestPredecessors,
   suggestSuccessors, todayISO, undoHistory, validateCustomChipDraft, visibleWeekIndices,
 } from "./schedulingBoardState";
+import { buildNextStartColumnLookup } from "./successorLookup";
 
 function isTypingTarget(el) {
   return !!el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT" || el.isContentEditable);
@@ -327,6 +328,22 @@ export default function SchedulingBoard({ projectId, wbsEnabled = false }) {
   ), [hideEmptyWeeks, rawVisibleIndices, weeks]);
   const columnForWeekIdx = useMemo(() => new Map(displayIndices.map((real, compressed) => [real, compressed])), [displayIndices]);
   const resolveColumn = (realIdx) => columnForWeekIdx.get(realIdx) ?? realIdx;
+
+  // FR2: the successor lookup behind the phone overflow-label bound is
+  // precomputed once per render, compact view only. The FR1 nested scan
+  // inside board.blocks.map was O(n^2) per render and ran on desktop too,
+  // even though only the phone overflow-label branch in BlockElement
+  // consumes nextStartColumn. Outside compact view the lookup is an empty
+  // Map, so desktop/TV pays nothing for it -- and the map callback below
+  // reads it in O(1) per block instead of re-scanning the block list.
+  // The resolver is defined inside the memo from columnForWeekIdx (the
+  // board's resolveColumn is a fresh closure every render, so depending on
+  // it would defeat the memo).
+  const nextStartColumnByBlockId = useMemo(() => {
+    if (!isCompactView) return new Map();
+    const resolve = (realIdx) => columnForWeekIdx.get(realIdx) ?? realIdx;
+    return buildNextStartColumnLookup(board.blocks, resolve);
+  }, [board.blocks, columnForWeekIdx, isCompactView]);
 
   // Phone date labels: one per month, not one per week. At the phone floor a week
   // column is 16px but "M/D/YY" needs ~38px, so weekly labels overlap into a
@@ -1198,17 +1215,13 @@ export default function SchedulingBoard({ projectId, wbsEnabled = false }) {
               {board.blocks.map((block) => {
                 const selectionIndex = selectedBlockIds.indexOf(block.id);
                 const startColumn = resolveColumn(block.startIdx);
-                // FR1: the next activity starting after this one in the same lane
-                // bounds its overflow label -- the pill may extend into empty lane
-                // space but must stop before the following bar or diamond (see
-                // BlockElement). Resolved columns, so the compressed mapping is
-                // respected. Milestones count as successors: their diamond is a
-                // real collision target too.
-                const nextStartColumn = board.blocks.reduce((nearest, other) => {
-                  if (other.laneId !== block.laneId || other.id === block.id) return nearest;
-                  const otherColumn = resolveColumn(other.startIdx);
-                  return otherColumn > startColumn && (nearest === null || otherColumn < nearest) ? otherColumn : nearest;
-                }, null);
+                // FR1/FR2: the next activity starting after this one in the
+                // same lane bounds its overflow label -- the pill may extend
+                // into empty lane space but must stop before the following
+                // bar or diamond (see BlockElement). The value comes from the
+                // precomputed nextStartColumnByBlockId lookup (O(1) read);
+                // null means no successor, so the pill is unbounded.
+                const nextStartColumn = nextStartColumnByBlockId.get(block.id) ?? null;
                 return (
                   <BlockElement key={block.id} block={block} weekWidth={weekWidth} laneIdx={laneIndexOf(board, block.laneId)}
                     startColumn={startColumn} nextStartColumn={nextStartColumn} onCriticalPath={criticalBlockIds.has(block.id)}
