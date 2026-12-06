@@ -6841,7 +6841,15 @@ mod tests {
             format!("att-sleeper-{seconds}"),
             "tok-test",
         );
-        if cfg!(windows) {
+        // FR22: the Windows / non-Windows split must be compile-time
+        // (`#[cfg(...)]` blocks, as in `is_reparse_point`), NOT a runtime
+        // `if cfg!(windows)` — the runtime form forces BOTH branches to
+        // compile on every target, but `from_test_child` only exists in
+        // the non-Windows `OwnedProcess` impl, so the Windows test build
+        // failed with E0599. Each block below compiles on exactly one
+        // platform, so the unresolvable symbol never appears there.
+        #[cfg(windows)]
+        {
             let program =
                 std::env::var("ComSpec").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".to_string());
             let spec = LaunchSpec::new(
@@ -6853,7 +6861,9 @@ mod tests {
             );
             OwnedProcess::launch(identity, &spec, &|| false, Instant::now() + Duration::from_secs(10))
                 .expect("spawn ping sleeper")
-        } else {
+        }
+        #[cfg(not(windows))]
+        {
             let child = std::process::Command::new("sh")
                 .arg("-c")
                 .arg(format!("sleep {seconds}"))
