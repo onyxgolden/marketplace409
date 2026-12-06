@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import SchedulingBoard from "./SchedulingBoard";
 import { defaultBoardState } from "./schedulingBoardState";
+import * as successorLookup from "./successorLookup";
 
 function projectBoardFixture(overrides = {}) {
   return { ...defaultBoardState("schedule_project_1"), boardRevision: 1, ...overrides };
@@ -70,6 +71,18 @@ describe("SchedulingBoard", () => {
   it("does not render the dependency drawer until a block is selected", () => {
     const markup = renderToStaticMarkup(<SchedulingBoard />);
     expect(markup).not.toContain("data-scheduling-drawer");
+  });
+
+  it("does not run the phone successor calculation on desktop (FR2)", () => {
+    // Desktop never consumes nextStartColumn -- the phone overflow-label
+    // branch is gated by readOnly, which is the compact view -- so the
+    // successor lookup must not be built there at all. The compact test
+    // below is the positive control: if the spy could not observe the call,
+    // this assertion would pass vacuously.
+    const spy = vi.spyOn(successorLookup, "buildNextStartColumnLookup");
+    renderToStaticMarkup(<SchedulingBoard />);
+    expect(spy).not.toHaveBeenCalled();
+    spy.mockRestore();
   });
 
   it("does not render the multi-select link bar until 2+ blocks are Ctrl-selected", () => {
@@ -574,7 +587,7 @@ describe("SchedulingBoard — phone compact view", () => {
     }));
   }
 
-  function loadedExampleBoard() {
+  function loadedExampleBoard(overrides = {}) {
     return projectBoardFixture({
       projectName: "Example project",
       startDate: "2026-08-18",
@@ -583,14 +596,15 @@ describe("SchedulingBoard — phone compact view", () => {
         { id: "b1", taskCode: "A1010", label: "Kickoff", category: "gov", milestone: true, duration: 0, startIdx: 2, laneId: "lane_ms", fontSize: null, textColor: null, bold: true },
         { id: "b2", taskCode: "A1070", label: "Conceptual Design", category: "eng", milestone: false, duration: 4, startIdx: 5, laneId: "lane_eng", fontSize: null, textColor: null, bold: true },
       ],
+      ...overrides,
     });
   }
 
   // Records every fetch so a test can prove a phone interaction caused NO write
   // (no PUT/POST/DELETE/PATCH). The autosave debounce is 500ms, so the
   // no-write assertions wait past it instead of asserting too early.
-  function mockBoardFetch(putCalls) {
-    const loaded = loadedExampleBoard();
+  function mockBoardFetch(putCalls, boardOverrides = {}) {
+    const loaded = loadedExampleBoard(boardOverrides);
     global.fetch = vi.fn((url, init) => {
       if (url === "/api/forge/scheduling/resources") return jsonResponse({ success: true, resources: [] });
       if (url === "/api/forge/scheduling/cost-accounts") return jsonResponse({ success: true, costAccounts: [] });
@@ -600,9 +614,9 @@ describe("SchedulingBoard — phone compact view", () => {
     });
   }
 
-  async function mountCompact(putCalls = []) {
+  async function mountCompact(putCalls = [], boardOverrides = {}) {
     stubMatchMedia(true);
-    mockBoardFetch(putCalls);
+    mockBoardFetch(putCalls, boardOverrides);
     const mounted = mount(<SchedulingBoard projectId="schedule_project_1" />);
     await flush();
     return mounted;
@@ -657,15 +671,41 @@ describe("SchedulingBoard — phone compact view", () => {
 
   it("keeps the full Governance and Engineering lane names in the compact lane column (Slice 1 wart: 104px truncated them to Gov/Eng)", async () => {
     const mounted = await mountCompact();
-    // The names are full text in the DOM (truncate is CSS-only); the real
-    // legibility proof is the Chromium geometry check, which asserts
-    // scrollWidth <= clientWidth per label at 360/390/412. This pins the
-    // names and the column width the geometry depends on.
-    const labels = [...mounted.container.querySelectorAll("span.truncate[title]")].map((s) => s.textContent);
+    // The names are full text in the DOM; the real legibility proof is the
+    // Chromium geometry check, which asserts scrollWidth <= clientWidth per label
+    // at 360/390/412. This pins the names, the wrapping (line-clamp-2, never
+    // truncate -- Slice 3), and the column width the geometry depends on.
+    const labels = [...mounted.container.querySelectorAll("[data-scheduling-lane-label]")].map((s) => s.textContent);
     expect(labels).toContain("Governance");
     expect(labels).toContain("Engineering");
+    const labelEls = [...mounted.container.querySelectorAll("[data-scheduling-lane-label]")];
+    expect(labelEls.length).toBeGreaterThan(0);
+    for (const el of labelEls) {
+      expect(el.classList.contains("line-clamp-2")).toBe(true);
+      expect(el.classList.contains("truncate")).toBe(false);
+    }
     const widths = [...mounted.container.querySelectorAll("div")].map((d) => d.style.width);
     expect(widths).toContain("120px");
+    unmount(mounted);
+  });
+
+  it("wraps the home-construction lane names to two lines instead of cutting them mid-word (Slice 3: Design & Engineering, Interior & Exterior Finishes)", async () => {
+    const homeLanes = [
+      { id: "lane_ms", name: "Milestones" },
+      { id: "lane_gov", name: "Land & Permitting" },
+      { id: "lane_eng", name: "Design & Engineering" },
+      { id: "lane_site", name: "Site Work" },
+      { id: "lane_fdn", name: "Foundation" },
+      { id: "lane_frame", name: "Framing & Shell" },
+      { id: "lane_mep", name: "Rough-In (MEP)" },
+      { id: "lane_int", name: "Interior & Exterior Finishes" },
+      { id: "lane_close", name: "Closeout" },
+    ];
+    const mounted = await mountCompact([], { lanes: homeLanes });
+    const labels = [...mounted.container.querySelectorAll("[data-scheduling-lane-label]")].map((s) => s.textContent);
+    expect(labels).toContain("Design & Engineering");
+    expect(labels).toContain("Interior & Exterior Finishes");
+    expect(labels).toContain("Land & Permitting");
     unmount(mounted);
   });
 
@@ -755,11 +795,119 @@ describe("SchedulingBoard — phone compact view", () => {
 
     const fit = [...drawer.querySelectorAll("button")].find((b) => b.textContent === "Fit to project");
     act(() => { fit.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
-    // jsdom reports clientWidth 0, so fit collapses to the 1px floor -- the point
-    // is that it ran locally (columns changed) without a save, not the value.
-    expect(grid.style.gridTemplateColumns).toContain("1px");
+    // jsdom reports clientWidth 0, so fit collapses to the phone readability
+    // floor (16px/week, Slice 3) instead of the old 1px floor -- the point is
+    // that it ran locally (columns changed) without a save, not the value.
+    expect(grid.style.gridTemplateColumns).toContain("16px");
     await waitPastAutosave();
     expect(putCalls).toHaveLength(0);
+    unmount(mounted);
+  });
+
+  it("labels one week per month on phone, not all 53 weeks (Slice 3: weekly labels overlapped into a jumble at 360px)", async () => {
+    const mounted = await mountCompact();
+    const cells = [...mounted.container.querySelectorAll(".sticky.top-0.z-30")];
+    expect(cells.length).toBe(53);
+    const labeled = cells.filter((c) => c.textContent.trim() !== "");
+    // 2026-08-18 -> 2027-08-17 spans 13 distinct months, one label each.
+    expect(labeled.map((c) => c.textContent.trim())).toEqual([
+      "8/18/26", "9/1/26", "10/6/26", "11/3/26", "12/1/26", "1/5/27", "2/2/27",
+      "3/2/27", "4/6/27", "5/4/27", "6/1/27", "7/6/27", "8/3/27",
+    ]);
+    // A mid-month week carries no label, so neighbors never collide.
+    expect(cells[1].textContent.trim()).toBe("");
+    expect(cells[2].textContent.trim()).toBe("9/1/26");
+    unmount(mounted);
+  });
+
+  it("floors a crushed stored week width to the phone readability minimum instead of rendering it (Slice 3)", async () => {
+    const mounted = await mountCompact([], { weekWidth: 4 });
+    const grid = mounted.container.querySelector("[data-scheduling-canvas]").parentElement;
+    expect(grid.style.gridTemplateColumns).toContain("16px");
+    expect(grid.style.gridTemplateColumns).not.toContain("4px");
+    unmount(mounted);
+  });
+
+  it("renders a bar label horizontally beside a too-narrow bar on phone, never wrapped vertically inside it (Slice 3)", async () => {
+    const mounted = await mountCompact([], { weekWidth: 4 });
+    const label = mounted.container.querySelector('[data-block-id="b2"] [data-scheduling-block-label]');
+    expect(label).toBeTruthy();
+    expect(label.textContent).toContain("A1070");
+    expect(label.textContent).toContain("Conceptual Design");
+    expect(label.classList.contains("whitespace-nowrap")).toBe(true);
+    expect(label.classList.contains("break-words")).toBe(false);
+    // No same-lane successor, so the pill is unbounded: no maxWidth, no title.
+    expect(label.style.maxWidth).toBe("");
+    expect(label.getAttribute("title")).toBeNull();
+    unmount(mounted);
+  });
+
+  it("suppresses an overflow pill that cannot show even a task code before the next activity in the same lane (FR1)", async () => {
+    // A1010 is a one-week bar (12px at the 16px/week floor) whose ~155px label
+    // would run straight across A1020, starting one week later in the same lane.
+    // The gap allows only 4px of pill -- below the task-code minimum -- so the
+    // pill is suppressed and the full name stays in the tap-to-view sheet.
+    const mounted = await mountCompact([], {
+      weekWidth: 4,
+      blocks: [
+        { id: "b2", taskCode: "A1010", label: "Lot / Land Search", category: "gov", milestone: false, duration: 1, startIdx: 5, laneId: "lane_eng", fontSize: null, textColor: null, bold: true },
+        { id: "b3", taskCode: "A1020", label: "Land Purchase Contract", category: "gov", milestone: false, duration: 2, startIdx: 6, laneId: "lane_eng", fontSize: null, textColor: null, bold: true },
+      ],
+    });
+    expect(mounted.container.querySelector('[data-block-id="b2"]')).toBeTruthy();
+    expect(mounted.container.querySelector('[data-block-id="b2"] [data-scheduling-block-label]')).toBeNull();
+    const next = mounted.container.querySelector('[data-block-id="b3"]');
+    expect(next).toBeTruthy();
+    expect(next.querySelector("[data-scheduling-block-label]").textContent).toContain("Land Purchase Contract");
+    unmount(mounted);
+  });
+
+  it("truncates an overflow pill with an ellipsis and full-name title when the next activity is close but not adjacent (FR1)", async () => {
+    // Same one-week A1010, but A1020 starts seven weeks later: the pill gets
+    // 7*16 - 12 = 100px of lane -- short of its ~155px natural width, so it
+    // is cut with an ellipsis instead of painting over the next activity.
+    const mounted = await mountCompact([], {
+      weekWidth: 4,
+      blocks: [
+        { id: "b2", taskCode: "A1010", label: "Lot / Land Search", category: "gov", milestone: false, duration: 1, startIdx: 5, laneId: "lane_eng", fontSize: null, textColor: null, bold: true },
+        { id: "b3", taskCode: "A1020", label: "Land Purchase Contract", category: "gov", milestone: false, duration: 2, startIdx: 12, laneId: "lane_eng", fontSize: null, textColor: null, bold: true },
+      ],
+    });
+    const label = mounted.container.querySelector('[data-block-id="b2"] [data-scheduling-block-label]');
+    expect(label).toBeTruthy();
+    expect(label.style.maxWidth).toBe("100px");
+    expect(label.classList.contains("text-ellipsis")).toBe(true);
+    expect(label.classList.contains("whitespace-nowrap")).toBe(true);
+    expect(label.getAttribute("title")).toBe("A1010 Lot / Land Search");
+    expect(mounted.container.querySelector('[data-block-id="b3"]')).toBeTruthy();
+    unmount(mounted);
+  });
+
+  it("builds the successor lookup in compact view, where the overflow pill consumes it (FR2)", async () => {
+    // Positive control for the desktop test above: the spy must actually
+    // observe the call, or the desktop assertion would pass vacuously.
+    const spy = vi.spyOn(successorLookup, "buildNextStartColumnLookup");
+    const mounted = await mountCompact();
+    expect(spy).toHaveBeenCalled();
+    unmount(mounted);
+  });
+
+  it("keeps a bar label inside the bar when the bar is wide enough for it on phone", async () => {
+    const mounted = await mountCompact();
+    const label = mounted.container.querySelector('[data-block-id="b2"] [data-scheduling-block-label]');
+    expect(label).toBeTruthy();
+    expect(label.textContent).toContain("Conceptual Design");
+    expect(label.classList.contains("break-words")).toBe(true);
+    expect(label.classList.contains("whitespace-nowrap")).toBe(false);
+    unmount(mounted);
+  });
+
+  it("shows the full project name on its own row in the compact header, never truncated (Slice 3: New Construction showed as New Co...)", async () => {
+    const mounted = await mountCompact([], { projectName: "New Construction" });
+    const title = mounted.container.querySelector("[data-scheduling-compact-header] h1");
+    expect(title).toBeTruthy();
+    expect(title.textContent).toBe("New Construction");
+    expect(title.classList.contains("truncate")).toBe(false);
     unmount(mounted);
   });
 
@@ -801,6 +949,11 @@ describe("SchedulingBoard — phone compact view", () => {
     expect(html).toContain("170px");
     expect(html).toContain("+ Add lane");
     expect(html).toContain("Apply dates");
+    // Desktop keeps a label on every week column -- the monthly-labels rule is
+    // phone-only (Slice 3).
+    const cells = [...mounted.container.querySelectorAll(".sticky.top-0.z-30")];
+    expect(cells.length).toBe(53);
+    expect(cells.filter((c) => c.textContent.trim() !== "").length).toBe(53);
     unmount(mounted);
   });
 });
