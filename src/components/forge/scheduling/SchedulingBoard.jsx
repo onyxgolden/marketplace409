@@ -5,7 +5,7 @@ import SchedulingInspector, { visibleInspectorTabs } from "./SchedulingInspector
 import { usePersistedBoard } from "./usePersistedBoard";
 import { useStaleWhileRevalidate } from "@/hooks/useStaleWhileRevalidate";
 import {
-  LANE_LABEL_WIDTH_PX, MAX_ZOOM_PX, MIN_ZOOM_PX, MILESTONE_COLOR, RELATIONSHIP_TYPES, ROW_HEIGHT_PX,
+  AVG_CHAR_WIDTH_RATIO, BASE_BLOCK_FONT_SIZE_PX, LANE_LABEL_WIDTH_PX, MAX_ZOOM_PX, MIN_ZOOM_PX, MILESTONE_COLOR, RELATIONSHIP_TYPES, ROW_HEIGHT_PX,
   TEXT_COLOR_OPTIONS, TEXT_SIZE_OPTIONS,
   addBlackoutWindow, addBlock, addCalendar, addCustomChip, addDependency, addLane, applyImportedActivities, blackoutDayRuns,
   blockToChip, calendarById, calendarForLane, chipsByCategory, clampIndex, colorForCategory,
@@ -36,6 +36,16 @@ const COMPACT_VIEW_QUERY = "(max-width: 640px)";
 // The two longest names ("Field Execution (cont.)", "Shutdown & Startup")
 // still truncate with a title fallback -- a wider column would eat the timeline.
 const COMPACT_LANE_LABEL_WIDTH_PX = 120;
+
+// Phone Gantt readability floor (2026-12-06, Jason's S26+ catch on the
+// home-construction example): at 360px the 12-month project rendered unreadable --
+// the biweekly date labels overlapped into a jumble and bar labels wrapped
+// vertically inside ~5px bars. A week column narrower than this can't carry a
+// monthly date label (4 weeks x 16px = 64px of clear space for a ~38px "M/D/YY")
+// or a tappable bar, so compact view never renders below it -- a stored
+// weekWidth saved from a desktop fit and Fit-to-project are both clamped to it,
+// in local state only, never persisted.
+const COMPACT_MIN_WEEK_WIDTH_PX = 16;
 
 function useCompactView() {
   const [isCompact, setIsCompact] = useState(false);
@@ -111,7 +121,10 @@ export default function SchedulingBoard({ projectId, wbsEnabled = false }) {
   // focus back) on every parent re-render while the drawer is open.
   const closeViewOptions = useCallback(() => setViewOptionsOpen(false), []);
   const effectiveWeekWidth = isCompactView && compactWeekWidth != null ? compactWeekWidth : board.weekWidth;
-  const weekWidth = effectiveWeekWidth;
+  // Phone floor (see COMPACT_MIN_WEEK_WIDTH_PX): a stored weekWidth from a desktop
+  // fit of a long project can be a few px, which crushes the phone chart exactly
+  // the way Jason's screenshot showed. Desktop keeps the stored width verbatim.
+  const weekWidth = isCompactView ? Math.max(effectiveWeekWidth, COMPACT_MIN_WEEK_WIDTH_PX) : effectiveWeekWidth;
   const laneLabelWidth = isCompactView ? COMPACT_LANE_LABEL_WIDTH_PX : LANE_LABEL_WIDTH_PX;
   const [clipboardStatus, setClipboardStatus] = useState("");
   const [importExcelStatus, setImportExcelStatus] = useState(null); // { type: "success" | "error", message } | null
@@ -315,6 +328,21 @@ export default function SchedulingBoard({ projectId, wbsEnabled = false }) {
   const columnForWeekIdx = useMemo(() => new Map(displayIndices.map((real, compressed) => [real, compressed])), [displayIndices]);
   const resolveColumn = (realIdx) => columnForWeekIdx.get(realIdx) ?? realIdx;
 
+  // Phone date labels: one per month, not one per week. At the phone floor a week
+  // column is 16px but "M/D/YY" needs ~38px, so weekly labels overlap into a
+  // jumble; the first displayed week of each month carries the label and the rest
+  // of the month's cells stay empty, giving each label ~4 columns of clear space.
+  // Desktop is untouched -- every week column keeps its label.
+  const monthStartRealIndices = useMemo(() => {
+    const starts = new Set();
+    let prevMonth = null;
+    for (const realIdx of displayIndices) {
+      const month = weeks[realIdx]?.slice(0, 7) ?? null;
+      if (month !== prevMonth) { starts.add(realIdx); prevMonth = month; }
+    }
+    return starts;
+  }, [displayIndices, weeks]);
+
   // Real (uncompressed) week indices, so the day count stays accurate to actual calendar
   // time spanned even while "hide empty weeks" is compressing which columns render.
   const measureBounds = measure
@@ -479,8 +507,17 @@ export default function SchedulingBoard({ projectId, wbsEnabled = false }) {
   }
 
   function handleFitToProject() {
-    const availableWidth = (boardScrollRef.current?.clientWidth || 0) - laneLabelWidth;
-    const fitted = fitWeekWidthPx(availableWidth, displayIndices.length, 1);
+    const viewportWidth = boardScrollRef.current?.clientWidth || 0;
+    // Desktop keeps the historic behavior (viewport minus the lane column) exactly.
+    // Phone measures the timeline viewport directly: the lane column is a sibling
+    // outside the scroller, so subtracting it again crushed 52 weeks into ~120px
+    // (2px/week) -- the squeeze in Jason's screenshot. And the phone result never
+    // goes below the readability floor: a 12-month project cannot fit legibly in
+    // ~240px, so on phone "fit" means smallest readable, scroll for the rest.
+    const availableWidth = isCompactView ? viewportWidth : viewportWidth - laneLabelWidth;
+    const fitted = isCompactView
+      ? fitWeekWidthPx(availableWidth, displayIndices.length, COMPACT_MIN_WEEK_WIDTH_PX)
+      : fitWeekWidthPx(availableWidth, displayIndices.length, 1);
     // Phone fit is a view-only change: local state only, never setBoard (autosave
     // would persist it as a board edit). Desktop keeps the existing behavior.
     if (isCompactView) setCompactWeekWidth(fitted);
@@ -1059,9 +1096,11 @@ export default function SchedulingBoard({ projectId, wbsEnabled = false }) {
               {board.lanes.map((lane) => (
                 <div key={lane.id} style={{ height: ROW_HEIGHT_PX }} className="flex flex-col justify-center gap-0.5 border-b border-slate-300 bg-slate-200 px-2.5 text-xs font-bold">
                   {isCompactView ? (
-                    // Phone: name only, truncated -- the insert/delete buttons and the
-                    // work-calendar select are mutations, so they are not rendered here.
-                    <span className="truncate" title={lane.name}>{lane.name}</span>
+                    // Phone: the name wraps to two lines instead of truncating --
+                    // "Design & Engineering" and "Interior & Exterior Finishes"
+                    // both fit in two lines at 120px, and the title attribute
+                    // keeps the full name for anything longer than that.
+                    <span data-scheduling-lane-label className="line-clamp-2 leading-tight" title={lane.name}>{lane.name}</span>
                   ) : (
                     <>
                   <div className="flex items-center justify-between">
@@ -1091,8 +1130,8 @@ export default function SchedulingBoard({ projectId, wbsEnabled = false }) {
               const isMeasured = measureBounds && realIdx >= measureBounds.minRealIdx && realIdx <= measureBounds.maxRealIdx;
               return (
                 <div key={weeks[realIdx]} onMouseDown={(e) => startMeasure(e, realIdx)} title="Drag to measure a day span"
-                  className={`sticky top-0 z-30 flex cursor-crosshair items-center justify-center border-r border-b border-slate-800 font-mono text-[10.5px] select-none ${isMeasured ? "bg-amber-600 text-slate-950" : "bg-slate-950 text-slate-300"}`}>
-                  {formatWeek(weeks[realIdx])}
+                  className={`sticky top-0 z-30 flex cursor-crosshair items-center justify-center border-r border-b border-slate-800 font-mono text-[10.5px] whitespace-nowrap select-none ${isMeasured ? "bg-amber-600 text-slate-950" : "bg-slate-950 text-slate-300"}`}>
+                  {!isCompactView || monthStartRealIndices.has(realIdx) ? formatWeek(weeks[realIdx]) : null}
                 </div>
               );
             })}
@@ -1233,21 +1272,24 @@ function Field({ label, children }) {
   return <div className="flex flex-col gap-0.5"><label className="text-[10px] font-bold uppercase tracking-wide text-slate-400">{label}</label>{children}</div>;
 }
 
-// Phone header (Slice 1): project identity + date range + data date in two short
-// rows, a Today action, and the View options trigger. The name is text, not an
-// input, and the date form stays on desktop -- nothing here writes.
+// Phone header (Slice 1, layout fixed Slice 3): project identity + date range +
+// data date, with the controls on their own row. The name used to share one row
+// with View-only / Today / View options, which truncated "New Construction" to
+// "New Co..." -- it now gets the full width and wraps at word boundaries, so a
+// project name is never cut mid-word on a phone. The name is text, not an input,
+// and the date form stays on desktop -- nothing here writes.
 function CompactHeader({ projectName, startDate, endDate, onOpenViewOptions, viewOptionsOpen, triggerRef, onGoToDataDate }) {
   return (
     <div className="shrink-0 border-b border-slate-200 bg-slate-950 px-3 py-2 text-white" data-scheduling-compact-header>
-      <div className="flex items-center gap-2">
-        <h1 className="min-w-0 flex-1 truncate text-sm font-black" title={projectName}>{projectName}</h1>
+      <h1 className="text-sm leading-tight font-black" title={projectName}>{projectName}</h1>
+      <div className="mt-1.5 flex items-center gap-2">
         <span className="shrink-0 rounded-full bg-slate-800 px-2 py-0.5 text-[10px] font-bold text-slate-300">View-only</span>
         <button type="button" onClick={onGoToDataDate} title="Scroll the timeline to today"
           className="shrink-0 rounded border border-slate-700 px-2.5 py-1 text-xs font-bold">Today</button>
         <button ref={triggerRef} type="button" onClick={onOpenViewOptions} aria-expanded={viewOptionsOpen} aria-controls="scheduling-view-options"
           className="shrink-0 rounded border border-slate-700 px-2.5 py-1 text-xs font-bold">View options</button>
       </div>
-      <p className="mt-0.5 truncate text-[11px] text-slate-400">
+      <p className="mt-1 truncate text-[11px] text-slate-400">
         {formatWeek(startDate)} – {formatWeek(endDate)} · Data date {formatWeek(todayISO())}
       </p>
     </div>
@@ -1531,14 +1573,23 @@ function BlockElement({ block, weekWidth, laneIdx, startColumn, selected, select
   const barWidth = block.duration * weekWidth - 4;
   const barHeight = ROW_HEIGHT_PX - 10;
   const fontSize = fitBlockFontSizePx(block.label, barWidth, barHeight, block.fontSize);
+  // Phone: a label that can't fit inside its bar at the fitted size used to wrap
+  // vertically inside a ~5px bar ("A 1 0 1 0 L o t ..."). On phone it renders
+  // horizontally beside the bar instead, on the same white pill milestone labels
+  // use, at the base size -- the bar itself and the tap-to-view behavior are
+  // unchanged. Desktop keeps the in-bar wrapping exactly as before.
+  const labelText = `${block.taskCode} ${block.label}`;
+  const labelOverflowsBar = readOnly && labelText.length * fontSize * AVG_CHAR_WIDTH_RATIO > barWidth - 16;
+  const labelFontSize = labelOverflowsBar ? (block.fontSize || BASE_BLOCK_FONT_SIZE_PX) : fontSize;
   return (
     <div data-block-id={block.id} onMouseDown={readOnly ? undefined : onMouseDownMove} onClick={readOnly ? onSelect : undefined} onContextMenu={handleContextMenu}
       className={`group absolute flex items-center rounded-md px-2 text-slate-950 shadow ${readOnly ? "cursor-pointer" : "cursor-grab"} ${onCriticalPath ? "border-2 border-red-600" : "border border-black/15"} ${selectedRing}`}
       style={{ left: startColumn * weekWidth + 2, top: laneIdx * ROW_HEIGHT_PX + 5, width: barWidth, height: barHeight, background: colorForCategory(block.category) }}>
       {/* min-w-0 lets this flex child actually shrink below its unwrapped text width -- without it,
           flexbox's default min-width:auto keeps it at max-content size and text never wraps. */}
-      <span onDoubleClick={readOnly ? undefined : onRename} className="min-w-0 break-words"
-        style={{ fontSize: `${fontSize}px`, lineHeight: 1.15, fontWeight: block.bold ? 700 : 400, color: block.textColor || undefined }}>
+      <span data-scheduling-block-label onDoubleClick={readOnly ? undefined : onRename}
+        className={labelOverflowsBar ? "rounded bg-white/85 px-1 whitespace-nowrap" : "min-w-0 break-words"}
+        style={{ fontSize: `${labelFontSize}px`, lineHeight: 1.15, fontWeight: block.bold ? 700 : 400, color: block.textColor || undefined }}>
         <span className="mr-1 font-mono opacity-60">{block.taskCode}</span>{block.label}
       </span>
       {!readOnly && (

@@ -290,7 +290,7 @@ export const MAX_ZOOM_PX = 160;
 
 export const BASE_BLOCK_FONT_SIZE_PX = 11.5;
 export const MIN_BLOCK_FONT_SIZE_PX = 8;
-const AVG_CHAR_WIDTH_RATIO = 0.58; // rough glyph width as a fraction of font-size, for bold sans-serif
+export const AVG_CHAR_WIDTH_RATIO = 0.58; // rough glyph width as a fraction of font-size, for bold sans-serif
 const LINE_HEIGHT_RATIO = 1.2;
 
 // How large a bar's label can render before it needs to shrink to fit, given the bar's
