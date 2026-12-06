@@ -1197,9 +1197,21 @@ export default function SchedulingBoard({ projectId, wbsEnabled = false }) {
               </svg>
               {board.blocks.map((block) => {
                 const selectionIndex = selectedBlockIds.indexOf(block.id);
+                const startColumn = resolveColumn(block.startIdx);
+                // FR1: the next activity starting after this one in the same lane
+                // bounds its overflow label -- the pill may extend into empty lane
+                // space but must stop before the following bar or diamond (see
+                // BlockElement). Resolved columns, so the compressed mapping is
+                // respected. Milestones count as successors: their diamond is a
+                // real collision target too.
+                const nextStartColumn = board.blocks.reduce((nearest, other) => {
+                  if (other.laneId !== block.laneId || other.id === block.id) return nearest;
+                  const otherColumn = resolveColumn(other.startIdx);
+                  return otherColumn > startColumn && (nearest === null || otherColumn < nearest) ? otherColumn : nearest;
+                }, null);
                 return (
                   <BlockElement key={block.id} block={block} weekWidth={weekWidth} laneIdx={laneIndexOf(board, block.laneId)}
-                    startColumn={resolveColumn(block.startIdx)} onCriticalPath={criticalBlockIds.has(block.id)}
+                    startColumn={startColumn} nextStartColumn={nextStartColumn} onCriticalPath={criticalBlockIds.has(block.id)}
                     selected={selectionIndex !== -1} selectionOrder={selectedBlockIds.length > 1 && selectionIndex !== -1 ? selectionIndex + 1 : null}
                     readOnly={isCompactView} onSelect={() => setSelectedBlockIds([block.id])}
                     onMouseDownMove={(e) => startMoveBlock(e, block)} onMouseDownResize={(e) => startResizeBlock(e, block)}
@@ -1543,7 +1555,7 @@ function MultiSelectLinkBar({ board, selectedBlockIds, onLink, onClear }) {
   );
 }
 
-function BlockElement({ block, weekWidth, laneIdx, startColumn, selected, selectionOrder, onCriticalPath, onMouseDownMove, onMouseDownResize, onMouseDownResizeStart, onRename, onDelete, onContextMenu, readOnly, onSelect }) {
+function BlockElement({ block, weekWidth, laneIdx, startColumn, nextStartColumn, selected, selectionOrder, onCriticalPath, onMouseDownMove, onMouseDownResize, onMouseDownResizeStart, onRename, onDelete, onContextMenu, readOnly, onSelect }) {
   const selectedRing = selected ? "ring-2 ring-sky-500 ring-offset-1" : "";
   const criticalBorder = onCriticalPath ? "border-red-600" : "border-slate-900";
   function handleContextMenu(event) {
@@ -1581,17 +1593,36 @@ function BlockElement({ block, weekWidth, laneIdx, startColumn, selected, select
   const labelText = `${block.taskCode} ${block.label}`;
   const labelOverflowsBar = readOnly && labelText.length * fontSize * AVG_CHAR_WIDTH_RATIO > barWidth - 16;
   const labelFontSize = labelOverflowsBar ? (block.fontSize || BASE_BLOCK_FONT_SIZE_PX) : fontSize;
+  // FR1: an overflow pill is bounded by the gap to the next same-lane
+  // activity. The pill starts 8px inside the bar (the bar's px-2) and must
+  // stop 2px short of the next block's left edge, so it can never paint over
+  // the following bar, diamond, or label. No successor means no bound, and
+  // the full pill shows as before. A pill narrower than a 5-character task
+  // code plus an ellipsis carries no information, so it is suppressed
+  // entirely -- the full name stays available in the tap-to-view detail
+  // sheet. Desktop never reaches this branch: labelOverflowsBar is false
+  // there (readOnly is the compact view).
+  const labelMaxWidthPx = labelOverflowsBar && nextStartColumn !== null && nextStartColumn !== undefined
+    ? Math.max(0, (nextStartColumn - startColumn) * weekWidth - 12)
+    : null;
+  const minPillWidthPx = Math.ceil(6 * labelFontSize * AVG_CHAR_WIDTH_RATIO) + 8;
+  const suppressOverflowLabel = labelMaxWidthPx !== null && labelMaxWidthPx < minPillWidthPx;
   return (
     <div data-block-id={block.id} onMouseDown={readOnly ? undefined : onMouseDownMove} onClick={readOnly ? onSelect : undefined} onContextMenu={handleContextMenu}
       className={`group absolute flex items-center rounded-md px-2 text-slate-950 shadow ${readOnly ? "cursor-pointer" : "cursor-grab"} ${onCriticalPath ? "border-2 border-red-600" : "border border-black/15"} ${selectedRing}`}
       style={{ left: startColumn * weekWidth + 2, top: laneIdx * ROW_HEIGHT_PX + 5, width: barWidth, height: barHeight, background: colorForCategory(block.category) }}>
       {/* min-w-0 lets this flex child actually shrink below its unwrapped text width -- without it,
           flexbox's default min-width:auto keeps it at max-content size and text never wraps. */}
-      <span data-scheduling-block-label onDoubleClick={readOnly ? undefined : onRename}
-        className={labelOverflowsBar ? "rounded bg-white/85 px-1 whitespace-nowrap" : "min-w-0 break-words"}
-        style={{ fontSize: `${labelFontSize}px`, lineHeight: 1.15, fontWeight: block.bold ? 700 : 400, color: block.textColor || undefined }}>
+      {/* The overflow pill needs shrink-0 as well: with overflow-hidden its automatic minimum
+          size is 0, so flex-shrink would otherwise clip it to the bar instead of letting it
+          extend into the gap up to maxWidth. */}
+      {!suppressOverflowLabel && (
+      <span data-scheduling-block-label onDoubleClick={readOnly ? undefined : onRename} title={labelMaxWidthPx !== null ? labelText : undefined}
+        className={labelOverflowsBar ? "rounded bg-white/85 px-1 whitespace-nowrap overflow-hidden text-ellipsis shrink-0" : "min-w-0 break-words"}
+        style={{ fontSize: `${labelFontSize}px`, lineHeight: 1.15, fontWeight: block.bold ? 700 : 400, color: block.textColor || undefined, ...(labelMaxWidthPx !== null ? { maxWidth: `${labelMaxWidthPx}px` } : {}) }}>
         <span className="mr-1 font-mono opacity-60">{block.taskCode}</span>{block.label}
       </span>
+      )}
       {!readOnly && (
       <>
       <div data-role="resize-handle-start" onMouseDown={onMouseDownResizeStart} className="absolute top-0 bottom-0 left-0 w-2.5 cursor-ew-resize" />

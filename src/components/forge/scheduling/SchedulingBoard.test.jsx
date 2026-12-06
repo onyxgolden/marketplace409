@@ -823,6 +823,50 @@ describe("SchedulingBoard — phone compact view", () => {
     expect(label.textContent).toContain("Conceptual Design");
     expect(label.classList.contains("whitespace-nowrap")).toBe(true);
     expect(label.classList.contains("break-words")).toBe(false);
+    // No same-lane successor, so the pill is unbounded: no maxWidth, no title.
+    expect(label.style.maxWidth).toBe("");
+    expect(label.getAttribute("title")).toBeNull();
+    unmount(mounted);
+  });
+
+  it("suppresses an overflow pill that cannot show even a task code before the next activity in the same lane (FR1)", async () => {
+    // A1010 is a one-week bar (12px at the 16px/week floor) whose ~155px label
+    // would run straight across A1020, starting one week later in the same lane.
+    // The gap allows only 4px of pill -- below the task-code minimum -- so the
+    // pill is suppressed and the full name stays in the tap-to-view sheet.
+    const mounted = await mountCompact([], {
+      weekWidth: 4,
+      blocks: [
+        { id: "b2", taskCode: "A1010", label: "Lot / Land Search", category: "gov", milestone: false, duration: 1, startIdx: 5, laneId: "lane_eng", fontSize: null, textColor: null, bold: true },
+        { id: "b3", taskCode: "A1020", label: "Land Purchase Contract", category: "gov", milestone: false, duration: 2, startIdx: 6, laneId: "lane_eng", fontSize: null, textColor: null, bold: true },
+      ],
+    });
+    expect(mounted.container.querySelector('[data-block-id="b2"]')).toBeTruthy();
+    expect(mounted.container.querySelector('[data-block-id="b2"] [data-scheduling-block-label]')).toBeNull();
+    const next = mounted.container.querySelector('[data-block-id="b3"]');
+    expect(next).toBeTruthy();
+    expect(next.querySelector("[data-scheduling-block-label]").textContent).toContain("Land Purchase Contract");
+    unmount(mounted);
+  });
+
+  it("truncates an overflow pill with an ellipsis and full-name title when the next activity is close but not adjacent (FR1)", async () => {
+    // Same one-week A1010, but A1020 starts seven weeks later: the pill gets
+    // 7*16 - 12 = 100px of lane -- short of its ~155px natural width, so it
+    // is cut with an ellipsis instead of painting over the next activity.
+    const mounted = await mountCompact([], {
+      weekWidth: 4,
+      blocks: [
+        { id: "b2", taskCode: "A1010", label: "Lot / Land Search", category: "gov", milestone: false, duration: 1, startIdx: 5, laneId: "lane_eng", fontSize: null, textColor: null, bold: true },
+        { id: "b3", taskCode: "A1020", label: "Land Purchase Contract", category: "gov", milestone: false, duration: 2, startIdx: 12, laneId: "lane_eng", fontSize: null, textColor: null, bold: true },
+      ],
+    });
+    const label = mounted.container.querySelector('[data-block-id="b2"] [data-scheduling-block-label]');
+    expect(label).toBeTruthy();
+    expect(label.style.maxWidth).toBe("100px");
+    expect(label.classList.contains("text-ellipsis")).toBe(true);
+    expect(label.classList.contains("whitespace-nowrap")).toBe(true);
+    expect(label.getAttribute("title")).toBe("A1010 Lot / Land Search");
+    expect(mounted.container.querySelector('[data-block-id="b3"]')).toBeTruthy();
     unmount(mounted);
   });
 
