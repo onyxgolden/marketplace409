@@ -3532,10 +3532,27 @@ pub enum StoreLockProbe {
     /// — dropping it releases the lock. The process-local mutex
     /// is NOT held yet; the guard constructor takes it.
     Acquired(std::fs::File),
-    /// The OS reported `WouldBlock` — another process holds the
+    /// The OS reported lock contention — another process holds the
     /// lock right now. This is observed contention, not an
     /// intention to acquire.
     Contended,
+}
+
+/// Whether an OS file-lock error means "another process holds the
+/// lock right now" (observed contention, not a failure). Rust's
+/// stdlib maps POSIX `EWOULDBLOCK` to `ErrorKind::WouldBlock`, but
+/// on Windows `fs2`'s `try_lock_exclusive()` surfaces a contended
+/// lock as raw OS error 33 (`ERROR_LOCK_VIOLATION`), which stdlib
+/// does NOT map to `WouldBlock` — so a `WouldBlock`-only check
+/// classifies every genuinely contended Windows lock as a plain
+/// error. Accept both, so the same contention is classified the
+/// same on both platforms. (FR23: the FR18/FR19 contention probe
+/// failed on real Windows for exactly this reason — raw OS error 33
+/// fell through to the generic error arm.) Raw 33 cannot arise
+/// from a POSIX lock call (it is `EDOM` there), so the extra check
+/// is inert off Windows.
+fn is_lock_contention(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::WouldBlock || e.raw_os_error() == Some(33)
 }
 
 /// Test-only (fix round 19): probe the store lock without
@@ -3546,7 +3563,9 @@ pub enum StoreLockProbe {
 /// faults as `store_lock_file`: `fail_lock` is a typed error,
 /// `bypass_lock` returns the file unlocked as `Acquired` (no OS
 /// exclusion is in force, so there is nothing to contend with).
-/// Returns `Contended` only when the OS reports `WouldBlock`.
+/// Returns `Contended` only when the OS reports contention
+/// (`WouldBlock`, or raw OS error 33 on Windows — see
+/// `is_lock_contention`).
 /// Any other failure is a plain error string — the caller fails
 /// closed. `pub` (not `pub(crate)`) so the binary crate's tests
 /// can use it — the same `#[cfg(any(test, feature = "test-support"))] pub` pattern as the fault
@@ -3565,7 +3584,7 @@ pub fn probe_store_lock(dir: &Path) -> Result<StoreLockProbe, String> {
     }
     match file.try_lock_exclusive() {
         Ok(()) => Ok(StoreLockProbe::Acquired(file)),
-        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(StoreLockProbe::Contended),
+        Err(e) if is_lock_contention(&e) => Ok(StoreLockProbe::Contended),
         Err(e) => Err(format!("record store lock failed: {e}")),
     }
 }
@@ -3610,7 +3629,8 @@ fn record_store_lock() -> StoreLockGuard {
 /// The bounded caller (a takeover, a repair) uses this so a
 /// stalled filesystem can never make it wait unbounded; the
 /// durable worker (a terminal commit) keeps the blocking
-/// acquisition. Retries on `WouldBlock` contention only. FR7
+/// acquisition. Retries on lock contention only (`WouldBlock`, or
+/// raw OS error 33 on Windows — see `is_lock_contention`). FR7
 /// P1.1: a plain I/O error opening the lock file, or a
 /// non-`WouldBlock` OS lock error, is a typed
 /// [`StoreLockError`] — never a silent degrade to
@@ -3655,7 +3675,7 @@ fn try_record_store_lock_for(
                     }
                     match f.try_lock_exclusive() {
                         Ok(()) => Some(f),
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        Err(e) if is_lock_contention(&e) => {
                             // Another process holds the file lock;
                             // drop the process mutex and retry
                             // until the bound.
@@ -16735,6 +16755,32 @@ mod tests {
             "a second bypassed probe must also acquire — there is no exclusion to contend with"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // FR23 — the Windows lock-contention classification: on real
+    // Windows a contended `fs2` lock surfaces as raw OS error 33
+    // (`ERROR_LOCK_VIOLATION`), which stdlib does NOT map to
+    // `WouldBlock` — so the classifier must accept the raw code,
+    // not only the kind. A synthetic error carrying raw 33 must
+    // classify as contention on every platform (the raw code is
+    // stored as given), and a non-contention error must not.
+    #[test]
+    fn fr23_lock_contention_accepts_raw_os_error_33() {
+        let win = std::io::Error::from_raw_os_error(33);
+        assert!(
+            is_lock_contention(&win),
+            "raw OS error 33 (Windows ERROR_LOCK_VIOLATION) must classify as contention"
+        );
+        let would_block = std::io::Error::from(std::io::ErrorKind::WouldBlock);
+        assert!(
+            is_lock_contention(&would_block),
+            "WouldBlock must still classify as contention"
+        );
+        let other = std::io::Error::from_raw_os_error(2);
+        assert!(
+            !is_lock_contention(&other),
+            "a non-contention error (raw 2) must not classify as contention"
+        );
     }
 
     // ------------------------------------------------------------------

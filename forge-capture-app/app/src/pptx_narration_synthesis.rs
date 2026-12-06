@@ -9233,6 +9233,7 @@ mod tests {
         let (jobs, store) = test_jobs();
         let key: JobKey = ("proj-fr13-launch".to_string(), "step-launch".to_string());
         let attempt_id = unique_attempt("att-fr13-launch");
+        ensure_project_dir("proj-fr13-launch");
 
         // Proved empty: no tree remains, so the failure is ordinary
         // and the key is free.
@@ -9583,6 +9584,7 @@ mod tests {
         let (jobs, store) = test_jobs();
         let key: JobKey = ("proj-fr14-gate-ok".to_string(), "step-gate-ok".to_string());
         let attempt_id = unique_attempt("att-fr14-gate-ok");
+        ensure_project_dir("proj-fr14-gate-ok");
         let mut owned = spawn_sleeper(30);
         // No fault: proof must succeed. Pre-kill the sleeper so
         // `wait_tree_empty` returns at once instead of waiting out
@@ -9705,6 +9707,7 @@ mod tests {
             "step-shutdown-fin".to_string(),
         );
         let attempt_id = unique_attempt("att-fr14-shutdown-fin");
+        ensure_project_dir("proj-fr14-shutdown-fin");
         jobs.0.lock().unwrap().insert(
             key.clone(),
             Slot {
@@ -10169,6 +10172,7 @@ mod tests {
         let key: JobKey = ("proj-fr15-final".to_string(), "step-final".to_string());
         let attempt_id = unique_attempt("att-fr15-final");
         let token = "req-fr15-final";
+        ensure_project_dir("proj-fr15-final");
         try_reserve(&jobs, &store, &key, &attempt_id, PRESENTER, token)
             .expect("reservation must succeed");
         let mut owned = spawn_sleeper(30);
@@ -10248,6 +10252,7 @@ mod tests {
         );
         let attempt_id = unique_attempt("att-fr15-terminal-fail");
         let token = "req-fr15-terminal-fail";
+        ensure_project_dir("proj-fr15-terminal-fail");
         try_reserve(&jobs, &store, &key, &attempt_id, PRESENTER, token)
             .expect("reservation must succeed");
         let mut owned = spawn_sleeper(30);
@@ -11400,6 +11405,7 @@ mod tests {
         let key: JobKey = ("proj-fr18-race".to_string(), "step-fr18-race".to_string());
         let attempt_a = unique_attempt("att-fr18-race-a");
         let attempt_b = unique_attempt("att-fr18-race-b");
+        ensure_project_dir("proj-fr18-race");
         let mut helper_a = spawn_helper(
             "reserve_with_rendezvous",
             "none",
