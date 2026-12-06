@@ -7,6 +7,7 @@ import { validateFundTransferInput } from "@/application/rental/fundTransfers";
 import BankReconciliationPanel from "./BankReconciliationPanel";
 import TransactionForm from "./TransactionForm";
 import CorrectPaymentDialog from "./CorrectPaymentDialog";
+import { invalidateRentalDashboardPayload } from "./useRentalDashboardPayload";
 import { ColumnFilterInput, ColumnFilterTitle, ColumnSortButton, checkSortValue, dateSortValue, useColumnFilters } from "./ColumnFilter";
 
 const money = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
@@ -339,6 +340,10 @@ export default function BankLedgerPage({ onNavigate = null }) {
         ? "Transfer deleted — both legs were removed."
         : "Transaction deleted.");
       await refresh();
+      // Confirmed financial-event delete (a Summary input): drop the cached
+      // dashboard payload so the next read refetches (FR1 P1.3). A transfer
+      // delete invalidates harmlessly alongside it (just a refetch).
+      invalidateRentalDashboardPayload();
     } catch (caught) {
       setEditError(caught.message);
     }
@@ -754,7 +759,7 @@ export default function BankLedgerPage({ onNavigate = null }) {
       )}
 
       {correctPaymentId && (
-        <CorrectPaymentDialog paymentId={correctPaymentId} onClose={() => setCorrectPaymentId(null)} onDone={() => refresh()} />
+        <CorrectPaymentDialog paymentId={correctPaymentId} onClose={() => setCorrectPaymentId(null)} onDone={() => { refresh(); invalidateRentalDashboardPayload(); }} />
       )}
       {editingEvent && (
         <Modal title="Edit transaction" onClose={() => setEditingEvent(null)} wide>

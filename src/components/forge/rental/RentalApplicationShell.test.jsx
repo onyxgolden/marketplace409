@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearSWRCache, fetchWithDedupe, seedCacheEntry } from "../../../hooks/swrCache";
 import RentalApplicationShell, { applyTerminologyToNavigation, buildRentalSurface, HIDEABLE_SIDEBAR_SECTIONS, RENTAL_FUNCTIONS, RENTAL_NAVIGATION, resolveRentalSectionParam } from "./RentalApplicationShell.jsx";
 import { resolveRentalRecordContextParam } from "./rentalRecordParam.js";
-import { RENTAL_DASHBOARD_PAYLOAD_SWR_KEY } from "./useRentalDashboardPayload.js";
+import { getRentalDashboardPayloadSwrKey } from "./useRentalDashboardPayload.js";
 import RentalSetupWizardPanel, { SETUP_WIZARD_DISMISSAL_STORAGE_KEY } from "./RentalSetupWizardPanel.jsx";
 import { buildSetupWizardStatus } from "@/application/rental/setupWizard";
 import RentalPageClient from "./RentalPageClient.jsx";
@@ -334,7 +334,7 @@ describe("RentalPageClient record-context URL sync", () => {
   beforeEach(() => {
     // The dashboard overview hydrates from the shared SWR cache -- seed it so
     // the DOM mounts below never attempt a real network fetch.
-    seedCacheEntry(RENTAL_DASHBOARD_PAYLOAD_SWR_KEY, {
+    seedCacheEntry(getRentalDashboardPayloadSwrKey(), {
       rentalBody: { units: [], leases: [] },
       reports: { available: true, report: { summary: { openBalanceCents: 0, overdueBalanceCents: 0 } } },
     });

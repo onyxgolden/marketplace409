@@ -2,7 +2,7 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { clearSWRCache, fetchWithDedupe } from "../../../hooks/swrCache";
+import { clearSWRCache, fetchWithDedupe, setCacheIdentity } from "../../../hooks/swrCache";
 import { resetRentalSummaryClient } from "./rentalSummaryClient";
 import { buildRentalSurface } from "./RentalApplicationShell";
 import RentalPageClient from "./RentalPageClient";
@@ -212,7 +212,11 @@ describe("buildRentalSurface view-filter plumbing", () => {
 
 describe("RentalPageClient exception deep-linking", () => {
   let mounted;
-  beforeEach(() => { clearSWRCache(); });
+  // FR2 (P1.3): the shared client validates the response's acting user
+  // against the trusted actor — the test session signs in as the stub's
+  // user, the same precondition the SWRIdentityBridge provides in
+  // production.
+  beforeEach(() => { clearSWRCache(); setCacheIdentity("user_1"); });
   afterEach(() => {
     if (mounted) { unmount(mounted); mounted = null; }
     vi.unstubAllGlobals();
@@ -222,6 +226,8 @@ describe("RentalPageClient exception deep-linking", () => {
 
   it("clicking an action-needed exception box lands on the filtered queue, and Show all clears it", async () => {
     const rentalBody = {
+      actingUserId: "user_1",
+      canonicalOwnerId: "owner_1",
       units: [
         { id: "u1", label: "Unit 1", property_id: "p1" },
         { id: "u2", label: "Unit 2", property_id: "p1" },
@@ -235,7 +241,7 @@ describe("RentalPageClient exception deep-linking", () => {
     vi.stubGlobal("fetch", async (url) => {
       if (url === "/api/rental?surface=summary") return { ok: true, json: async () => rentalBody };
       if (url === "/api/rental/reports") {
-        return { ok: true, json: async () => ({ report: { summary: { overdueBalanceCents: 0, openBalanceCents: 0 } } }) };
+        return { ok: true, json: async () => ({ report: { summary: { overdueBalanceCents: 0, openBalanceCents: 0 } }, actingUserId: "user_1", canonicalOwnerId: "owner_1" }) };
       }
       throw new Error(`unexpected fetch ${url}`);
     });
@@ -264,6 +270,8 @@ describe("RentalPageClient exception deep-linking", () => {
 
   it("clicking the vacancy box lands on the properties queue filtered to vacant units", async () => {
     const rentalBody = {
+      actingUserId: "user_1",
+      canonicalOwnerId: "owner_1",
       units: [
         { id: "u1", label: "Occupied House", property_id: "p1" },
         { id: "u2", label: "Vacant House", property_id: "p1" },
@@ -277,7 +285,7 @@ describe("RentalPageClient exception deep-linking", () => {
     vi.stubGlobal("fetch", async (url) => {
       if (url === "/api/rental?surface=summary") return { ok: true, json: async () => rentalBody };
       if (url === "/api/rental/reports") {
-        return { ok: true, json: async () => ({ report: { summary: { overdueBalanceCents: 0, openBalanceCents: 0 } } }) };
+        return { ok: true, json: async () => ({ report: { summary: { overdueBalanceCents: 0, openBalanceCents: 0 } }, actingUserId: "user_1", canonicalOwnerId: "owner_1" }) };
       }
       throw new Error(`unexpected fetch ${url}`);
     });
