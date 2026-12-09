@@ -105,6 +105,11 @@ describe("rent charge generation cron", () => {
     expect(response.status).toBe(200);
     // 0-day window: next month's charge only appears once its month starts (as current period)
     expect(body.processed).toBe(1);
+    // Healthy run with zero matured charges: "ok", not "partial" — the
+    // failure signal must be distinguishable from this exact shape.
+    expect(body.status).toBe("ok");
+    expect(body.maturityTransitionFailed).toBe(false);
+    expect(body.maturedToDue).toBe(0);
     expect(charges.upsert).toHaveBeenCalledTimes(1);
   });
 
@@ -493,6 +498,11 @@ describe("scheduled-charge maturity transition", () => {
     const { response, body } = await runWith(charges);
     expect(response.status).toBe(200);
     expect(body.maturedToDue).toBe(1);
+    // Healthy run: the success signal is explicit, so a later failure
+    // (status "partial") cannot be confused with this shape.
+    expect(body.status).toBe("ok");
+    expect(body.maturityTransitionFailed).toBe(false);
+    expect(body).not.toHaveProperty("maturityTransitionError");
     expect(charges.__rows.find((row) => row.id === "past").status).toBe("due");
     expect(charges.__rows.find((row) => row.id === "future").status).toBe("scheduled");
     expect(charges.__rows.find((row) => row.id === "voided").status).toBe("scheduled");
@@ -520,5 +530,34 @@ describe("scheduled-charge maturity transition", () => {
     expect(body.processed).toBe(1);
     expect(body.maturedToDue).toBe(0);
     expect(charges.upsert).toHaveBeenCalledTimes(1);
+    // Caller-visible failure contract: a failed transition must NOT look
+    // like a healthy run with zero matured charges.
+    expect(body.status).toBe("partial");
+    expect(body.maturityTransitionFailed).toBe(true);
+    expect(body.maturityTransitionError).toBe("db down");
+  });
+
+  it("reports a degraded partial run when the maturity transition returns a database error", async () => {
+    const schedules = chain({ data: [{ owner_id: "owner_1", id: "schedule_1", lease_id: "lease_1", status: "active", amount_cents: 150000,
+      currency_code: "USD", due_day: 1, effective_start_date: "2020-01-01", effective_end_date: null,
+      created_at: "2020-01-01T00:00:00Z", updated_at: "2020-01-01T00:00:00Z",
+      collection_mode: "forge", collection_provider: null, forge_cutover_date: "2020-01-01", early_pay_days: 0 }], error: null });
+    const charges = chain({ error: null });
+    // The maturity update is the only rent_charges call that uses .update();
+    // make it resolve a database error while every other query succeeds.
+    const failingUpdate = chain({ data: null, error: { message: "maturity update rejected" } });
+    charges.update = vi.fn(() => failingUpdate);
+    createRentalWebhookClient.mockReturnValue(db({ settings: settingsChain(["owner_1"]), schedules, charges }));
+
+    const response = await GET(request({ authorization: "Bearer cron-secret" }));
+    const body = await response.json();
+    expect(response.status).toBe(200);
+    expect(body.success).toBe(true);
+    expect(body.processed).toBe(1);
+    expect(body.maturedToDue).toBe(0);
+    expect(charges.upsert).toHaveBeenCalledTimes(1);
+    expect(body.status).toBe("partial");
+    expect(body.maturityTransitionFailed).toBe(true);
+    expect(body.maturityTransitionError).toBe("maturity update rejected");
   });
 });

@@ -62,7 +62,7 @@ export async function GET(request) {
     const enabledOwnerIds = (enabledSettings || []).map((row) => row.owner_id);
 
     if (enabledOwnerIds.length === 0) {
-      return NextResponse.json({ success: true, period, scheduleCount: 0, processed: 0, failed: 0, skippedExistingRent: 0, creditsApplied: 0, maturedToDue: 0 });
+      return NextResponse.json({ success: true, status: "ok", period, scheduleCount: 0, processed: 0, failed: 0, skippedExistingRent: 0, creditsApplied: 0, maturedToDue: 0, maturityTransitionFailed: false });
     }
 
     // Scheduled charges whose due date has arrived must become due. A charge
@@ -76,8 +76,14 @@ export async function GET(request) {
     // charges stay "scheduled" (the lte predicate), voided rows never
     // transition, and the update is idempotent across daily runs. A failure
     // here must not block generation of new charges, so it logs and the run
-    // continues with maturedToDue 0.
+    // continues — but the response then carries a degraded signal (status
+    // "partial" + maturityTransitionFailed + maturityTransitionError) so the
+    // failure cannot be confused with a healthy run that simply had zero
+    // matured charges: this transition is the only step making matured
+    // scheduled rent visible to autopay/late fees, and a silent failure
+    // would reproduce the collection outage while monitoring shows success.
     let maturedToDue = 0;
+    let maturityTransitionError = null;
     try {
       const { data: matured, error: matureError } = await db.from("rent_charges")
         .update({ status: "due", updated_at: now.toISOString() })
@@ -90,6 +96,11 @@ export async function GET(request) {
       if (matureError) throw matureError;
       maturedToDue = (matured || []).length;
     } catch (matureError) {
+      // Supabase errors are plain { message, code, ... } objects, not Error
+      // instances — read .message off either shape so the degraded signal
+      // carries the real reason instead of "[object Object]".
+      const message = matureError instanceof Error ? matureError.message : matureError?.message;
+      maturityTransitionError = typeof message === "string" && message.length > 0 ? message : String(matureError);
       console.error("Scheduled-charge maturity transition failed", matureError);
     }
 
@@ -170,7 +181,7 @@ export async function GET(request) {
         console.error("Rent charge generation failed for schedule", row.id, scheduleError);
       }
     }
-    return NextResponse.json({ success: true, period, nextPeriod, scheduleCount: (schedules || []).length, processed, failed, skippedExistingRent, creditsApplied, maturedToDue });
+    return NextResponse.json({ success: true, status: maturityTransitionError ? "partial" : "ok", period, nextPeriod, scheduleCount: (schedules || []).length, processed, failed, skippedExistingRent, creditsApplied, maturedToDue, maturityTransitionFailed: Boolean(maturityTransitionError), ...(maturityTransitionError ? { maturityTransitionError } : {}) });
   } catch (error) {
     console.error("Rent charge generation cron error", error);
     return NextResponse.json({ error: "Unable to generate rent charges." }, { status: 500 });

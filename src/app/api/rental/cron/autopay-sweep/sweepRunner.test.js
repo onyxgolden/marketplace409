@@ -5,12 +5,6 @@ vi.mock("../settlement-reconciliation/route.js", () => ({
   reconcileMissingStripeSettlements: vi.fn(),
 }));
 
-import {
-  acquireSweepClaim,
-  releaseSweepClaim,
-  RENTAL_AUTOPAY_SWEEP_NAME,
-} from "./sweepRunner.js";
-
 import { executeAutopayAttempt } from "@/application/rental/executeAutopayAttempt";
 import { reconcileMissingStripeSettlements } from "../settlement-reconciliation/route.js";
 import {
