@@ -526,7 +526,12 @@ describe("scheduled-charge maturity transition", () => {
 
     const response = await GET(request({ authorization: "Bearer cron-secret" }));
     const body = await response.json();
-    expect(response.status).toBe(200);
+    // The actual contract: Vercel Cron observes only the HTTP status, so a
+    // failed transition must surface as non-2xx or the platform records a
+    // successful cron run. The structured partial body and generation
+    // counts are retained alongside it.
+    expect(response.status).toBe(500);
+    expect(body.success).toBe(false);
     expect(body.processed).toBe(1);
     expect(body.maturedToDue).toBe(0);
     expect(charges.upsert).toHaveBeenCalledTimes(1);
@@ -551,8 +556,10 @@ describe("scheduled-charge maturity transition", () => {
 
     const response = await GET(request({ authorization: "Bearer cron-secret" }));
     const body = await response.json();
-    expect(response.status).toBe(200);
-    expect(body.success).toBe(true);
+    // Non-2xx HTTP status is the contract Vercel Cron actually observes;
+    // a JSON-only partial flag behind HTTP 200 would read as success.
+    expect(response.status).toBe(500);
+    expect(body.success).toBe(false);
     expect(body.processed).toBe(1);
     expect(body.maturedToDue).toBe(0);
     expect(charges.upsert).toHaveBeenCalledTimes(1);

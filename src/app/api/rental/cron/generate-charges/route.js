@@ -76,12 +76,16 @@ export async function GET(request) {
     // charges stay "scheduled" (the lte predicate), voided rows never
     // transition, and the update is idempotent across daily runs. A failure
     // here must not block generation of new charges, so it logs and the run
-    // continues — but the response then carries a degraded signal (status
-    // "partial" + maturityTransitionFailed + maturityTransitionError) so the
-    // failure cannot be confused with a healthy run that simply had zero
-    // matured charges: this transition is the only step making matured
-    // scheduled rent visible to autopay/late fees, and a silent failure
-    // would reproduce the collection outage while monitoring shows success.
+    // continues — but the run then reports a degraded signal: status
+    // "partial" + maturityTransitionFailed + maturityTransitionError, and
+    // HTTP 500, so the failure cannot be confused with a healthy run that
+    // simply had zero matured charges. The 500 matters because Vercel Cron
+    // invokes this endpoint directly (vercel.json, 0 6 * * *) and observes
+    // only the HTTP status — no caller reads the JSON body, so a 200 with a
+    // partial body would still record a successful cron run while the only
+    // step making matured rent visible to autopay/late fees has failed.
+    // Generation is idempotent (ignoreDuplicates + reverse guard), so a
+    // platform retry after a 500 is safe.
     let maturedToDue = 0;
     let maturityTransitionError = null;
     try {
@@ -181,7 +185,13 @@ export async function GET(request) {
         console.error("Rent charge generation failed for schedule", row.id, scheduleError);
       }
     }
-    return NextResponse.json({ success: true, status: maturityTransitionError ? "partial" : "ok", period, nextPeriod, scheduleCount: (schedules || []).length, processed, failed, skippedExistingRent, creditsApplied, maturedToDue, maturityTransitionFailed: Boolean(maturityTransitionError), ...(maturityTransitionError ? { maturityTransitionError } : {}) });
+    // Vercel Cron observes only the HTTP status: a failed maturity
+    // transition surfaces as 500 so the platform records a failed cron run,
+    // while the structured partial body and generation counts are retained
+    // for diagnosis. Generation upserts are idempotent, so a platform
+    // retry after the 500 is safe.
+    const transitionFailed = Boolean(maturityTransitionError);
+    return NextResponse.json({ success: !transitionFailed, status: transitionFailed ? "partial" : "ok", period, nextPeriod, scheduleCount: (schedules || []).length, processed, failed, skippedExistingRent, creditsApplied, maturedToDue, maturityTransitionFailed: transitionFailed, ...(maturityTransitionError ? { maturityTransitionError } : {}) }, { status: transitionFailed ? 500 : 200 });
   } catch (error) {
     console.error("Rent charge generation cron error", error);
     return NextResponse.json({ error: "Unable to generate rent charges." }, { status: 500 });
