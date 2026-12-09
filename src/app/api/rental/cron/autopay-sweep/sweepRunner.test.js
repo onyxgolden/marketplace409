@@ -5,47 +5,77 @@ vi.mock("../settlement-reconciliation/route.js", () => ({
   reconcileMissingStripeSettlements: vi.fn(),
 }));
 
+import { executeAutopayAttempt } from "@/application/rental/executeAutopayAttempt";
+import { reconcileMissingStripeSettlements } from "../settlement-reconciliation/route.js";
 import {
   acquireSweepClaim,
   releaseSweepClaim,
+  runRentalAutopaySweep,
   RENTAL_AUTOPAY_SWEEP_NAME,
 } from "./sweepRunner.js";
 
 // In-memory fake of the supabase query-builder subset used by the claim
-// functions. JavaScript is single-threaded, so each method body runs
-// atomically -- exactly what we need to prove the claim logic admits only
-// one owner even when two callers race.
-function fakeClaimsDb(seedRows = []) {
+// functions and the sweep runner. JavaScript is single-threaded, so each
+// method body runs atomically -- exactly what we need to prove the claim
+// logic admits only one owner even when two callers race. Table-routed seed
+// data (second argument) lets run-level tests prove candidate selection:
+// eq/in/lte predicates are applied to the seeded rows, so a test charge
+// the query would not return in production is not returned here either.
+function fakeClaimsDb(seedRows = [], seedTables = {}) {
   const rows = new Map();
   const key = (name, date) => `${name}|${date}`;
   for (const r of seedRows) rows.set(key(r.sweep_name, r.sweep_date), { ...r });
+  const runRows = [];
+  let runSeq = 0;
 
   const matches = (row, filters) => filters.every(([c, v]) => row[c] === v);
 
   return {
     __rows: rows, // test seam: lets a test age a claim to simulate staleness
-    from() {
+    from(table) {
       const filters = [];
+      const inFilters = [];
+      const lteFilters = [];
       const self = {
         _mode: null,
         _patch: null,
-        insert: async (row) => {
-          const kk = key(row.sweep_name, row.sweep_date);
-          if (rows.has(kk)) {
-            const err = new Error('duplicate key value violates unique constraint "rental_sweep_claims_pkey"');
-            err.code = "23505";
-            return { data: null, error: err };
+        _inserted: null,
+        _insertError: null,
+        insert: (row) => {
+          self._mode = "insert";
+          if (table === "rental_sweep_claims") {
+            const kk = key(row.sweep_name, row.sweep_date);
+            if (rows.has(kk)) {
+              const err = new Error('duplicate key value violates unique constraint "rental_sweep_claims_pkey"');
+              err.code = "23505";
+              self._insertError = err;
+            } else {
+              rows.set(kk, { ...row });
+              self._inserted = { ...row };
+            }
+          } else if (table === "rental_sweep_runs") {
+            const runRow = { ...row, id: `run_${++runSeq}` };
+            runRows.push(runRow);
+            self._inserted = runRow;
+          } else {
+            self._inserted = { ...row };
           }
-          rows.set(kk, { ...row });
-          return { data: [row], error: null };
+          return self;
         },
         select: () => {
-          if (self._mode !== "update") self._mode = "select";
+          if (self._mode !== "update" && self._mode !== "insert") self._mode = "select";
           return self;
         },
         update: (patch) => { self._mode = "update"; self._patch = patch; return self; },
         eq: (col, val) => { filters.push([col, val]); return self; },
+        in: (col, vals) => { inFilters.push([col, vals]); return self; },
+        lte: (col, val) => { lteFilters.push([col, val]); return self; },
         single: async () => {
+          if (self._mode === "insert") {
+            return self._inserted
+              ? { data: { ...self._inserted }, error: null }
+              : { data: null, error: new Error("no rows") };
+          }
           const found = [...rows.values()].find((r) => matches(r, filters));
           return found ? { data: { ...found }, error: null } : { data: null, error: new Error("no rows") };
         },
@@ -60,8 +90,16 @@ function fakeClaimsDb(seedRows = []) {
               }
             }
             resolve({ data: out, error: null });
+          } else if (self._mode === "insert") {
+            resolve(self._insertError
+              ? { data: null, error: self._insertError }
+              : { data: [self._inserted], error: null });
           } else {
-            resolve({ data: [], error: null });
+            const pool = seedTables[table] || [];
+            const out = pool.filter((row) => matches(row, filters)
+              && inFilters.every(([c, vals]) => vals.includes(row[c]))
+              && lteFilters.every(([c, v]) => row[c] <= v));
+            resolve({ data: out, error: null });
           }
         },
       };
@@ -203,5 +241,39 @@ describe("acquireSweepClaim", () => {
   it("propagates non-unique-violation database errors instead of silently continuing", async () => {
     const db = { from: () => ({ insert: async () => ({ error: new Error("connection reset") }) }) };
     await expect(acquireSweepClaim(db, NAME, TODAY, "schedule")).rejects.toThrow("connection reset");
+  });
+});
+
+// Candidate selection: a charge the generate-charges cron flipped from
+// "scheduled" to "due" once its due date arrived must be an autopay
+// candidate; one still "scheduled" must never be. (Dec 2026: a $1,600
+// December charge sat "scheduled" Dec 1-8 while the sweep ran with 0
+// candidates daily.)
+describe("runRentalAutopaySweep candidate selection", () => {
+  it("collects a charge flipped from scheduled to due, and skips one still scheduled", async () => {
+    executeAutopayAttempt.mockClear();
+    executeAutopayAttempt.mockResolvedValue({ httpStatus: 200, body: {} });
+    reconcileMissingStripeSettlements.mockResolvedValue({ reconciled: 0 });
+    const db = fakeClaimsDb([], {
+      rental_autopay_enrollments: [
+        { id: "enroll_1", owner_id: "owner_1", lease_id: "lease_1", status: "active", provider_mode: "live" },
+      ],
+      rent_charges: [
+        // Post-transition state: due date arrived, status flipped to due.
+        { id: "charge_due", owner_id: "owner_1", lease_id: "lease_1", charge_type: "rent", status: "due", due_date: "2026-12-01" },
+        // Same lease, same due date, still scheduled: never a candidate.
+        { id: "charge_sched", owner_id: "owner_1", lease_id: "lease_1", charge_type: "rent", status: "scheduled", due_date: "2026-12-01" },
+        // Due but not yet due: the due-date predicate keeps it out.
+        { id: "charge_future", owner_id: "owner_1", lease_id: "lease_1", charge_type: "rent", status: "due", due_date: "2999-01-01" },
+      ],
+    });
+
+    const result = await runRentalAutopaySweep({ db, provider: { mode: "live" }, today: "2026-12-08", triggeredBy: "schedule" });
+
+    expect(result.success).toBe(true);
+    expect(result.candidates).toBe(1);
+    expect(result.succeeded).toBe(1);
+    expect(executeAutopayAttempt).toHaveBeenCalledTimes(1);
+    expect(executeAutopayAttempt).toHaveBeenCalledWith(db, "enroll_1", "charge_due");
   });
 });

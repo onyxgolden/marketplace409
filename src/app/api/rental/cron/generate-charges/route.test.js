@@ -8,7 +8,7 @@ import { GET } from "./route.js";
 function request(headers = {}) { return new Request("https://test/api", { headers }); }
 
 function chain(result) {
-  const node = { select: vi.fn(() => node), eq: vi.fn(() => node), in: vi.fn(() => node), upsert: vi.fn(async () => result), maybeSingle: vi.fn(async () => result), then: (resolve) => resolve(result) };
+  const node = { select: vi.fn(() => node), eq: vi.fn(() => node), in: vi.fn(() => node), lte: vi.fn(() => node), is: vi.fn(() => node), update: vi.fn(() => node), upsert: vi.fn(async () => result), maybeSingle: vi.fn(async () => result), then: (resolve) => resolve(result) };
   return node;
 }
 
@@ -105,6 +105,11 @@ describe("rent charge generation cron", () => {
     expect(response.status).toBe(200);
     // 0-day window: next month's charge only appears once its month starts (as current period)
     expect(body.processed).toBe(1);
+    // Healthy run with zero matured charges: "ok", not "partial" — the
+    // failure signal must be distinguishable from this exact shape.
+    expect(body.status).toBe("ok");
+    expect(body.maturityTransitionFailed).toBe(false);
+    expect(body.maturedToDue).toBe(0);
     expect(charges.upsert).toHaveBeenCalledTimes(1);
   });
 
@@ -438,5 +443,128 @@ describe("overpayment credit auto-apply", () => {
     expect(body.processed).toBe(1);
     expect(body.failed).toBe(0);
     expect(body.creditsApplied).toBe(0);
+  });
+});
+
+// Scheduled-to-due maturity transition (Dec 2026: a $1,600 December charge
+// sat "scheduled" Dec 1-8 while the autopay sweep ran with 0 candidates
+// daily — the upsert never revisits an existing row, so nothing ever flipped
+// it). The transition runs in this cron before generation.
+describe("scheduled-charge maturity transition", () => {
+  const todayStr = new Date().toISOString().slice(0, 10);
+
+  // Stateful rent_charges fake: the update applies its recorded predicates
+  // to the seed rows, so the test proves which rows actually flip.
+  function statefulChargesChain(seedRows) {
+    const rows = seedRows.map((row) => ({ ...row }));
+    const predicates = { eq: [], lte: [], is: [], in: [] };
+    let patch = null;
+    const node = {
+      select: vi.fn(() => node),
+      eq: vi.fn((col, val) => { predicates.eq.push([col, val]); return node; }),
+      lte: vi.fn((col, val) => { predicates.lte.push([col, val]); return node; }),
+      is: vi.fn((col, val) => { predicates.is.push([col, val]); return node; }),
+      in: vi.fn((col, vals) => { predicates.in.push([col, vals]); return node; }),
+      update: vi.fn((next) => { patch = next; return node; }),
+      upsert: vi.fn(async () => ({ error: null })),
+      maybeSingle: vi.fn(async () => ({ data: null, error: null })),
+      then: (resolve) => {
+        const out = rows.filter((row) =>
+          predicates.eq.every(([col, val]) => row[col] === val)
+          && predicates.lte.every(([col, val]) => row[col] <= val)
+          && predicates.is.every(([col, val]) => (val === null ? row[col] == null : row[col] === val))
+          && predicates.in.every(([col, vals]) => vals.includes(row[col])));
+        for (const row of out) Object.assign(row, patch);
+        resolve({ data: out, error: null });
+      },
+      __rows: rows,
+    };
+    return node;
+  }
+
+  const runWith = (charges) => {
+    const schedules = chain({ data: [], error: null });
+    createRentalWebhookClient.mockReturnValue(db({ settings: settingsChain(["owner_1"]), schedules, charges }));
+    return GET(request({ authorization: "Bearer cron-secret" })).then(async (response) => ({ response, body: await response.json() }));
+  };
+
+  it("flips a matured scheduled charge to due and counts it", async () => {
+    const charges = statefulChargesChain([
+      { id: "past", status: "scheduled", due_date: "2020-01-01", voided_at: null, owner_id: "owner_1", charge_type: "rent" },
+      { id: "future", status: "scheduled", due_date: "2999-01-01", voided_at: null, owner_id: "owner_1", charge_type: "rent" },
+      { id: "voided", status: "scheduled", due_date: "2020-01-01", voided_at: "2020-01-02T00:00:00.000Z", owner_id: "owner_1", charge_type: "rent" },
+      { id: "already_due", status: "due", due_date: "2020-01-01", voided_at: null, owner_id: "owner_1", charge_type: "rent" },
+    ]);
+    const { response, body } = await runWith(charges);
+    expect(response.status).toBe(200);
+    expect(body.maturedToDue).toBe(1);
+    // Healthy run: the success signal is explicit, so a later failure
+    // (status "partial") cannot be confused with this shape.
+    expect(body.status).toBe("ok");
+    expect(body.maturityTransitionFailed).toBe(false);
+    expect(body).not.toHaveProperty("maturityTransitionError");
+    expect(charges.__rows.find((row) => row.id === "past").status).toBe("due");
+    expect(charges.__rows.find((row) => row.id === "future").status).toBe("scheduled");
+    expect(charges.__rows.find((row) => row.id === "voided").status).toBe("scheduled");
+    expect(charges.__rows.find((row) => row.id === "already_due").status).toBe("due");
+    expect(charges.update).toHaveBeenCalledWith({ status: "due", updated_at: expect.any(String) });
+    expect(charges.eq).toHaveBeenCalledWith("status", "scheduled");
+    expect(charges.lte).toHaveBeenCalledWith("due_date", todayStr);
+    expect(charges.is).toHaveBeenCalledWith("voided_at", null);
+    expect(charges.in).toHaveBeenCalledWith("owner_id", ["owner_1"]);
+    expect(charges.in).toHaveBeenCalledWith("charge_type", ["rent", "proration"]);
+  });
+
+  it("still generates new charges when the maturity transition fails", async () => {
+    const schedules = chain({ data: [{ owner_id: "owner_1", id: "schedule_1", lease_id: "lease_1", status: "active", amount_cents: 150000,
+      currency_code: "USD", due_day: 1, effective_start_date: "2020-01-01", effective_end_date: null,
+      created_at: "2020-01-01T00:00:00Z", updated_at: "2020-01-01T00:00:00Z",
+      collection_mode: "forge", collection_provider: null, forge_cutover_date: "2020-01-01", early_pay_days: 0 }], error: null });
+    const charges = chain({ error: null });
+    charges.update = vi.fn(() => { throw new Error("db down"); });
+    createRentalWebhookClient.mockReturnValue(db({ settings: settingsChain(["owner_1"]), schedules, charges }));
+
+    const response = await GET(request({ authorization: "Bearer cron-secret" }));
+    const body = await response.json();
+    // The actual contract: Vercel Cron observes only the HTTP status, so a
+    // failed transition must surface as non-2xx or the platform records a
+    // successful cron run. The structured partial body and generation
+    // counts are retained alongside it.
+    expect(response.status).toBe(500);
+    expect(body.success).toBe(false);
+    expect(body.processed).toBe(1);
+    expect(body.maturedToDue).toBe(0);
+    expect(charges.upsert).toHaveBeenCalledTimes(1);
+    // Caller-visible failure contract: a failed transition must NOT look
+    // like a healthy run with zero matured charges.
+    expect(body.status).toBe("partial");
+    expect(body.maturityTransitionFailed).toBe(true);
+    expect(body.maturityTransitionError).toBe("db down");
+  });
+
+  it("reports a degraded partial run when the maturity transition returns a database error", async () => {
+    const schedules = chain({ data: [{ owner_id: "owner_1", id: "schedule_1", lease_id: "lease_1", status: "active", amount_cents: 150000,
+      currency_code: "USD", due_day: 1, effective_start_date: "2020-01-01", effective_end_date: null,
+      created_at: "2020-01-01T00:00:00Z", updated_at: "2020-01-01T00:00:00Z",
+      collection_mode: "forge", collection_provider: null, forge_cutover_date: "2020-01-01", early_pay_days: 0 }], error: null });
+    const charges = chain({ error: null });
+    // The maturity update is the only rent_charges call that uses .update();
+    // make it resolve a database error while every other query succeeds.
+    const failingUpdate = chain({ data: null, error: { message: "maturity update rejected" } });
+    charges.update = vi.fn(() => failingUpdate);
+    createRentalWebhookClient.mockReturnValue(db({ settings: settingsChain(["owner_1"]), schedules, charges }));
+
+    const response = await GET(request({ authorization: "Bearer cron-secret" }));
+    const body = await response.json();
+    // Non-2xx HTTP status is the contract Vercel Cron actually observes;
+    // a JSON-only partial flag behind HTTP 200 would read as success.
+    expect(response.status).toBe(500);
+    expect(body.success).toBe(false);
+    expect(body.processed).toBe(1);
+    expect(body.maturedToDue).toBe(0);
+    expect(charges.upsert).toHaveBeenCalledTimes(1);
+    expect(body.status).toBe("partial");
+    expect(body.maturityTransitionFailed).toBe(true);
+    expect(body.maturityTransitionError).toBe("maturity update rejected");
   });
 });

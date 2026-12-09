@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { createRentalWebhookClient } from "@/lib/supabase/createRentalWebhookClient";
 import { mapRentScheduleRow, paymentFrequencyOf, paymentAnchorDate, dueDatesInWindow } from "@/domains/rent-schedule";
-import { generateRentCharge, hasBlockingRentCharge, mapRentChargeToRow } from "@/domains/rent-charge";
+import { generateRentCharge, hasBlockingRentCharge, mapRentChargeToRow, RENT_LIKE_CHARGE_TYPES } from "@/domains/rent-charge";
 
 export const runtime = "nodejs";
 
@@ -62,7 +62,50 @@ export async function GET(request) {
     const enabledOwnerIds = (enabledSettings || []).map((row) => row.owner_id);
 
     if (enabledOwnerIds.length === 0) {
-      return NextResponse.json({ success: true, period, scheduleCount: 0, processed: 0, failed: 0, skippedExistingRent: 0, creditsApplied: 0 });
+      return NextResponse.json({ success: true, status: "ok", period, scheduleCount: 0, processed: 0, failed: 0, skippedExistingRent: 0, creditsApplied: 0, maturedToDue: 0, maturityTransitionFailed: false });
+    }
+
+    // Scheduled charges whose due date has arrived must become due. A charge
+    // generated ahead of its due date is born "scheduled" and the upsert below
+    // never revisits an existing row (ignoreDuplicates), so without this step
+    // it stays "scheduled" forever — and the autopay sweep and late-fee
+    // posting only collect charges in due/partially_paid/overdue. (Dec 2026:
+    // a $1,600 December charge sat "scheduled" Dec 1-8 while the sweep ran
+    // with 0 candidates every day.) Flip every matured scheduled
+    // rent/proration charge to "due" once its due date arrives. Future-dated
+    // charges stay "scheduled" (the lte predicate), voided rows never
+    // transition, and the update is idempotent across daily runs. A failure
+    // here must not block generation of new charges, so it logs and the run
+    // continues — but the run then reports a degraded signal: status
+    // "partial" + maturityTransitionFailed + maturityTransitionError, and
+    // HTTP 500, so the failure cannot be confused with a healthy run that
+    // simply had zero matured charges. The 500 matters because Vercel Cron
+    // invokes this endpoint directly (vercel.json, 0 6 * * *) and observes
+    // only the HTTP status — no caller reads the JSON body, so a 200 with a
+    // partial body would still record a successful cron run while the only
+    // step making matured rent visible to autopay/late fees has failed.
+    // Generation is idempotent (ignoreDuplicates + reverse guard), so a
+    // platform retry after a 500 is safe.
+    let maturedToDue = 0;
+    let maturityTransitionError = null;
+    try {
+      const { data: matured, error: matureError } = await db.from("rent_charges")
+        .update({ status: "due", updated_at: now.toISOString() })
+        .eq("status", "scheduled")
+        .lte("due_date", todayStr)
+        .is("voided_at", null)
+        .in("owner_id", enabledOwnerIds)
+        .in("charge_type", RENT_LIKE_CHARGE_TYPES)
+        .select("id");
+      if (matureError) throw matureError;
+      maturedToDue = (matured || []).length;
+    } catch (matureError) {
+      // Supabase errors are plain { message, code, ... } objects, not Error
+      // instances — read .message off either shape so the degraded signal
+      // carries the real reason instead of "[object Object]".
+      const message = matureError instanceof Error ? matureError.message : matureError?.message;
+      maturityTransitionError = typeof message === "string" && message.length > 0 ? message : String(matureError);
+      console.error("Scheduled-charge maturity transition failed", matureError);
     }
 
     // collection_mode='forge' is a required pre-filter, not just an optimization: an 'external' or
@@ -142,7 +185,13 @@ export async function GET(request) {
         console.error("Rent charge generation failed for schedule", row.id, scheduleError);
       }
     }
-    return NextResponse.json({ success: true, period, nextPeriod, scheduleCount: (schedules || []).length, processed, failed, skippedExistingRent, creditsApplied });
+    // Vercel Cron observes only the HTTP status: a failed maturity
+    // transition surfaces as 500 so the platform records a failed cron run,
+    // while the structured partial body and generation counts are retained
+    // for diagnosis. Generation upserts are idempotent, so a platform
+    // retry after the 500 is safe.
+    const transitionFailed = Boolean(maturityTransitionError);
+    return NextResponse.json({ success: !transitionFailed, status: transitionFailed ? "partial" : "ok", period, nextPeriod, scheduleCount: (schedules || []).length, processed, failed, skippedExistingRent, creditsApplied, maturedToDue, maturityTransitionFailed: transitionFailed, ...(maturityTransitionError ? { maturityTransitionError } : {}) }, { status: transitionFailed ? 500 : 200 });
   } catch (error) {
     console.error("Rent charge generation cron error", error);
     return NextResponse.json({ error: "Unable to generate rent charges." }, { status: 500 });
