@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { createRentalWebhookClient } from "@/lib/supabase/createRentalWebhookClient";
 import { mapRentScheduleRow, paymentFrequencyOf, paymentAnchorDate, dueDatesInWindow } from "@/domains/rent-schedule";
-import { generateRentCharge, hasBlockingRentCharge, mapRentChargeToRow } from "@/domains/rent-charge";
+import { generateRentCharge, hasBlockingRentCharge, mapRentChargeToRow, RENT_LIKE_CHARGE_TYPES } from "@/domains/rent-charge";
 
 export const runtime = "nodejs";
 
@@ -62,7 +62,35 @@ export async function GET(request) {
     const enabledOwnerIds = (enabledSettings || []).map((row) => row.owner_id);
 
     if (enabledOwnerIds.length === 0) {
-      return NextResponse.json({ success: true, period, scheduleCount: 0, processed: 0, failed: 0, skippedExistingRent: 0, creditsApplied: 0 });
+      return NextResponse.json({ success: true, period, scheduleCount: 0, processed: 0, failed: 0, skippedExistingRent: 0, creditsApplied: 0, maturedToDue: 0 });
+    }
+
+    // Scheduled charges whose due date has arrived must become due. A charge
+    // generated ahead of its due date is born "scheduled" and the upsert below
+    // never revisits an existing row (ignoreDuplicates), so without this step
+    // it stays "scheduled" forever — and the autopay sweep and late-fee
+    // posting only collect charges in due/partially_paid/overdue. (Dec 2026:
+    // a $1,600 December charge sat "scheduled" Dec 1-8 while the sweep ran
+    // with 0 candidates every day.) Flip every matured scheduled
+    // rent/proration charge to "due" once its due date arrives. Future-dated
+    // charges stay "scheduled" (the lte predicate), voided rows never
+    // transition, and the update is idempotent across daily runs. A failure
+    // here must not block generation of new charges, so it logs and the run
+    // continues with maturedToDue 0.
+    let maturedToDue = 0;
+    try {
+      const { data: matured, error: matureError } = await db.from("rent_charges")
+        .update({ status: "due", updated_at: now.toISOString() })
+        .eq("status", "scheduled")
+        .lte("due_date", todayStr)
+        .is("voided_at", null)
+        .in("owner_id", enabledOwnerIds)
+        .in("charge_type", RENT_LIKE_CHARGE_TYPES)
+        .select("id");
+      if (matureError) throw matureError;
+      maturedToDue = (matured || []).length;
+    } catch (matureError) {
+      console.error("Scheduled-charge maturity transition failed", matureError);
     }
 
     // collection_mode='forge' is a required pre-filter, not just an optimization: an 'external' or
@@ -142,7 +170,7 @@ export async function GET(request) {
         console.error("Rent charge generation failed for schedule", row.id, scheduleError);
       }
     }
-    return NextResponse.json({ success: true, period, nextPeriod, scheduleCount: (schedules || []).length, processed, failed, skippedExistingRent, creditsApplied });
+    return NextResponse.json({ success: true, period, nextPeriod, scheduleCount: (schedules || []).length, processed, failed, skippedExistingRent, creditsApplied, maturedToDue });
   } catch (error) {
     console.error("Rent charge generation cron error", error);
     return NextResponse.json({ error: "Unable to generate rent charges." }, { status: 500 });
