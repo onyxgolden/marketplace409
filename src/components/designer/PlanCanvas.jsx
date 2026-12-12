@@ -2283,8 +2283,7 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
   // The symbol routines render NO industrial text of their own while
   // the engine is active (phoneLabelPolicy.mode === "label-engine");
   // the engine overlay below renders the placed labels instead.
-  const textMeasurerRef = useRef(null);
-  if (textMeasurerRef.current === null) textMeasurerRef.current = createTextMeasurer();
+  const [textMeasurer] = useState(() => createTextMeasurer());
   const [labelMode, setLabelMode] = useState("all"); // "all" | "key" (session-only)
   const [labelSearch, setLabelSearch] = useState("");
   // Hidden-labels disclosure (Finding B, PR #862 fix round 1): the
@@ -2320,11 +2319,16 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
   // above only HIDES the disclosure under another design/level —
   // without destroying the state, switching back (A->B->A) would
   // resurrect a recovery the user never re-asked for, possibly for a
-  // label whose state changed in the meantime. Clear it after commit
-  // (never during render — render-phase setState multiplies passes).
-  useEffect(() => {
-    setLabelFoundDetail((d) => (d && d.forKey !== autoFitKey ? null : d));
-  }, [autoFitKey]);
+  // label whose state changed in the meantime. Destroy it with
+  // React's sanctioned render-phase adjustment (the prevTool pattern
+  // above): it re-renders once before commit, and only on a design/
+  // level switch — never per frame, so it cannot multiply the
+  // per-pass cost the tier derivation below avoids.
+  const [labelFoundKeySeen, setLabelFoundKeySeen] = useState(autoFitKey);
+  if (labelFoundKeySeen !== autoFitKey) {
+    setLabelFoundKeySeen(autoFitKey);
+    setLabelFoundDetail(null);
+  }
   // Focus the identity disclosure as soon as Find opens it, so a
   // keyboard/screen-reader user lands on the recovered text.
   useEffect(() => {
@@ -2351,8 +2355,10 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
   // design/level starts from Tier 1, then the tier moves only across
   // the 5% hysteresis bands, so a pinch settling near a threshold
   // does not flicker tiers.
+  /* eslint-disable react-hooks/refs -- deliberate (PR #862 FR2, accepted at review): the tier derives during render from the last COMMITTED tier. The ref is written only in the effect below (post-commit), so the read is stable across re-renders; holding the tier in state instead would cost an extra render pass on every tier transition — multiplied by this canvas's per-pass cost, that starved the fitted paint in the 2026-12-12 live check. */
   const labelTierRef = useRef({ key: null, tier: 1 });
-  const labelPrevTier = labelTierRef.current.key === autoFitKey ? labelTierRef.current.tier : 1;
+  const committedLabelTier = labelTierRef.current;
+  const labelPrevTier = committedLabelTier.key === autoFitKey ? committedLabelTier.tier : 1;
   const labelMaxTier =
     labelEngineActive && labelFitScale
       ? tierForRelativeZoom(labelRelativeZoom, labelPrevTier)
@@ -2361,6 +2367,7 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
     labelTierRef.current = { key: autoFitKey, tier: labelMaxTier };
   }, [autoFitKey, labelMaxTier]);
   const labelEffectiveMaxTier = labelMode === "key" ? Math.min(labelMaxTier, 1) : labelMaxTier;
+  /* eslint-enable react-hooks/refs */
   // One collector for every eligible industrial label. Candidate shape
   // follows plotPlanLabelLayout.js; the stable id is kind + source id +
   // role, never display text. Excluded, by design: ruler/HUD text,
@@ -2554,15 +2561,17 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
     }
     return list;
   }, [labelEngineActive, design, toScreen, view.scale, labelSourceProjectId, layerVisible]);
+  /* eslint-disable react-hooks/refs -- no ref is read here; the compiler's taint tracking carries the committed-tier derivation above (see its disable) into labelEffectiveMaxTier. */
   const labelLayout = useMemo(() => {
     if (!labelEngineActive || labelCandidates.length === 0) return null;
     return layoutPlotPlanLabels({
       candidates: labelCandidates,
       viewport: { left: 0, top: 0, right: canvasSize.w, bottom: canvasSize.h },
       maxTier: labelEffectiveMaxTier,
-      measureTextWidth: textMeasurerRef.current.measure,
+      measureTextWidth: textMeasurer.measure,
     });
-  }, [labelEngineActive, labelCandidates, canvasSize, labelEffectiveMaxTier]);
+  }, [labelEngineActive, labelCandidates, canvasSize, labelEffectiveMaxTier, textMeasurer]);
+  /* eslint-enable react-hooks/refs */
   // Every label the layout did not place, with the reason it was
   // withheld — "collision" (eligible at this zoom, no legal spot) or
   // "tier" (not eligible at this zoom). The disclosure lists exactly
@@ -2600,8 +2609,7 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
   // can place the label. If the source is gone from the design, the
   // disclosure says so honestly and nothing is selected: a
   // missing-source label never resolves to a different object.
-  const findLabel = useCallback(
-    (candidate) => {
+  const findLabel = (candidate) => {
       const plan = candidate?.source?.plan;
       if (!plan || !labelFitScale) return;
       const factor = candidate.tier === 3 ? 2.6 : candidate.tier === 2 ? 1.6 : 1.0;
@@ -2611,6 +2619,7 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
         ox: canvasSize.w / 2 - plan.x * scale,
         oy: canvasSize.h / 2 - plan.y * scale,
       });
+      // eslint-disable-next-line react-hooks/immutability -- gesture bookkeeping ref, written from event handlers exactly like onWheel's userNavRef write; Find centres the view, so it must cancel the pending fit the same way.
       userNavRef.current = true;
       if (candidate.sourceKind === "symbol" || candidate.sourceKind === "pipe" || candidate.sourceKind === "room") {
         dispatch({ type: "SELECT", selection: { kind: candidate.sourceKind, id: candidate.sourceId } });
@@ -2630,9 +2639,7 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
         unavailable: !stillExists,
         forKey: autoFitKey,
       });
-    },
-    [labelFitScale, canvasSize, dispatch, design.annotations, autoFitKey],
-  );
+  };
   // Shared pointer handlers for EVERY tappable tag on this canvas —
   // phone-overview tags and label-engine tags alike (#869 contract,
   // unified at the PR #862 transplant so the two tag kinds can never
