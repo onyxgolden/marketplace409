@@ -1033,14 +1033,14 @@ describe("proposeScopeChange + decideScopeChange", () => {
   });
 
   it("maps baseline_moved to 409", async () => {
-    const db = mockDb([], async () => ({ data: { ok: false, error: "baseline_moved" }, error: null }));
+    const db = mockDb([chain({ data: PKG, error: null })], async () => ({ data: { ok: false, error: "baseline_moved" }, error: null }));
     const result = await decideScopeChange(db, { ownerId: "owner_1", actor: "user_9",
       changeId: "forge_wsc_1", approve: true, newMembership: [{ key: "x" }] });
     expect(result.httpStatus).toBe(409);
   });
 
   it("maps a racing decision to 409", async () => {
-    const db = mockDb([], async () => ({ data: { ok: false, error: "already_decided" }, error: null }));
+    const db = mockDb([chain({ data: PKG, error: null })], async () => ({ data: { ok: false, error: "already_decided" }, error: null }));
     const result = await decideScopeChange(db, { ownerId: "owner_1", actor: "user_9",
       changeId: "forge_wsc_1", approve: true, newMembership: [{ key: "x" }] });
     expect(result.ok).toBe(false);
@@ -1051,7 +1051,7 @@ describe("proposeScopeChange + decideScopeChange", () => {
     // The SQL advances the package pointer BEFORE inserting the new baseline,
     // so a conflict return happens before any row is written: no partial
     // baseline can survive a lost race. The service only needs to map it.
-    const db = mockDb([], async () => ({ data: { ok: false, error: "conflict" }, error: null }));
+    const db = mockDb([chain({ data: PKG, error: null })], async () => ({ data: { ok: false, error: "conflict" }, error: null }));
     const result = await decideScopeChange(db, { ownerId: "owner_1", actor: "user_9",
       changeId: "forge_wsc_1", approve: true, newMembership: [{ key: "x" }] });
     expect(result.ok).toBe(false);
@@ -1060,7 +1060,7 @@ describe("proposeScopeChange + decideScopeChange", () => {
   });
 
   it("rejects a change through the atomic decide RPC", async () => {
-    const db = mockDb([], async () => ({ data: { ok: true,
+    const db = mockDb([chain({ data: PKG, error: null })], async () => ({ data: { ok: true,
       change: { ...CHANGE, status: "rejected" } }, error: null }));
     const result = await decideScopeChange(db, { ownerId: "owner_1", actor: "user_9",
       changeId: "forge_wsc_1", approve: false });
@@ -1081,7 +1081,7 @@ describe("proposeScopeChange + decideScopeChange", () => {
     ["plan_dates_missing", /planned start and finish dates/],
     ["plan_estimate_missing", /control estimate/],
   ])("maps %s to a plain-words 400 on approval", async (code, message) => {
-    const db = mockDb([], async () => ({ data: { ok: false, error: code }, error: null }));
+    const db = mockDb([chain({ data: PKG, error: null })], async () => ({ data: { ok: false, error: code }, error: null }));
     const result = await decideScopeChange(db, { ownerId: "owner_1", actor: "user_9",
       changeId: "forge_wsc_1", approve: true, newMembership: [{ key: "x" }] });
     expect(result.ok).toBe(false);
@@ -1358,7 +1358,11 @@ describe("getWorkPackageDeletionEligibility (D7)", () => {
   // must say plainly that they can't be removed, not promise a retire /
   // unlink step that does not clear the blocker (the RESTRICT FK fires
   // on the link row in any soft state).
-  it("gives the fix-round link/allocation blocker types their own audit copy, not the generic fallback", async () => {
+  // 20261212000000 supersedes PR #784's stopgap: retired bust links
+  // and allocations now purge with the package, so their copy names
+  // the retire step that clears the block. Field-verification links
+  // stay audit-permanent (verifications never purge).
+  it("gives the link/allocation blocker types their own copy, not the generic fallback", async () => {
     const db = mockDb(
       [chain({ data: { ...PKG, status: "planned" }, error: null })],
       rpcReturning([
@@ -1372,11 +1376,11 @@ describe("getWorkPackageDeletionEligibility (D7)", () => {
     });
     expect(result.eligibility.blockers).toEqual([
       { type: "bust_change_order_links", count: 1, label: "Bust change-order links",
-        action: "Bust change-order links are kept for audit and can't be removed." },
+        action: "Resolve or retire the bust(s) in Busts, then try again." },
       { type: "field_verification_change_order_links", count: 2, label: "Field verification change-order links",
         action: "Field verification links are kept for audit and can't be removed." },
       { type: "budget_allocations", count: 1, label: "Budget allocations",
-        action: "Budget allocations are kept for audit and can't be removed." },
+        action: "Retire the budget allocation(s) in Budget & Change Orders, then try again." },
     ]);
   });
 
@@ -1549,11 +1553,154 @@ describe("deleteWorkPackage (D7)", () => {
     ]);
   });
 
-  it("fails closed (throws) on database errors and unknown RPC outcomes", async () => {
+  // PR #861 fix round: database errors no longer bare-throw into the
+  // route's generic 500 ("Unable to complete the request." — the
+  // live-check symptom). Each failure class maps to a specific,
+  // plain-words result; the package is never deleted on any of them.
+  it("maps a foreign-key violation (23503) to 409 with recomputed blockers, never a 500", async () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    const db = mockDb([chain({ data: PKG, error: null })], async (name) => {
+      if (name === "forge_work_delete_empty_draft_package") {
+        return { data: null, error: { code: "23503", message: 'update or delete on table "forge_work_packages" violates foreign key constraint' } };
+      }
+      return { data: [{ type: "busts", count: 1 }], error: null };
+    });
+    const result = await deleteWorkPackage(db, args);
+    expect(result.ok).toBe(false);
+    expect(result.httpStatus).toBe(409);
+    expect(result.blockers).toEqual([
+      { type: "busts", count: 1, label: "Open busts",
+        action: "Resolve or retire the bust(s) in Busts, then try again." },
+    ]);
+    expect(consoleError).toHaveBeenCalledWith(
+      expect.stringContaining("foreign key blocked deletion"),
+      expect.anything(),
+    );
+    consoleError.mockRestore();
+  });
+
+  it("maps a RESTRICT violation (23001) to 409 exactly like 23503", async () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    const db = mockDb([chain({ data: PKG, error: null })], async (name) => {
+      if (name === "forge_work_delete_empty_draft_package") {
+        return { data: null, error: { code: "23001", message: 'update or delete on table "forge_work_packages" violates RESTRICT setting of foreign key constraint' } };
+      }
+      return { data: [{ type: "budget_allocations", count: 1 }], error: null };
+    });
+    const result = await deleteWorkPackage(db, args);
+    expect(result.httpStatus).toBe(409);
+    expect(result.blockers).toEqual([
+      { type: "budget_allocations", count: 1, label: "Budget allocations",
+        action: "Retire the budget allocation(s) in Budget & Change Orders, then try again." },
+    ]);
+    consoleError.mockRestore();
+  });
+
+  it("maps a 23503 to a plain blocked 409 even when the blocker re-read also fails", async () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    const db = mockDb([chain({ data: PKG, error: null })], async () => ({
+      data: null,
+      error: { code: "23503", message: "violates foreign key constraint" },
+    }));
+    const result = await deleteWorkPackage(db, args);
+    expect(result.httpStatus).toBe(409);
+    expect(result.blockers).toEqual([]);
+    consoleError.mockRestore();
+  });
+
+  it("maps the entitlement failure (42501) to a specific 403", async () => {
+    const db = mockDb([chain({ data: PKG, error: null })], async () => ({
+      data: null,
+      error: { code: "42501", message: "FORGE_TRIAL_ENTITLEMENT_REQUIRED" },
+    }));
+    const result = await deleteWorkPackage(db, args);
+    expect(result.httpStatus).toBe(403);
+    expect(result.error).toContain("Planner plan isn't active");
+  });
+
+  it("maps a missing delete RPC to a specific 503", async () => {
+    for (const error of [
+      { code: "PGRST202", message: "Could not find the function public.forge_work_delete_empty_draft_package" },
+      { code: "42883", message: "function forge_work_delete_empty_draft_package does not exist" },
+    ]) {
+      const db = mockDb([chain({ data: PKG, error: null })], async () => ({ data: null, error }));
+      const result = await deleteWorkPackage(db, args);
+      expect(result.httpStatus).toBe(503);
+      expect(result.error).toContain("hasn't been applied");
+    }
+  });
+
+  it("maps unknown failures to a logged 500 with a plain-words sentence (never a bare throw)", async () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
     const dbError = mockDb([chain({ data: PKG, error: null })], async () => ({ data: null, error: new Error("rpc down") }));
-    await expect(deleteWorkPackage(dbError, args)).rejects.toThrow(/rpc down/);
+    const failed = await deleteWorkPackage(dbError, args);
+    expect(failed.ok).toBe(false);
+    expect(failed.httpStatus).toBe(500);
+    expect(failed.error).toContain("the package was not deleted");
+    expect(consoleError).toHaveBeenCalledWith(
+      expect.stringContaining("unexpected RPC failure"),
+      expect.any(Error),
+    );
     const unknown = mockDb([chain({ data: PKG, error: null })], rpcReturning({ ok: false, error: "mystery" }));
-    await expect(deleteWorkPackage(unknown, args)).rejects.toThrow(/mystery/);
+    const mystery = await deleteWorkPackage(unknown, args);
+    expect(mystery.httpStatus).toBe(500);
+    expect(mystery.error).toContain("the package was not deleted");
+    expect(consoleError).toHaveBeenCalledWith(
+      expect.stringContaining('unknown RPC outcome "mystery"'),
+    );
+    consoleError.mockRestore();
+  });
+
+  it("logs the constraint name when the RPC's FK defense reports blocked", async () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    const db = mockDb([chain({ data: PKG, error: null })], rpcReturning({
+      ok: false, error: "blocked", blockers: [],
+      constraint: "forge_work_future_table_package_fk",
+    }));
+    const result = await deleteWorkPackage(db, args);
+    expect(result.httpStatus).toBe(409);
+    expect(consoleError).toHaveBeenCalledWith(
+      expect.stringContaining("forge_work_future_table_package_fk"),
+    );
+    consoleError.mockRestore();
+  });
+
+  it("maps an eligibility entitlement failure to 403 instead of throwing to a 500", async () => {
+    const db = mockDb(
+      [chain({ data: PKG, error: null })],
+      async () => ({ data: null, error: { code: "42501", message: "FORGE_TRIAL_ENTITLEMENT_REQUIRED" } }),
+    );
+    const result = await getWorkPackageDeletionEligibility(db, {
+      ownerId: "owner_1", actor: "owner_1", packageId: "forge_wp_1",
+    });
+    expect(result.ok).toBe(false);
+    expect(result.httpStatus).toBe(403);
+    expect(result.error).toContain("Planner plan isn't active");
+  });
+
+  it("gives the newly counted families (busts, allocations, field verifications) actionable copy", async () => {
+    const db = mockDb(
+      [chain({ data: PKG, error: null })],
+      rpcReturning([
+        { type: "busts", count: 1 },
+        { type: "budget_allocations", count: 2 },
+        { type: "budget_lines", count: 5 },
+        { type: "field_verifications", count: 1 },
+      ]),
+    );
+    const result = await getWorkPackageDeletionEligibility(db, {
+      ownerId: "owner_1", actor: "owner_1", packageId: "forge_wp_1",
+    });
+    expect(result.eligibility.blockers).toEqual([
+      { type: "busts", count: 1, label: "Open busts",
+        action: "Resolve or retire the bust(s) in Busts, then try again." },
+      { type: "budget_allocations", count: 2, label: "Budget allocations",
+        action: "Retire the budget allocation(s) in Budget & Change Orders, then try again." },
+      { type: "budget_lines", count: 5, label: "Budget lines",
+        action: "Retire the budget allocation(s) in Budget & Change Orders, then try again." },
+      { type: "field_verifications", count: 1, label: "Field verifications",
+        action: "Field verifications are audit evidence and can't be removed." },
+    ]);
   });
 });
 

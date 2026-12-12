@@ -726,6 +726,15 @@ const DELETION_BLOCKER_INFO = Object.freeze({
     label: "Work step history",
     action: "Retire the work step(s) in Work Steps, then try again.",
   },
+  // Revision children of the retire-only families above (added on
+  // main by PR #784), plus the families 20261212000000 counts
+  // directly (busts, budget allocations). Every counted type gets
+  // its own plain-words label and the real next step, never the
+  // generic fallback. Semantics after 20261212000000: retired bust
+  // and allocation families purge with the package, so their copy
+  // names the retire step that now actually clears the block --
+  // replacing PR #784's "kept for audit" stopgap copy, which was
+  // written when no purge existed for those rows.
   permit_annotation_revisions: {
     label: "Permit annotation history",
     action: "Retire the permit annotation(s) in Permits, then try again.",
@@ -746,17 +755,17 @@ const DELETION_BLOCKER_INFO = Object.freeze({
     label: "Craft rate history",
     action: "Retire the craft rate(s) in Budget & Change Orders, then try again.",
   },
-  // Fix round for the 20261111000000 review (PR #784): bust links,
-  // verification links, and budget allocations reference a retired change
-  // order or control estimate with ON DELETE RESTRICT and are never
-  // hard-deleted, so they keep blocking with a clean 409 instead of
-  // purging. No user action clears them -- unlinking or retiring a link
-  // only soft-retires the row, and the FK fires on the row in any soft
-  // state -- so the copy says so plainly instead of promising a next
-  // step that does not work.
+  busts: {
+    label: "Open busts",
+    action: "Resolve or retire the bust(s) in Busts, then try again.",
+  },
+  bust_revisions: {
+    label: "Bust history",
+    action: "Resolve or retire the bust(s) in Busts, then try again.",
+  },
   bust_change_order_links: {
     label: "Bust change-order links",
-    action: "Bust change-order links are kept for audit and can't be removed.",
+    action: "Resolve or retire the bust(s) in Busts, then try again.",
   },
   field_verification_change_order_links: {
     label: "Field verification change-order links",
@@ -764,7 +773,35 @@ const DELETION_BLOCKER_INFO = Object.freeze({
   },
   budget_allocations: {
     label: "Budget allocations",
-    action: "Budget allocations are kept for audit and can't be removed.",
+    action: "Retire the budget allocation(s) in Budget & Change Orders, then try again.",
+  },
+  budget_allocation_revisions: {
+    label: "Budget allocation history",
+    action: "Retire the budget allocation(s) in Budget & Change Orders, then try again.",
+  },
+  budget_lines: {
+    label: "Budget lines",
+    action: "Retire the budget allocation(s) in Budget & Change Orders, then try again.",
+  },
+  field_verifications: {
+    label: "Field verifications",
+    action: "Field verifications are audit evidence and can't be removed.",
+  },
+  field_verification_revisions: {
+    label: "Field verification history",
+    action: "Field verifications are audit evidence and can't be removed.",
+  },
+  field_verification_links: {
+    label: "Field verification links",
+    action: "Field verifications are audit evidence and can't be removed.",
+  },
+  milestones: {
+    label: "Milestones",
+    action: "Retire the milestone(s) in Milestones, then try again.",
+  },
+  milestone_revisions: {
+    label: "Milestone history",
+    action: "Retire the milestone(s) in Milestones, then try again.",
   },
 });
 
@@ -800,11 +837,80 @@ async function computeDeletionEligibility(db, { ownerId, actor, pkg }) {
   };
 }
 
+// PR #861 fix round: every delete-path RPC failure maps to a specific,
+// plain-words result -- never a bare throw the route genericizes into
+// "Unable to complete the request." (the live-check 500). Mirrors
+// mapSetProjectRpcError in projectScope.js. The SQL side now also
+// converts foreign_key_violation into a 'blocked' result in-RPC
+// (20261212000000); the 23503 arm here covers databases where that
+// migration has not applied yet.
+const DELETE_NOT_APPLIED_ERROR = "Package deletion isn't available yet — the database change for this feature hasn't been applied.";
+
+function isMissingDeleteRpcError(error) {
+  if (!error) return false;
+  if (error.code === "PGRST202" || error.code === "42883") return true;
+  const message = String(error.message || error || "");
+  return message.includes("Could not find the function");
+}
+
+export async function mapDeleteRpcError(db, { ownerId, packageId }, error) {
+  const message = String(error?.message || error || "");
+  if (error?.code === "23503" || error?.code === "23001") {
+    // A dependency the blocker check did not count still references
+    // the package. (23503 = NO ACTION FK violation; 23001 = RESTRICT
+    // FK violation -- this schema's FKs are RESTRICT, so both codes
+    // mean the same thing here.) Recompute the blockers so the owner
+    // sees the real reasons; if even that fails, answer a plain
+    // blocked 409 rather than a 500 -- the package was not deleted
+    // either way.
+    console.error(
+      `deleteWorkPackage: foreign key blocked deletion (package ${packageId}, owner ${ownerId}):`,
+      error,
+    );
+    let blockers = [];
+    try {
+      const { data, error: blockersError } = await db.rpc("forge_work_package_deletion_blockers", {
+        p_owner_id: ownerId,
+        p_package_id: packageId,
+      });
+      if (!blockersError) blockers = annotateDeletionBlockers(data);
+    } catch {
+      // Best-effort only: the 409 below stands without the list.
+    }
+    return {
+      ok: false, httpStatus: 409,
+      error: "This package has records that must be kept, so it can't be deleted.",
+      blockers,
+    };
+  }
+  if (error?.code === "42501" || message.includes("FORGE_TRIAL_ENTITLEMENT_REQUIRED")) {
+    return {
+      ok: false, httpStatus: 403,
+      error: "This workspace's Planner plan isn't active, so packages can't be deleted right now. Renew or reactivate the plan, then try again.",
+    };
+  }
+  if (isMissingDeleteRpcError(error)) {
+    return { ok: false, httpStatus: 503, error: DELETE_NOT_APPLIED_ERROR };
+  }
+  console.error(
+    `deleteWorkPackage: unexpected RPC failure (package ${packageId}, owner ${ownerId}):`,
+    error,
+  );
+  return {
+    ok: false, httpStatus: 500,
+    error: "Delete didn't go through — the package was not deleted. Try again, and if it keeps failing, note the package code and report it.",
+  };
+}
+
 export async function getWorkPackageDeletionEligibility(db, { ownerId, actor, packageId, scope }) {
   const pkg = await getPackage(db, ownerId, packageId, scope);
   if (!pkg) return { ok: false, httpStatus: 404, error: "Work package not found." };
-  const eligibility = await computeDeletionEligibility(db, { ownerId, actor, pkg });
-  return { ok: true, eligibility };
+  try {
+    const eligibility = await computeDeletionEligibility(db, { ownerId, actor, pkg });
+    return { ok: true, eligibility };
+  } catch (error) {
+    return mapDeleteRpcError(db, { ownerId, packageId }, error);
+  }
 }
 
 export async function deleteWorkPackage(db, { ownerId, actor, packageId, confirmCode, expectedVersion, scope }) {
@@ -843,7 +949,7 @@ export async function deleteWorkPackage(db, { ownerId, actor, packageId, confirm
     p_expected_version: expectedVersion,
     p_confirm_code: confirmToSend,
   });
-  if (error) throw error;
+  if (error) return mapDeleteRpcError(db, { ownerId, packageId }, error);
   if (!data || data.ok !== true) {
     const err = (data && data.error) || "unknown";
     if (err === "forbidden") {
@@ -863,13 +969,27 @@ export async function deleteWorkPackage(db, { ownerId, actor, packageId, confirm
       return { ok: false, httpStatus: 409, error: "The typed code does not match this package code." };
     }
     if (err === "blocked") {
+      // The RPC's foreign_key_violation defense names the constraint
+      // that fired; log it server-side so the next uncounted FK is
+      // diagnosable, while the owner sees only plain words.
+      if (data.constraint) {
+        console.error(
+          `deleteWorkPackage: uncounted foreign key blocked deletion (package ${packageId}, owner ${ownerId}, constraint ${data.constraint})`,
+        );
+      }
       return {
         ok: false, httpStatus: 409,
         error: "This package has records that must be kept, so it can't be deleted.",
         blockers: annotateDeletionBlockers(data.blockers),
       };
     }
-    throw new Error(`forge_work_delete_empty_draft_package: ${err}`);
+    console.error(
+      `deleteWorkPackage: unknown RPC outcome "${err}" (package ${packageId}, owner ${ownerId})`,
+    );
+    return {
+      ok: false, httpStatus: 500,
+      error: "Delete didn't go through — the package was not deleted. Try again, and if it keeps failing, note the package code and report it.",
+    };
   }
   return { ok: true, deletion: data.deletion || null };
 }

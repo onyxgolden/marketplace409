@@ -17,7 +17,7 @@ vi.mock("@/application/work-management/workPackages", () => ({
   deleteWorkPackage: vi.fn(),
 }));
 
-import { workAuth } from "../_lib/auth.js";
+import { workAuth, requirePackageScope } from "../_lib/auth.js";
 import { getWorkPackageDetail, updateWorkPackage, deleteWorkPackage } from "@/application/work-management/workPackages";
 import { GET, PATCH, DELETE } from "./route.js";
 
@@ -228,5 +228,63 @@ describe("DELETE /api/work-packages/[packageId] (D7)", () => {
       request({ confirmCode: "WP-0001", expectedVersion: 1 }, "DELETE"), { params: params() });
     expect(response.status).toBe(401);
     expect(deleteWorkPackage).not.toHaveBeenCalled();
+  });
+
+  // PR #861 fix round: the scope gate is the route's first word on
+  // every DELETE. A package outside the active forgeProject scope
+  // (stale ?forgeProject=unassigned on a project-assigned package, a
+  // wrong project id, or no scope at all) reads as a non-disclosing
+  // 404 and the delete service never runs; the correct scope
+  // proceeds and is threaded into the service call.
+  it("returns the scope gate's non-disclosing 404 and never calls the service out of scope", async () => {
+    requirePackageScope.mockResolvedValue(
+      Response.json({ error: "Work package not found." }, { status: 404 }),
+    );
+    const response = await DELETE(
+      request({ confirmCode: "WP-0001", expectedVersion: 1 }, "DELETE"), { params: params() });
+    const body = await response.json();
+    expect(response.status).toBe(404);
+    expect(body.error).toBe("Work package not found.");
+    expect(deleteWorkPackage).not.toHaveBeenCalled();
+  });
+
+  it("threads the validated scope into the delete service call in scope", async () => {
+    requirePackageScope.mockResolvedValue(null);
+    const scope = { kind: "project", projectId: "forge_proj_1" };
+    workAuth.mockResolvedValue({ ...AUTH, scope });
+    deleteWorkPackage.mockResolvedValue({
+      ok: true,
+      deletion: { package_id: "forge_wp_1", code: "WP-0001", prior_status: "draft" },
+    });
+    const response = await DELETE(
+      request({ confirmCode: "WP-0001", expectedVersion: 1 }, "DELETE"), { params: params() });
+    expect(response.status).toBe(200);
+    expect(deleteWorkPackage).toHaveBeenCalledWith({}, {
+      ownerId: "owner_1", actor: "user_9", packageId: "forge_wp_1",
+      confirmCode: "WP-0001", expectedVersion: 1, scope,
+    });
+  });
+
+  it("passes specific service failures (403 entitlement, 503 not-applied) through verbatim, never the generic 500", async () => {
+    deleteWorkPackage.mockResolvedValue({
+      ok: false, httpStatus: 403,
+      error: "This workspace's Planner plan isn't active, so packages can't be deleted right now. Renew or reactivate the plan, then try again.",
+    });
+    let response = await DELETE(
+      request({ confirmCode: "WP-0001", expectedVersion: 1 }, "DELETE"), { params: params() });
+    let body = await response.json();
+    expect(response.status).toBe(403);
+    expect(body.error).toContain("Planner plan isn't active");
+
+    deleteWorkPackage.mockResolvedValue({
+      ok: false, httpStatus: 503,
+      error: "Package deletion isn't available yet — the database change for this feature hasn't been applied.",
+    });
+    response = await DELETE(
+      request({ confirmCode: "WP-0001", expectedVersion: 1 }, "DELETE"), { params: params() });
+    body = await response.json();
+    expect(response.status).toBe(503);
+    expect(body.error).toContain("hasn't been applied");
+    expect(body.error).not.toBe("Unable to complete the request.");
   });
 });

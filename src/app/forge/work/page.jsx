@@ -390,8 +390,26 @@ export default async function WorkPackagesPage({ searchParams }) {
     && filters.packageStatus !== "canceled";
   const blankRowCount = blankRowsMatchFilters ? BLANK_ROWS : 0;
 
+  // PR #861 fix round: the detail page's delete flow lands here with
+  // ?deleted=<package code> after a server-confirmed deletion, so the
+  // success confirmation renders where the user is looking (FORGE
+  // rule: every delete confirms in plain words, naming the record).
+  // The value is display-only text from our own redirect; bound it
+  // like any other query input.
+  const deletedCode = typeof params.deleted === "string"
+    && params.deleted.trim() !== ""
+    && params.deleted.length <= 64
+    && !/[<>\u0000-\u001f]/.test(params.deleted)
+    ? params.deleted.trim()
+    : null;
+
   return (
     <main className="mx-auto w-full max-w-7xl px-4 py-8">
+      {deletedCode && (
+        <p role="status" className="mb-4 rounded-lg bg-emerald-50 p-3 text-sm text-emerald-800">
+          {deletedCode} deleted. A short audit record of the deletion is kept.
+        </p>
+      )}
       <WorkPackagePageHeader heading={heading} subheading={subheading} newPackageHref={newPackageHref} />
 
       <WorkPackageWorkspaceSwitcher

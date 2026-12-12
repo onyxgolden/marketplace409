@@ -275,9 +275,23 @@ export default function WorkPackageDetailClient({ initial, initialLinks = [], in
   // provider wraps its returned tree), so its own fetches cannot read the
   // context — they use the server-validated scope straight from props.
   // Child panels read the same scope from the provider via usePageQuery().
+  //
+  // PR #861 fix round: the scope for package-scoped fetches comes from
+  // the package's OWN current forge_project_id first, not only the
+  // static page prop. The prop is validated at page load, but an
+  // in-page project assignment (or a move in another tab) changes the
+  // package's true scope immediately while the prop catches up only
+  // after navigation — fetches in that window sent the stale scope
+  // and failed closed 404 ("Work package not found" on a package
+  // plainly on screen). pkg state is the freshest truth this page
+  // has: initial.package is in-scope by construction, and every
+  // refresh/link update rewrites it. When the package is unassigned,
+  // the validated prop stands (the server only rendered this page
+  // under a scope the package belonged to).
+  const effectiveForgeProject = pkg?.forge_project_id ?? forgeProjectParam ?? "unassigned";
   const pageQuery = useCallback(
-    (path) => withPageQuery(path, { workspace: workspaceParam, forgeProject: forgeProjectParam }),
-    [workspaceParam, forgeProjectParam],
+    (path) => withPageQuery(path, { workspace: workspaceParam, forgeProject: effectiveForgeProject }),
+    [workspaceParam, effectiveForgeProject],
   );
 
   function switchTab(tab, options = {}) {
@@ -294,7 +308,13 @@ export default function WorkPackageDetailClient({ initial, initialLinks = [], in
     else params.delete("tab");
     if (!options.keepFocus) params.delete("detailFocus");
     if (workspaceParam) params.set("workspace", workspaceParam);
-    if (forgeProjectParam) params.set("forgeProject", forgeProjectParam);
+    // Re-assert the package's true scope (see effectiveForgeProject),
+    // so the URL can never keep a scope the package has moved out of.
+    // With no scope known at all (never in production — the page
+    // redirects to the chooser first), leave the URL untouched.
+    if (pkg?.forge_project_id || forgeProjectParam) {
+      params.set("forgeProject", effectiveForgeProject);
+    }
     const query = params.toString();
     const url = query ? `${window.location.pathname}?${query}` : window.location.pathname;
     // D10: router.replace() goes through the App Router's navigation
@@ -492,19 +512,40 @@ export default function WorkPackageDetailClient({ initial, initialLinks = [], in
       const data = await response.json().catch(() => ({}));
       if (response.ok) {
         // Leave only after the server confirmed the delete. Keep the
-        // current scope (workspace + project) so the list lands where
-        // the user was working, not on the chooser.
-        const back = window.location.search;
-        router.push(back ? `/forge/work${back}` : "/forge/work");
+        // current scope (workspace + the package's true project) so
+        // the list lands where the user was working, not on the
+        // chooser, and carry the deleted package's code so the list
+        // can show the visible success confirmation (FORGE rule:
+        // every save/delete confirms in plain words, naming the
+        // record, where the user is looking after the action).
+        const back = new URLSearchParams(window.location.search);
+        back.delete("tab");
+        back.set("forgeProject", effectiveForgeProject);
+        back.set("deleted", formatPackageCode(pkg.code));
+        router.push(`/forge/work?${back.toString()}`);
         return;
       }
       if (response.status === 409) {
         // State changed under us (edit, dependency, status): close the
-        // dialog, refresh detail + eligibility, and keep the package
-        // visible with the fresh explanation.
+        // dialog and keep the package visible with the fresh
+        // explanation. The response's blockers render immediately --
+        // they are the server's mutation-time truth -- then refresh
+        // reconciles the rest of the page. (Previously the blockers
+        // only appeared if the refresh succeeded; a failed refresh
+        // left a bare error with no reasons.)
         setDeleteOpen(false);
         setDeleteConfirmCode("");
+        if (Array.isArray(data.blockers)) {
+          setDeletionEligibility((prev) => (prev ? {
+            ...prev, canDelete: false, blockers: data.blockers,
+          } : prev));
+        }
         await refresh();
+        // The delete outcome is the message that matters here; a
+        // refresh failure's generic page error ("Work package not
+        // found") would only contradict it. The blockers above came
+        // from the delete response itself when the refresh failed.
+        setError("");
         setDeleteError(
           data.error || "This package changed and can't be deleted right now. The details above are up to date.",
         );
@@ -744,7 +785,7 @@ export default function WorkPackageDetailClient({ initial, initialLinks = [], in
   ) : null;
 
   return (
-    <PackagePageProvider workspace={workspaceParam} forgeProject={forgeProjectParam}>
+    <PackagePageProvider workspace={workspaceParam} forgeProject={effectiveForgeProject}>
     <div className="mt-6">
       <div id="package-dashboard" className="scroll-mt-4">
         <PackageDashboard

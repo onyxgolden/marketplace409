@@ -43,9 +43,10 @@ const BASE_PKG = {
 
 const OPTIONS = [{ slug: "1900-w-decker", label: "1900 W. Decker" }];
 
-function stubFetch({ properties = OPTIONS, failOptions = false, failPatch = false, patchImpl = null, deleteImpl = null, getEligibility = undefined, freezeImpl = null, seedBaselines = [], seedChanges = [], decideImpl = null, steps = [], allocationBefore = null, allocationAfter = null, changeSummary = null } = {}) {
+function stubFetch({ properties = OPTIONS, failOptions = false, failPatch = false, patchImpl = null, deleteImpl = null, getEligibility = undefined, failGet = false, freezeImpl = null, seedBaselines = [], seedChanges = [], decideImpl = null, steps = [], allocationBefore = null, allocationAfter = null, changeSummary = null } = {}) {
   const patches = [];
   const deletes = [];
+  const deleteUrls = [];
   const freezeRequests = [];
   const decideRequests = [];
   // E4 (D4.1 fix round): held/controlled budget responses. The
@@ -126,10 +127,12 @@ function stubFetch({ properties = OPTIONS, failOptions = false, failPatch = fals
     }
     if (bare === `/api/work-packages/${BASE_PKG.id}` && options.method === "DELETE") {
       deletes.push(JSON.parse(options.body));
+      deleteUrls.push(url);
       if (deleteImpl) return deleteImpl();
       return { ok: true, json: async () => ({ success: true, deletion: { package_id: BASE_PKG.id, code: BASE_PKG.code } }) };
     }
     if (bare === `/api/work-packages/${BASE_PKG.id}` && (!options.method || options.method === "GET")) {
+      if (failGet) return { ok: false, status: 404, json: async () => ({ error: "Work package not found." }) };
       return { ok: true, json: async () => ({ package: BASE_PKG, transitions: [], attestations: [], baselines: [...seedBaselines, ...committedBaselines], scopeChanges: committedChanges, observations: [], ...(getEligibility !== undefined ? { deletionEligibility: getEligibility } : {}) }) };
     }
     if (typeof url === "string" && url.startsWith("/api/work-links")) {
@@ -222,7 +225,7 @@ function stubFetch({ properties = OPTIONS, failOptions = false, failPatch = fals
     }
     throw new Error(`unexpected fetch ${url}`);
   }));
-  return { patches, deletes, freezeRequests, decideRequests, budgetCalls, stepPatches };
+  return { patches, deletes, deleteUrls, freezeRequests, decideRequests, budgetCalls, stepPatches };
 }
 
 // D9: the unsaved-changes guard attaches a document-level click listener
@@ -837,7 +840,51 @@ describe("WorkPackageDetailClient delete danger zone (D7)", () => {
     await settle();
     expect(deletes).toHaveLength(1);
     expect(deletes[0]).toEqual({ confirmCode: "0001", expectedVersion: 1 });
-    expect(routerMocks.push).toHaveBeenCalledWith("/forge/work");
+    // PR #861 fix round: the success landing carries the deleted
+    // package's code (visible confirmation on the list) and the
+    // package's true scope.
+    expect(routerMocks.push).toHaveBeenCalledWith("/forge/work?forgeProject=unassigned&deleted=0001");
+  });
+
+  it("sends the package's true project scope on DELETE even when the page prop is stale", async () => {
+    const { deleteUrls } = stubFetch();
+    const assigned = { ...BASE_PKG, forge_project_id: "forge_proj_9" };
+    const { container } = renderDangerZone(assigned, {
+      deletionEligibility: ELIGIBLE,
+      forgeProjectParam: "unassigned",
+    });
+    act(() => { deleteTrigger(container).click(); });
+    typeCode(container, "0001");
+    await act(async () => { dialogButton(container, "Delete").click(); });
+    await settle();
+    expect(deleteUrls).toHaveLength(1);
+    expect(deleteUrls[0]).toContain("forgeProject=forge_proj_9");
+    expect(deleteUrls[0]).not.toContain("forgeProject=unassigned");
+    expect(routerMocks.push).toHaveBeenCalledWith("/forge/work?forgeProject=forge_proj_9&deleted=0001");
+  });
+
+  it("on 409 shows the response's blockers even when the follow-up refresh fails", async () => {
+    stubFetch({
+      deleteImpl: async () => ({
+        ok: false, status: 409,
+        json: async () => ({
+          error: "This package has records that must be kept, so it can't be deleted.",
+          blockers: BLOCKED.blockers,
+        }),
+      }),
+      failGet: true,
+    });
+    const { container } = renderDangerZone(BASE_PKG, { deletionEligibility: ELIGIBLE });
+    act(() => { deleteTrigger(container).click(); });
+    typeCode(container, "0001");
+    await act(async () => { dialogButton(container, "Delete").click(); });
+    await settle();
+    expect(dialogEl(container)).toBeNull();
+    expect(routerMocks.push).not.toHaveBeenCalled();
+    const zone = dangerZone(container);
+    expect(zone.textContent).toContain("Budget history (1)");
+    expect(container.querySelector('[role="alert"]').textContent)
+      .toContain("This package has records that must be kept");
   });
 
   it("keeps the dialog open on a 500 and never claims success", async () => {
@@ -924,7 +971,7 @@ describe("WorkPackageDetailClient delete danger zone (D7)", () => {
     expect(zone.textContent).toContain("Delete work package");
     act(() => { deleteTrigger(container).click(); });
     expect(dialogEl(container)).not.toBeNull();
-    expect(dialogEl(container).textContent).toContain("WP-0001");
+    expect(dialogEl(container).textContent).toContain("0001");
   });
 });
 

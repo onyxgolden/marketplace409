@@ -254,6 +254,18 @@ const PREREQ_SQL = `
     owner_id text not null, id text not null, work_package_id text not null, retired_at timestamptz
   );
   create table forge_work_craft_rate_revisions (owner_id text not null, craft_rate_id text not null);
+  -- PR #784's carry-forward arms in the slice's blocker counter
+  -- reference these two tables; without them the counter errors
+  -- (relation does not exist) instead of returning counts. Added
+  -- by the PR #861 fix round, which found this test red on main.
+  create table forge_work_budget_allocations (
+    owner_id text not null, id text not null, work_package_id text not null,
+    control_estimate_id text not null, retired_at timestamptz
+  );
+  create table forge_work_package_bust_change_orders (
+    owner_id text not null, id text not null, bust_id text not null,
+    change_order_id text not null
+  );
   grant select on forge_work_packages to authenticated;
   grant select on forge_work_drawings to authenticated;
   grant select on forge_work_takeoff_lines to authenticated;
