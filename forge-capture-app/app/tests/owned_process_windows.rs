@@ -604,6 +604,12 @@ fn w10_no_handle_or_thread_leak_over_cycles() {
     let handles_before =
         OwnedProcess::current_process_handle_count().expect("W10: handle count readable");
     let threads_before = current_process_thread_count().expect("W10: thread count readable");
+    // FR26 HOLD item 1: report the before/after counts unconditionally
+    // (stdout, visible under --nocapture) so passing runs leave real
+    // numbers behind too -- cargo's harness only prints them via the
+    // assert failure message below, which a passing run never hits.
+    // Reporting only; the assert logic and thresholds are unchanged.
+    println!("W10: handles_before={handles_before} threads_before={threads_before}");
     for i in 0..20 {
         let attempt = launch_expected(
             &format!("w10-{i}"),
@@ -624,6 +630,9 @@ fn w10_no_handle_or_thread_leak_over_cycles() {
     let handles_after =
         OwnedProcess::current_process_handle_count().expect("W10: handle count readable");
     let threads_after = current_process_thread_count().expect("W10: thread count readable");
+    // FR26 HOLD item 1: same unconditional reporting as handles_before/
+    // threads_before above.
+    println!("W10: handles_after={handles_after} threads_after={threads_after}");
     // Fix round 24: no-growth, not exact equality — a decrease is
     // background threads finishing, not a leak. (The FR23 failures
     // were 3 -> 2 and 5 -> 2: the count fell, the equality assert
