@@ -18,14 +18,28 @@
   script. Missing privileges or unreadable security state is reported UNPROVED or
   BLOCKED -- it is never silently inferred as READY.
 
+  IRREDUCIBLE LIMITATION (stated plainly, not implied away): every check here is a
+  point-in-time or endpoint-only comparison. A transient condition that changes and
+  then reverts between two checks (e.g. the repo worktree moving and moving back
+  before the end-of-run re-check) is not detectable by this script and is NOT proven
+  absent by a READY result.
+
 .PARAMETER RepoRoot
   Path to the forge-capture-app checkout to bind identity against. Defaults to two
   directories up from this script (tools/windows-contention-preflight/.. /..).
 
+.PARAMETER ExpectedHead
+  The exact commit SHA this run is expected to characterize. MANDATORY for the repo
+  identity check to reach READY -- without it, that check reports UNPROVED (this
+  script cannot authoritatively bind a receipt to "the commit the caller meant" on
+  SHA alone being optional). A worktree whose HEAD does not match this value, that is
+  on a detached HEAD, or whose current branch has no remote-tracking upstream is
+  reported BLOCKED, never READY.
+
 .PARAMETER TestedPaths
   Paths whose Defender-exclusion visibility, Controlled Folder Access exposure, and
   filesystem smoke probes should be evaluated. Defaults to $RepoRoot and a fresh
-  synthetic subdirectory under $env:TEMP.
+  synthetic subdirectory under $env:TEMP (deleted by this script when the run ends).
 
 .PARAMETER HelperBinaryPaths
   Paths to the real W-suite helper binaries (e.g. the compiled test-support helper
@@ -35,28 +49,36 @@
 
 .PARAMETER LaunchHelpers
   When set, additionally attempts a start+exit smoke launch of each helper binary in
-  HelperBinaryPaths using HelperLaunchArgs (default: none -- an empty/no-op launch).
-  Without this switch, helper binaries are only checked for existence and hash, never
-  started, since this script does not know a given helper's safe no-op invocation
-  unless the caller supplies one via -HelperLaunchArgs.
+  HelperBinaryPaths whose resolved full path is also present in
+  -AllowedHelperLaunchPaths (see below), using HelperLaunchArgs. Without this switch,
+  helper binaries are only checked for existence and hash, never started; each
+  helper's detail explicitly says "launch=notRequested" so the absence of launch
+  evidence is a stated fact, not an ambiguous silence.
+
+.PARAMETER AllowedHelperLaunchPaths
+  Literal, pre-approved full paths that may actually be launched when -LaunchHelpers
+  is set. A HelperBinaryPaths entry whose resolved full path is NOT in this list is
+  never passed to Start-Process -- its detail says "launch=notAllowlisted" and the
+  overall check is UNPROVED, since the caller asked for launch evidence that this
+  script refused to collect for safety reasons, not evidence that was successfully
+  gathered. Safety for an arbitrary caller-supplied path is never delegated silently;
+  the caller must explicitly re-assert each exact path it wants launched.
 
 .PARAMETER HelperLaunchArgs
-  Argument array passed to each helper binary when -LaunchHelpers is set. Caller's
-  responsibility to supply arguments that are safe to run standalone (a true no-op or
-  self-terminating invocation) -- this script has no knowledge of the helper's CLI.
-
-.PARAMETER OutputJsonPath
-  Optional path to also write the full structured result as JSON. Never required.
-  HARD-RESTRICTED (ChatGPT round-1 P1): must be a non-wildcard path that does not
-  already exist. A wildcard, an existing file/directory, or a path this script
-  cannot validate is rejected outright -- this script will never silently
-  overwrite a caller's existing file, tracked or not.
+  Argument array passed to each allowlisted helper binary when -LaunchHelpers is set.
+  Caller's responsibility to supply arguments that are safe to run standalone (a true
+  no-op or self-terminating invocation) -- this script has no knowledge of the
+  helper's CLI. Escaped internally via ConvertTo-WindowsArgumentString so an argument
+  containing both a space and a quote character is not mis-split by Start-Process.
 
 .OUTPUTS
   A PSCustomObject with .Checks (array of per-check result objects) and
   .OverallDisposition (one-line summary string). Always read-only; always exits 0
   unless the script itself hits an unexpected internal error (a bug in this script,
-  not a statement about contention-test readiness).
+  not a statement about contention-test readiness). There is no file-output option --
+  this script's job is to print/return a receipt, not to write to caller-chosen
+  locations (removed entirely in fix round 3 rather than hardened further, since the
+  tool has no genuine need for it).
 #>
 [CmdletBinding()]
 param(
@@ -65,8 +87,8 @@ param(
     [string[]]$TestedPaths,
     [string[]]$HelperBinaryPaths = @(),
     [switch]$LaunchHelpers,
-    [string[]]$HelperLaunchArgs = @(),
-    [string]$OutputJsonPath
+    [string[]]$AllowedHelperLaunchPaths = @(),
+    [string[]]$HelperLaunchArgs = @()
 )
 
 Set-StrictMode -Version Latest
@@ -77,32 +99,6 @@ $ErrorActionPreference = 'Stop'
 # returning $null. Define it defensively so every check below can read it
 # safely regardless of whether a real native command has run yet.
 if (-not (Test-Path variable:global:LASTEXITCODE)) { $global:LASTEXITCODE = $null }
-
-function Test-SafeOutputJsonPath {
-    <#
-      ChatGPT round-1 P1 #1: the caller-supplied -OutputJsonPath was passed
-      straight into Set-Content with no validation -- a wildcard or an
-      existing tracked file could be silently overwritten. This performs the
-      hard restriction: reject wildcards outright, and reject any path that
-      already exists (file or directory), so this script can never overwrite
-      something that was already there.
-    #>
-    param([Parameter(Mandatory)][string]$Path)
-    if ([string]::IsNullOrWhiteSpace($Path)) {
-        return @{ Ok = $false; Reason = 'empty path' }
-    }
-    if ($Path -match '[\*\?\[\]]') {
-        return @{ Ok = $false; Reason = "wildcard characters are not allowed in -OutputJsonPath: '$Path'" }
-    }
-    if (Test-Path -LiteralPath $Path) {
-        return @{ Ok = $false; Reason = "-OutputJsonPath already exists and will not be overwritten: '$Path'" }
-    }
-    $parent = Split-Path -Path $Path -Parent
-    if ($parent -and -not (Test-Path -LiteralPath $parent)) {
-        return @{ Ok = $false; Reason = "-OutputJsonPath parent directory does not exist: '$parent'" }
-    }
-    return @{ Ok = $true; Reason = '' }
-}
 
 function New-CheckResult {
     param(
@@ -122,15 +118,18 @@ function New-CheckResult {
 }
 
 # ---------------------------------------------------------------------------
-# Check 1: repo identity, exact HEAD, worktree cleanliness.
+# Check 1: repo identity, exact HEAD, worktree cleanliness, canonical ref.
 # ---------------------------------------------------------------------------
 function Get-RepoIdentitySnapshot {
     <#
       Raw git identity snapshot (head/branch/clean), used both by the
       start-of-run check below and by the end-of-run stability check in the
-      orchestrator -- a single run must bind identity at BOTH ends and
-      compare, per ChatGPT round-1 P1 #2. Throws on any git failure; callers
-      decide how that becomes a check result.
+      orchestrator. The orchestrator computes exactly ONE start-of-run
+      snapshot and passes that SAME object into both Get-RepoIdentityCheck
+      (via -Snapshot) and the later stability comparison, rather than each
+      independently re-querying git -- two independent queries could
+      silently diverge in timing/shape even when both are "correct" in
+      isolation (ChatGPT round-2 P1 #2).
     #>
     param(
         [Parameter(Mandatory)][string]$RepoRoot,
@@ -163,29 +162,67 @@ function Get-RepoIdentitySnapshot {
 }
 
 function Get-RepoIdentityCheck {
+    <#
+      ChatGPT round-2 P1 #2: ExpectedHead is now MANDATORY for a READY
+      result (missing it is UNPROVED, never READY); the worktree must be on
+      a canonical, remote-tracked branch (not detached, has an upstream) --
+      a stale/mismatched head, a detached HEAD, or a branch with no upstream
+      is BLOCKED, never READY. Accepts an optional precomputed -Snapshot so
+      the orchestrator can reuse the exact same evidence object it also
+      hands to the end-of-run stability check, instead of this function
+      re-querying git independently.
+    #>
     param(
         [string]$RepoRoot,
         [string]$ExpectedHead,
-        [scriptblock]$InvokeGit = { param($RepoRoot, $GitArgs) & git -C $RepoRoot @GitArgs 2>&1 }
+        [scriptblock]$InvokeGit = { param($RepoRoot, $GitArgs) & git -C $RepoRoot @GitArgs 2>&1 },
+        $Snapshot
     )
     try {
-        $snap = Get-RepoIdentitySnapshot -RepoRoot $RepoRoot -InvokeGit $InvokeGit
+        $snap = if ($null -ne $Snapshot) { $Snapshot } else { Get-RepoIdentitySnapshot -RepoRoot $RepoRoot -InvokeGit $InvokeGit }
+
+        if ([string]::IsNullOrWhiteSpace($ExpectedHead)) {
+            return New-CheckResult -Name 'RepoIdentityAndWorktreeCleanliness' -Verdict 'UNPROVED' `
+                -Detail "No -ExpectedHead supplied (mandatory for a READY result): head=$($snap.Head) branch=$($snap.Branch) worktreeClean=$($snap.IsClean) -- this script will not infer that the current head is the one the caller meant" `
+                -Commands $snap.Commands
+        }
 
         # A stale expected head or a worktree that moved underneath this run
         # invalidates the receipt -- this is reported BLOCKED, never silently
         # ignored, per Muse's condition 3 ("a stale HEAD or worktree move
-        # invalidates it").
-        if ($ExpectedHead -and $snap.Head -ne $ExpectedHead) {
+        # invalidates it"). Checked before the canonical-ref probe below so a
+        # simple wrong-repo/wrong-commit case never needs an extra git call.
+        if ($snap.Head -ne $ExpectedHead) {
             return New-CheckResult -Name 'RepoIdentityAndWorktreeCleanliness' -Verdict 'BLOCKED' `
-                -Detail "Stale HEAD: expected $ExpectedHead but repo is at $($snap.Head) (worktree moved since this run was requested) -- this receipt is invalid for the expected head" `
+                -Detail "Stale HEAD: expected $ExpectedHead but repo is at $($snap.Head) (worktree moved since this run was requested, or this is the wrong repo) -- this receipt is invalid for the expected head" `
                 -Commands $snap.Commands
         }
 
-        $detail = "head=$($snap.Head) branch=$($snap.Branch) worktreeClean=$($snap.IsClean)"
+        $cmds = $snap.Commands
+        $isDetached = ($snap.Branch -eq 'HEAD')
+        $hasUpstream = $false
+        $upstream = $null
+        if (-not $isDetached) {
+            try {
+                $cmds += "git -C `"$RepoRoot`" rev-parse --abbrev-ref --symbolic-full-name @{u}"
+                $upstream = (& $InvokeGit $RepoRoot @('rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'))
+                $hasUpstream = ($LASTEXITCODE -eq 0)
+            }
+            catch {
+                $hasUpstream = $false
+            }
+        }
+        if ($isDetached -or -not $hasUpstream) {
+            return New-CheckResult -Name 'RepoIdentityAndWorktreeCleanliness' -Verdict 'BLOCKED' `
+                -Detail "Worktree is not on a canonical remote-tracked branch (branch=$($snap.Branch) detached=$isDetached hasUpstream=$hasUpstream) -- identity cannot be authoritatively bound to a trackable ref" `
+                -Commands $cmds
+        }
+
+        $detail = "head=$($snap.Head) branch=$($snap.Branch) upstream=$upstream worktreeClean=$($snap.IsClean)"
         if (-not $snap.IsClean) {
             $detail += " dirtyEntries=$($snap.DirtyCount)"
         }
-        return New-CheckResult -Name 'RepoIdentityAndWorktreeCleanliness' -Verdict 'READY' -Detail $detail -Commands $snap.Commands
+        return New-CheckResult -Name 'RepoIdentityAndWorktreeCleanliness' -Verdict 'READY' -Detail $detail -Commands $cmds
     }
     catch {
         return New-CheckResult -Name 'RepoIdentityAndWorktreeCleanliness' -Verdict 'BLOCKED' -Detail 'Could not bind repo identity' -Errors @($_.Exception.Message)
@@ -194,12 +231,14 @@ function Get-RepoIdentityCheck {
 
 function Get-RepoIdentityStabilityCheck {
     <#
-      ChatGPT round-1 P1 #2: identity was only ever bound once, at the start.
-      This re-binds it at the END of the run and compares against the start
-      snapshot captured by the orchestrator -- a HEAD move OR a cleanliness
-      change (dirty<->clean) between the two invalidates the WHOLE result,
-      not just this one check, so it is reported BLOCKED with an explicit
-      explanation rather than a partial pass.
+      Re-binds identity at the END of the run and compares against the SAME
+      start snapshot object the orchestrator also gave to Get-RepoIdentityCheck
+      -- a HEAD move OR a cleanliness change (dirty<->clean) between the two
+      invalidates the WHOLE result, not just this one check, so it is
+      reported BLOCKED with an explicit explanation rather than a partial
+      pass. Endpoint-only: a transient move that reverted before this final
+      check is not detectable, and the READY detail says so explicitly
+      rather than implying full coverage (ChatGPT round-2 P1 #2).
     #>
     param(
         [Parameter(Mandatory)][string]$RepoRoot,
@@ -216,7 +255,8 @@ function Get-RepoIdentityStabilityCheck {
                 -Commands $endSnap.Commands
         }
         return New-CheckResult -Name 'RepoIdentityStableAcrossRun' -Verdict 'READY' `
-            -Detail "head and worktree cleanliness unchanged from start to end of run (head=$($endSnap.Head) clean=$($endSnap.IsClean))" `
+            -Detail ("head and worktree cleanliness unchanged from start to end of run (head=$($endSnap.Head) clean=$($endSnap.IsClean)). " + `
+                "NOTE: this is an endpoint-only comparison -- a transient move or dirty-state change that reverted before this final check is not detectable and is NOT proven absent by this result.") `
             -Commands $endSnap.Commands
     }
     catch {
@@ -272,15 +312,22 @@ function Get-HostToolchainCheck {
 # ---------------------------------------------------------------------------
 # Check 3: elevation state. This never fails -- WindowsIdentity is always
 # readable in-process -- so it is always READY, reporting true/false.
+# Both the identity lookup AND the role check are injectable so a fixture
+# can genuinely assert either outcome deterministically rather than relying
+# on whatever the real current session happens to be (ChatGPT round-2 P2).
 # ---------------------------------------------------------------------------
 function Get-ElevationCheck {
     param(
-        [scriptblock]$GetIdentity = { [Security.Principal.WindowsIdentity]::GetCurrent() }
+        [scriptblock]$GetIdentity = { [Security.Principal.WindowsIdentity]::GetCurrent() },
+        [scriptblock]$IsElevated = {
+            param($Identity)
+            $principal = New-Object Security.Principal.WindowsPrincipal($Identity)
+            $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+        }
     )
     try {
         $identity = & $GetIdentity
-        $principal = New-Object Security.Principal.WindowsPrincipal($identity)
-        $elevated = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+        $elevated = & $IsElevated $identity
         New-CheckResult -Name 'ElevationState' -Verdict 'READY' -Detail "elevated=$elevated" -Commands @('[Security.Principal.WindowsIdentity]::GetCurrent()')
     }
     catch {
@@ -290,13 +337,11 @@ function Get-ElevationCheck {
 
 function Test-PathIsWithinOrEqual {
     <#
-      ChatGPT round-1 P1 #4: the original match used -like "$_*"/"$p*", a
-      bidirectional substring comparison -- "C:\foo" wrongly matched
-      "C:\foobar" (sibling, not a subdirectory) in both directions, and a
-      true child path wrongly inherited a parent's exclusion only by luck of
-      prefix, not real path containment. This normalizes both paths with
-      GetFullPath and requires either an exact (case-insensitive) match or a
-      true subdirectory boundary (candidate starts with exclusion + '\').
+      True path-containment: normalizes both paths with GetFullPath and
+      requires either an exact (case-insensitive) match or a true
+      subdirectory boundary (candidate starts with exclusion + '\') --
+      never a bidirectional substring match, so "C:\foo" never matches the
+      sibling "C:\foobar" in either direction.
     #>
     param([Parameter(Mandatory)][string]$CandidatePath, [Parameter(Mandatory)][string]$ExclusionPath)
     try {
@@ -314,7 +359,10 @@ function Test-PathIsWithinOrEqual {
 # Check 4: Defender exclusion visibility for the exact tested paths.
 # A non-elevated Get-MpPreference frequently returns a placeholder
 # ("N/A: Must be an administrator...") rather than throwing -- that placeholder
-# must be treated as UNPROVED, never as "no exclusions configured".
+# must be treated as UNPROVED, never as "no exclusions configured". This
+# check only ever reports CONFIGURED exclusions as read by Get-MpPreference;
+# it never claims to know the EFFECTIVE state, which Group Policy or Tamper
+# Protection can override independently of local configuration.
 # ---------------------------------------------------------------------------
 function Get-DefenderExclusionCheck {
     param(
@@ -322,33 +370,43 @@ function Get-DefenderExclusionCheck {
         [scriptblock]$GetMpPreference = { Get-MpPreference -ErrorAction Stop }
     )
     $cmds = @('Get-MpPreference')
+    $placeholderRegex = '(?i)^n/a\b|must be an administrator|access is denied'
     try {
         $pref = & $GetMpPreference
         $exclusionPaths = $pref.ExclusionPath
-        # A placeholder/denied response from a non-elevated session is a
-        # single-element collection (observed on this host as a
-        # System.String[] of length 1, not a bare string) whose sole content
-        # reads like "N/A: Must be an administrator to view exclusions" --
-        # never a real (possibly empty) exclusion list. Normalize to a list
-        # first so this is detected regardless of whether PowerShell wraps it
-        # as a bare string, a single-element array, or any other collection
-        # shape -- checking the raw type before normalizing missed this on
-        # the real host and would have silently reported READY with the
+        # Normalize to a list first so a bare string, a single-element array,
+        # or any other collection shape are all handled uniformly -- checking
+        # the raw type before normalizing missed the real on-host shape
+        # (System.String[]) and would have silently reported READY with the
         # placeholder text misread as an actual excluded path.
         $exclusionList = @($exclusionPaths)
-        $isPlaceholderSingle = ($exclusionList.Count -eq 1) -and
-                         ($null -ne $exclusionList[0]) -and
-                         ($exclusionList[0] -is [string]) -and
-                         ($exclusionList[0] -match '(?i)^n/a\b|must be an administrator|access is denied')
-        # ChatGPT round-1 P1 #4 (second half): a null entry anywhere in the
-        # list is an ambiguous/mixed shape, not a real (possibly empty)
-        # exclusion list -- treat it as non-authoritative too, so an
-        # ambiguous Defender response can never slip through to READY.
-        $hasNullEntry = @($exclusionList | Where-Object { $null -eq $_ }).Count -gt 0
-        if ($isPlaceholderSingle -or $hasNullEntry) {
-            $reason = if ($isPlaceholderSingle) { "non-authoritative placeholder: '$($exclusionList[0])'" } else { "ambiguous/null entries in exclusion list: [$($exclusionList -join ';')]" }
-            return New-CheckResult -Name 'DefenderExclusionVisibility' -Verdict 'UNPROVED' -Detail "Get-MpPreference returned a $reason" -Commands $cmds
+
+        # ChatGPT round-2 P1 #4: validate EVERY entry, not just a single-
+        # element list -- a mixed list (some real paths, some placeholders,
+        # or a null) is just as non-authoritative as an all-placeholder one.
+        $placeholderEntries = @($exclusionList | Where-Object { $_ -is [string] -and $_ -match $placeholderRegex })
+        $nullEntries = @($exclusionList | Where-Object { $null -eq $_ })
+        if ($placeholderEntries.Count -gt 0 -or $nullEntries.Count -gt 0) {
+            $reason = "ambiguous/non-authoritative entries in exclusion list: placeholders=[$($placeholderEntries -join ';')] nullCount=$($nullEntries.Count) fullList=[$($exclusionList -join ';')]"
+            return New-CheckResult -Name 'DefenderExclusionVisibility' -Verdict 'UNPROVED' -Detail "Get-MpPreference returned $reason" -Commands $cmds
         }
+
+        # Unsupported syntax (wildcards, environment-variable tokens, or a
+        # relative path) cannot be reliably normalized/compared -- guessing
+        # a match for these would be worse than saying UNPROVED.
+        $unsupportedEntries = @($exclusionList | Where-Object {
+            $_ -is [string] -and (
+                $_ -match '[\*\?]' -or
+                $_ -match '%\w+%' -or
+                -not [System.IO.Path]::IsPathRooted($_)
+            )
+        })
+        if ($unsupportedEntries.Count -gt 0) {
+            return New-CheckResult -Name 'DefenderExclusionVisibility' -Verdict 'UNPROVED' `
+                -Detail "Exclusion list contains syntax this script will not guess-match (wildcards, %env% tokens, or relative paths): [$($unsupportedEntries -join ';')]" `
+                -Commands $cmds
+        }
+
         $perPath = foreach ($p in $TestedPaths) {
             $excluded = $false
             foreach ($ex in $exclusionList) {
@@ -356,7 +414,8 @@ function Get-DefenderExclusionCheck {
             }
             "$p=excluded:$excluded"
         }
-        New-CheckResult -Name 'DefenderExclusionVisibility' -Verdict 'READY' -Detail ("exclusions=[{0}] tested=[{1}]" -f ($exclusionList -join ';'), ($perPath -join '; ')) -Commands $cmds
+        $detail = ("exclusions=[{0}] tested=[{1}] (NOTE: reflects CONFIGURED exclusions only; Group Policy or Tamper Protection can produce a different EFFECTIVE state this script cannot verify without elevated/administrative tooling)" -f ($exclusionList -join ';'), ($perPath -join '; '))
+        New-CheckResult -Name 'DefenderExclusionVisibility' -Verdict 'READY' -Detail $detail -Commands $cmds
     }
     catch {
         New-CheckResult -Name 'DefenderExclusionVisibility' -Verdict 'UNPROVED' -Detail 'Get-MpPreference unavailable or access denied' -Commands $cmds -Errors @($_.Exception.Message)
@@ -364,20 +423,38 @@ function Get-DefenderExclusionCheck {
 }
 
 # ---------------------------------------------------------------------------
-# Check 5: Controlled Folder Access status, when readable.
+# Check 5: Controlled Folder Access status, when readable. Requires a
+# recognized enum value (0=Disabled, 1=Enabled, 2=AuditMode,
+# 3=BlockDiskModificationOnly) for READY -- any other non-null value is
+# UNPROVED, since an unrecognized value cannot be confidently characterized.
 # ---------------------------------------------------------------------------
 function Get-ControlledFolderAccessCheck {
     param(
         [scriptblock]$GetMpPreference = { Get-MpPreference -ErrorAction Stop }
     )
     $cmds = @('Get-MpPreference (EnableControlledFolderAccess)')
+    $validCfaValues = @(0, 1, 2, 3)
     try {
         $pref = & $GetMpPreference
         $cfa = $pref.EnableControlledFolderAccess
         if ($null -eq $cfa -or ($cfa -is [string] -and $cfa -match '(?i)n/a|administrator|denied')) {
             return New-CheckResult -Name 'ControlledFolderAccessStatus' -Verdict 'UNPROVED' -Detail "EnableControlledFolderAccess not authoritatively readable: '$cfa'" -Commands $cmds
         }
-        New-CheckResult -Name 'ControlledFolderAccessStatus' -Verdict 'READY' -Detail "EnableControlledFolderAccess=$cfa" -Commands $cmds
+        $isRecognized = $false
+        $cfaInt = $null
+        try {
+            $cfaInt = [int]$cfa
+            $isRecognized = $validCfaValues -contains $cfaInt
+        }
+        catch {
+            $isRecognized = $false
+        }
+        if (-not $isRecognized) {
+            return New-CheckResult -Name 'ControlledFolderAccessStatus' -Verdict 'UNPROVED' `
+                -Detail "EnableControlledFolderAccess returned an unrecognized value '$cfa' (not in the known set 0=Disabled,1=Enabled,2=AuditMode,3=BlockDiskModificationOnly) -- cannot confidently characterize CFA state" `
+                -Commands $cmds
+        }
+        New-CheckResult -Name 'ControlledFolderAccessStatus' -Verdict 'READY' -Detail "EnableControlledFolderAccess=$cfaInt" -Commands $cmds
     }
     catch {
         New-CheckResult -Name 'ControlledFolderAccessStatus' -Verdict 'UNPROVED' -Detail 'Get-MpPreference unavailable or access denied' -Commands $cmds -Errors @($_.Exception.Message)
@@ -386,14 +463,32 @@ function Get-ControlledFolderAccessCheck {
 
 # ---------------------------------------------------------------------------
 # Check 6: filesystem create/rename/delete smoke probe using synthetic
-# artifacts only -- never touches a real repo or app file.
+# artifacts only -- never touches a real repo or app file. Uses -LiteralPath
+# throughout (never a wildcard-capable -Path) and only ever attempts cleanup
+# of an artifact this probe itself confirmed creating; a cleanup failure is
+# reported in Errors, never swallowed.
 # ---------------------------------------------------------------------------
 function Invoke-FilesystemSmokeProbe {
     param(
         [string[]]$TestedPaths,
-        [scriptblock]$NewItem = { param($Path, $Type) New-Item -Path $Path -ItemType $Type -Force -ErrorAction Stop },
-        [scriptblock]$RenameItem = { param($Path, $NewName) Rename-Item -Path $Path -NewName $NewName -ErrorAction Stop },
-        [scriptblock]$RemoveItem = { param($Path) Remove-Item -Path $Path -Recurse -Force -ErrorAction Stop }
+        # New-Item has no -LiteralPath parameter in Windows PowerShell 5.1 or
+        # PowerShell 7 -- its -Path always interprets wildcard characters.
+        # Using the .NET IO APIs directly guarantees literal-path semantics
+        # regardless of PowerShell version, so a caller-supplied TestedPaths
+        # entry containing a wildcard character can never cause an
+        # unintended glob expansion during creation.
+        [scriptblock]$NewItem = {
+            param($Path, $Type)
+            if ($Type -eq 'Directory') {
+                [System.IO.Directory]::CreateDirectory($Path) | Out-Null
+            }
+            else {
+                $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::CreateNew)
+                $stream.Close()
+            }
+        },
+        [scriptblock]$RenameItem = { param($Path, $NewName) Rename-Item -LiteralPath $Path -NewName $NewName -ErrorAction Stop },
+        [scriptblock]$RemoveItem = { param($Path) Remove-Item -LiteralPath $Path -Recurse -ErrorAction Stop }
     )
     $cmds = @()
     $errors = @()
@@ -402,23 +497,35 @@ function Invoke-FilesystemSmokeProbe {
         $probeDir = Join-Path $base ("preflight-probe-" + [Guid]::NewGuid().ToString('N'))
         $probeFile = Join-Path $probeDir 'probe.txt'
         $renamedFile = Join-Path $probeDir 'probe-renamed.txt'
+        $dirCreated = $false
         try {
-            $cmds += "New-Item -ItemType Directory '$probeDir'"
+            $cmds += "New-Item -LiteralPath '$probeDir' -ItemType Directory"
             & $NewItem $probeDir 'Directory' | Out-Null
-            $cmds += "New-Item -ItemType File '$probeFile'"
+            $dirCreated = $true
+            $cmds += "New-Item -LiteralPath '$probeFile' -ItemType File"
             & $NewItem $probeFile 'File' | Out-Null
-            $cmds += "Rename-Item '$probeFile' -> 'probe-renamed.txt'"
+            $cmds += "Rename-Item -LiteralPath '$probeFile' -> 'probe-renamed.txt'"
             & $RenameItem $probeFile 'probe-renamed.txt' | Out-Null
-            if (-not (Test-Path $renamedFile)) { throw "renamed file not found at $renamedFile" }
-            $cmds += "Remove-Item '$probeDir' -Recurse"
+            if (-not (Test-Path -LiteralPath $renamedFile)) { throw "renamed file not found at $renamedFile" }
+            $cmds += "Remove-Item -LiteralPath '$probeDir' -Recurse"
             & $RemoveItem $probeDir | Out-Null
+            $dirCreated = $false
             $perPath += "$base=ok"
         }
         catch {
             $errors += "$base : $($_.Exception.Message)"
             $perPath += "$base=failed"
-            # Best-effort cleanup; never throw from cleanup itself.
-            try { & $RemoveItem $probeDir } catch {}
+            # Only ever clean up an artifact this probe itself confirmed
+            # creating -- never a delete-if-exists on something it did not
+            # verify creating. A cleanup failure is reported, not swallowed.
+            if ($dirCreated) {
+                try {
+                    & $RemoveItem $probeDir | Out-Null
+                }
+                catch {
+                    $errors += "$base : cleanup of '$probeDir' failed: $($_.Exception.Message)"
+                }
+            }
         }
     }
     $verdict = if ($errors.Count -eq 0) { 'READY' } else { 'BLOCKED' }
@@ -428,6 +535,9 @@ function Invoke-FilesystemSmokeProbe {
 # ---------------------------------------------------------------------------
 # Check 7: executable-launch smoke probe using a trivial synthetic process
 # (a no-op PowerShell child), never one of the real app/helper binaries.
+# A nonzero exit code is treated as a failure, same as a timeout -- this is
+# testing the launch mechanism itself, so any non-zero/no-op anomaly means
+# the probe did not prove a clean launch+exit.
 # ---------------------------------------------------------------------------
 function Invoke-ExecutableLaunchSmokeProbe {
     param(
@@ -447,6 +557,9 @@ function Invoke-ExecutableLaunchSmokeProbe {
             try { $proc.Kill() } catch {}
             throw "synthetic process did not exit within ${TimeoutSeconds}s"
         }
+        if ($proc.ExitCode -ne 0) {
+            throw "synthetic process exited with nonzero code $($proc.ExitCode) -- this probe expects a clean exit 0"
+        }
         New-CheckResult -Name 'ExecutableLaunchSmokeProbe' -Verdict 'READY' -Detail "exitCode=$($proc.ExitCode) elapsedMs=$($sw.ElapsedMilliseconds)" -Commands $cmds
     }
     catch {
@@ -456,15 +569,15 @@ function Invoke-ExecutableLaunchSmokeProbe {
 
 function ConvertTo-WindowsArgumentString {
     <#
-      ChatGPT round-1 P1 #3: Start-Process -ArgumentList, when given a
-      string[], joins elements with spaces and wraps elements containing
-      spaces in quotes, but does NOT escape embedded quote characters --
-      an argument containing BOTH a space and a quote loses its boundary.
-      This builds one pre-escaped command-line string using the standard
-      CommandLineToArgvW-compatible algorithm (double any backslashes that
-      immediately precede a quote or end the argument, escape the quote
-      itself with a backslash), then passes that single string to
-      -ArgumentList so PowerShell's own naive array-join is never used.
+      Start-Process -ArgumentList, when given a string[], joins elements
+      with spaces and wraps elements containing spaces in quotes, but does
+      NOT escape embedded quote characters -- an argument containing BOTH a
+      space and a quote loses its boundary. This builds one pre-escaped
+      command-line string using the standard CommandLineToArgvW-compatible
+      algorithm (double any backslashes that immediately precede a quote or
+      end the argument, escape the quote itself with a backslash), then
+      passes that single string to -ArgumentList so PowerShell's own naive
+      array-join is never used.
     #>
     param([string[]]$ArgumentList = @())
     $parts = foreach ($arg in $ArgumentList) {
@@ -502,13 +615,19 @@ function ConvertTo-WindowsArgumentString {
 
 # ---------------------------------------------------------------------------
 # Check 8: helper-binary existence/hash/(optional) start+exit evidence for
-# the real W-suite helper binaries. UNPROVED (never READY) when no paths were
-# supplied or a supplied path does not exist.
+# the real W-suite helper binaries. UNPROVED (never READY) when no paths
+# were supplied or a supplied path does not exist. Launching is never
+# delegated to the caller unconditionally: -LaunchHelpers only actually
+# starts a process for a path that is ALSO present (by exact resolved full
+# path) in -AllowedHelperLaunchPaths; anything else is refused with a
+# distinct "notAllowlisted" status rather than silently launched or
+# silently skipped.
 # ---------------------------------------------------------------------------
 function Get-HelperBinaryCheck {
     param(
         [string[]]$HelperBinaryPaths,
         [switch]$LaunchHelpers,
+        [string[]]$AllowedHelperLaunchPaths = @(),
         [string[]]$HelperLaunchArgs,
         [scriptblock]$GetHash = { param($Path) (Get-FileHash -Path $Path -Algorithm SHA256 -ErrorAction Stop).Hash },
         [scriptblock]$StartProcess = {
@@ -520,10 +639,14 @@ function Get-HelperBinaryCheck {
     if (-not $HelperBinaryPaths -or $HelperBinaryPaths.Count -eq 0) {
         return New-CheckResult -Name 'HelperBinaryEvidence' -Verdict 'UNPROVED' -Detail 'No helper binary paths supplied (-HelperBinaryPaths) -- existence/hash/launch evidence not collected'
     }
+    $allowedFull = @($AllowedHelperLaunchPaths | ForEach-Object {
+        try { [System.IO.Path]::GetFullPath($_) } catch { $_ }
+    })
     $cmds = @()
     $errors = @()
     $perHelper = @()
     $anyMissing = $false
+    $anyNotAllowlisted = $false
     foreach ($path in $HelperBinaryPaths) {
         $cmds += "Test-Path '$path'"
         if (-not (Test-Path $path)) {
@@ -536,26 +659,36 @@ function Get-HelperBinaryCheck {
             $hash = & $GetHash $path
             $entry = "$path=exists hash=$hash"
             if ($LaunchHelpers) {
-                $argString = ConvertTo-WindowsArgumentString -ArgumentList $HelperLaunchArgs
-                $cmds += "Start-Process '$path' $argString (timeout ${TimeoutSeconds}s)"
-                $proc = & $StartProcess $path $argString
-                $exited = $proc.WaitForExit($TimeoutSeconds * 1000)
-                if (-not $exited) {
-                    try { $proc.Kill() } catch {}
-                    $entry += " launch=timeout"
-                    $errors += "$path did not exit within ${TimeoutSeconds}s"
-                }
-                elseif ($proc.ExitCode -ne 0) {
-                    # A nonzero exit is evidence of failure, not evidence of
-                    # readiness -- ChatGPT round-1 P1 #3: this branch
-                    # previously only checked for timeout and let any
-                    # nonzero-but-prompt exit contribute to READY.
-                    $entry += " launch=exitCode:$($proc.ExitCode)"
-                    $errors += "$path exited with nonzero code $($proc.ExitCode)"
+                $pathFull = try { [System.IO.Path]::GetFullPath($path) } catch { $path }
+                $isAllowed = @($allowedFull | Where-Object { $_ -ieq $pathFull }).Count -gt 0
+                if (-not $isAllowed) {
+                    # Caller asked for launch evidence but did not
+                    # pre-approve this exact path -- refuse the launch
+                    # rather than delegating the safety decision silently.
+                    $entry += " launch=notAllowlisted"
+                    $anyNotAllowlisted = $true
                 }
                 else {
-                    $entry += " launch=exitCode:$($proc.ExitCode)"
+                    $argString = ConvertTo-WindowsArgumentString -ArgumentList $HelperLaunchArgs
+                    $cmds += "Start-Process '$path' $argString (timeout ${TimeoutSeconds}s)"
+                    $proc = & $StartProcess $path $argString
+                    $exited = $proc.WaitForExit($TimeoutSeconds * 1000)
+                    if (-not $exited) {
+                        try { $proc.Kill() } catch {}
+                        $entry += " launch=timeout"
+                        $errors += "$path did not exit within ${TimeoutSeconds}s"
+                    }
+                    elseif ($proc.ExitCode -ne 0) {
+                        $entry += " launch=exitCode:$($proc.ExitCode)"
+                        $errors += "$path exited with nonzero code $($proc.ExitCode)"
+                    }
+                    else {
+                        $entry += " launch=exitCode:$($proc.ExitCode)"
+                    }
                 }
+            }
+            else {
+                $entry += " launch=notRequested"
             }
             $perHelper += $entry
         }
@@ -564,7 +697,7 @@ function Get-HelperBinaryCheck {
             $errors += "$path : $($_.Exception.Message)"
         }
     }
-    $verdict = if ($anyMissing -or $errors.Count -gt 0) { 'UNPROVED' } else { 'READY' }
+    $verdict = if ($anyMissing -or $errors.Count -gt 0 -or $anyNotAllowlisted) { 'UNPROVED' } else { 'READY' }
     New-CheckResult -Name 'HelperBinaryEvidence' -Verdict $verdict -Detail ($perHelper -join '; ') -Commands $cmds -Errors $errors
 }
 
@@ -575,11 +708,8 @@ function Invoke-ContentionPreflight {
     <#
       Every real dependency below is injectable with the same default as its
       check function, so a fixture can call this exact production aggregator
-      end to end with fakes (ChatGPT round-1 P2: the positive-run fixture
-      previously bypassed this function and manually re-assembled each check
-      call, which meant the fixture never actually exercised this code path,
-      including the identity-snapshot/stability wiring and synthetic-root
-      cleanup added in round 2).
+      end to end with fakes, including negative/mixed-outcome scenarios, not
+      only an all-success positive path.
     #>
     param(
         [string]$RepoRoot,
@@ -587,16 +717,31 @@ function Invoke-ContentionPreflight {
         [string[]]$TestedPaths,
         [string[]]$HelperBinaryPaths = @(),
         [switch]$LaunchHelpers,
+        [string[]]$AllowedHelperLaunchPaths = @(),
         [string[]]$HelperLaunchArgs = @(),
         [scriptblock]$InvokeGit = { param($RepoRoot, $GitArgs) & git -C $RepoRoot @GitArgs 2>&1 },
         [scriptblock]$GetOsInfo = { Get-CimInstance Win32_OperatingSystem -ErrorAction Stop },
         [scriptblock]$InvokeRustc = { (& rustc --version) 2>&1 },
         [scriptblock]$InvokeCargo = { (& cargo --version) 2>&1 },
         [scriptblock]$GetIdentity = { [Security.Principal.WindowsIdentity]::GetCurrent() },
+        [scriptblock]$IsElevated = {
+            param($Identity)
+            $principal = New-Object Security.Principal.WindowsPrincipal($Identity)
+            $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+        },
         [scriptblock]$GetMpPreference = { Get-MpPreference -ErrorAction Stop },
-        [scriptblock]$NewItem = { param($Path, $Type) New-Item -Path $Path -ItemType $Type -Force -ErrorAction Stop },
-        [scriptblock]$RenameItem = { param($Path, $NewName) Rename-Item -Path $Path -NewName $NewName -ErrorAction Stop },
-        [scriptblock]$RemoveItem = { param($Path) Remove-Item -Path $Path -Recurse -Force -ErrorAction Stop },
+        [scriptblock]$NewItem = {
+            param($Path, $Type)
+            if ($Type -eq 'Directory') {
+                [System.IO.Directory]::CreateDirectory($Path) | Out-Null
+            }
+            else {
+                $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::CreateNew)
+                $stream.Close()
+            }
+        },
+        [scriptblock]$RenameItem = { param($Path, $NewName) Rename-Item -LiteralPath $Path -NewName $NewName -ErrorAction Stop },
+        [scriptblock]$RemoveItem = { param($Path) Remove-Item -LiteralPath $Path -Recurse -ErrorAction Stop },
         [scriptblock]$StartSmokeProcess = {
             param($FilePath, $ArgumentList)
             Start-Process -FilePath $FilePath -ArgumentList $ArgumentList -PassThru -WindowStyle Hidden -ErrorAction Stop
@@ -608,9 +753,9 @@ function Invoke-ContentionPreflight {
         }
     )
 
-    # ChatGPT round-1 P2: the synthetic TestedPaths root created below is this
-    # script's own throwaway fixture, not a caller path -- clean it up when
-    # the run is done instead of leaving it behind in $env:TEMP.
+    # The synthetic TestedPaths root created below is this script's own
+    # throwaway fixture, not a caller path -- clean it up when the run is
+    # done instead of leaving it behind in $env:TEMP.
     $createdSyntheticRoot = $null
     if (-not $TestedPaths -or $TestedPaths.Count -eq 0) {
         $syntheticRoot = Join-Path $env:TEMP ("row157-preflight-" + [Guid]::NewGuid().ToString('N'))
@@ -620,10 +765,10 @@ function Invoke-ContentionPreflight {
     }
 
     try {
-        # ChatGPT round-1 P1 #2: bind identity at the START of the run (this
-        # snapshot, used by Get-RepoIdentityStabilityCheck below) in addition
-        # to the existing start-of-run Get-RepoIdentityCheck, so a move
-        # between start and end is caught rather than only checked once.
+        # Bind identity ONCE at the START of the run. This exact snapshot
+        # object is reused by Get-RepoIdentityCheck below (via -Snapshot)
+        # AND by Get-RepoIdentityStabilityCheck at the end -- never two
+        # independently-constructed start snapshots that could diverge.
         $identityStartError = $null
         try {
             $identityStartSnapshot = Get-RepoIdentitySnapshot -RepoRoot $RepoRoot -InvokeGit $InvokeGit
@@ -633,15 +778,22 @@ function Invoke-ContentionPreflight {
             $identityStartError = $_.Exception.Message
         }
 
+        $identityCheck = if ($null -ne $identityStartSnapshot) {
+            Get-RepoIdentityCheck -RepoRoot $RepoRoot -ExpectedHead $ExpectedHead -InvokeGit $InvokeGit -Snapshot $identityStartSnapshot
+        }
+        else {
+            New-CheckResult -Name 'RepoIdentityAndWorktreeCleanliness' -Verdict 'BLOCKED' -Detail 'Could not bind repo identity at start of run' -Errors @($identityStartError)
+        }
+
         $checks = @(
-            (Get-RepoIdentityCheck -RepoRoot $RepoRoot -ExpectedHead $ExpectedHead -InvokeGit $InvokeGit)
+            $identityCheck
             (Get-HostToolchainCheck -GetOsInfo $GetOsInfo -InvokeRustc $InvokeRustc -InvokeCargo $InvokeCargo)
-            (Get-ElevationCheck -GetIdentity $GetIdentity)
+            (Get-ElevationCheck -GetIdentity $GetIdentity -IsElevated $IsElevated)
             (Get-DefenderExclusionCheck -TestedPaths $TestedPaths -GetMpPreference $GetMpPreference)
             (Get-ControlledFolderAccessCheck -GetMpPreference $GetMpPreference)
             (Invoke-FilesystemSmokeProbe -TestedPaths $TestedPaths -NewItem $NewItem -RenameItem $RenameItem -RemoveItem $RemoveItem)
             (Invoke-ExecutableLaunchSmokeProbe -StartProcess $StartSmokeProcess)
-            (Get-HelperBinaryCheck -HelperBinaryPaths $HelperBinaryPaths -LaunchHelpers:$LaunchHelpers -HelperLaunchArgs $HelperLaunchArgs -GetHash $GetHash -StartProcess $StartHelperProcess)
+            (Get-HelperBinaryCheck -HelperBinaryPaths $HelperBinaryPaths -LaunchHelpers:$LaunchHelpers -AllowedHelperLaunchPaths $AllowedHelperLaunchPaths -HelperLaunchArgs $HelperLaunchArgs -GetHash $GetHash -StartProcess $StartHelperProcess)
         )
 
         if ($null -ne $identityStartSnapshot) {
@@ -679,7 +831,8 @@ function Invoke-ContentionPreflight {
 }
 
 if ($MyInvocation.InvocationName -ne '.') {
-    $result = Invoke-ContentionPreflight -RepoRoot $RepoRoot -ExpectedHead $ExpectedHead -TestedPaths $TestedPaths -HelperBinaryPaths $HelperBinaryPaths -LaunchHelpers:$LaunchHelpers -HelperLaunchArgs $HelperLaunchArgs
+    $result = Invoke-ContentionPreflight -RepoRoot $RepoRoot -ExpectedHead $ExpectedHead -TestedPaths $TestedPaths `
+        -HelperBinaryPaths $HelperBinaryPaths -LaunchHelpers:$LaunchHelpers -AllowedHelperLaunchPaths $AllowedHelperLaunchPaths -HelperLaunchArgs $HelperLaunchArgs
 
     Write-Output "Row-157 native-Windows contention-test preflight -- $($result.TimestampUtc)"
     Write-Output "RepoRoot: $($result.RepoRoot)"
@@ -691,19 +844,6 @@ if ($MyInvocation.InvocationName -ne '.') {
     }
     Write-Output ''
     Write-Output "OVERALL: $($result.OverallDisposition)"
-
-    if ($OutputJsonPath) {
-        $safety = Test-SafeOutputJsonPath -Path $OutputJsonPath
-        if (-not $safety.Ok) {
-            Write-Output ''
-            Write-Output "OutputJsonPath REJECTED: $($safety.Reason) -- JSON was NOT written."
-        }
-        else {
-            $result | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $OutputJsonPath -Encoding utf8 -NoClobber
-            Write-Output ''
-            Write-Output "JSON written to $OutputJsonPath"
-        }
-    }
 
     exit 0
 }
