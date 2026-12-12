@@ -979,6 +979,43 @@ fn rendezvous_seam_files() -> Option<(
     ))
 }
 
+/// Fix round (872 reservation-test root cause): the restore
+/// barrier, test-only. `ensure_durable_restored` (called
+/// unconditionally at the top of every `try_reserve`, production
+/// and test alike) takes the same cross-process OS file lock that
+/// the rendezvous seam below holds artificially for up to 60s.
+/// Without this barrier, whichever helper reaches the seam hold
+/// first starves the other helper's own restore-lock acquisition
+/// for the full hold duration — far longer than any real caller
+/// would ever hold the lock, and longer than this test's own 30s
+/// patience, so the race deterministically times out before either
+/// helper's restore even completes. This barrier makes both
+/// helpers finish restore (a near-instant read in every real case)
+/// before either is allowed to proceed toward the seam, so the
+/// actual OS-lock race begins from a fair starting line instead of
+/// racing against an unrelated, artificially-extended hold.
+/// `restored` is written by this helper once restore completes;
+/// `restored_go` is the file the parent writes once BOTH helpers'
+/// `restored` markers exist, releasing them together into the real
+/// race. `None` in production and in every non-rendezvous test.
+#[cfg(test)]
+fn rendezvous_restore_barrier_files() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    if std::env::var("FORGE_SYNTHESIS_HELPER_RENDEZVOUS")
+        .ok()
+        .as_deref()
+        != Some("1")
+    {
+        return None;
+    }
+    let restored = std::env::var("FORGE_SYNTHESIS_HELPER_RENDEZVOUS_RESTORED_FILE").ok()?;
+    let restored_go =
+        std::env::var("FORGE_SYNTHESIS_HELPER_RENDEZVOUS_RESTORED_GO_FILE").ok()?;
+    Some((
+        std::path::PathBuf::from(restored),
+        std::path::PathBuf::from(restored_go),
+    ))
+}
+
 fn persist_prelaunch_record(
     store: &Arc<Mutex<SynthesisDurableStore>>,
     identity: &AttemptIdentity,
@@ -1920,6 +1957,27 @@ fn try_reserve(
     request_token: &str,
 ) -> Result<(), String> {
     ensure_durable_restored(jobs, store);
+    // Test-only (872 reservation-test root cause): signal restore
+    // is done and wait for the parent's joint release before
+    // proceeding toward the seam below — see
+    // `rendezvous_restore_barrier_files`. Bounded at 30s so a
+    // forgotten parent can never wedge a helper; on timeout the
+    // reservation fails closed, same error-handling shape as the
+    // seam wait.
+    #[cfg(test)]
+    if let Some((restored, restored_go)) = rendezvous_restore_barrier_files() {
+        let _ = std::fs::write(&restored, "restored");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !restored_go.exists() {
+            if std::time::Instant::now() > deadline {
+                return Err(
+                    "reservation rendezvous: the parent did not release the restore barrier within 30s"
+                        .to_string(),
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
     {
         let guard = store.lock().unwrap();
         if let Some(reason) = &guard.unavailable {
@@ -8225,6 +8283,15 @@ mod tests {
         acquiring_file: Option<PathBuf>,
         seam_file: Option<PathBuf>,
         contended_file: Option<PathBuf>,
+        /// 872 reservation-test root cause fix: the restore
+        /// barrier files (see `rendezvous_restore_barrier_files`).
+        /// `restored_file` is written by the helper once its
+        /// unconditional pre-seam restore completes;
+        /// `restored_go_file` is written by the parent once BOTH
+        /// helpers' `restored_file`s exist, releasing them together
+        /// toward the seam. `None` for every other action.
+        restored_file: Option<PathBuf>,
+        restored_go_file: Option<PathBuf>,
     }
 
     impl Drop for HelperChild {
@@ -8339,6 +8406,25 @@ mod tests {
                 .map(|f| f.exists())
                 .unwrap_or(false)
         }
+
+        /// 872 reservation-test root cause fix: the helper has
+        /// finished its unconditional pre-seam restore and is
+        /// waiting at the restore barrier (rendezvous only; false
+        /// for every other action).
+        fn is_restored(&self) -> bool {
+            self.restored_file
+                .as_ref()
+                .map(|f| f.exists())
+                .unwrap_or(false)
+        }
+
+        /// Release the helper past the restore barrier, toward the
+        /// seam (rendezvous only).
+        fn go_restored(&self) {
+            if let Some(f) = &self.restored_go_file {
+                std::fs::write(f, "go").expect("the restored-go file must be writable");
+            }
+        }
     }
 
     /// Spawn the helper for one action against one record
@@ -8386,6 +8472,14 @@ mod tests {
         } else {
             (None, None, None)
         };
+        // 872 reservation-test root cause fix: the restore barrier
+        // files, only for the rendezvous race (see
+        // `rendezvous_restore_barrier_files`).
+        let (restored_file, restored_go_file) = if action == "reserve_with_rendezvous" {
+            (Some(base.join("restored")), Some(base.join("restored-go")))
+        } else {
+            (None, None)
+        };
         let stderr_handle = std::fs::File::create(&stderr_file).unwrap();
         let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
         cmd.arg(HELPER_TEST_NAME)
@@ -8427,6 +8521,17 @@ mod tests {
                     contended,
                 );
         }
+        // 872 reservation-test root cause fix: wire the restore
+        // barrier env vars whenever the rendezvous is active (the
+        // helper checks the same `FORGE_SYNTHESIS_HELPER_RENDEZVOUS`
+        // flag already set above).
+        if let (Some(restored), Some(restored_go)) = (&restored_file, &restored_go_file) {
+            cmd.env("FORGE_SYNTHESIS_HELPER_RENDEZVOUS_RESTORED_FILE", restored)
+                .env(
+                    "FORGE_SYNTHESIS_HELPER_RENDEZVOUS_RESTORED_GO_FILE",
+                    restored_go,
+                );
+        }
         let child = cmd.spawn().expect("the helper process must spawn");
         HelperChild {
             child,
@@ -8437,6 +8542,8 @@ mod tests {
             acquiring_file,
             seam_file,
             contended_file,
+            restored_file,
+            restored_go_file,
         }
     }
 
@@ -8810,6 +8917,43 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
+    }
+
+    /// 872 reservation-test root cause fix: wait until BOTH helpers
+    /// have finished their unconditional pre-seam restore, then
+    /// release them together. Restore takes the same cross-process
+    /// OS lock the seam below holds artificially for up to 60s;
+    /// without this barrier whichever helper reaches the seam first
+    /// starves the other's restore-lock acquisition for the full
+    /// hold, deterministically timing out `wait_for_rendezvous`
+    /// before either helper gets anywhere near the seam. Bounded
+    /// like every other rendezvous wait; a timeout here means
+    /// restore itself did not complete for one helper, named in the
+    /// panic exactly like a seam-wait failure.
+    fn wait_for_both_restored(a: &mut HelperChild, b: &mut HelperChild, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if a.is_restored() && b.is_restored() {
+                a.go_restored();
+                b.go_restored();
+                return;
+            }
+            if a.child.try_wait().ok().flatten().is_some()
+                || b.child.try_wait().ok().flatten().is_some()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!(
+            "the reservation restore barrier did not form within {timeout:?}; A restored={} result={:?} stderr={:?}; B restored={} result={:?} stderr={:?}",
+            a.is_restored(),
+            a.result(),
+            std::fs::read_to_string(&a.stderr_file).unwrap_or_default(),
+            b.is_restored(),
+            b.result(),
+            std::fs::read_to_string(&b.stderr_file).unwrap_or_default(),
+        );
     }
 
     /// Wait until one rendezvous helper is at the seam and the
@@ -11440,6 +11584,10 @@ mod tests {
             "req-fr18-race-b",
             "fr18-race-b",
         );
+        // 872 reservation-test root cause fix: let both helpers
+        // clear their unconditional pre-seam restore before either
+        // is allowed toward the seam — see `wait_for_both_restored`.
+        wait_for_both_restored(&mut helper_a, &mut helper_b, Duration::from_secs(30));
         // Hold one helper at the seam and wait for the other to
         // observe lock contention, then release them together —
         // the race resolves by the OS lock, never by scheduler
@@ -11539,6 +11687,12 @@ mod tests {
             "req-fr18-race-nolock-b",
             "fr18-race-nolock-b",
         );
+        // 872 reservation-test root cause fix: same restore barrier
+        // as the positive test, for structural consistency — the
+        // bypassed lock means this control was never actually
+        // exposed to the deadlock, but the barrier is harmless when
+        // restore has nothing to contend with.
+        wait_for_both_restored(&mut helper_a, &mut helper_b, Duration::from_secs(30));
         // Both helpers must reach the seam before either appends
         // — the parent releases only after BOTH are at the seam,
         // so both provably loaded an empty store and admitted.
