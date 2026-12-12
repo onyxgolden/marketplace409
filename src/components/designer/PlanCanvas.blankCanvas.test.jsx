@@ -15,9 +15,14 @@
 //     finite coordinates landing on the pane after auto-fit, at
 //     desktop and phone pane widths — the exact thing the live check
 //     found missing.
-//  2. connectionFlanges runs O(1) times per mount (memoized per
-//     design), never once per pipe — a deterministic guard on the
-//     cost root cause that cannot flake like a timing assertion.
+//  2. The flange grouping is computed O(1) times per mount, never
+//     once per pipe — a deterministic guard on the cost root cause
+//     that cannot flake like a timing assertion. Since the PR #862
+//     transplant, the grouping lives in the domain cache
+//     (connectionFlangesByRun, #868): the guard reads the domain's
+//     own computation counter (elevationCacheStats) after a cache
+//     reset, and also asserts PlanCanvas never calls the raw
+//     connectionFlanges scan directly.
 
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
@@ -36,7 +41,11 @@ vi.mock("@/domains/roomDesigner/pipeCrossings", async (importOriginal) => {
 });
 
 import PlanCanvas from "./PlanCanvas";
-import { connectionFlanges as realConnectionFlanges } from "@/domains/roomDesigner/pipeCrossings";
+import {
+  connectionFlanges as realConnectionFlanges,
+  elevationCacheStats,
+  __resetElevationCache,
+} from "@/domains/roomDesigner/pipeCrossings";
 import fccuDesign from "../../../public/phone-fixture/fccu-design-snapshot.json";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
@@ -154,12 +163,19 @@ describe("PlanCanvas blank-canvas regression (PR #862 fix round 2)", () => {
 
   it("computes connection flanges once per design, not once per pipe", () => {
     mockSize = { w: 360, h: 640 };
+    // Cold cache: the mount must pay exactly one grouping
+    // computation through connectionFlangesByRun (allow one spare
+    // for a double-invoked render under test act flushing). The
+    // regression scanned per pipe per pass: ~91 computations per
+    // pass, several passes per mount.
+    __resetElevationCache();
     renderCanvas();
-    // The regression called connectionFlanges inside renderPipe:
-    // 91 calls per render pass, several passes per mount. Memoized
-    // per design it is a single call (allow one spare for a
-    // double-invoked memo under test act flushing).
+    const stats = elevationCacheStats();
+    expect(stats.flangeComputations).toBeGreaterThanOrEqual(1);
+    expect(stats.flangeComputations).toBeLessThanOrEqual(2);
+    // PlanCanvas itself never calls the raw whole-design scan —
+    // renderPipe reads the grouped map. A regression to per-pipe
+    // direct calls would spike this counter past 90.
     expect(flangeCalls.count).toBeLessThanOrEqual(2);
-    expect(flangeCalls.count).toBeGreaterThanOrEqual(1);
   }, 30000);
 });

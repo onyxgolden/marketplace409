@@ -2316,6 +2316,15 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
   // multiplies full render passes).
   const labelFoundDetailVisible =
     labelFoundDetail && labelFoundDetail.forKey === autoFitKey ? labelFoundDetail : null;
+  // Permanent dismissal on a committed key change: the forKey check
+  // above only HIDES the disclosure under another design/level —
+  // without destroying the state, switching back (A->B->A) would
+  // resurrect a recovery the user never re-asked for, possibly for a
+  // label whose state changed in the meantime. Clear it after commit
+  // (never during render — render-phase setState multiplies passes).
+  useEffect(() => {
+    setLabelFoundDetail((d) => (d && d.forKey !== autoFitKey ? null : d));
+  }, [autoFitKey]);
   // Focus the identity disclosure as soon as Find opens it, so a
   // keyboard/screen-reader user lands on the recovered text.
   useEffect(() => {
@@ -2624,22 +2633,33 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
     },
     [labelFitScale, canvasSize, dispatch, design.annotations, autoFitKey],
   );
-  // Tap behaviour for engine tags — the SAME contract as the phone
-  // overview tags (#869): the tag is the touch target, tapping selects
-  // its object, and a drag starting on the tag pans from the DOWN
-  // point. Explicit pan intent (middle button, Pan tool, Space held)
-  // is navigation, not selection: it arms the pan at the down point
-  // without dispatching SELECT. A plain left-button / touch press
-  // selects at down and arms its pan on move via maybeArmTagPan
+  // Shared pointer handlers for EVERY tappable tag on this canvas —
+  // phone-overview tags and label-engine tags alike (#869 contract,
+  // unified at the PR #862 transplant so the two tag kinds can never
+  // drift apart): the tag is the touch target, tapping selects its
+  // object, and a drag starting on the tag pans from the DOWN point.
+  // Explicit pan intent (middle button, Pan tool, Space held) is
+  // navigation, not selection: it arms the pan at the down point
+  // without dispatching SELECT (dispatching first would silently
+  // reselect under a drag that only meant to move the view). A plain
+  // left-button / touch press selects at down — the preexisting
+  // canvas policy, so a touch drag from a tag keeps its object
+  // selected — and arms its pan on move via maybeArmTagPan
   // (canvas-level move handler with svg capture; the tag's own
-  // onPointerMove is the no-capture fallback). Pointer capture lives
-  // on the stable svg so a tag disappearing mid-drag cannot strand
-  // the gesture. Read-only: selection only, no edits.
-  // Plain function (not useCallback), like renderPhoneOverviewTags:
-  // the handlers must see the current render's drag/tool/spaceDown
-  // state through maybeArmTagPan — a memoized binder could arm a pan
-  // against a stale drag.
-  const bindLabelTagTap = (selection) => ({
+  // onPointerMove is the no-capture fallback). A fresh press clears
+  // any stale capture-loss flag for its pointerId (ids are reused
+  // after release; the svg-level down handler never fires for a tag
+  // press) and records the drag owner. Pointer capture lives on the
+  // stable svg, not the transient tag <g>: the tag can disappear
+  // mid-drag (threshold, collision filtering, selection change) and
+  // removal would release a tag-owned capture, losing pointerup
+  // outside the canvas and stranding the drag refs. Read-only:
+  // selection only, no edits.
+  // Plain function (not useCallback): the handlers must see the
+  // current render's drag/tool/spaceDown state through
+  // maybeArmTagPan — a memoized binder could arm a pan against a
+  // stale drag.
+  const bindTagPointerHandlers = (selection) => ({
       onPointerDown: (e) => {
         e.stopPropagation();
         deadPointersRef.current.delete(e.pointerId);
@@ -2691,75 +2711,7 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
           <g
             key={t.id}
             style={{ cursor: "pointer" }}
-            onPointerDown={(e) => {
-              e.stopPropagation();
-              // FR1/FR2: a fresh press starts a new gesture for this
-              // pointer — clear a stale capture-loss flag (pointerIds
-              // are reused after release; the svg-level down handler
-              // never fires for a tag press) and record the drag owner
-              // (see dragPointerRef).
-              deadPointersRef.current.delete(e.pointerId);
-              dragPointerRef.current = e.pointerId;
-              tagDragStart.current = { pointerId: e.pointerId, x: e.clientX, y: e.clientY };
-              tagPanArmedRef.current = null;
-              // FR1 P1 (selection side effect): explicit pan intent
-              // (middle button, Pan tool, Space held) is navigation, not
-              // selection — the canvas-level pan branch in
-              // handlePointerDownAction returns without SELECT, and a tag
-              // press must match. Dispatching SELECT first silently
-              // reselects the tag's symbol (and swaps the RightPanel)
-              // under a drag that only meant to move the view. A plain
-              // left-button / touch press still selects at down: that is
-              // the preexisting canvas policy — a touch pan from a hit
-              // selects it (see handlePointerDownAction) — so a touch
-              // drag from a tag keeps the tag's symbol selected; only
-              // explicit pan intent skips selection.
-              const explicitPan = e.button === 1 || tool === "pan" || spaceDown;
-              if (!explicitPan) {
-                dispatch({ type: "SELECT", selection: { kind: "symbol", id: t.symbolId } });
-              }
-              // Explicit pan intent starts the drag at the DOWN point,
-              // exactly like the canvas-level pan branch in
-              // handlePointerDownAction: middle button, the Pan tool, or a
-              // held Space bar. A plain left-button / touch press stays
-              // tap-select — its pan arms on move, below.
-              if (explicitPan) {
-                const gv = gestureView();
-                const start = eventPoint(e);
-                tagPanArmedRef.current = e.pointerId;
-                setDrag({ kind: "pan", start, ox: gv.ox, oy: gv.oy });
-                lastPanPointRef.current = start;
-                gestureTrace("pan-start", { drag: { kind: "pan", start: { ...start }, ox: gv.ox, oy: gv.oy }, gestureView: { ...gv }, tag: true });
-              }
-              // FR1 P1 (capture lifecycle): capture the pointer on the
-              // STABLE svg, not on the transient tag <g>. The tag can
-              // disappear mid-drag (wheel/pinch threshold, collision
-              // filtering, selection change) and removal releases a
-              // capture owned by the tag — pointerup outside the canvas
-              // can then be lost and drag refs survive as a stuck drag.
-              // The svg outlives the tag, so capture survives tag
-              // visibility changes, and the svg's onPointerLeave guard
-              // checks hasPointerCapture on the same element — a
-              // consistent guard. (The canvas-level down handler
-              // captures on the svg the same way; the tag swallows
-              // that down, so it captures here instead. Touch already
-              // has implicit capture; this covers the mouse.)
-              try {
-                svgRef.current?.setPointerCapture(e.pointerId);
-              } catch {
-                // Not implemented (jsdom) — gestures still work; the
-                // tag's own onPointerMove remains as the no-capture
-                // fallback arming path (see maybeArmTagPan).
-              }
-            }}
-            onPointerMove={(e) => {
-              // No-capture fallback only: with capture on the svg, moves
-              // retarget to the svg and the canvas-level onPointerMove
-              // arms the pan (see maybeArmTagPan). When capture is
-              // unavailable (jsdom), moves still target the tag and this
-              // arms them. Idempotent via tagPanArmedRef.
-              maybeArmTagPan(e);
-            }}
+            {...bindTagPointerHandlers({ kind: "symbol", id: t.symbolId })}
           >
             <rect
               x={t.screenX - t.widthPx / 2}
@@ -2799,7 +2751,8 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
   // thin leader back to a small dot on the glyph's edge (at most four
   // leaders per viewport — the layout enforces the cap). Rotated pipe
   // labels carry their angle as an SVG rotate about the text anchor.
-  // Tap behaviour is bindLabelTagTap above (same as the overview tags);
+  // Tap behaviour is bindTagPointerHandlers above (shared with the
+  // overview tags);
   // annotations are not selectable, so they carry no handlers.
   const renderLabelEngineTags = () => {
     if (!labelLayout || labelLayout.placed.length === 0) return null;
@@ -2809,7 +2762,7 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
           const selectable =
             p.sourceKind === "symbol" || p.sourceKind === "pipe" || p.sourceKind === "room";
           const tap = selectable
-            ? bindLabelTagTap({ kind: p.sourceKind, id: p.sourceId })
+            ? bindTagPointerHandlers({ kind: p.sourceKind, id: p.sourceId })
             : {};
           return (
             <g key={p.id} style={selectable ? { cursor: "pointer" } : undefined} {...tap}>

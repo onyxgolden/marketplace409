@@ -314,6 +314,33 @@ describe("PlanCanvas label layout engine", () => {
     expect(JSON.stringify(fccuDesign)).toBe(before);
   }, 30000);
 
+  it("Finding A: a found-label disclosure does not resurrect after an autoFitKey round-trip (A->B->A)", () => {
+    mockSize = { w: 400, h: 800 };
+    renderCanvas();
+    const findAnnotation = () => {
+      const controls = container.querySelector('[data-testid="label-engine-controls"]');
+      const row = [...controls.querySelectorAll("li")].find((li) =>
+        li.textContent.includes("FICTIONAL FCCU"),
+      );
+      expect(row).toBeDefined();
+      act(() => {
+        row.querySelector("button").dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+      });
+    };
+    findAnnotation();
+    expect(container.querySelector('[data-testid="label-found-detail"]')).not.toBeNull();
+    // Switch design/level (key B): the disclosure hides...
+    renderCanvas({ autoFitKey: "fccu-fixture:level_2" });
+    expect(container.querySelector('[data-testid="label-found-detail"]')).toBeNull();
+    // ...and switching back (key A) must NOT resurrect it: the
+    // recovery was dismissed by the committed key change, and only a
+    // fresh Find brings it back (PR #862 transplant advisory).
+    renderCanvas({ autoFitKey: "fccu-fixture:level_1" });
+    expect(container.querySelector('[data-testid="label-found-detail"]')).toBeNull();
+    findAnnotation();
+    expect(container.querySelector('[data-testid="label-found-detail"]')).not.toBeNull();
+  }, 30000);
+
   it("Finding A: Find on a label whose source is gone says so and selects nothing", () => {
     mockSize = { w: 400, h: 800 };
     // Deep-copy so the fixture itself is never mutated.
