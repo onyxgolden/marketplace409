@@ -250,6 +250,87 @@ describe("PlanCanvas label layout engine", () => {
     }
   }, 30000);
 
+  it("engine tags share the overview tag gestures: tap selects, touch drag pans the full delta, explicit pan does not select", () => {
+    mockSize = { w: 400, h: 800 };
+    // Pan commits ride the gesture frame scheduler (#868/#869): drive
+    // rAF manually and pump, as in the Tier 2 test above.
+    const realRaf = window.requestAnimationFrame;
+    const realCancelRaf = window.cancelAnimationFrame;
+    const frameQueue = [];
+    window.requestAnimationFrame = (cb) => {
+      frameQueue.push(cb);
+      return frameQueue.length;
+    };
+    window.cancelAnimationFrame = () => {};
+    const pumpFrames = () => {
+      act(() => {
+        for (let round = 0; round < 10 && frameQueue.length > 0; round += 1) {
+          for (const cb of frameQueue.splice(0)) cb(performance.now());
+        }
+      });
+    };
+    const pointer = (target, type, pointerId, pointerType, x, y, opts = {}) => {
+      act(() => {
+        target.dispatchEvent(
+          new window.PointerEvent(type, {
+            bubbles: true,
+            button: opts.button ?? 0,
+            buttons: opts.buttons,
+            pointerId,
+            pointerType,
+            clientX: x,
+            clientY: y,
+          }),
+        );
+      });
+    };
+    // A pipe polyline's first point is pure plan->screen: it shifts by
+    // exactly the pan delta, unlike a laid-out tag whose slot can move.
+    const firstPipePoint = () =>
+      container.querySelector("polyline").getAttribute("points").trim().split(/\s+/)[0].split(",").map(Number);
+    try {
+      renderCanvas();
+      pumpFrames();
+      const tag = engineTags(container).find((t) => t.getAttribute("data-symbol-id"));
+      expect(tag).toBeDefined();
+      const symbolId = tag.getAttribute("data-symbol-id");
+      const x = Number(tag.getAttribute("x"));
+      const y = Number(tag.getAttribute("y"));
+      const before = firstPipePoint();
+      dispatch.mockClear();
+      // Touch down on the tag selects its symbol (the canvas policy a
+      // touch pan from a hit keeps), exactly like an overview tag.
+      pointer(tag, "pointerdown", 7, "touch", x, y);
+      expect(dispatch).toHaveBeenCalledWith({
+        type: "SELECT",
+        selection: { kind: "symbol", id: symbolId },
+      });
+      // Drag +60/+40: the pan arms at the DOWN point, so the full
+      // delta applies (the pre-#869 binder armed at the move point
+      // and lost the down->threshold distance).
+      pointer(tag, "pointermove", 7, "touch", x + 60, y + 40);
+      pumpFrames();
+      const after = firstPipePoint();
+      expect(after[0] - before[0]).toBeCloseTo(60, 0);
+      expect(after[1] - before[1]).toBeCloseTo(40, 0);
+      pointer(tag, "pointerup", 7, "touch", x + 60, y + 40);
+      // Explicit pan intent (Pan tool) is navigation, not selection:
+      // the press must not dispatch SELECT.
+      renderCanvas({ tool: "pan" });
+      pumpFrames();
+      const tag2 = engineTags(container).find((t) => t.getAttribute("data-symbol-id"));
+      dispatch.mockClear();
+      pointer(tag2, "pointerdown", 9, "mouse", Number(tag2.getAttribute("x")), Number(tag2.getAttribute("y")));
+      expect(dispatch).not.toHaveBeenCalledWith(
+        expect.objectContaining({ type: "SELECT" }),
+      );
+      pointer(tag2, "pointerup", 9, "mouse", Number(tag2.getAttribute("x")), Number(tag2.getAttribute("y")));
+    } finally {
+      window.requestAnimationFrame = realRaf;
+      window.cancelAnimationFrame = realCancelRaf;
+    }
+  }, 30000);
+
   it("Find on a hidden label selects its source and writes nothing", () => {
     mockSize = { w: 400, h: 800 };
     const before = JSON.stringify(fccuDesign);
