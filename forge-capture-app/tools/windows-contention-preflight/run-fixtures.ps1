@@ -53,7 +53,7 @@ function Assert-Match {
 # specific mismatch.
 function New-CleanGitMock {
     param(
-        [string]$Head = 'aaaa111111111111111111111111111111aaaa',
+        [string]$Head = 'aaaa11111111111111111111111111111111aaaa',
         [string]$Branch = 'main',
         [string]$Status = '',
         [string]$TopLevel = 'C:\fake',
@@ -149,6 +149,35 @@ Write-Output 'Fixture: Controlled Folder Access -- unrecognized/unknown numeric 
 $r = Get-ControlledFolderAccessCheck -GetMpPreference { [PSCustomObject]@{ EnableControlledFolderAccess = 99 } }
 Assert-Equal $r.Verdict 'UNPROVED' 'An unrecognized CFA value must never be reported READY'
 
+Write-Output 'Fixture: Controlled Folder Access -- a BOOL value must be rejected at the type-check stage, never cast to int (round-5 CFA: [int]$true=1 looks valid-looking)'
+$r = Get-ControlledFolderAccessCheck -GetMpPreference { [PSCustomObject]@{ EnableControlledFolderAccess = $true } }
+Assert-Equal $r.Verdict 'UNPROVED' 'A bool CFA value must never be reported READY, even though [int]$true happens to equal a recognized value'
+Assert-Match $r.Detail 'not a genuine scalar integral type' 'Detail must explain the type-shape rejection, not a guessed enum mismatch'
+
+Write-Output 'Fixture: Controlled Folder Access -- a FRACTIONAL value must be rejected at the type-check stage, never truncated (round-5 CFA)'
+$r = Get-ControlledFolderAccessCheck -GetMpPreference { [PSCustomObject]@{ EnableControlledFolderAccess = [double]1.9 } }
+Assert-Equal $r.Verdict 'UNPROVED' 'A fractional CFA value must never be reported READY, even though truncation happens to land on a recognized value'
+Assert-Match $r.Detail 'not a genuine scalar integral type' 'Detail must explain the type-shape rejection'
+
+Write-Output 'Fixture: Controlled Folder Access -- a numeric STRING value must be rejected at the type-check stage, never cast (round-5 CFA)'
+$r = Get-ControlledFolderAccessCheck -GetMpPreference { [PSCustomObject]@{ EnableControlledFolderAccess = '2' } }
+Assert-Equal $r.Verdict 'UNPROVED' 'A numeric-looking string CFA value must never be reported READY -- it is not a genuine integral shape'
+Assert-Match $r.Detail 'not a genuine scalar integral type' 'Detail must explain the type-shape rejection'
+
+Write-Output 'Fixture: Controlled Folder Access -- an ARRAY value must be rejected at the type-check stage (round-5 CFA)'
+$r = Get-ControlledFolderAccessCheck -GetMpPreference { [PSCustomObject]@{ EnableControlledFolderAccess = @(1, 2) } }
+Assert-Equal $r.Verdict 'UNPROVED' 'An array CFA value must never be reported READY'
+Assert-Match $r.Detail 'not a genuine scalar integral type' 'Detail must explain the type-shape rejection'
+
+Write-Output 'Fixture: Controlled Folder Access -- an explicit $null value (not a placeholder string) is UNPROVED (round-5 CFA)'
+$r = Get-ControlledFolderAccessCheck -GetMpPreference { [PSCustomObject]@{ EnableControlledFolderAccess = $null } }
+Assert-Equal $r.Verdict 'UNPROVED' 'An explicit null CFA value must never be reported READY'
+
+Write-Output 'Fixture: Controlled Folder Access -- a genuine integral enum-recognized value still reaches READY after the type check (sanity check the fix did not over-reject)'
+$r = Get-ControlledFolderAccessCheck -GetMpPreference { [PSCustomObject]@{ EnableControlledFolderAccess = [byte]2 } }
+Assert-Equal $r.Verdict 'READY' 'A genuine byte-typed recognized CFA value must still reach READY'
+Assert-Match $r.Detail 'EnableControlledFolderAccess=2' 'READY detail should report the resolved integer value'
+
 # ===========================================================================
 # Elevation state -- genuinely asserted, not assumed
 # ===========================================================================
@@ -192,42 +221,76 @@ finally {
 
 Write-Output 'Fixture: filesystem smoke probe -- forced failure on rename is reported BLOCKED, not swallowed'
 $r = Invoke-FilesystemSmokeProbe -TestedPaths @('C:\does\not\matter') `
-    -TestExists { param($Path) $false } `
-    -NewItem { param($Path, $Type) } `
+    -NewExclusiveDirectory { param($Path) } `
+    -NewFile { param($Path) } `
     -RenameItem { param($Path, $NewName) throw 'simulated rename failure' } `
+    -TestExists { param($Path) $false } `
+    -GetChildEntries { param($Path) @() } `
     -RemoveItem { param($Path) }
 Assert-Equal $r.Verdict 'BLOCKED' 'Filesystem smoke probe verdict on forced failure'
 if ($r.Errors.Count -eq 0) { Write-Output 'FAIL: expected a captured error on forced filesystem failure'; $script:failures++ } else { $script:passed++ }
 
-Write-Output 'Fixture: filesystem smoke probe -- probe dir already exists before creation -- refused, never reused (round-4 cleanup)'
-$script:newItemCalledFsProbe = $false
+Write-Output 'Fixture: filesystem smoke probe -- exclusive directory creation collides with an existing path at the create boundary -- refused, never adopted (round-5 cleanup: replaces the old Test-Path-then-create pattern)'
+$script:newFileCalledFsProbe = $false
 $r = Invoke-FilesystemSmokeProbe -TestedPaths @('C:\does\not\matter') `
-    -TestExists { param($Path) $true } `
-    -NewItem { param($Path, $Type) $script:newItemCalledFsProbe = $true } `
+    -NewExclusiveDirectory { param($Path) throw "Directory already exists -- exclusive creation refused, this script never adopts a pre-existing directory: '$Path'" } `
+    -NewFile { param($Path) $script:newFileCalledFsProbe = $true } `
     -RenameItem { param($Path, $NewName) } `
+    -TestExists { param($Path) $false } `
+    -GetChildEntries { param($Path) @() } `
     -RemoveItem { param($Path) }
-Assert-Equal $r.Verdict 'BLOCKED' 'Filesystem smoke probe verdict when the probe directory already exists'
-Assert-Match ($r.Errors -join ' ; ') 'already exists' 'Detail/Errors should explain the pre-existence refusal'
-if ($script:newItemCalledFsProbe) { Write-Output 'FAIL: NewItem must never be called when the probe dir already exists (cannot prove exclusive ownership)'; $script:failures++ } else { $script:passed++ }
+Assert-Equal $r.Verdict 'BLOCKED' 'Filesystem smoke probe verdict when exclusive directory creation collides with an existing path'
+Assert-Match ($r.Errors -join ' ; ') 'already exists' 'Errors should explain the exclusive-creation collision'
+if ($script:newFileCalledFsProbe) { Write-Output 'FAIL: NewFile must never be called when exclusive directory creation itself failed'; $script:failures++ } else { $script:passed++ }
 
 Write-Output 'Fixture: filesystem smoke probe -- never attempts cleanup for an artifact it did not create'
 $script:removeCalledFsProbe = $false
 $r = Invoke-FilesystemSmokeProbe -TestedPaths @('C:\does\not\matter') `
-    -TestExists { param($Path) $false } `
-    -NewItem { param($Path, $Type) throw 'simulated create failure' } `
+    -NewExclusiveDirectory { param($Path) throw 'simulated create failure (not a collision)' } `
+    -NewFile { param($Path) } `
     -RenameItem { param($Path, $NewName) } `
+    -TestExists { param($Path) $false } `
+    -GetChildEntries { param($Path) @() } `
     -RemoveItem { param($Path) $script:removeCalledFsProbe = $true }
 Assert-Equal $r.Verdict 'BLOCKED' 'Filesystem smoke probe verdict when creation itself fails'
 if ($script:removeCalledFsProbe) { Write-Output 'FAIL: RemoveItem must not be called when nothing was created'; $script:failures++ } else { $script:passed++ }
 
 Write-Output 'Fixture: filesystem smoke probe -- a cleanup failure is reported in Errors, not swallowed'
 $r = Invoke-FilesystemSmokeProbe -TestedPaths @('C:\does\not\matter') `
-    -TestExists { param($Path) $false } `
-    -NewItem { param($Path, $Type) } `
+    -NewExclusiveDirectory { param($Path) } `
+    -NewFile { param($Path) } `
     -RenameItem { param($Path, $NewName) throw 'simulated rename failure' } `
+    -TestExists { param($Path) $true } `
+    -GetChildEntries { param($Path) @([PSCustomObject]@{ Name = 'probe.txt' }) } `
     -RemoveItem { param($Path) throw 'simulated cleanup failure' }
 Assert-Equal $r.Verdict 'BLOCKED' 'Filesystem smoke probe verdict when both the probe and its cleanup fail'
 Assert-Match ($r.Errors -join ' ; ') 'cleanup' 'A cleanup failure must be reported in Errors, not swallowed'
+
+Write-Output 'Fixture: filesystem smoke probe -- cleanup refuses to delete ANYTHING when the probe directory contains unexpected entries (round-5 cleanup: never recurse-delete unverified contents)'
+$script:removeCalledUnexpectedFsProbe = $false
+$r = Invoke-FilesystemSmokeProbe -TestedPaths @('C:\does\not\matter') `
+    -NewExclusiveDirectory { param($Path) } `
+    -NewFile { param($Path) } `
+    -RenameItem { param($Path, $NewName) throw 'simulated rename failure' } `
+    -TestExists { param($Path) $true } `
+    -GetChildEntries { param($Path) @([PSCustomObject]@{ Name = 'probe.txt' }, [PSCustomObject]@{ Name = 'some-other-unexpected-file.dat' }) } `
+    -RemoveItem { param($Path) $script:removeCalledUnexpectedFsProbe = $true }
+Assert-Equal $r.Verdict 'BLOCKED' 'Filesystem smoke probe verdict when cleanup finds unexpected directory contents'
+Assert-Match ($r.Errors -join ' ; ') 'unexpected entries' 'Errors should explain the refusal to delete unexpected contents'
+if ($script:removeCalledUnexpectedFsProbe) { Write-Output 'FAIL: RemoveItem must never be called when the probe directory contains anything unexpected'; $script:failures++ } else { $script:passed++ }
+
+Write-Output 'Fixture: filesystem smoke probe -- successful run removes exactly the known file, then the now-empty directory -- never a bare recursive delete (round-5 cleanup)'
+$script:removedPathsFsProbe = @()
+$r = Invoke-FilesystemSmokeProbe -TestedPaths @('C:\does\not\matter') `
+    -NewExclusiveDirectory { param($Path) } `
+    -NewFile { param($Path) } `
+    -RenameItem { param($Path, $NewName) } `
+    -TestExists { param($Path) $true } `
+    -GetChildEntries { param($Path) @([PSCustomObject]@{ Name = 'probe-renamed.txt' }) } `
+    -RemoveItem { param($Path) $script:removedPathsFsProbe += $Path }
+Assert-Equal $r.Verdict 'READY' 'A successful probe run must be READY'
+Assert-Equal $script:removedPathsFsProbe.Count 2 'Cleanup must remove exactly the one known file, then the now-empty directory -- never more, never a bare recursive delete'
+Assert-Match $script:removedPathsFsProbe[0] 'probe-renamed\.txt' 'The first removal must be the specific known file, by name, not a recursive directory delete'
 
 # ===========================================================================
 # Executable launch smoke probe -- the ONLY process this script ever starts
@@ -288,48 +351,55 @@ Assert-Equal $r.Verdict 'UNPROVED' 'Helper-binary check verdict when hash comput
 if ($r.Errors.Count -eq 0) { Write-Output 'FAIL: expected a captured error on failed hash computation'; $script:failures++ } else { $script:passed++ }
 
 # ===========================================================================
-# Repo identity: ExpectedHead + ExpectedRemoteUrl mandatory, canonical
-# top-level, canonical ref, expected remote (round-4 identity)
+# Repo identity: ExpectedHead mandatory (and must be a genuine full
+# 40-char SHA), canonical top-level, canonical ref, trusted remote compared
+# against a hardcoded constant rather than a caller-supplied value
+# (round-4/5 identity)
 # ===========================================================================
+$fakeTrustedRemote = 'https://example.com/onyxgolden/marketplace409.git'
 
 Write-Output 'Fixture: stale HEAD / worktree moved since the run was requested -- BLOCKED, receipt invalid'
 $fakeGitStale = New-CleanGitMock -Head 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef'
-$r = Get-RepoIdentityCheck -RepoRoot 'C:\fake' -ExpectedHead '0000000000000000000000000000000000000000' -ExpectedRemoteUrl 'https://example.com/onyxgolden/marketplace409.git' -InvokeGit $fakeGitStale
+$r = Get-RepoIdentityCheck -RepoRoot 'C:\fake' -ExpectedHead '0000000000000000000000000000000000000000' -TrustedRemoteUrl $fakeTrustedRemote -InvokeGit $fakeGitStale
 Assert-Equal $r.Verdict 'BLOCKED' 'Repo identity check verdict on stale/mismatched expected HEAD'
 Assert-Match $r.Detail 'Stale HEAD' 'Repo identity detail should name the staleness explicitly'
 
-Write-Output 'Fixture: no -ExpectedHead or -ExpectedRemoteUrl supplied at all -- UNPROVED, never READY (mandatory inputs missing)'
-$r = Get-RepoIdentityCheck -RepoRoot 'C:\fake' -InvokeGit $fakeGitStale
-Assert-Equal $r.Verdict 'UNPROVED' 'Missing mandatory inputs must never produce a READY identity result'
-Assert-Match $r.Detail 'ExpectedHead' 'Detail should name ExpectedHead as a missing mandatory input'
-Assert-Match $r.Detail 'ExpectedRemoteUrl' 'Detail should name ExpectedRemoteUrl as a missing mandatory input'
+Write-Output 'Fixture: no -ExpectedHead supplied at all -- UNPROVED, never READY (mandatory input missing)'
+$r = Get-RepoIdentityCheck -RepoRoot 'C:\fake' -TrustedRemoteUrl $fakeTrustedRemote -InvokeGit $fakeGitStale
+Assert-Equal $r.Verdict 'UNPROVED' 'Missing mandatory ExpectedHead must never produce a READY identity result'
+Assert-Match $r.Detail 'ExpectedHead' 'Detail should name ExpectedHead as the missing mandatory input'
 
-Write-Output 'Fixture: -ExpectedHead supplied but -ExpectedRemoteUrl missing -- UNPROVED (remote is mandatory too, round-4 identity)'
-$r = Get-RepoIdentityCheck -RepoRoot 'C:\fake' -ExpectedHead 'aaaa111111111111111111111111111111aaaa' -InvokeGit $fakeGitStale
-Assert-Equal $r.Verdict 'UNPROVED' 'ExpectedRemoteUrl is mandatory for READY just like ExpectedHead'
+Write-Output 'Fixture: -ExpectedHead is an ABBREVIATED SHA, not the full 40 characters -- UNPROVED, never guessed/expanded (round-5 identity)'
+$r = Get-RepoIdentityCheck -RepoRoot 'C:\fake' -ExpectedHead 'aaaa1111' -TrustedRemoteUrl $fakeTrustedRemote -InvokeGit $fakeGitStale
+Assert-Equal $r.Verdict 'UNPROVED' 'An abbreviated/short SHA must never be accepted as a valid ExpectedHead'
+Assert-Match $r.Detail 'full 40-character' 'Detail should explain the full-SHA requirement'
 
-Write-Output 'Fixture: worktree dirty (uncommitted changes) -- still READY given a matching ExpectedHead + ExpectedRemoteUrl + canonical ref'
-$fakeGitDirty = New-CleanGitMock -Head 'cafebabecafebabecafebabecafebabecafebabe' -Status ' M some/file.rs'
-$r = Get-RepoIdentityCheck -RepoRoot 'C:\fake' -ExpectedHead 'cafebabecafebabecafebabecafebabecafebabe' -ExpectedRemoteUrl 'https://example.com/onyxgolden/marketplace409.git' -InvokeGit $fakeGitDirty
-Assert-Equal $r.Verdict 'READY' 'Repo identity check verdict with a dirty worktree (evidence-only, not pass/fail)'
+Write-Output 'Fixture: -ExpectedHead contains a non-hex character -- UNPROVED (round-5 identity)'
+$r = Get-RepoIdentityCheck -RepoRoot 'C:\fake' -ExpectedHead 'gggg111111111111111111111111111111gggg' -TrustedRemoteUrl $fakeTrustedRemote -InvokeGit $fakeGitStale
+Assert-Equal $r.Verdict 'UNPROVED' 'A non-hex ExpectedHead must never be accepted'
+
+Write-Output 'Fixture: worktree dirty (uncommitted changes) -- still READY given a matching ExpectedHead + trusted remote + canonical ref (point-in-time check only -- cleanliness is evidence, not failure, HERE; the end-of-run stability check is stricter)'
+$fakeGitDirty = New-CleanGitMock -Head 'cafebabecafebabecafebabecafebabecafebabe' -Status ' M some/file.rs' -Remote $fakeTrustedRemote
+$r = Get-RepoIdentityCheck -RepoRoot 'C:\fake' -ExpectedHead 'cafebabecafebabecafebabecafebabecafebabe' -TrustedRemoteUrl $fakeTrustedRemote -InvokeGit $fakeGitDirty
+Assert-Equal $r.Verdict 'READY' 'Repo identity check verdict with a dirty worktree (evidence-only, not pass/fail, for this point-in-time check)'
 Assert-Match $r.Detail 'worktreeClean=False' 'Repo identity detail should report worktreeClean=False'
 Assert-Match $r.Detail 'remote=' 'Repo identity READY detail must report the actual resolved remote, not just a boolean'
 Assert-Match $r.Detail 'repoTopLevel=' 'Repo identity READY detail must report the actual resolved top-level path, not just a boolean'
 
 Write-Output 'Fixture: detached HEAD -- BLOCKED, not a canonical trackable ref'
-$fakeGitDetached = New-CleanGitMock -Head 'cccc333333333333333333333333333333cccc' -Branch 'HEAD'
-$r = Get-RepoIdentityCheck -RepoRoot 'C:\fake' -ExpectedHead 'cccc333333333333333333333333333333cccc' -ExpectedRemoteUrl 'https://example.com/onyxgolden/marketplace409.git' -InvokeGit $fakeGitDetached
+$fakeGitDetached = New-CleanGitMock -Head 'cccc33333333333333333333333333333333cccc' -Branch 'HEAD' -Remote $fakeTrustedRemote
+$r = Get-RepoIdentityCheck -RepoRoot 'C:\fake' -ExpectedHead 'cccc33333333333333333333333333333333cccc' -TrustedRemoteUrl $fakeTrustedRemote -InvokeGit $fakeGitDetached
 Assert-Equal $r.Verdict 'BLOCKED' 'Detached HEAD must not be reported READY -- not a canonical trackable ref'
 Assert-Match $r.Detail 'canonical' 'Detail should explain the canonical-ref requirement'
 
 Write-Output 'Fixture: branch with no upstream configured -- BLOCKED'
-$fakeGitNoUpstream = New-CleanGitMock -Head 'dddd444444444444444444444444444444dddd' -Branch 'feature/local-only' -UpstreamExit 1
-$r = Get-RepoIdentityCheck -RepoRoot 'C:\fake' -ExpectedHead 'dddd444444444444444444444444444444dddd' -ExpectedRemoteUrl 'https://example.com/onyxgolden/marketplace409.git' -InvokeGit $fakeGitNoUpstream
+$fakeGitNoUpstream = New-CleanGitMock -Head 'dddd44444444444444444444444444444444dddd' -Branch 'feature/local-only' -UpstreamExit 1 -Remote $fakeTrustedRemote
+$r = Get-RepoIdentityCheck -RepoRoot 'C:\fake' -ExpectedHead 'dddd44444444444444444444444444444444dddd' -TrustedRemoteUrl $fakeTrustedRemote -InvokeGit $fakeGitNoUpstream
 Assert-Equal $r.Verdict 'BLOCKED' 'Branch with no upstream must not be reported READY'
 
 Write-Output 'Fixture: RepoRoot is a SUBDIRECTORY of its git working tree -- still READY (equality with top-level is NOT required, round-4 identity correction)'
-$fakeGitSubdir = New-CleanGitMock -Head 'ffff666666666666666666666666666666ffff' -TopLevel 'C:\fake\parent-repo'
-$r = Get-RepoIdentityCheck -RepoRoot 'C:\fake\parent-repo\subdir-app' -ExpectedHead 'ffff666666666666666666666666666666ffff' -ExpectedRemoteUrl 'https://example.com/onyxgolden/marketplace409.git' -InvokeGit $fakeGitSubdir
+$fakeGitSubdir = New-CleanGitMock -Head 'ffff66666666666666666666666666666666ffff' -TopLevel 'C:\fake\parent-repo' -Remote $fakeTrustedRemote
+$r = Get-RepoIdentityCheck -RepoRoot 'C:\fake\parent-repo\subdir-app' -ExpectedHead 'ffff66666666666666666666666666666666ffff' -TrustedRemoteUrl $fakeTrustedRemote -InvokeGit $fakeGitSubdir
 Assert-Equal $r.Verdict 'READY' 'RepoRoot being a legitimate subdirectory of the real git working tree (e.g. forge-capture-app inside the marketplace409 monorepo) must still be READY -- equality with the resolved top-level is not required'
 Assert-Match $r.Detail 'repoTopLevel=C:\\fake\\parent-repo' 'Detail must report the actually-resolved top-level, which may differ from RepoRoot'
 
@@ -337,81 +407,111 @@ Write-Output 'Fixture: RepoRoot does NOT resolve to any git working tree at all 
 $fakeGitNoRepo = {
     param($RepoRoot, $GitArgs)
     switch -Regex ($GitArgs -join ' ') {
-        'rev-parse HEAD$'            { $global:LASTEXITCODE = 0; 'ffff666666666666666666666666666666ffff' }
+        'rev-parse HEAD$'            { $global:LASTEXITCODE = 0; 'ffff66666666666666666666666666666666ffff' }
         'rev-parse --abbrev-ref HEAD' { $global:LASTEXITCODE = 0; 'main' }
         'status --porcelain'         { $global:LASTEXITCODE = 0; '' }
         'show-toplevel'              { $global:LASTEXITCODE = 128; 'fatal: not a git repository' }
     }
 }
-$r = Get-RepoIdentityCheck -RepoRoot 'C:\not\a\repo' -ExpectedHead 'ffff666666666666666666666666666666ffff' -ExpectedRemoteUrl 'https://example.com/onyxgolden/marketplace409.git' -InvokeGit $fakeGitNoRepo
+$r = Get-RepoIdentityCheck -RepoRoot 'C:\not\a\repo' -ExpectedHead 'ffff66666666666666666666666666666666ffff' -TrustedRemoteUrl $fakeTrustedRemote -InvokeGit $fakeGitNoRepo
 Assert-Equal $r.Verdict 'BLOCKED' 'A RepoRoot outside any git working tree must not be READY'
 Assert-Match $r.Detail 'does not resolve' 'Detail should explain RepoRoot does not resolve to a git working tree'
 
-Write-Output 'Fixture: WRONG REPO despite a matching expected SHA -- remote mismatch is caught, not just SHA matching (round-4 identity, the key coverage gap ChatGPT flagged)'
-$fakeGitWrongRepoSameSha = New-CleanGitMock -Head 'aaaa111111111111111111111111111111aaaa' -Remote 'https://example.com/some-other-org/unrelated-repo.git'
-$r = Get-RepoIdentityCheck -RepoRoot 'C:\fake' -ExpectedHead 'aaaa111111111111111111111111111111aaaa' -ExpectedRemoteUrl 'https://example.com/onyxgolden/marketplace409.git' -InvokeGit $fakeGitWrongRepoSameSha
+Write-Output 'Fixture: WRONG REPO despite a matching expected SHA -- remote mismatch against the trusted remote is caught, not just SHA matching (round-4/5 identity, the key coverage gap ChatGPT flagged)'
+$fakeGitWrongRepoSameSha = New-CleanGitMock -Head 'aaaa11111111111111111111111111111111aaaa' -Remote 'https://example.com/some-other-org/unrelated-repo.git'
+$r = Get-RepoIdentityCheck -RepoRoot 'C:\fake' -ExpectedHead 'aaaa11111111111111111111111111111111aaaa' -TrustedRemoteUrl $fakeTrustedRemote -InvokeGit $fakeGitWrongRepoSameSha
 Assert-Equal $r.Verdict 'BLOCKED' 'A matching HEAD SHA in the WRONG repo (different remote) must be BLOCKED, not READY -- SHA matching alone is not proof of repo identity'
 Assert-Match $r.Detail 'WRONG REPO' 'Detail should explicitly call out the wrong-repo-despite-matching-SHA case'
 
 Write-Output 'Fixture: no origin remote configured -- BLOCKED, cannot verify repo identity by remote (round-4 identity)'
-$fakeGitNoRemote = New-CleanGitMock -Head 'bbbb222222222222222222222222222222bbbb' -RemoteExit 1 -Remote "fatal: No such remote 'origin'"
-$r = Get-RepoIdentityCheck -RepoRoot 'C:\fake' -ExpectedHead 'bbbb222222222222222222222222222222bbbb' -ExpectedRemoteUrl 'https://example.com/onyxgolden/marketplace409.git' -InvokeGit $fakeGitNoRemote
+$fakeGitNoRemote = New-CleanGitMock -Head 'bbbb22222222222222222222222222222222bbbb' -RemoteExit 1 -Remote "fatal: No such remote 'origin'"
+$r = Get-RepoIdentityCheck -RepoRoot 'C:\fake' -ExpectedHead 'bbbb22222222222222222222222222222222bbbb' -TrustedRemoteUrl $fakeTrustedRemote -InvokeGit $fakeGitNoRemote
 Assert-Equal $r.Verdict 'BLOCKED' 'A repo with no configured origin remote must not be READY'
 
 Write-Output 'Fixture: fully matching identity (head + top-level + ref + remote) -- READY, receipt reports resolved head/branch/upstream/remote/topLevel'
-$fakeGitFullMatch = New-CleanGitMock -Head 'eeee555555555555555555555555555555eeee'
-$r = Get-RepoIdentityCheck -RepoRoot 'C:\fake' -ExpectedHead 'eeee555555555555555555555555555555eeee' -ExpectedRemoteUrl 'https://example.com/onyxgolden/marketplace409.git' -InvokeGit $fakeGitFullMatch
+$fakeGitFullMatch = New-CleanGitMock -Head 'eeee55555555555555555555555555555555eeee' -Remote $fakeTrustedRemote
+$r = Get-RepoIdentityCheck -RepoRoot 'C:\fake' -ExpectedHead 'eeee55555555555555555555555555555555eeee' -TrustedRemoteUrl $fakeTrustedRemote -InvokeGit $fakeGitFullMatch
 Assert-Equal $r.Verdict 'READY' 'A fully matching identity must be READY'
-Assert-Match $r.Detail 'head=eeee555555555555555555555555555555eeee' 'READY receipt must report the actual resolved head'
+Assert-Match $r.Detail 'head=eeee55555555555555555555555555555555eeee' 'READY receipt must report the actual resolved head'
 Assert-Match $r.Detail 'branch=main' 'READY receipt must report the actual resolved branch'
 Assert-Match $r.Detail 'upstream=origin/main' 'READY receipt must report the actual resolved upstream'
 Assert-Match $r.Detail 'remote=https://example.com/onyxgolden/marketplace409.git' 'READY receipt must report the actual resolved remote URL, not just a boolean'
 Assert-Match $r.Detail 'repoTopLevel=C:\\fake' 'READY receipt must report the actual resolved top-level path, not just a boolean'
 
+Write-Output 'Fixture: the real top-level script never exposes a flag to override the trusted remote (round-5 identity: not caller self-attestation)'
+$preflightSource = Get-Content -LiteralPath $scriptPath -Raw
+Assert-Match $preflightSource '(?m)^\s*\[string\]\$RepoRoot\s*=' 'Sanity check the param block is being read from the right file'
+if ($preflightSource -match '(?m)^\s*\[string\]\$ExpectedRemoteUrl\b') {
+    Write-Output 'FAIL: the top-level script param() block must never expose an -ExpectedRemoteUrl (or similar) CLI flag -- that would be caller self-attestation'
+    $script:failures++
+}
+else {
+    $script:passed++
+}
+
 # ===========================================================================
-# Repo identity stability across the run (start vs. end) -- unchanged from
-# round 3 other than being exercised through the orchestrator below too
+# Repo identity stability across the run (start vs. end). Round-5 fix: now
+# compares the FULL field set (head, branch, remote, top-level, upstream)
+# at both endpoints, not just head/cleanliness, and either endpoint being
+# dirty blocks READY, not just a clean<->dirty transition.
 # ===========================================================================
 
-Write-Output 'Fixture: repo identity stability -- end-of-run HEAD matches start -- READY'
-$startSnapStable = [PSCustomObject]@{ Head = 'aaaa111111111111111111111111111111aaaa'; Branch = 'main'; IsClean = $true; DirtyCount = 0 }
-$fakeGitSameHead = {
-    param($RepoRoot, $GitArgs)
-    switch -Regex ($GitArgs -join ' ') {
-        'rev-parse HEAD$'            { $global:LASTEXITCODE = 0; 'aaaa111111111111111111111111111111aaaa' }
-        'rev-parse --abbrev-ref HEAD' { $global:LASTEXITCODE = 0; 'main' }
-        'status --porcelain'         { $global:LASTEXITCODE = 0; '' }
+function New-FullIdentitySnapshot {
+    param(
+        [string]$Head = 'aaaa11111111111111111111111111111111aaaa',
+        [string]$Branch = 'main',
+        [bool]$IsClean = $true,
+        [int]$DirtyCount = 0,
+        [string]$TopLevel = 'C:\fake',
+        [string]$Upstream = 'origin/main',
+        [string]$Remote = 'https://example.com/onyxgolden/marketplace409.git'
+    )
+    [PSCustomObject]@{
+        Head = $Head; Branch = $Branch; IsClean = $IsClean; DirtyCount = $DirtyCount
+        TopLevel = $TopLevel; Upstream = $Upstream; Remote = $Remote
     }
 }
-$r = Get-RepoIdentityStabilityCheck -RepoRoot 'C:\fake' -StartSnapshot $startSnapStable -InvokeGit $fakeGitSameHead
-Assert-Equal $r.Verdict 'READY' 'Identity stability check verdict when HEAD/cleanliness is unchanged end to end'
+
+Write-Output 'Fixture: repo identity stability -- end-of-run full field set matches start -- READY'
+$startSnapStable = New-FullIdentitySnapshot
+$fakeGitSameAll = New-CleanGitMock -Head 'aaaa11111111111111111111111111111111aaaa'
+$r = Get-RepoIdentityStabilityCheck -RepoRoot 'C:\fake' -StartSnapshot $startSnapStable -InvokeGit $fakeGitSameAll
+Assert-Equal $r.Verdict 'READY' 'Identity stability check verdict when the full field set is unchanged end to end'
 Assert-Match $r.Detail 'endpoint-only' 'READY detail must state the endpoint-only limitation explicitly'
 
 Write-Output 'Fixture: repo identity stability -- mid-run worktree move (HEAD changes) is caught, BLOCKED invalid'
-$startSnapMoved = [PSCustomObject]@{ Head = 'aaaa111111111111111111111111111111aaaa'; Branch = 'main'; IsClean = $true; DirtyCount = 0 }
-$fakeGitMovedHead = {
-    param($RepoRoot, $GitArgs)
-    switch -Regex ($GitArgs -join ' ') {
-        'rev-parse HEAD$'            { $global:LASTEXITCODE = 0; 'bbbb222222222222222222222222222222bbbb' }
-        'rev-parse --abbrev-ref HEAD' { $global:LASTEXITCODE = 0; 'main' }
-        'status --porcelain'         { $global:LASTEXITCODE = 0; '' }
-    }
-}
+$startSnapMoved = New-FullIdentitySnapshot
+$fakeGitMovedHead = New-CleanGitMock -Head 'bbbb22222222222222222222222222222222bbbb'
 $r = Get-RepoIdentityStabilityCheck -RepoRoot 'C:\fake' -StartSnapshot $startSnapMoved -InvokeGit $fakeGitMovedHead
 Assert-Equal $r.Verdict 'BLOCKED' 'Identity stability check must catch a mid-run worktree/HEAD move and invalidate the result'
+Assert-Match $r.Detail 'head' 'Detail should name head as the field that changed'
 
 Write-Output 'Fixture: repo identity stability -- mid-run cleanliness change (clean -> dirty) is also caught'
-$startSnapClean = [PSCustomObject]@{ Head = 'aaaa111111111111111111111111111111aaaa'; Branch = 'main'; IsClean = $true; DirtyCount = 0 }
-$fakeGitBecameDirty = {
-    param($RepoRoot, $GitArgs)
-    switch -Regex ($GitArgs -join ' ') {
-        'rev-parse HEAD$'            { $global:LASTEXITCODE = 0; 'aaaa111111111111111111111111111111aaaa' }
-        'rev-parse --abbrev-ref HEAD' { $global:LASTEXITCODE = 0; 'main' }
-        'status --porcelain'         { $global:LASTEXITCODE = 0; ' M some/file.rs' }
-    }
-}
+$startSnapClean = New-FullIdentitySnapshot
+$fakeGitBecameDirty = New-CleanGitMock -Status ' M some/file.rs'
 $r = Get-RepoIdentityStabilityCheck -RepoRoot 'C:\fake' -StartSnapshot $startSnapClean -InvokeGit $fakeGitBecameDirty
 Assert-Equal $r.Verdict 'BLOCKED' 'Identity stability check must catch a mid-run clean->dirty transition and invalidate the result'
+
+Write-Output 'Fixture: repo identity stability -- dirty at BOTH start and end (no transition at all) is STILL caught -- round-5 fix (either endpoint dirty blocks, not just a transition)'
+$startSnapDirtyThroughout = New-FullIdentitySnapshot -IsClean $false -DirtyCount 1
+$fakeGitDirtyThroughout = New-CleanGitMock -Status ' M some/file.rs'
+$r = Get-RepoIdentityStabilityCheck -RepoRoot 'C:\fake' -StartSnapshot $startSnapDirtyThroughout -InvokeGit $fakeGitDirtyThroughout
+Assert-Equal $r.Verdict 'BLOCKED' 'A worktree dirty at BOTH endpoints (never transitioning) must still BLOCK the stability check -- comparing IsClean-equality alone would miss this'
+Assert-Match $r.Detail 'dirty' 'Detail should explain the dirty-at-an-endpoint reason, not just a field-diff reason'
+
+Write-Output 'Fixture: repo identity stability -- REMOTE-ONLY movement (SHA unchanged, remote changed mid-run) is caught (round-5 identity, the gap ChatGPT named precisely)'
+$startSnapRemoteMove = New-FullIdentitySnapshot -Remote 'https://example.com/onyxgolden/marketplace409.git'
+$fakeGitRemoteMoved = New-CleanGitMock -Remote 'https://example.com/some-other-org/unrelated-repo.git'
+$r = Get-RepoIdentityStabilityCheck -RepoRoot 'C:\fake' -StartSnapshot $startSnapRemoteMove -InvokeGit $fakeGitRemoteMoved
+Assert-Equal $r.Verdict 'BLOCKED' 'A remote-only movement (SHA unchanged) during the run must be caught by the stability check, not just HEAD-based comparison'
+Assert-Match $r.Detail 'remote' 'Detail should name the remote field as having changed'
+
+Write-Output 'Fixture: repo identity stability -- top-level-only movement (SHA unchanged, top-level changed mid-run) is caught (round-5 identity, full-field-set binding)'
+$startSnapTopLevelMove = New-FullIdentitySnapshot -TopLevel 'C:\fake\original-location'
+$fakeGitTopLevelMoved = New-CleanGitMock -TopLevel 'C:\fake\different-location'
+$r = Get-RepoIdentityStabilityCheck -RepoRoot 'C:\fake' -StartSnapshot $startSnapTopLevelMove -InvokeGit $fakeGitTopLevelMoved
+Assert-Equal $r.Verdict 'BLOCKED' 'A top-level-only movement (SHA unchanged) during the run must be caught by the stability check'
+Assert-Match $r.Detail 'topLevel' 'Detail should name topLevel as the field that changed'
 
 # ===========================================================================
 # Full-orchestration fixtures: drive Invoke-ContentionPreflight itself
@@ -426,7 +526,7 @@ $fakeGitOrchMove = {
         'rev-parse HEAD$' {
             $script:orchHeadCallCount++
             $global:LASTEXITCODE = 0
-            if ($script:orchHeadCallCount -eq 1) { 'aaaa111111111111111111111111111111aaaa' } else { 'bbbb222222222222222222222222222222bbbb' }
+            if ($script:orchHeadCallCount -eq 1) { 'aaaa11111111111111111111111111111111aaaa' } else { 'bbbb22222222222222222222222222222222bbbb' }
         }
         'show-toplevel'                { $global:LASTEXITCODE = 0; $script:tmpBaseOrchMovePath }
         'symbolic-full-name'           { $global:LASTEXITCODE = 0; 'origin/main' }
@@ -440,7 +540,7 @@ $script:tmpBaseOrchMovePath = $tmpBaseOrchMove
 New-Item -ItemType Directory -Path $tmpBaseOrchMove -Force | Out-Null
 try {
     $result = Invoke-ContentionPreflight -RepoRoot $tmpBaseOrchMove -TestedPaths @($tmpBaseOrchMove) `
-        -ExpectedHead 'aaaa111111111111111111111111111111aaaa' -ExpectedRemoteUrl 'https://example.com/onyxgolden/marketplace409.git' `
+        -ExpectedHead 'aaaa11111111111111111111111111111111aaaa' -TrustedRemoteUrl 'https://example.com/onyxgolden/marketplace409.git' `
         -InvokeGit $fakeGitOrchMove `
         -GetOsInfo { [PSCustomObject]@{ Caption = 'Windows 11 Pro'; BuildNumber = '26300'; OSArchitecture = '64-bit' } } `
         -InvokeRustc { 'rustc 1.80.0' } -InvokeCargo { 'cargo 1.80.0' } `
@@ -463,7 +563,7 @@ $fakeGitOrchDirty = {
         'rev-parse HEAD$' {
             $script:orchDirtyCallCount++
             $global:LASTEXITCODE = 0
-            'cccc333333333333333333333333333333cccc'
+            'cccc33333333333333333333333333333333cccc'
         }
         'show-toplevel'                { $global:LASTEXITCODE = 0; $script:tmpBaseOrchDirtyPath }
         'symbolic-full-name'           { $global:LASTEXITCODE = 0; 'origin/main' }
@@ -483,7 +583,7 @@ $script:tmpBaseOrchDirtyPath = $tmpBaseOrchDirty
 New-Item -ItemType Directory -Path $tmpBaseOrchDirty -Force | Out-Null
 try {
     $result = Invoke-ContentionPreflight -RepoRoot $tmpBaseOrchDirty -TestedPaths @($tmpBaseOrchDirty) `
-        -ExpectedHead 'cccc333333333333333333333333333333cccc' -ExpectedRemoteUrl 'https://example.com/onyxgolden/marketplace409.git' `
+        -ExpectedHead 'cccc33333333333333333333333333333333cccc' -TrustedRemoteUrl 'https://example.com/onyxgolden/marketplace409.git' `
         -InvokeGit $fakeGitOrchDirty `
         -GetOsInfo { [PSCustomObject]@{ Caption = 'Windows 11 Pro'; BuildNumber = '26300'; OSArchitecture = '64-bit' } } `
         -InvokeRustc { 'rustc 1.80.0' } -InvokeCargo { 'cargo 1.80.0' } `
@@ -500,9 +600,9 @@ Write-Output 'Fixture: orchestration -- negative/mixed-outcome run (Defender UNP
 $tmpBaseNeg = Join-Path $env:TEMP ("row157-fixture-negative-" + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $tmpBaseNeg -Force | Out-Null
 try {
-    $fakeGitCleanNeg = New-CleanGitMock -Head 'eeee555555555555555555555555555555eeee' -TopLevel $tmpBaseNeg
+    $fakeGitCleanNeg = New-CleanGitMock -Head 'eeee55555555555555555555555555555555eeee' -TopLevel $tmpBaseNeg
     $result = Invoke-ContentionPreflight -RepoRoot $tmpBaseNeg -TestedPaths @($tmpBaseNeg) `
-        -ExpectedHead 'eeee555555555555555555555555555555eeee' -ExpectedRemoteUrl 'https://example.com/onyxgolden/marketplace409.git' `
+        -ExpectedHead 'eeee55555555555555555555555555555555eeee' -TrustedRemoteUrl 'https://example.com/onyxgolden/marketplace409.git' `
         -InvokeGit $fakeGitCleanNeg `
         -GetOsInfo { throw 'blocked' } -InvokeRustc { throw 'not recognized' } -InvokeCargo { throw 'not recognized' } `
         -GetMpPreference { throw 'Access is denied' }
@@ -524,7 +624,7 @@ Set-Content -Path $fakeHelperPath2 -Value 'fake helper contents' -Encoding ascii
 try {
     $fakeGitClean = New-CleanGitMock -Head 'abc123abc123abc123abc123abc123abc123abcd' -TopLevel $tmpBase2
     $result = Invoke-ContentionPreflight -RepoRoot $tmpBase2 -TestedPaths @($tmpBase2) -HelperBinaryPaths @($fakeHelperPath2) `
-        -ExpectedHead 'abc123abc123abc123abc123abc123abc123abcd' -ExpectedRemoteUrl 'https://example.com/onyxgolden/marketplace409.git' `
+        -ExpectedHead 'abc123abc123abc123abc123abc123abc123abcd' -TrustedRemoteUrl 'https://example.com/onyxgolden/marketplace409.git' `
         -InvokeGit $fakeGitClean `
         -GetOsInfo { [PSCustomObject]@{ Caption = 'Windows 11 Pro'; BuildNumber = '26300'; OSArchitecture = '64-bit' } } `
         -InvokeRustc { 'rustc 1.80.0' } `
@@ -578,21 +678,24 @@ Assert-Equal $lifecycleCheck.Verdict 'BLOCKED' 'A synthetic-root cleanup failure
 Assert-Match ($lifecycleCheck.Errors -join ' ; ') 'cleanup' 'Lifecycle check Errors must name the cleanup failure, not swallow it'
 Assert-Match $result.OverallDisposition '^BLOCKED' 'A synthetic-root cleanup failure must surface in the aggregate OverallDisposition'
 
-Write-Output 'Fixture: orchestration -- synthetic-root CREATION collision is refused, never reused (round-4 cleanup)'
-$script:createSyntheticRootCalled = $false
+Write-Output 'Fixture: orchestration -- synthetic-root CREATION collision exactly at the exclusive-create boundary is refused, never adopted (round-5 cleanup: no separate pre-check, the create call itself fails)'
 $result = Invoke-ContentionPreflight -RepoRoot $PSScriptRoot `
     -InvokeGit (New-CleanGitMock -Head 'abc123abc123abc123abc123abc123abc123abcd' -TopLevel $PSScriptRoot) `
     -GetOsInfo { [PSCustomObject]@{ Caption = 'Windows 11 Pro'; BuildNumber = '26300'; OSArchitecture = '64-bit' } } `
     -InvokeRustc { 'rustc 1.80.0' } -InvokeCargo { 'cargo 1.80.0' } `
     -GetMpPreference { [PSCustomObject]@{ ExclusionPath = @(); EnableControlledFolderAccess = 0 } } `
-    -TestSyntheticRootExists { param($Path) $true } `
-    -CreateSyntheticRoot { param($Path) $script:createSyntheticRootCalled = $true }
+    -CreateSyntheticRoot { param($Path) throw "Directory already exists -- exclusive creation refused, this script never adopts a pre-existing directory: '$Path'" }
 $lifecycleCheck = $result.Checks | Where-Object { $_.Name -eq 'SyntheticTestedPathsRootLifecycle' }
 if ($null -eq $lifecycleCheck) { Write-Output 'FAIL: expected a SyntheticTestedPathsRootLifecycle check to be present'; $script:failures++ } else { $script:passed++ }
 Assert-Equal $lifecycleCheck.Verdict 'BLOCKED' 'A synthetic-root creation collision must be reported as its own BLOCKED check'
-Assert-Match ($lifecycleCheck.Errors -join ' ; ') 'collision' 'Lifecycle check Errors must name the collision explicitly'
-if ($script:createSyntheticRootCalled) { Write-Output 'FAIL: CreateSyntheticRoot must never be called when a collision was already detected (fail rather than reuse)'; $script:failures++ } else { $script:passed++ }
+Assert-Match ($lifecycleCheck.Errors -join ' ; ') 'already exists' 'Lifecycle check Errors must name the exclusive-creation collision explicitly'
 Assert-Equal $result.TestedPaths.Count 1 'On a creation collision, TestedPaths must fall back to just RepoRoot, not the (unverified) synthetic path'
+
+Write-Output 'Fixture: CLI invocation wires both Commands (per-check) and TestedPaths (top-level) into the printed receipt (round-5 cleanup: previously present on the object but omitted from CLI output)'
+$cliScriptPath = Join-Path $PSScriptRoot 'preflight.ps1'
+$cliOutput = & $cliScriptPath -RepoRoot $PSScriptRoot -ExpectedHead '' 2>&1 | Out-String
+Assert-Match $cliOutput 'TestedPaths:' 'CLI output must print the TestedPaths header line'
+Assert-Match $cliOutput 'CMD:' 'CLI output must print at least one per-check Commands line'
 
 Write-Output ''
 Write-Output "Fixtures complete: $passed passed, $failures failed."

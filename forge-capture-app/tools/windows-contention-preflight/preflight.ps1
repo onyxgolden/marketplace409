@@ -41,22 +41,28 @@
   identity receipt as evidence either way.
 
 .PARAMETER ExpectedHead
-  The exact commit SHA this run is expected to characterize. MANDATORY (together with
-  -ExpectedRemoteUrl) for the repo identity check to reach READY -- without it, that
-  check reports UNPROVED. A worktree whose HEAD does not match this value, that is on
-  a detached HEAD, whose current branch has no remote-tracking upstream, or that does
-  not resolve to a real git working tree is reported BLOCKED, never READY. Matching
-  the SHA alone is NOT sufficient for a READY identity result; see -ExpectedRemoteUrl.
+  The exact, full 40-character commit SHA this run is expected to characterize.
+  MANDATORY for the repo identity check to reach READY -- without it, or with
+  anything other than a genuine 40-hex-character SHA (an abbreviated/short SHA is
+  rejected, not guessed), that check reports UNPROVED. A worktree whose HEAD does not
+  match this value, that is on a detached HEAD, whose current branch has no
+  remote-tracking upstream, that does not resolve to a real git working tree, or
+  whose `origin` remote is not the trusted marketplace409 remote this script hardcodes
+  (see below -- NOT a caller-settable value) is reported BLOCKED, never READY.
+  Matching the SHA alone is NEVER sufficient for a READY identity result. The full
+  field set (head, branch, cleanliness, remote, top-level, upstream) is captured at
+  BOTH the start and the end of the run and must be identical at both endpoints, and
+  the worktree must be clean at BOTH endpoints, for the end-of-run stability check to
+  reach READY -- see Get-RepoIdentityStabilityCheck.
 
-.PARAMETER ExpectedRemoteUrl
-  The exact `origin` remote URL this run expects to be operating against. MANDATORY
-  (together with -ExpectedHead) for READY. A worktree whose HEAD happens to match
-  -ExpectedHead but whose `origin` remote does not match this value is reported
-  BLOCKED ("wrong repo despite matching SHA") -- SHA matching alone is never treated
-  as proof of repo identity, since a coincidental or crafted matching commit hash in
-  the wrong repository must not be mistaken for the right one. The receipt's detail
-  text reports the actual resolved head, branch, upstream, remote, and top-level path
-  -- not just a boolean.
+.PARAMETER TrustedRemoteUrl (internal, not a CLI parameter)
+  This script does not accept a caller-supplied expected remote URL -- that would be
+  self-attestation, not a real identity check (a caller who controls both "what to
+  expect" and "what we're running against" can always make the check pass). Instead
+  the `origin` remote is compared against a hardcoded trusted marketplace409 remote
+  constant ($script:TrustedMarketplace409RemoteUrl, defined below). Fixtures may
+  override this per-function for isolated testing; the top-level CLI surface never
+  exposes a flag to change it.
 
 .PARAMETER TestedPaths
   Paths whose Defender-exclusion visibility, Controlled Folder Access exposure, and
@@ -87,7 +93,6 @@
 param(
     [string]$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path,
     [string]$ExpectedHead,
-    [string]$ExpectedRemoteUrl,
     [string[]]$TestedPaths,
     [string[]]$HelperBinaryPaths = @()
 )
@@ -100,6 +105,46 @@ $ErrorActionPreference = 'Stop'
 # returning $null. Define it defensively so every check below can read it
 # safely regardless of whether a real native command has run yet.
 if (-not (Test-Path variable:global:LASTEXITCODE)) { $global:LASTEXITCODE = $null }
+
+# The marketplace409 remote this tool trusts for repo-identity verification.
+# Deliberately NOT a caller-settable top-level parameter -- a real invocation
+# of this script always checks against this constant, never a value the
+# caller could self-attest. Fixtures override it via each function's own
+# -TrustedRemoteUrl parameter for isolated testing.
+$script:TrustedMarketplace409RemoteUrl = 'https://github.com/onyxgolden/marketplace409.git'
+
+# True exclusive/atomic directory creation (fails if the directory already
+# exists), via the Win32 CreateDirectory API directly. [System.IO.Directory]::
+# CreateDirectory() is idempotent -- it succeeds silently on an existing
+# directory -- so it can never prove exclusive ownership of a path; the
+# Test-Path-then-CreateDirectory pattern used in earlier rounds also has a
+# TOCTOU race between the check and the create. The raw Win32 call fails
+# atomically (ERROR_ALREADY_EXISTS, 183) with no separate pre-check needed.
+if (-not ('Row157.NativeDirectoryCreator' -as [type])) {
+    Add-Type -Namespace Row157 -Name NativeDirectoryCreator -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+public static extern bool CreateDirectory(string lpPathName, System.IntPtr lpSecurityAttributes);
+'@
+}
+
+function New-ExclusiveDirectory {
+    <#
+      Atomically creates $Path as a new directory, failing if it already
+      exists -- never adopts a pre-existing directory. This is the primitive
+      every "owned, exclusively-created artifact" check in this script relies
+      on instead of the idempotent, race-prone Test-Path + CreateDirectory
+      pattern.
+    #>
+    param([Parameter(Mandatory)][string]$Path)
+    $ok = [Row157.NativeDirectoryCreator]::CreateDirectory($Path, [IntPtr]::Zero)
+    if (-not $ok) {
+        $err = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+        if ($err -eq 183) {
+            throw "Directory already exists -- exclusive creation refused, this script never adopts a pre-existing directory: '$Path'"
+        }
+        throw "Native CreateDirectory failed for '$Path' (Win32 error $err)"
+    }
+}
 
 function New-CheckResult {
     param(
@@ -141,14 +186,19 @@ function Normalize-RemoteUrlForCompare {
 # ---------------------------------------------------------------------------
 function Get-RepoIdentitySnapshot {
     <#
-      Raw git identity snapshot (head/branch/clean), used both by the
-      start-of-run check below and by the end-of-run stability check in the
-      orchestrator. The orchestrator computes exactly ONE start-of-run
-      snapshot and passes that SAME object into both Get-RepoIdentityCheck
-      (via -Snapshot) and the later stability comparison, rather than each
-      independently re-querying git -- two independent queries could
-      silently diverge in timing/shape even when both are "correct" in
-      isolation.
+      Full-field-set git identity snapshot -- Head, Branch, IsClean/
+      DirtyCount, TopLevel, Upstream, and Remote -- used identically for
+      BOTH the start-of-run check below and the end-of-run stability check
+      in the orchestrator. Capturing the complete field set at both
+      endpoints (round-5 fix: rounds 2-4 only captured Head/Branch/
+      IsClean here, which meant the stability comparison could never catch
+      a remote-only or top-level-only move) is what lets the stability
+      check bind every one of these fields across the run, not just a
+      subset. TopLevel/Upstream/Remote are allowed to resolve to $null
+      (captured as evidence, not thrown on) since a legitimately
+      detached/no-remote/outside-any-repo state is itself a real, reportable
+      answer; Head/Branch/status are fatal to the snapshot if they fail,
+      since without them nothing else in this script can proceed.
     #>
     param(
         [Parameter(Mandatory)][string]$RepoRoot,
@@ -171,51 +221,80 @@ function Get-RepoIdentitySnapshot {
     $isClean = @($statusLines | Where-Object { $_ -ne '' }).Count -eq 0
     $dirtyCount = @($statusLines | Where-Object { $_ -ne '' }).Count
 
+    $cmds += "git -C `"$RepoRoot`" rev-parse --show-toplevel"
+    $topLevel = $null
+    try {
+        $tl = (& $InvokeGit $RepoRoot @('rev-parse', '--show-toplevel'))
+        if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($tl)) { $topLevel = $tl }
+    }
+    catch { $topLevel = $null }
+
+    $cmds += "git -C `"$RepoRoot`" rev-parse --abbrev-ref --symbolic-full-name @{u}"
+    $upstream = $null
+    try {
+        $u = (& $InvokeGit $RepoRoot @('rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'))
+        if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($u)) { $upstream = $u }
+    }
+    catch { $upstream = $null }
+
+    $cmds += "git -C `"$RepoRoot`" remote get-url origin"
+    $remote = $null
+    try {
+        $r = (& $InvokeGit $RepoRoot @('remote', 'get-url', 'origin'))
+        if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($r)) { $remote = $r }
+    }
+    catch { $remote = $null }
+
     [PSCustomObject]@{
         Head       = $head
         Branch     = $branch
         IsClean    = $isClean
         DirtyCount = $dirtyCount
+        TopLevel   = $topLevel
+        Upstream   = $upstream
+        Remote     = $remote
         Commands   = $cmds
     }
 }
 
 function Get-RepoIdentityCheck {
     <#
-      -ExpectedHead AND -ExpectedRemoteUrl are both MANDATORY for a READY
-      result (missing either is UNPROVED, never READY). "Upstream presence"
-      alone is not canonical repository identity -- a matching commit SHA in
-      the wrong repository (or the wrong clone of the right repository)
-      must not be mistaken for the right one. READY therefore additionally
-      requires: (1) $RepoRoot resolves to a real git working tree at all
-      (`git rev-parse --show-toplevel` succeeds -- RepoRoot MAY legitimately
-      be a subdirectory of that tree, equality is not required), (2) the
-      current branch is not detached and has a real upstream, and (3) the
-      `origin` remote URL matches -ExpectedRemoteUrl
-      exactly (after light normalization). Any mismatch is BLOCKED, never
-      READY, EVEN IF the HEAD SHA matches -ExpectedHead -- SHA matching
-      alone is never treated as proof of repo identity. The returned
-      Detail always reports the actual resolved head/branch/upstream/
-      remote/top-level, not just a boolean. Accepts an optional precomputed
-      -Snapshot so the orchestrator can reuse the exact same evidence
-      object it also hands to the end-of-run stability check.
+      -ExpectedHead is MANDATORY (missing, or not a genuine full 40-hex-
+      character SHA, is UNPROVED -- an abbreviated SHA is rejected, never
+      guessed/expanded). "Upstream presence" alone is not canonical
+      repository identity -- a matching commit SHA in the wrong repository
+      (or the wrong clone of the right repository) must not be mistaken for
+      the right one. READY additionally requires: (1) $RepoRoot resolves to
+      a real git working tree at all (RepoRoot MAY legitimately be a
+      subdirectory of that tree, equality is not required), (2) the current
+      branch is not detached and has a real upstream, and (3) the `origin`
+      remote URL matches the hardcoded trusted marketplace409 remote (never
+      a caller-supplied value -- see -TrustedRemoteUrl). Any mismatch is
+      BLOCKED, never READY, EVEN IF the HEAD SHA matches -ExpectedHead --
+      SHA matching alone is never treated as proof of repo identity. All
+      fields are read from a single Get-RepoIdentitySnapshot call (or an
+      optional precomputed -Snapshot, so the orchestrator can reuse the
+      exact same evidence object it also hands to the end-of-run stability
+      check) rather than this function re-querying git independently.
     #>
     param(
         [string]$RepoRoot,
         [string]$ExpectedHead,
-        [string]$ExpectedRemoteUrl,
+        [string]$TrustedRemoteUrl = $script:TrustedMarketplace409RemoteUrl,
         [scriptblock]$InvokeGit = { param($RepoRoot, $GitArgs) & git -C $RepoRoot @GitArgs 2>&1 },
         $Snapshot
     )
     try {
         $snap = if ($null -ne $Snapshot) { $Snapshot } else { Get-RepoIdentitySnapshot -RepoRoot $RepoRoot -InvokeGit $InvokeGit }
 
-        $missingInputs = @()
-        if ([string]::IsNullOrWhiteSpace($ExpectedHead)) { $missingInputs += '-ExpectedHead' }
-        if ([string]::IsNullOrWhiteSpace($ExpectedRemoteUrl)) { $missingInputs += '-ExpectedRemoteUrl' }
-        if ($missingInputs.Count -gt 0) {
+        if ([string]::IsNullOrWhiteSpace($ExpectedHead)) {
             return New-CheckResult -Name 'RepoIdentityAndWorktreeCleanliness' -Verdict 'UNPROVED' `
-                -Detail "Missing mandatory input(s) for a READY result: $($missingInputs -join ', ') -- head=$($snap.Head) branch=$($snap.Branch) worktreeClean=$($snap.IsClean) -- this script will not infer repo identity from SHA matching alone" `
+                -Detail "Missing mandatory input -ExpectedHead for a READY result -- head=$($snap.Head) branch=$($snap.Branch) worktreeClean=$($snap.IsClean) -- this script will not infer repo identity from SHA matching alone" `
+                -Commands $snap.Commands
+        }
+        if ($ExpectedHead -notmatch '^[0-9a-fA-F]{40}$') {
+            return New-CheckResult -Name 'RepoIdentityAndWorktreeCleanliness' -Verdict 'UNPROVED' `
+                -Detail "ExpectedHead must be the exact full 40-character commit SHA (got '$ExpectedHead', length=$($ExpectedHead.Length)) -- an abbreviated/short SHA is rejected, never expanded or guessed" `
                 -Commands $snap.Commands
         }
 
@@ -235,22 +314,12 @@ function Get-RepoIdentityCheck {
         # tree (RepoRoot may legitimately be a SUBDIRECTORY of that tree --
         # e.g. forge-capture-app is a subdirectory of the actual
         # marketplace409 monorepo working tree, not its own repo root --
-        # equality is NOT required). What is required is that
-        # `git rev-parse --show-toplevel` resolves at all, proving RepoRoot
-        # is genuinely part of some real git repo rather than a decoy
-        # directory or a path outside any working tree. The resolved
-        # top-level is reported as evidence in the receipt regardless.
-        $cmds += "git -C `"$RepoRoot`" rev-parse --show-toplevel"
-        $topLevelRaw = $null
-        $topLevelResolved = $false
-        try {
-            $topLevelRaw = (& $InvokeGit $RepoRoot @('rev-parse', '--show-toplevel'))
-            $topLevelResolved = ($LASTEXITCODE -eq 0) -and -not [string]::IsNullOrWhiteSpace($topLevelRaw)
-        }
-        catch {
-            $topLevelResolved = $false
-        }
-        if (-not $topLevelResolved) {
+        # equality is NOT required). What is required is that the snapshot's
+        # TopLevel resolved at all, proving RepoRoot is genuinely part of
+        # some real git repo rather than a decoy directory or a path outside
+        # any working tree. The resolved top-level is reported as evidence
+        # in the receipt regardless.
+        if ([string]::IsNullOrWhiteSpace($snap.TopLevel)) {
             return New-CheckResult -Name 'RepoIdentityAndWorktreeCleanliness' -Verdict 'BLOCKED' `
                 -Detail "RepoRoot does not resolve to a canonical git working-tree top-level (RepoRoot='$RepoRoot') -- cannot authoritatively bind repo identity to a real git working tree" `
                 -Commands $cmds
@@ -258,49 +327,31 @@ function Get-RepoIdentityCheck {
 
         # Canonical remote-tracked branch: not detached, has a real upstream.
         $isDetached = ($snap.Branch -eq 'HEAD')
-        $hasUpstream = $false
-        $upstream = $null
-        if (-not $isDetached) {
-            try {
-                $cmds += "git -C `"$RepoRoot`" rev-parse --abbrev-ref --symbolic-full-name @{u}"
-                $upstream = (& $InvokeGit $RepoRoot @('rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'))
-                $hasUpstream = ($LASTEXITCODE -eq 0)
-            }
-            catch {
-                $hasUpstream = $false
-            }
-        }
+        $hasUpstream = -not [string]::IsNullOrWhiteSpace($snap.Upstream)
         if ($isDetached -or -not $hasUpstream) {
             return New-CheckResult -Name 'RepoIdentityAndWorktreeCleanliness' -Verdict 'BLOCKED' `
                 -Detail "Worktree is not on a canonical remote-tracked branch (branch=$($snap.Branch) detached=$isDetached hasUpstream=$hasUpstream) -- identity cannot be authoritatively bound to a trackable ref" `
                 -Commands $cmds
         }
 
-        # Expected remote URL: the decisive check against "matching SHA in
+        # Trusted remote URL: the decisive check against "matching SHA in
         # the wrong repo" -- reached only after head/top-level/ref all pass.
-        $cmds += "git -C `"$RepoRoot`" remote get-url origin"
-        $remoteUrl = $null
-        $remoteExitOk = $false
-        try {
-            $remoteUrl = (& $InvokeGit $RepoRoot @('remote', 'get-url', 'origin'))
-            $remoteExitOk = ($LASTEXITCODE -eq 0)
-        }
-        catch {
-            $remoteExitOk = $false
-        }
-        if (-not $remoteExitOk) {
+        # Compared against the hardcoded trusted constant, NEVER a
+        # caller-supplied value -- a caller cannot self-attest its way past
+        # this check.
+        if ([string]::IsNullOrWhiteSpace($snap.Remote)) {
             return New-CheckResult -Name 'RepoIdentityAndWorktreeCleanliness' -Verdict 'BLOCKED' `
-                -Detail "No 'origin' remote configured or readable (remote='$remoteUrl') -- cannot verify repo identity by remote even though HEAD matched the expected SHA" `
+                -Detail "No 'origin' remote configured or readable (remote='$($snap.Remote)') -- cannot verify repo identity by remote even though HEAD matched the expected SHA" `
                 -Commands $cmds
         }
-        $remoteMatches = (Normalize-RemoteUrlForCompare $remoteUrl) -ieq (Normalize-RemoteUrlForCompare $ExpectedRemoteUrl)
+        $remoteMatches = (Normalize-RemoteUrlForCompare $snap.Remote) -ieq (Normalize-RemoteUrlForCompare $TrustedRemoteUrl)
         if (-not $remoteMatches) {
             return New-CheckResult -Name 'RepoIdentityAndWorktreeCleanliness' -Verdict 'BLOCKED' `
-                -Detail "Remote mismatch: expected origin '$ExpectedRemoteUrl' but repo's origin is '$remoteUrl' -- WRONG REPO despite a matching HEAD SHA; SHA matching alone is never treated as proof of repo identity" `
+                -Detail "Remote mismatch: expected the trusted origin '$TrustedRemoteUrl' but repo's origin is '$($snap.Remote)' -- WRONG REPO despite a matching HEAD SHA; SHA matching alone is never treated as proof of repo identity" `
                 -Commands $cmds
         }
 
-        $detail = "head=$($snap.Head) branch=$($snap.Branch) upstream=$upstream remote=$remoteUrl repoTopLevel=$topLevelRaw worktreeClean=$($snap.IsClean)"
+        $detail = "head=$($snap.Head) branch=$($snap.Branch) upstream=$($snap.Upstream) remote=$($snap.Remote) repoTopLevel=$($snap.TopLevel) worktreeClean=$($snap.IsClean)"
         if (-not $snap.IsClean) {
             $detail += " dirtyEntries=$($snap.DirtyCount)"
         }
@@ -313,14 +364,22 @@ function Get-RepoIdentityCheck {
 
 function Get-RepoIdentityStabilityCheck {
     <#
-      Re-binds identity at the END of the run and compares against the SAME
-      start snapshot object the orchestrator also gave to Get-RepoIdentityCheck
-      -- a HEAD move OR a cleanliness change (dirty<->clean) between the two
-      invalidates the WHOLE result, not just this one check, so it is
-      reported BLOCKED with an explicit explanation rather than a partial
-      pass. Endpoint-only: a transient move that reverted before this final
-      check is not detectable, and the READY detail says so explicitly
-      rather than implying full coverage.
+      Re-binds the FULL field set (head, branch, cleanliness, remote,
+      top-level, upstream) at the END of the run and compares EVERY one of
+      those fields against the SAME start snapshot object the orchestrator
+      also gave to Get-RepoIdentityCheck -- round-5 fix: rounds 2-4 only
+      compared Head and IsClean here, so a remote-only or top-level-only
+      move mid-run (SHA unchanged) went completely undetected. ANY field
+      difference invalidates the WHOLE result, not just this one check, and
+      is reported BLOCKED with the specific field(s) that moved. Separately,
+      a dirty worktree at EITHER the start OR the end snapshot blocks READY
+      -- not just a clean<->dirty transition -- since a worktree that was
+      dirty throughout the run (never transitioning) is just as much a
+      reproducibility problem as one that moved mid-run, and comparing
+      IsClean-equality alone would miss that case entirely (dirty at both
+      ends compares as "unchanged"). Endpoint-only: a transient move that
+      reverted before this final check is not detectable, and the READY
+      detail says so explicitly rather than implying full coverage.
     #>
     param(
         [Parameter(Mandatory)][string]$RepoRoot,
@@ -329,15 +388,26 @@ function Get-RepoIdentityStabilityCheck {
     )
     try {
         $endSnap = Get-RepoIdentitySnapshot -RepoRoot $RepoRoot -InvokeGit $InvokeGit -Commands @('(end-of-run re-check)')
-        if ($endSnap.Head -ne $StartSnapshot.Head -or $endSnap.IsClean -ne $StartSnapshot.IsClean) {
+
+        $fieldDiffs = @()
+        if ($endSnap.Head -ne $StartSnapshot.Head) { $fieldDiffs += "head (start=$($StartSnapshot.Head) end=$($endSnap.Head))" }
+        if ($endSnap.Branch -ne $StartSnapshot.Branch) { $fieldDiffs += "branch (start=$($StartSnapshot.Branch) end=$($endSnap.Branch))" }
+        if ($endSnap.Remote -ne $StartSnapshot.Remote) { $fieldDiffs += "remote (start=$($StartSnapshot.Remote) end=$($endSnap.Remote))" }
+        if ($endSnap.TopLevel -ne $StartSnapshot.TopLevel) { $fieldDiffs += "topLevel (start=$($StartSnapshot.TopLevel) end=$($endSnap.TopLevel))" }
+        if ($endSnap.Upstream -ne $StartSnapshot.Upstream) { $fieldDiffs += "upstream (start=$($StartSnapshot.Upstream) end=$($endSnap.Upstream))" }
+
+        $eitherDirty = (-not $StartSnapshot.IsClean) -or (-not $endSnap.IsClean)
+
+        if ($fieldDiffs.Count -gt 0 -or $eitherDirty) {
+            $reasons = @()
+            if ($fieldDiffs.Count -gt 0) { $reasons += "field(s) changed during the run: $($fieldDiffs -join '; ')" }
+            if ($eitherDirty) { $reasons += "worktree was dirty at the start (clean=$($StartSnapshot.IsClean)) or end (clean=$($endSnap.IsClean)) of the run -- dirtiness at EITHER endpoint blocks this check, not only a clean<->dirty transition" }
             return New-CheckResult -Name 'RepoIdentityStableAcrossRun' -Verdict 'BLOCKED' `
-                -Detail ("Repo identity moved during this run and the whole result is invalid: " + `
-                    "startHead=$($StartSnapshot.Head) startClean=$($StartSnapshot.IsClean) " + `
-                    "endHead=$($endSnap.Head) endClean=$($endSnap.IsClean)") `
+                -Detail ("Repo identity was not fully stable across this run and the whole result is invalid: " + ($reasons -join ' | ')) `
                 -Commands $endSnap.Commands
         }
         return New-CheckResult -Name 'RepoIdentityStableAcrossRun' -Verdict 'READY' `
-            -Detail ("head and worktree cleanliness unchanged from start to end of run (head=$($endSnap.Head) clean=$($endSnap.IsClean)). " + `
+            -Detail ("head, branch, remote, top-level, upstream, and worktree cleanliness (clean at both endpoints) all unchanged from start to end of run (head=$($endSnap.Head)). " + `
                 "NOTE: this is an endpoint-only comparison -- a transient move or dirty-state change that reverted before this final check is not detectable and is NOT proven absent by this result.") `
             -Commands $endSnap.Commands
     }
@@ -509,7 +579,37 @@ function Get-DefenderExclusionCheck {
 # recognized enum value (0=Disabled, 1=Enabled, 2=AuditMode,
 # 3=BlockDiskModificationOnly) for READY -- any other non-null value is
 # UNPROVED, since an unrecognized value cannot be confidently characterized.
+# The raw value's TYPE is validated as a genuine scalar integral (or an
+# already-recognized enum member) BEFORE any [int] conversion is attempted
+# (round-5 fix: casting first meant a bool, a fractional, or a numeric
+# string could all coerce to a "valid-looking" integer and slip through --
+# [int]$true is 1, [int]1.9 truncates to 1 -- neither is a genuine integral
+# answer from Defender and both must be UNPROVED, not guessed-matched).
 # ---------------------------------------------------------------------------
+function Test-IsGenuineIntegralScalar {
+    <#
+      True only for an actual integral scalar .NET type (or an enum backed
+      by one) -- explicitly false for bool, any floating-point/decimal
+      type, strings, arrays, and $null. Deliberately does not attempt any
+      conversion itself; it only inspects the value's real type.
+    #>
+    param($Value)
+    if ($null -eq $Value) { return $false }
+    $t = $Value.GetType()
+    if ($t.IsEnum) { return $true }
+    switch ($t.FullName) {
+        'System.Byte' { return $true }
+        'System.SByte' { return $true }
+        'System.Int16' { return $true }
+        'System.UInt16' { return $true }
+        'System.Int32' { return $true }
+        'System.UInt32' { return $true }
+        'System.Int64' { return $true }
+        'System.UInt64' { return $true }
+        default { return $false }
+    }
+}
+
 function Get-ControlledFolderAccessCheck {
     param(
         [scriptblock]$GetMpPreference = { Get-MpPreference -ErrorAction Stop }
@@ -522,15 +622,13 @@ function Get-ControlledFolderAccessCheck {
         if ($null -eq $cfa -or ($cfa -is [string] -and $cfa -match '(?i)n/a|administrator|denied')) {
             return New-CheckResult -Name 'ControlledFolderAccessStatus' -Verdict 'UNPROVED' -Detail "EnableControlledFolderAccess not authoritatively readable: '$cfa'" -Commands $cmds
         }
-        $isRecognized = $false
-        $cfaInt = $null
-        try {
-            $cfaInt = [int]$cfa
-            $isRecognized = $validCfaValues -contains $cfaInt
+        if (-not (Test-IsGenuineIntegralScalar $cfa)) {
+            return New-CheckResult -Name 'ControlledFolderAccessStatus' -Verdict 'UNPROVED' `
+                -Detail "EnableControlledFolderAccess is not a genuine scalar integral type (actual type: $($cfa.GetType().FullName), value: '$cfa') -- refusing to coerce a bool/fractional/string/array/other shape into an integer for enum matching" `
+                -Commands $cmds
         }
-        catch {
-            $isRecognized = $false
-        }
+        $cfaInt = [int]$cfa
+        $isRecognized = $validCfaValues -contains $cfaInt
         if (-not $isRecognized) {
             return New-CheckResult -Name 'ControlledFolderAccessStatus' -Verdict 'UNPROVED' `
                 -Detail "EnableControlledFolderAccess returned an unrecognized value '$cfa' (not in the known set 0=Disabled,1=Enabled,2=AuditMode,3=BlockDiskModificationOnly) -- cannot confidently characterize CFA state" `
@@ -545,76 +643,111 @@ function Get-ControlledFolderAccessCheck {
 
 # ---------------------------------------------------------------------------
 # Check 6: filesystem create/rename/delete smoke probe using synthetic
-# artifacts only -- never touches a real repo or app file. Creation uses
-# .NET IO APIs directly (New-Item has NO -LiteralPath parameter in either
-# Windows PowerShell 5.1 or PowerShell 7 -- confirmed via
-# (Get-Command New-Item).Parameters.Keys -- so its -Path always interprets
-# wildcards; the .NET calls are always literal). Rename/remove use
-# -LiteralPath (confirmed real on both Rename-Item and Remove-Item). A
-# directory is only ever considered "owned by this probe" if this probe
-# proved it did NOT already exist immediately beforehand -- CreateDirectory
-# itself is idempotent and would silently "succeed" on something already
-# there, which is not proof of exclusive ownership. Cleanup is only
-# attempted for an artifact proven owned this way, and a cleanup failure is
-# reported in Errors, never swallowed.
+# artifacts only -- never touches a real repo or app file. Directory
+# creation uses New-ExclusiveDirectory (true atomic exclusive creation via
+# the native Win32 CreateDirectory call, fails if the path already exists --
+# round-5 fix: the prior Test-Path-then-[System.IO.Directory]::
+# CreateDirectory() pattern was both TOCTOU-prone and relied on an
+# idempotent create call that can never prove exclusive ownership). File
+# creation uses [System.IO.File]::Open(..., FileMode.CreateNew), which is
+# already genuinely exclusive/atomic. Rename/enumerate/remove use
+# -LiteralPath (confirmed real on Rename-Item, Get-ChildItem, and
+# Remove-Item). Cleanup NEVER blindly recurses: it lists the probe
+# directory's actual contents, refuses and reports if anything unexpected
+# is present (never deletes contents it did not verify creating), and
+# otherwise removes only the specific files it created followed by the
+# now-empty directory -- never a bare `Remove-Item -Recurse`. A cleanup
+# failure is reported in Errors, never swallowed.
 # ---------------------------------------------------------------------------
+function Remove-OwnedProbeArtifacts {
+    <#
+      Cleanup for exactly one probe directory. Lists what is actually
+      there; if anything other than the names this probe itself could have
+      created is present, refuses to delete ANYTHING and reports it as an
+      error instead (never a recursive delete of unverified contents).
+      Otherwise removes each known file individually, then the now-empty
+      directory -- never -Recurse.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$ProbeDir,
+        [Parameter(Mandatory)][string[]]$KnownNames,
+        [Parameter(Mandatory)][scriptblock]$GetChildEntries,
+        [Parameter(Mandatory)][scriptblock]$TestExists,
+        [Parameter(Mandatory)][scriptblock]$RemoveItem
+    )
+    $errors = @()
+    if (-not (& $TestExists $ProbeDir)) { return $errors }
+    try {
+        $entries = @(& $GetChildEntries $ProbeDir)
+    }
+    catch {
+        $errors += "could not list contents of '$ProbeDir' for cleanup: $($_.Exception.Message)"
+        return $errors
+    }
+    $unexpected = @($entries | Where-Object { $KnownNames -notcontains $_.Name })
+    if ($unexpected.Count -gt 0) {
+        $errors += "probe directory '$ProbeDir' contains unexpected entries, refusing to delete anything in it: [$(($unexpected | ForEach-Object { $_.Name }) -join '; ')]"
+        return $errors
+    }
+    foreach ($entry in $entries) {
+        try { & $RemoveItem (Join-Path $ProbeDir $entry.Name) }
+        catch { $errors += "cleanup of '$(Join-Path $ProbeDir $entry.Name)' failed: $($_.Exception.Message)" }
+    }
+    if ($errors.Count -eq 0) {
+        try { & $RemoveItem $ProbeDir }
+        catch { $errors += "cleanup of now-empty '$ProbeDir' failed: $($_.Exception.Message)" }
+    }
+    return $errors
+}
+
 function Invoke-FilesystemSmokeProbe {
     param(
         [string[]]$TestedPaths,
-        [scriptblock]$TestExists = { param($Path) Test-Path -LiteralPath $Path },
-        [scriptblock]$NewItem = {
-            param($Path, $Type)
-            if ($Type -eq 'Directory') {
-                [System.IO.Directory]::CreateDirectory($Path) | Out-Null
-            }
-            else {
-                $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::CreateNew)
-                $stream.Close()
-            }
+        [scriptblock]$NewExclusiveDirectory = { param($Path) New-ExclusiveDirectory -Path $Path },
+        [scriptblock]$NewFile = {
+            param($Path)
+            $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::CreateNew)
+            $stream.Close()
         },
         [scriptblock]$RenameItem = { param($Path, $NewName) Rename-Item -LiteralPath $Path -NewName $NewName -ErrorAction Stop },
-        [scriptblock]$RemoveItem = { param($Path) Remove-Item -LiteralPath $Path -Recurse -ErrorAction Stop }
+        [scriptblock]$TestExists = { param($Path) Test-Path -LiteralPath $Path },
+        [scriptblock]$GetChildEntries = { param($Path) @(Get-ChildItem -LiteralPath $Path -Force -ErrorAction Stop) },
+        [scriptblock]$RemoveItem = { param($Path) Remove-Item -LiteralPath $Path -ErrorAction Stop }
     )
     $cmds = @()
     $errors = @()
     $perPath = @()
+    $knownArtifactNames = @('probe.txt', 'probe-renamed.txt')
     foreach ($base in $TestedPaths) {
         $probeDir = Join-Path $base ("preflight-probe-" + [Guid]::NewGuid().ToString('N'))
         $probeFile = Join-Path $probeDir 'probe.txt'
         $renamedFile = Join-Path $probeDir 'probe-renamed.txt'
         $dirCreated = $false
         try {
-            $cmds += "Test-Path -LiteralPath '$probeDir'"
-            if (& $TestExists $probeDir) {
-                throw "probe directory already exists before creation attempt (cannot prove exclusive ownership): '$probeDir'"
-            }
-            $cmds += "[System.IO.Directory]::CreateDirectory('$probeDir')"
-            & $NewItem $probeDir 'Directory' | Out-Null
+            $cmds += "New-ExclusiveDirectory('$probeDir') (native CreateDirectory, fails if already exists)"
+            & $NewExclusiveDirectory $probeDir
             $dirCreated = $true
             $cmds += "[System.IO.File]::Open('$probeFile', FileMode.CreateNew)"
-            & $NewItem $probeFile 'File' | Out-Null
+            & $NewFile $probeFile
             $cmds += "Rename-Item -LiteralPath '$probeFile' -> 'probe-renamed.txt'"
             & $RenameItem $probeFile 'probe-renamed.txt' | Out-Null
-            if (-not (Test-Path -LiteralPath $renamedFile)) { throw "renamed file not found at $renamedFile" }
-            $cmds += "Remove-Item -LiteralPath '$probeDir' -Recurse"
-            & $RemoveItem $probeDir | Out-Null
-            $dirCreated = $false
+            if (-not (& $TestExists $renamedFile)) { throw "renamed file not found at $renamedFile" }
             $perPath += "$base=ok"
         }
         catch {
             $errors += "$base : $($_.Exception.Message)"
             $perPath += "$base=failed"
-            # Only ever clean up an artifact this probe proved it created
-            # (pre-existence check above) -- never a delete-if-exists on
-            # something it did not verify creating. A cleanup failure is
-            # reported, not swallowed.
+        }
+        finally {
+            # Only ever clean up a directory this probe proved it exclusively
+            # created -- never a delete-if-exists on something it did not
+            # create. Within that directory, only remove contents whose names
+            # this probe itself could have produced; anything else is
+            # reported, not deleted.
             if ($dirCreated) {
-                try {
-                    & $RemoveItem $probeDir | Out-Null
-                }
-                catch {
-                    $errors += "$base : cleanup of '$probeDir' failed: $($_.Exception.Message)"
-                }
+                $cmds += "Get-ChildItem -LiteralPath '$probeDir' (verify contents before any delete)"
+                $cleanupErrors = Remove-OwnedProbeArtifacts -ProbeDir $probeDir -KnownNames $knownArtifactNames -GetChildEntries $GetChildEntries -TestExists $TestExists -RemoveItem $RemoveItem
+                foreach ($ce in $cleanupErrors) { $errors += "$base : $ce" }
             }
         }
     }
@@ -725,7 +858,7 @@ function Invoke-ContentionPreflight {
     param(
         [string]$RepoRoot,
         [string]$ExpectedHead,
-        [string]$ExpectedRemoteUrl,
+        [string]$TrustedRemoteUrl = $script:TrustedMarketplace409RemoteUrl,
         [string[]]$TestedPaths,
         [string[]]$HelperBinaryPaths = @(),
         [scriptblock]$InvokeGit = { param($RepoRoot, $GitArgs) & git -C $RepoRoot @GitArgs 2>&1 },
@@ -739,54 +872,46 @@ function Invoke-ContentionPreflight {
             $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
         },
         [scriptblock]$GetMpPreference = { Get-MpPreference -ErrorAction Stop },
-        [scriptblock]$NewItem = {
-            param($Path, $Type)
-            if ($Type -eq 'Directory') {
-                [System.IO.Directory]::CreateDirectory($Path) | Out-Null
-            }
-            else {
-                $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::CreateNew)
-                $stream.Close()
-            }
+        [scriptblock]$NewExclusiveDirectory = { param($Path) New-ExclusiveDirectory -Path $Path },
+        [scriptblock]$NewFile = {
+            param($Path)
+            $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::CreateNew)
+            $stream.Close()
         },
         [scriptblock]$RenameItem = { param($Path, $NewName) Rename-Item -LiteralPath $Path -NewName $NewName -ErrorAction Stop },
-        [scriptblock]$RemoveItem = { param($Path) Remove-Item -LiteralPath $Path -Recurse -ErrorAction Stop },
+        [scriptblock]$TestExists = { param($Path) Test-Path -LiteralPath $Path },
+        [scriptblock]$GetChildEntries = { param($Path) @(Get-ChildItem -LiteralPath $Path -Force -ErrorAction Stop) },
+        [scriptblock]$RemoveItem = { param($Path) Remove-Item -LiteralPath $Path -ErrorAction Stop },
         [string]$SmokeExecutablePath = (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'),
         [scriptblock]$StartSmokeProcess = {
             param($FilePath, $ArgumentList)
             Start-Process -FilePath $FilePath -ArgumentList $ArgumentList -PassThru -WindowStyle Hidden -ErrorAction Stop
         },
         [scriptblock]$GetHash = { param($Path) (Get-FileHash -LiteralPath $Path -Algorithm SHA256 -ErrorAction Stop).Hash },
-        [scriptblock]$TestSyntheticRootExists = { param($Path) Test-Path -LiteralPath $Path },
-        [scriptblock]$CreateSyntheticRoot = { param($Path) [System.IO.Directory]::CreateDirectory($Path) | Out-Null },
+        [scriptblock]$CreateSyntheticRoot = { param($Path) New-ExclusiveDirectory -Path $Path },
         [scriptblock]$RemoveSyntheticRoot = { param($Path) Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction Stop }
     )
 
     # The synthetic TestedPaths root created below is this script's own
-    # throwaway fixture, not a caller path. A collision (the path already
-    # exists) is a fail-rather-than-reuse condition, never silently adopted
-    # -- and a creation or cleanup failure is reported as its own check
-    # below, never swallowed in an empty catch.
+    # throwaway fixture, not a caller path. Creation is exclusive/atomic
+    # (round-5 fix: no separate existence pre-check -- the native create
+    # call itself fails if the path already exists, closing the TOCTOU
+    # window a check-then-create pattern would have left open), so a
+    # collision surfaces as a creation failure rather than a silent reuse.
+    # A creation or cleanup failure is reported as its own check below,
+    # never swallowed in an empty catch.
     $createdSyntheticRoot = $null
     $syntheticRootLifecycleErrors = @()
     if (-not $TestedPaths -or $TestedPaths.Count -eq 0) {
         $syntheticRoot = Join-Path $env:TEMP ("row157-preflight-" + [Guid]::NewGuid().ToString('N'))
-        $alreadyExists = $true
-        try { $alreadyExists = [bool](& $TestSyntheticRootExists $syntheticRoot) } catch { $alreadyExists = $true }
-        if ($alreadyExists) {
-            $syntheticRootLifecycleErrors += "Synthetic root already exists (collision) -- refusing to reuse an unverified path: '$syntheticRoot'"
-            $TestedPaths = @($RepoRoot)
+        try {
+            & $CreateSyntheticRoot $syntheticRoot
+            $createdSyntheticRoot = $syntheticRoot
+            $TestedPaths = @($RepoRoot, $syntheticRoot)
         }
-        else {
-            try {
-                & $CreateSyntheticRoot $syntheticRoot
-                $createdSyntheticRoot = $syntheticRoot
-                $TestedPaths = @($RepoRoot, $syntheticRoot)
-            }
-            catch {
-                $syntheticRootLifecycleErrors += "Could not create synthetic TestedPaths root '$syntheticRoot': $($_.Exception.Message)"
-                $TestedPaths = @($RepoRoot)
-            }
+        catch {
+            $syntheticRootLifecycleErrors += "Could not exclusively create synthetic TestedPaths root '$syntheticRoot': $($_.Exception.Message)"
+            $TestedPaths = @($RepoRoot)
         }
     }
 
@@ -805,7 +930,7 @@ function Invoke-ContentionPreflight {
         }
 
         $identityCheck = if ($null -ne $identityStartSnapshot) {
-            Get-RepoIdentityCheck -RepoRoot $RepoRoot -ExpectedHead $ExpectedHead -ExpectedRemoteUrl $ExpectedRemoteUrl -InvokeGit $InvokeGit -Snapshot $identityStartSnapshot
+            Get-RepoIdentityCheck -RepoRoot $RepoRoot -ExpectedHead $ExpectedHead -TrustedRemoteUrl $TrustedRemoteUrl -InvokeGit $InvokeGit -Snapshot $identityStartSnapshot
         }
         else {
             New-CheckResult -Name 'RepoIdentityAndWorktreeCleanliness' -Verdict 'BLOCKED' -Detail 'Could not bind repo identity at start of run' -Errors @($identityStartError)
@@ -817,7 +942,7 @@ function Invoke-ContentionPreflight {
             (Get-ElevationCheck -GetIdentity $GetIdentity -IsElevated $IsElevated)
             (Get-DefenderExclusionCheck -TestedPaths $TestedPaths -GetMpPreference $GetMpPreference)
             (Get-ControlledFolderAccessCheck -GetMpPreference $GetMpPreference)
-            (Invoke-FilesystemSmokeProbe -TestedPaths $TestedPaths -NewItem $NewItem -RenameItem $RenameItem -RemoveItem $RemoveItem)
+            (Invoke-FilesystemSmokeProbe -TestedPaths $TestedPaths -NewExclusiveDirectory $NewExclusiveDirectory -NewFile $NewFile -RenameItem $RenameItem -TestExists $TestExists -GetChildEntries $GetChildEntries -RemoveItem $RemoveItem)
             (Invoke-ExecutableLaunchSmokeProbe -ExecutablePath $SmokeExecutablePath -StartProcess $StartSmokeProcess)
             (Get-HelperBinaryCheck -HelperBinaryPaths $HelperBinaryPaths -GetHash $GetHash)
         )
@@ -866,14 +991,16 @@ function Invoke-ContentionPreflight {
 }
 
 if ($MyInvocation.InvocationName -ne '.') {
-    $result = Invoke-ContentionPreflight -RepoRoot $RepoRoot -ExpectedHead $ExpectedHead -ExpectedRemoteUrl $ExpectedRemoteUrl -TestedPaths $TestedPaths -HelperBinaryPaths $HelperBinaryPaths
+    $result = Invoke-ContentionPreflight -RepoRoot $RepoRoot -ExpectedHead $ExpectedHead -TestedPaths $TestedPaths -HelperBinaryPaths $HelperBinaryPaths
 
     Write-Output "Row-157 native-Windows contention-test preflight -- $($result.TimestampUtc)"
     Write-Output "RepoRoot: $($result.RepoRoot)"
+    Write-Output "TestedPaths: $($result.TestedPaths -join '; ')"
     Write-Output ''
     foreach ($c in $result.Checks) {
         Write-Output "[$($c.Verdict)] $($c.Name)"
         Write-Output "    $($c.Detail)"
+        foreach ($cmd in $c.Commands) { Write-Output "    CMD: $cmd" }
         foreach ($e in $c.Errors) { Write-Output "    ERROR: $e" }
     }
     Write-Output ''
