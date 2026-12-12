@@ -586,17 +586,30 @@ function Get-DefenderExclusionCheck {
 # [int]$true is 1, [int]1.9 truncates to 1 -- neither is a genuine integral
 # answer from Defender and both must be UNPROVED, not guessed-matched).
 # ---------------------------------------------------------------------------
-function Test-IsGenuineIntegralScalar {
+function Test-IsRecognizedCfaScalar {
     <#
-      True only for an actual integral scalar .NET type (or an enum backed
-      by one) -- explicitly false for bool, any floating-point/decimal
-      type, strings, arrays, and $null. Deliberately does not attempt any
+      True only for a genuine integral scalar .NET type, or a value whose
+      type is specifically in -RecognizedEnumTypeNames -- explicitly false
+      for bool, any floating-point/decimal type, strings, arrays, $null,
+      and (round-6 fix) any OTHER enum type. Round 5's version accepted ANY
+      .NET enum via a blanket $t.IsEnum check -- a DayOfWeek or ConsoleColor
+      value would have passed that check exactly as readily as a genuine
+      CFA answer, which is not actually narrower than accepting an arbitrary
+      object. No observed Get-MpPreference response for
+      EnableControlledFolderAccess has ever been a dedicated named enum type
+      (it is always a genuine integral scalar in every case on record), so
+      -RecognizedEnumTypeNames defaults to empty -- an enum is accepted only
+      if the caller explicitly names it as recognized, never just because
+      it happens to be *an* enum. Deliberately does not attempt any
       conversion itself; it only inspects the value's real type.
     #>
-    param($Value)
+    param(
+        $Value,
+        [string[]]$RecognizedEnumTypeNames = @()
+    )
     if ($null -eq $Value) { return $false }
     $t = $Value.GetType()
-    if ($t.IsEnum) { return $true }
+    if ($t.IsEnum) { return $RecognizedEnumTypeNames -contains $t.FullName }
     switch ($t.FullName) {
         'System.Byte' { return $true }
         'System.SByte' { return $true }
@@ -622,7 +635,7 @@ function Get-ControlledFolderAccessCheck {
         if ($null -eq $cfa -or ($cfa -is [string] -and $cfa -match '(?i)n/a|administrator|denied')) {
             return New-CheckResult -Name 'ControlledFolderAccessStatus' -Verdict 'UNPROVED' -Detail "EnableControlledFolderAccess not authoritatively readable: '$cfa'" -Commands $cmds
         }
-        if (-not (Test-IsGenuineIntegralScalar $cfa)) {
+        if (-not (Test-IsRecognizedCfaScalar $cfa)) {
             return New-CheckResult -Name 'ControlledFolderAccessStatus' -Verdict 'UNPROVED' `
                 -Detail "EnableControlledFolderAccess is not a genuine scalar integral type (actual type: $($cfa.GetType().FullName), value: '$cfa') -- refusing to coerce a bool/fractional/string/array/other shape into an integer for enum matching" `
                 -Commands $cmds
@@ -661,19 +674,33 @@ function Get-ControlledFolderAccessCheck {
 # ---------------------------------------------------------------------------
 function Remove-OwnedProbeArtifacts {
     <#
-      Cleanup for exactly one probe directory. Lists what is actually
-      there; if anything other than the names this probe itself could have
-      created is present, refuses to delete ANYTHING and reports it as an
-      error instead (never a recursive delete of unverified contents).
-      Otherwise removes each known file individually, then the now-empty
-      directory -- never -Recurse.
+      Cleanup for exactly one probe directory. -OwnedNames is the set of
+      artifact names THIS run's own create/rename calls actually reported
+      success for -- round-6 fix: round 5 used a static allowlist of
+      "plausible" names (probe.txt/probe-renamed.txt) regardless of whether
+      this run actually created them, so a foreign file that happened to
+      share one of those names (e.g. a concurrent writer winning the race
+      between this probe's own directory creation and its own file
+      creation, causing its CreateNew call to fail) would still have been
+      deleted purely because its name matched -- wrong, this run never
+      created it. Lists what is actually there; if anything other than
+      those OWNED names is present, refuses to delete ANYTHING and reports
+      it instead (never a recursive delete of unverified contents). Each
+      owned entry's actual type is also checked before deletion -- this
+      probe only ever creates a plain file, so a reparse point or a
+      directory found at an owned name is refused and reported, not
+      deleted, even though the name matches. The directory itself is only
+      ever removed via an exclusive, non-interactive, empty-only .NET
+      delete (never -Recurse, never capable of an interactive confirm
+      prompt).
     #>
     param(
         [Parameter(Mandatory)][string]$ProbeDir,
-        [Parameter(Mandatory)][string[]]$KnownNames,
+        [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$OwnedNames,
         [Parameter(Mandatory)][scriptblock]$GetChildEntries,
         [Parameter(Mandatory)][scriptblock]$TestExists,
-        [Parameter(Mandatory)][scriptblock]$RemoveItem
+        [Parameter(Mandatory)][scriptblock]$RemoveFile,
+        [Parameter(Mandatory)][scriptblock]$RemoveEmptyDirectory
     )
     $errors = @()
     if (-not (& $TestExists $ProbeDir)) { return $errors }
@@ -684,18 +711,27 @@ function Remove-OwnedProbeArtifacts {
         $errors += "could not list contents of '$ProbeDir' for cleanup: $($_.Exception.Message)"
         return $errors
     }
-    $unexpected = @($entries | Where-Object { $KnownNames -notcontains $_.Name })
+    $unexpected = @($entries | Where-Object { $OwnedNames -notcontains $_.Name })
     if ($unexpected.Count -gt 0) {
-        $errors += "probe directory '$ProbeDir' contains unexpected entries, refusing to delete anything in it: [$(($unexpected | ForEach-Object { $_.Name }) -join '; ')]"
+        $errors += "probe directory '$ProbeDir' contains entries this run did not itself verify creating, refusing to delete anything in it: [$(($unexpected | ForEach-Object { $_.Name }) -join '; ')]"
         return $errors
     }
-    foreach ($entry in $entries) {
-        try { & $RemoveItem (Join-Path $ProbeDir $entry.Name) }
-        catch { $errors += "cleanup of '$(Join-Path $ProbeDir $entry.Name)' failed: $($_.Exception.Message)" }
+    foreach ($name in $OwnedNames) {
+        $entry = $entries | Where-Object { $_.Name -eq $name } | Select-Object -First 1
+        if ($null -eq $entry) { continue }
+        $attrs = [int]$entry.Attributes
+        $isReparsePoint = ($attrs -band [int][System.IO.FileAttributes]::ReparsePoint) -ne 0
+        $isDirectory = ($attrs -band [int][System.IO.FileAttributes]::Directory) -ne 0
+        if ($isReparsePoint -or $isDirectory) {
+            $errors += "entry '$name' in '$ProbeDir' is not the plain file this run created (reparsePoint=$isReparsePoint isDirectory=$isDirectory) -- refusing to delete it even though the name matches"
+            continue
+        }
+        try { & $RemoveFile (Join-Path $ProbeDir $name) }
+        catch { $errors += "cleanup of '$(Join-Path $ProbeDir $name)' failed: $($_.Exception.Message)" }
     }
     if ($errors.Count -eq 0) {
-        try { & $RemoveItem $ProbeDir }
-        catch { $errors += "cleanup of now-empty '$ProbeDir' failed: $($_.Exception.Message)" }
+        try { & $RemoveEmptyDirectory $ProbeDir }
+        catch { $errors += "cleanup of now-empty '$ProbeDir' failed (expected empty, refusing to fall back to a recursive delete): $($_.Exception.Message)" }
     }
     return $errors
 }
@@ -712,25 +748,29 @@ function Invoke-FilesystemSmokeProbe {
         [scriptblock]$RenameItem = { param($Path, $NewName) Rename-Item -LiteralPath $Path -NewName $NewName -ErrorAction Stop },
         [scriptblock]$TestExists = { param($Path) Test-Path -LiteralPath $Path },
         [scriptblock]$GetChildEntries = { param($Path) @(Get-ChildItem -LiteralPath $Path -Force -ErrorAction Stop) },
-        [scriptblock]$RemoveItem = { param($Path) Remove-Item -LiteralPath $Path -ErrorAction Stop }
+        [scriptblock]$RemoveFile = { param($Path) Remove-Item -LiteralPath $Path -ErrorAction Stop },
+        [scriptblock]$RemoveEmptyDirectory = { param($Path) [System.IO.Directory]::Delete($Path, $false) }
     )
     $cmds = @()
     $errors = @()
     $perPath = @()
-    $knownArtifactNames = @('probe.txt', 'probe-renamed.txt')
     foreach ($base in $TestedPaths) {
         $probeDir = Join-Path $base ("preflight-probe-" + [Guid]::NewGuid().ToString('N'))
         $probeFile = Join-Path $probeDir 'probe.txt'
         $renamedFile = Join-Path $probeDir 'probe-renamed.txt'
         $dirCreated = $false
+        $fileCreated = $false
+        $renamed = $false
         try {
             $cmds += "New-ExclusiveDirectory('$probeDir') (native CreateDirectory, fails if already exists)"
             & $NewExclusiveDirectory $probeDir
             $dirCreated = $true
             $cmds += "[System.IO.File]::Open('$probeFile', FileMode.CreateNew)"
             & $NewFile $probeFile
+            $fileCreated = $true
             $cmds += "Rename-Item -LiteralPath '$probeFile' -> 'probe-renamed.txt'"
             & $RenameItem $probeFile 'probe-renamed.txt' | Out-Null
+            $renamed = $true
             if (-not (& $TestExists $renamedFile)) { throw "renamed file not found at $renamedFile" }
             $perPath += "$base=ok"
         }
@@ -741,12 +781,23 @@ function Invoke-FilesystemSmokeProbe {
         finally {
             # Only ever clean up a directory this probe proved it exclusively
             # created -- never a delete-if-exists on something it did not
-            # create. Within that directory, only remove contents whose names
-            # this probe itself could have produced; anything else is
-            # reported, not deleted.
+            # create. Within that directory, the set of names eligible for
+            # deletion is derived from what THIS run's own create/rename
+            # calls actually reported success for, not a static "plausible
+            # name" allowlist -- a foreign file sharing one of these names
+            # (e.g. from a losing race on CreateNew, or a rename-target
+            # collision) is never deleted just because the name matches.
             if ($dirCreated) {
-                $cmds += "Get-ChildItem -LiteralPath '$probeDir' (verify contents before any delete)"
-                $cleanupErrors = Remove-OwnedProbeArtifacts -ProbeDir $probeDir -KnownNames $knownArtifactNames -GetChildEntries $GetChildEntries -TestExists $TestExists -RemoveItem $RemoveItem
+                # Wrapped in @(...) deliberately: an `if` expression whose
+                # taken branch is a bare `@()` outputs ZERO objects, not one
+                # empty-array object, which collapses a plain assignment to
+                # $null rather than an empty array (the same class of
+                # PowerShell array-unrolling gotcha as Where-Object
+                # returning $null on zero matches) -- confirmed by testing
+                # this exact pattern in isolation before relying on it.
+                $ownedNames = @(if ($renamed) { @('probe-renamed.txt') } elseif ($fileCreated) { @('probe.txt') } else { @() })
+                $cmds += "Get-ChildItem -LiteralPath '$probeDir' (verify contents against this run's own creation/rename results before any delete)"
+                $cleanupErrors = Remove-OwnedProbeArtifacts -ProbeDir $probeDir -OwnedNames $ownedNames -GetChildEntries $GetChildEntries -TestExists $TestExists -RemoveFile $RemoveFile -RemoveEmptyDirectory $RemoveEmptyDirectory
                 foreach ($ce in $cleanupErrors) { $errors += "$base : $ce" }
             }
         }
@@ -881,7 +932,8 @@ function Invoke-ContentionPreflight {
         [scriptblock]$RenameItem = { param($Path, $NewName) Rename-Item -LiteralPath $Path -NewName $NewName -ErrorAction Stop },
         [scriptblock]$TestExists = { param($Path) Test-Path -LiteralPath $Path },
         [scriptblock]$GetChildEntries = { param($Path) @(Get-ChildItem -LiteralPath $Path -Force -ErrorAction Stop) },
-        [scriptblock]$RemoveItem = { param($Path) Remove-Item -LiteralPath $Path -ErrorAction Stop },
+        [scriptblock]$RemoveFile = { param($Path) Remove-Item -LiteralPath $Path -ErrorAction Stop },
+        [scriptblock]$RemoveEmptyDirectory = { param($Path) [System.IO.Directory]::Delete($Path, $false) },
         [string]$SmokeExecutablePath = (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'),
         [scriptblock]$StartSmokeProcess = {
             param($FilePath, $ArgumentList)
@@ -889,7 +941,22 @@ function Invoke-ContentionPreflight {
         },
         [scriptblock]$GetHash = { param($Path) (Get-FileHash -LiteralPath $Path -Algorithm SHA256 -ErrorAction Stop).Hash },
         [scriptblock]$CreateSyntheticRoot = { param($Path) New-ExclusiveDirectory -Path $Path },
-        [scriptblock]$RemoveSyntheticRoot = { param($Path) Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction Stop }
+        [scriptblock]$RemoveSyntheticRoot = {
+            param($Path)
+            # Non-recursive, empty-only, via the raw .NET API -- never
+            # Remove-Item -Recurse (round-6 fix: that default previously
+            # undid the inner filesystem probe's own content-verified
+            # cleanup by force-deleting everything regardless). This call
+            # throws if the directory is not genuinely empty, and -- being a
+            # direct .NET call rather than a PowerShell cmdlet -- it can
+            # never raise an interactive confirmation prompt either.
+            try {
+                [System.IO.Directory]::Delete($Path, $false)
+            }
+            catch {
+                throw "synthetic root is not empty (or otherwise could not be removed) -- refusing to recursively delete contents this script did not verify owning: $($_.Exception.Message)"
+            }
+        }
     )
 
     # The synthetic TestedPaths root created below is this script's own
@@ -942,7 +1009,7 @@ function Invoke-ContentionPreflight {
             (Get-ElevationCheck -GetIdentity $GetIdentity -IsElevated $IsElevated)
             (Get-DefenderExclusionCheck -TestedPaths $TestedPaths -GetMpPreference $GetMpPreference)
             (Get-ControlledFolderAccessCheck -GetMpPreference $GetMpPreference)
-            (Invoke-FilesystemSmokeProbe -TestedPaths $TestedPaths -NewExclusiveDirectory $NewExclusiveDirectory -NewFile $NewFile -RenameItem $RenameItem -TestExists $TestExists -GetChildEntries $GetChildEntries -RemoveItem $RemoveItem)
+            (Invoke-FilesystemSmokeProbe -TestedPaths $TestedPaths -NewExclusiveDirectory $NewExclusiveDirectory -NewFile $NewFile -RenameItem $RenameItem -TestExists $TestExists -GetChildEntries $GetChildEntries -RemoveFile $RemoveFile -RemoveEmptyDirectory $RemoveEmptyDirectory)
             (Invoke-ExecutableLaunchSmokeProbe -ExecutablePath $SmokeExecutablePath -StartProcess $StartSmokeProcess)
             (Get-HelperBinaryCheck -HelperBinaryPaths $HelperBinaryPaths -GetHash $GetHash)
         )

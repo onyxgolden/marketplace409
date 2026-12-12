@@ -178,6 +178,22 @@ $r = Get-ControlledFolderAccessCheck -GetMpPreference { [PSCustomObject]@{ Enabl
 Assert-Equal $r.Verdict 'READY' 'A genuine byte-typed recognized CFA value must still reach READY'
 Assert-Match $r.Detail 'EnableControlledFolderAccess=2' 'READY detail should report the resolved integer value'
 
+Write-Output 'Fixture: Test-IsRecognizedCfaScalar -- an ARBITRARY unrelated enum (e.g. DayOfWeek) is rejected by DEFAULT, not accepted just because it is *an* enum (round-6 CFA narrowing)'
+Assert-Equal (Test-IsRecognizedCfaScalar -Value ([DayOfWeek]::Monday)) $false 'An arbitrary .NET enum unrelated to CFA must not pass the type check just because IsEnum is true'
+
+Write-Output 'Fixture: Test-IsRecognizedCfaScalar -- the SAME arbitrary enum type IS accepted once explicitly named in -RecognizedEnumTypeNames (round-6 CFA narrowing: explicit allowlist, not a blanket rule)'
+Assert-Equal (Test-IsRecognizedCfaScalar -Value ([DayOfWeek]::Monday) -RecognizedEnumTypeNames @('System.DayOfWeek')) $true 'An enum explicitly named as recognized must pass the type check'
+
+Write-Output 'Fixture: Test-IsRecognizedCfaScalar -- a genuine integral scalar is accepted regardless of -RecognizedEnumTypeNames (unaffected by the enum narrowing)'
+Assert-Equal (Test-IsRecognizedCfaScalar -Value ([byte]2)) $true 'A genuine integral scalar must still be accepted with no enum allowlist involved'
+
+Write-Output 'Fixture: Test-IsRecognizedCfaScalar -- bool/fractional/string/array/null are still rejected after the round-6 narrowing (no regression on the round-5 fix)'
+Assert-Equal (Test-IsRecognizedCfaScalar -Value $true) $false 'bool must still be rejected'
+Assert-Equal (Test-IsRecognizedCfaScalar -Value ([double]1.9)) $false 'fractional must still be rejected'
+Assert-Equal (Test-IsRecognizedCfaScalar -Value '2') $false 'numeric string must still be rejected'
+Assert-Equal (Test-IsRecognizedCfaScalar -Value @(1, 2)) $false 'array must still be rejected'
+Assert-Equal (Test-IsRecognizedCfaScalar -Value $null) $false 'null must still be rejected'
+
 # ===========================================================================
 # Elevation state -- genuinely asserted, not assumed
 # ===========================================================================
@@ -219,6 +235,16 @@ finally {
     Remove-Item -Path $tmpBase -Recurse -Force -ErrorAction SilentlyContinue
 }
 
+# A fake Get-ChildItem entry must carry a real .Attributes property --
+# Remove-OwnedProbeArtifacts reads it (round-6 cleanup: type-check before
+# deleting an owned name) and Set-StrictMode -Version Latest throws on a
+# nonexistent property, so every fake entry below is a genuine FileInfo-
+# shaped object, not a bare Name-only PSCustomObject.
+function New-FakeFileEntry {
+    param([string]$Name, [System.IO.FileAttributes]$Attributes = [System.IO.FileAttributes]::Archive)
+    [PSCustomObject]@{ Name = $Name; Attributes = $Attributes }
+}
+
 Write-Output 'Fixture: filesystem smoke probe -- forced failure on rename is reported BLOCKED, not swallowed'
 $r = Invoke-FilesystemSmokeProbe -TestedPaths @('C:\does\not\matter') `
     -NewExclusiveDirectory { param($Path) } `
@@ -226,7 +252,8 @@ $r = Invoke-FilesystemSmokeProbe -TestedPaths @('C:\does\not\matter') `
     -RenameItem { param($Path, $NewName) throw 'simulated rename failure' } `
     -TestExists { param($Path) $false } `
     -GetChildEntries { param($Path) @() } `
-    -RemoveItem { param($Path) }
+    -RemoveFile { param($Path) } `
+    -RemoveEmptyDirectory { param($Path) }
 Assert-Equal $r.Verdict 'BLOCKED' 'Filesystem smoke probe verdict on forced failure'
 if ($r.Errors.Count -eq 0) { Write-Output 'FAIL: expected a captured error on forced filesystem failure'; $script:failures++ } else { $script:passed++ }
 
@@ -238,7 +265,8 @@ $r = Invoke-FilesystemSmokeProbe -TestedPaths @('C:\does\not\matter') `
     -RenameItem { param($Path, $NewName) } `
     -TestExists { param($Path) $false } `
     -GetChildEntries { param($Path) @() } `
-    -RemoveItem { param($Path) }
+    -RemoveFile { param($Path) } `
+    -RemoveEmptyDirectory { param($Path) }
 Assert-Equal $r.Verdict 'BLOCKED' 'Filesystem smoke probe verdict when exclusive directory creation collides with an existing path'
 Assert-Match ($r.Errors -join ' ; ') 'already exists' 'Errors should explain the exclusive-creation collision'
 if ($script:newFileCalledFsProbe) { Write-Output 'FAIL: NewFile must never be called when exclusive directory creation itself failed'; $script:failures++ } else { $script:passed++ }
@@ -251,9 +279,10 @@ $r = Invoke-FilesystemSmokeProbe -TestedPaths @('C:\does\not\matter') `
     -RenameItem { param($Path, $NewName) } `
     -TestExists { param($Path) $false } `
     -GetChildEntries { param($Path) @() } `
-    -RemoveItem { param($Path) $script:removeCalledFsProbe = $true }
+    -RemoveFile { param($Path) $script:removeCalledFsProbe = $true } `
+    -RemoveEmptyDirectory { param($Path) $script:removeCalledFsProbe = $true }
 Assert-Equal $r.Verdict 'BLOCKED' 'Filesystem smoke probe verdict when creation itself fails'
-if ($script:removeCalledFsProbe) { Write-Output 'FAIL: RemoveItem must not be called when nothing was created'; $script:failures++ } else { $script:passed++ }
+if ($script:removeCalledFsProbe) { Write-Output 'FAIL: no removal call must ever fire when nothing was created'; $script:failures++ } else { $script:passed++ }
 
 Write-Output 'Fixture: filesystem smoke probe -- a cleanup failure is reported in Errors, not swallowed'
 $r = Invoke-FilesystemSmokeProbe -TestedPaths @('C:\does\not\matter') `
@@ -261,36 +290,69 @@ $r = Invoke-FilesystemSmokeProbe -TestedPaths @('C:\does\not\matter') `
     -NewFile { param($Path) } `
     -RenameItem { param($Path, $NewName) throw 'simulated rename failure' } `
     -TestExists { param($Path) $true } `
-    -GetChildEntries { param($Path) @([PSCustomObject]@{ Name = 'probe.txt' }) } `
-    -RemoveItem { param($Path) throw 'simulated cleanup failure' }
+    -GetChildEntries { param($Path) @((New-FakeFileEntry 'probe.txt')) } `
+    -RemoveFile { param($Path) throw 'simulated cleanup failure' } `
+    -RemoveEmptyDirectory { param($Path) }
 Assert-Equal $r.Verdict 'BLOCKED' 'Filesystem smoke probe verdict when both the probe and its cleanup fail'
 Assert-Match ($r.Errors -join ' ; ') 'cleanup' 'A cleanup failure must be reported in Errors, not swallowed'
 
-Write-Output 'Fixture: filesystem smoke probe -- cleanup refuses to delete ANYTHING when the probe directory contains unexpected entries (round-5 cleanup: never recurse-delete unverified contents)'
+Write-Output 'Fixture: filesystem smoke probe -- cleanup refuses to delete ANYTHING when the probe directory contains an entry this run did not itself create (round-6 cleanup: owned-names tracking, not a static allowlist)'
 $script:removeCalledUnexpectedFsProbe = $false
 $r = Invoke-FilesystemSmokeProbe -TestedPaths @('C:\does\not\matter') `
     -NewExclusiveDirectory { param($Path) } `
     -NewFile { param($Path) } `
     -RenameItem { param($Path, $NewName) throw 'simulated rename failure' } `
     -TestExists { param($Path) $true } `
-    -GetChildEntries { param($Path) @([PSCustomObject]@{ Name = 'probe.txt' }, [PSCustomObject]@{ Name = 'some-other-unexpected-file.dat' }) } `
-    -RemoveItem { param($Path) $script:removeCalledUnexpectedFsProbe = $true }
-Assert-Equal $r.Verdict 'BLOCKED' 'Filesystem smoke probe verdict when cleanup finds unexpected directory contents'
-Assert-Match ($r.Errors -join ' ; ') 'unexpected entries' 'Errors should explain the refusal to delete unexpected contents'
-if ($script:removeCalledUnexpectedFsProbe) { Write-Output 'FAIL: RemoveItem must never be called when the probe directory contains anything unexpected'; $script:failures++ } else { $script:passed++ }
+    -GetChildEntries { param($Path) @((New-FakeFileEntry 'probe.txt'), (New-FakeFileEntry 'some-other-unexpected-file.dat')) } `
+    -RemoveFile { param($Path) $script:removeCalledUnexpectedFsProbe = $true } `
+    -RemoveEmptyDirectory { param($Path) $script:removeCalledUnexpectedFsProbe = $true }
+Assert-Equal $r.Verdict 'BLOCKED' 'Filesystem smoke probe verdict when cleanup finds an entry this run did not create'
+Assert-Match ($r.Errors -join ' ; ') 'did not itself verify creating' 'Errors should explain the refusal, by ownership, not just "unexpected"'
+if ($script:removeCalledUnexpectedFsProbe) { Write-Output 'FAIL: no removal call must ever fire when the probe directory contains anything this run did not itself create'; $script:failures++ } else { $script:passed++ }
 
-Write-Output 'Fixture: filesystem smoke probe -- successful run removes exactly the known file, then the now-empty directory -- never a bare recursive delete (round-5 cleanup)'
-$script:removedPathsFsProbe = @()
+Write-Output 'Fixture: filesystem smoke probe -- an owned name that is actually a DIRECTORY (not the plain file this probe creates) is refused, not deleted, even though the name matches (round-6 cleanup)'
+$script:removeFileCalledTypeMismatch = $false
 $r = Invoke-FilesystemSmokeProbe -TestedPaths @('C:\does\not\matter') `
     -NewExclusiveDirectory { param($Path) } `
     -NewFile { param($Path) } `
     -RenameItem { param($Path, $NewName) } `
     -TestExists { param($Path) $true } `
-    -GetChildEntries { param($Path) @([PSCustomObject]@{ Name = 'probe-renamed.txt' }) } `
-    -RemoveItem { param($Path) $script:removedPathsFsProbe += $Path }
+    -GetChildEntries { param($Path) @((New-FakeFileEntry 'probe-renamed.txt' -Attributes ([System.IO.FileAttributes]::Directory))) } `
+    -RemoveFile { param($Path) $script:removeFileCalledTypeMismatch = $true } `
+    -RemoveEmptyDirectory { param($Path) }
+Assert-Equal $r.Verdict 'BLOCKED' 'A type mismatch at an owned name (directory where a file was expected) must BLOCK, not be deleted'
+Assert-Match ($r.Errors -join ' ; ') 'isDirectory=True' 'Errors should name the type mismatch explicitly'
+if ($script:removeFileCalledTypeMismatch) { Write-Output 'FAIL: RemoveFile must never be called on an entry whose type does not match what this probe creates'; $script:failures++ } else { $script:passed++ }
+
+Write-Output 'Fixture: filesystem smoke probe -- an owned name that is a REPARSE POINT is refused, not deleted, even though the name matches (round-6 cleanup)'
+$script:removeFileCalledReparse = $false
+$r = Invoke-FilesystemSmokeProbe -TestedPaths @('C:\does\not\matter') `
+    -NewExclusiveDirectory { param($Path) } `
+    -NewFile { param($Path) } `
+    -RenameItem { param($Path, $NewName) } `
+    -TestExists { param($Path) $true } `
+    -GetChildEntries { param($Path) @((New-FakeFileEntry 'probe-renamed.txt' -Attributes ([System.IO.FileAttributes]::ReparsePoint))) } `
+    -RemoveFile { param($Path) $script:removeFileCalledReparse = $true } `
+    -RemoveEmptyDirectory { param($Path) }
+Assert-Equal $r.Verdict 'BLOCKED' 'A reparse point at an owned name must BLOCK, not be deleted'
+Assert-Match ($r.Errors -join ' ; ') 'reparsePoint=True' 'Errors should name the reparse-point mismatch explicitly'
+if ($script:removeFileCalledReparse) { Write-Output 'FAIL: RemoveFile must never be called on a reparse point'; $script:failures++ } else { $script:passed++ }
+
+Write-Output 'Fixture: filesystem smoke probe -- successful run removes exactly the owned file via RemoveFile, then the now-empty directory via RemoveEmptyDirectory -- never a bare recursive delete (round-5/6 cleanup)'
+$script:removedFilesFsProbe = @()
+$script:removedDirsFsProbe = @()
+$r = Invoke-FilesystemSmokeProbe -TestedPaths @('C:\does\not\matter') `
+    -NewExclusiveDirectory { param($Path) } `
+    -NewFile { param($Path) } `
+    -RenameItem { param($Path, $NewName) } `
+    -TestExists { param($Path) $true } `
+    -GetChildEntries { param($Path) @((New-FakeFileEntry 'probe-renamed.txt')) } `
+    -RemoveFile { param($Path) $script:removedFilesFsProbe += $Path } `
+    -RemoveEmptyDirectory { param($Path) $script:removedDirsFsProbe += $Path }
 Assert-Equal $r.Verdict 'READY' 'A successful probe run must be READY'
-Assert-Equal $script:removedPathsFsProbe.Count 2 'Cleanup must remove exactly the one known file, then the now-empty directory -- never more, never a bare recursive delete'
-Assert-Match $script:removedPathsFsProbe[0] 'probe-renamed\.txt' 'The first removal must be the specific known file, by name, not a recursive directory delete'
+Assert-Equal $script:removedFilesFsProbe.Count 1 'Cleanup must remove exactly the one owned file via RemoveFile'
+Assert-Match $script:removedFilesFsProbe[0] 'probe-renamed\.txt' 'The file removal must target the specific owned file by name'
+Assert-Equal $script:removedDirsFsProbe.Count 1 'Cleanup must remove exactly the now-empty directory via RemoveEmptyDirectory (never Remove-Item -Recurse)'
 
 # ===========================================================================
 # Executable launch smoke probe -- the ONLY process this script ever starts
@@ -696,6 +758,196 @@ $cliScriptPath = Join-Path $PSScriptRoot 'preflight.ps1'
 $cliOutput = & $cliScriptPath -RepoRoot $PSScriptRoot -ExpectedHead '' 2>&1 | Out-String
 Assert-Match $cliOutput 'TestedPaths:' 'CLI output must print the TestedPaths header line'
 Assert-Match $cliOutput 'CMD:' 'CLI output must print at least one per-check Commands line'
+
+# ===========================================================================
+# Round-6 cleanup: REAL aggregator + REAL filesystem fixtures (not mocked
+# removers). Each plants a genuine foreign file on real disk, driving a
+# genuine OS-level collision through the actual production default
+# scriptblocks (New-ExclusiveDirectory, the real [System.IO.File]::Open
+# CreateNew, the real Rename-Item, the real [System.IO.Directory]::Delete),
+# then asserts the foreign content survives on disk afterward -- not just
+# that a mocked function was or wasn't called.
+# ===========================================================================
+
+$cfaReadyDefault = { [PSCustomObject]@{ ExclusionPath = @(); EnableControlledFolderAccess = 0 } }
+$hostReadyDefault = { [PSCustomObject]@{ Caption = 'Windows 11 Pro'; BuildNumber = '26300'; OSArchitecture = '64-bit' } }
+
+Write-Output 'Fixture: REAL aggregator -- a CreateNew collision (foreign probe.txt wins the race) leaves the foreign file untouched on real disk, never deleted just because the name matches (round-6 cleanup)'
+$tmpBaseCollideCreate = Join-Path $env:TEMP ("row157-fixture-collide-create-" + [Guid]::NewGuid().ToString('N'))
+[System.IO.Directory]::CreateDirectory($tmpBaseCollideCreate) | Out-Null
+$script:foreignCreatePathCaptured = $null
+# Genuinely writes a real foreign file at the exact target path immediately
+# before the real exclusive CreateNew attempt, so the resulting collision is
+# an actual OS-level IOException, not a scripted throw.
+$sabotagedNewFile = {
+    param($Path)
+    $script:foreignCreatePathCaptured = $Path
+    [System.IO.File]::WriteAllText($Path, 'FOREIGN-CONTENT-MUST-SURVIVE-CREATE')
+    $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::CreateNew)
+    $stream.Close()
+}
+try {
+    $result = Invoke-ContentionPreflight -RepoRoot $tmpBaseCollideCreate -TestedPaths @($tmpBaseCollideCreate) `
+        -ExpectedHead 'abc123abc123abc123abc123abc123abc123abcd' -TrustedRemoteUrl 'https://example.com/onyxgolden/marketplace409.git' `
+        -InvokeGit (New-CleanGitMock -Head 'abc123abc123abc123abc123abc123abc123abcd' -TopLevel $tmpBaseCollideCreate) `
+        -GetOsInfo $hostReadyDefault -InvokeRustc { 'rustc 1.80.0' } -InvokeCargo { 'cargo 1.80.0' } `
+        -GetMpPreference $cfaReadyDefault `
+        -NewFile $sabotagedNewFile
+    $fsCheck = $result.Checks | Where-Object { $_.Name -eq 'FilesystemCreateRenameDeleteSmokeProbe' }
+    Assert-Equal $fsCheck.Verdict 'BLOCKED' 'A real CreateNew collision must BLOCK the filesystem probe check'
+    if ($null -eq $script:foreignCreatePathCaptured) {
+        Write-Output 'FAIL: expected the sabotaged NewFile to have been invoked and to have captured a real path'
+        $script:failures++
+    }
+    else {
+        Assert-Equal (Test-Path -LiteralPath $script:foreignCreatePathCaptured) $true 'The foreign file must still exist on real disk after cleanup'
+        Assert-Equal (Get-Content -LiteralPath $script:foreignCreatePathCaptured -Raw) 'FOREIGN-CONTENT-MUST-SURVIVE-CREATE' 'The foreign file''s content must be untouched -- cleanup must never have deleted-and-recreated it'
+    }
+}
+finally {
+    Remove-Item -LiteralPath $tmpBaseCollideCreate -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+Write-Output 'Fixture: REAL aggregator -- a rename-target collision (foreign probe-renamed.txt already at the target) leaves the foreign target untouched on real disk (round-6 cleanup)'
+$tmpBaseCollideRename = Join-Path $env:TEMP ("row157-fixture-collide-rename-" + [Guid]::NewGuid().ToString('N'))
+[System.IO.Directory]::CreateDirectory($tmpBaseCollideRename) | Out-Null
+$script:foreignRenameTargetCaptured = $null
+$sabotagedRenameItem = {
+    param($Path, $NewName)
+    $target = Join-Path (Split-Path $Path -Parent) $NewName
+    $script:foreignRenameTargetCaptured = $target
+    [System.IO.File]::WriteAllText($target, 'FOREIGN-RENAME-TARGET-MUST-SURVIVE')
+    Rename-Item -LiteralPath $Path -NewName $NewName -ErrorAction Stop
+}
+try {
+    $result = Invoke-ContentionPreflight -RepoRoot $tmpBaseCollideRename -TestedPaths @($tmpBaseCollideRename) `
+        -ExpectedHead 'abc123abc123abc123abc123abc123abc123abcd' -TrustedRemoteUrl 'https://example.com/onyxgolden/marketplace409.git' `
+        -InvokeGit (New-CleanGitMock -Head 'abc123abc123abc123abc123abc123abc123abcd' -TopLevel $tmpBaseCollideRename) `
+        -GetOsInfo $hostReadyDefault -InvokeRustc { 'rustc 1.80.0' } -InvokeCargo { 'cargo 1.80.0' } `
+        -GetMpPreference $cfaReadyDefault `
+        -RenameItem $sabotagedRenameItem
+    $fsCheck = $result.Checks | Where-Object { $_.Name -eq 'FilesystemCreateRenameDeleteSmokeProbe' }
+    Assert-Equal $fsCheck.Verdict 'BLOCKED' 'A real rename-target collision must BLOCK the filesystem probe check'
+    if ($null -eq $script:foreignRenameTargetCaptured) {
+        Write-Output 'FAIL: expected the sabotaged RenameItem to have been invoked and to have captured a real target path'
+        $script:failures++
+    }
+    else {
+        Assert-Equal (Test-Path -LiteralPath $script:foreignRenameTargetCaptured) $true 'The foreign rename-target file must still exist on real disk after cleanup'
+        Assert-Equal (Get-Content -LiteralPath $script:foreignRenameTargetCaptured -Raw) 'FOREIGN-RENAME-TARGET-MUST-SURVIVE' 'The foreign rename-target''s content must be untouched'
+        # The original probe.txt this run genuinely created is ALSO still
+        # present -- the whole-directory "anything unexpected present"
+        # refusal fires before any individual owned-file deletion, so this
+        # run's own real artifact is left alone too rather than partially
+        # cleaned up around the foreign collision.
+        $probeDirOfCollision = Split-Path $script:foreignRenameTargetCaptured -Parent
+        $originalProbeFile = Join-Path $probeDirOfCollision 'probe.txt'
+        Assert-Equal (Test-Path -LiteralPath $originalProbeFile) $true 'This run''s own real probe.txt must also survive -- the directory-level refusal blocks ALL deletion, not just the foreign file'
+    }
+}
+finally {
+    Remove-Item -LiteralPath $tmpBaseCollideRename -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+Write-Output 'Fixture: REAL aggregator -- a nonempty synthetic TestedPaths root is refused (not deleted), via the REAL default RemoveSyntheticRoot (round-6 cleanup: fixes the outer finally block that previously still recursed)'
+$script:syntheticRootCapturedNonempty = $null
+$sabotagedCreateSyntheticRoot = {
+    param($Path)
+    New-ExclusiveDirectory -Path $Path
+    $script:syntheticRootCapturedNonempty = $Path
+    [System.IO.File]::WriteAllText((Join-Path $Path 'foreign-leftover.txt'), 'SYNTHETIC-ROOT-FOREIGN-CONTENT-MUST-SURVIVE')
+}
+try {
+    $result = Invoke-ContentionPreflight -RepoRoot $PSScriptRoot `
+        -InvokeGit (New-CleanGitMock -Head 'abc123abc123abc123abc123abc123abc123abcd' -TopLevel $PSScriptRoot) `
+        -GetOsInfo $hostReadyDefault -InvokeRustc { 'rustc 1.80.0' } -InvokeCargo { 'cargo 1.80.0' } `
+        -GetMpPreference $cfaReadyDefault `
+        -CreateSyntheticRoot $sabotagedCreateSyntheticRoot
+    $lifecycleCheck = $result.Checks | Where-Object { $_.Name -eq 'SyntheticTestedPathsRootLifecycle' }
+    if ($null -eq $lifecycleCheck) { Write-Output 'FAIL: expected a SyntheticTestedPathsRootLifecycle check to be present'; $script:failures++ } else { $script:passed++ }
+    Assert-Equal $lifecycleCheck.Verdict 'BLOCKED' 'A genuinely nonempty synthetic root must be reported BLOCKED by the REAL default RemoveSyntheticRoot, not silently force-deleted'
+    Assert-Match ($lifecycleCheck.Errors -join ' ; ') 'not empty' 'Lifecycle Errors must explain the real Directory.Delete(path,false) nonempty failure'
+    if ($null -eq $script:syntheticRootCapturedNonempty) {
+        Write-Output 'FAIL: expected the sabotaged CreateSyntheticRoot to have been invoked and to have captured a real path'
+        $script:failures++
+    }
+    else {
+        Assert-Equal (Test-Path -LiteralPath $script:syntheticRootCapturedNonempty) $true 'The nonempty synthetic root must still exist on real disk -- the REAL RemoveSyntheticRoot must never fall back to a recursive delete'
+        Assert-Equal (Get-Content -LiteralPath (Join-Path $script:syntheticRootCapturedNonempty 'foreign-leftover.txt') -Raw) 'SYNTHETIC-ROOT-FOREIGN-CONTENT-MUST-SURVIVE' 'The foreign content inside the synthetic root must be untouched'
+    }
+}
+finally {
+    if ($script:syntheticRootCapturedNonempty) { Remove-Item -LiteralPath $script:syntheticRootCapturedNonempty -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+Write-Output 'Fixture: REAL aggregator -- unexpected content survives BOTH the inner probe-directory cleanup AND the outer synthetic-root cleanup in the same run (round-6 cleanup: both levels refuse independently, neither papers over the other)'
+# Uses a dedicated scratch RepoRoot, NOT $PSScriptRoot -- this fixture
+# sabotages NewFile for every TestedPaths entry, including RepoRoot's own
+# probe, and that leftover must never land inside the real repo checkout.
+$scratchRepoRootR6 = Join-Path $env:TEMP ("row157-fixture-scratchrepo-" + [Guid]::NewGuid().ToString('N'))
+[System.IO.Directory]::CreateDirectory($scratchRepoRootR6) | Out-Null
+$script:innerProbeDirCaptured = $null
+$sabotagedNewFileForOuter = {
+    param($Path)
+    $script:innerProbeDirCaptured = Split-Path $Path -Parent
+    [System.IO.File]::WriteAllText($Path, 'INNER-FOREIGN-CONTENT-MUST-SURVIVE')
+    $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::CreateNew)
+    $stream.Close()
+}
+try {
+    $result = Invoke-ContentionPreflight -RepoRoot $scratchRepoRootR6 `
+        -InvokeGit (New-CleanGitMock -Head 'abc123abc123abc123abc123abc123abc123abcd' -TopLevel $scratchRepoRootR6) `
+        -GetOsInfo $hostReadyDefault -InvokeRustc { 'rustc 1.80.0' } -InvokeCargo { 'cargo 1.80.0' } `
+        -GetMpPreference $cfaReadyDefault `
+        -NewFile $sabotagedNewFileForOuter
+    $fsCheck = $result.Checks | Where-Object { $_.Name -eq 'FilesystemCreateRenameDeleteSmokeProbe' }
+    $lifecycleCheck = $result.Checks | Where-Object { $_.Name -eq 'SyntheticTestedPathsRootLifecycle' }
+    Assert-Equal $fsCheck.Verdict 'BLOCKED' 'The inner probe-directory cleanup must refuse and BLOCK'
+    if ($null -eq $lifecycleCheck) { Write-Output 'FAIL: expected a SyntheticTestedPathsRootLifecycle check because the inner refusal leaves the synthetic root nonempty'; $script:failures++ } else { $script:passed++ }
+    if ($null -ne $lifecycleCheck) { Assert-Equal $lifecycleCheck.Verdict 'BLOCKED' 'The outer synthetic-root cleanup must ALSO refuse, independently, because the inner leftover makes it nonempty too' }
+    Assert-Match $result.OverallDisposition '^BLOCKED' 'Both-level refusal must surface in the aggregate OverallDisposition'
+    if ($null -eq $script:innerProbeDirCaptured) {
+        Write-Output 'FAIL: expected the sabotaged NewFile to have captured a real inner probe directory path'
+        $script:failures++
+    }
+    else {
+        Assert-Equal (Test-Path -LiteralPath $script:innerProbeDirCaptured) $true 'The inner probe directory (left nonempty by the refused cleanup) must still exist on real disk'
+        $syntheticRootOfThisRun = Split-Path $script:innerProbeDirCaptured -Parent
+        Assert-Equal (Test-Path -LiteralPath $syntheticRootOfThisRun) $true 'The outer synthetic root (left nonempty because the inner directory survives inside it) must ALSO still exist -- neither level force-deleted the other''s leftover'
+    }
+}
+catch {
+    Write-Output "FAIL: unexpected exception driving the combined inner/outer fixture: $($_.Exception.Message)"
+    $script:failures++
+}
+finally {
+    # Full teardown: both the scratch RepoRoot (which received its own
+    # sabotaged, never-cleaned-up probe directory) and the synthetic root
+    # the orchestrator created elsewhere under $env:TEMP.
+    Remove-Item -LiteralPath $scratchRepoRootR6 -Recurse -Force -ErrorAction SilentlyContinue
+    if ($result -and $result.TestedPaths) {
+        foreach ($p in $result.TestedPaths) {
+            if ($p -ne $scratchRepoRootR6 -and (Test-Path -LiteralPath $p)) {
+                Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+}
+
+Write-Output 'Fixture: static source guard -- every directory removal in preflight.ps1 goes through the non-interactive exclusive empty-only .NET API, never a live Remove-Item -Recurse call (round-6 cleanup: confirms no interactive confirmation prompt can ever fire)'
+$preflightSourceR6 = Get-Content -LiteralPath $cliScriptPath -Raw
+Assert-Match $preflightSourceR6 '\[System\.IO\.Directory\]::Delete\(\$Path,\s*\$false\)' 'Directory removal must use the non-interactive exclusive empty-only .NET API'
+# Only live code lines count -- comment lines are allowed to reference the
+# old pattern by name when explaining what round 6 removed and why.
+$liveCodeLinesR6 = (Get-Content -LiteralPath $cliScriptPath) | Where-Object { $_.TrimStart() -notlike '#*' }
+$recursiveRemoveLines = @($liveCodeLinesR6 | Where-Object { $_ -match '(?i)Remove-Item[^#]*-Recurse' })
+if ($recursiveRemoveLines.Count -gt 0) {
+    Write-Output "FAIL: preflight.ps1 must never contain a LIVE Remove-Item -Recurse call -- that is exactly the prompt-capable, non-exclusive pattern round 6 removed. Found: $($recursiveRemoveLines -join ' | ')"
+    $script:failures++
+}
+else {
+    $script:passed++
+}
 
 Write-Output ''
 Write-Output "Fixtures complete: $passed passed, $failures failed."
