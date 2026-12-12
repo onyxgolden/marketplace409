@@ -2309,11 +2309,18 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
   // text whether or not the layout can place the label.
   const [labelFoundDetail, setLabelFoundDetail] = useState(null);
   const labelFoundDetailRef = useRef(null);
+  // A recovered identity belongs to the design/level it was found
+  // under: it renders only while that autoFitKey is current, so a
+  // design switch hides it without a render-phase state clear
+  // (PR #862 fix round 2 — render-phase setState on this canvas
+  // multiplies full render passes).
+  const labelFoundDetailVisible =
+    labelFoundDetail && labelFoundDetail.forKey === autoFitKey ? labelFoundDetail : null;
   // Focus the identity disclosure as soon as Find opens it, so a
   // keyboard/screen-reader user lands on the recovered text.
   useEffect(() => {
-    if (labelFoundDetail && labelFoundDetailRef.current) labelFoundDetailRef.current.focus();
-  }, [labelFoundDetail]);
+    if (labelFoundDetailVisible && labelFoundDetailRef.current) labelFoundDetailRef.current.focus();
+  }, [labelFoundDetailVisible]);
   // The fit scale this pane's open-time auto-fit computes (same bounds,
   // padding and maxScale as the auto-fit above): the tier thresholds
   // are relative to it, so a resize re-derives them from the new fit.
@@ -2324,22 +2331,26 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
     return fitViewToBounds(bounds, canvasSize, { paddingPx: 24, maxScale: MAX_SCALE })?.scale ?? null;
   }, [labelEngineActive, design, canvasSize]);
   const labelRelativeZoom = labelFitScale && view.scale > 0 ? view.scale / labelFitScale : 1;
-  // Hysteresis-aware settled tier (render-time adjustment, same pattern
-  // as prevTool above): a new design/level re-initialises to Tier 1,
-  // then the tier moves only across the 5% bands, so a pinch settling
-  // near a threshold does not flicker tiers.
-  const [labelMaxTier, setLabelMaxTier] = useState(1);
-  const [labelTierKey, setLabelTierKey] = useState(null);
-  if (labelTierKey !== autoFitKey) {
-    setLabelTierKey(autoFitKey);
-    if (labelMaxTier !== 1) setLabelMaxTier(1);
-    // A new design/level invalidates any recovered identity — never
-    // show one design's label text against another design.
-    if (labelFoundDetail) setLabelFoundDetail(null);
-  } else if (labelEngineActive && labelFitScale) {
-    const nextTier = tierForRelativeZoom(labelRelativeZoom, labelMaxTier);
-    if (nextTier !== labelMaxTier) setLabelMaxTier(nextTier);
-  }
+  // Hysteresis-aware settled tier. The hysteresis memory lives in a
+  // ref synced after commit, NOT in render-phase setState: the tier
+  // is derived during render from the last committed tier, so a tier
+  // transition costs no extra render pass. (The previous render-time
+  // setState adjustment forced a second full pass on mount and on
+  // every transition; multiplied by this canvas's per-pass cost, the
+  // fitted paint starved in the 2026-12-12 live check — blank
+  // canvas, PR #862 fix round 2.) Semantics unchanged: a new
+  // design/level starts from Tier 1, then the tier moves only across
+  // the 5% hysteresis bands, so a pinch settling near a threshold
+  // does not flicker tiers.
+  const labelTierRef = useRef({ key: null, tier: 1 });
+  const labelPrevTier = labelTierRef.current.key === autoFitKey ? labelTierRef.current.tier : 1;
+  const labelMaxTier =
+    labelEngineActive && labelFitScale
+      ? tierForRelativeZoom(labelRelativeZoom, labelPrevTier)
+      : labelPrevTier;
+  useEffect(() => {
+    labelTierRef.current = { key: autoFitKey, tier: labelMaxTier };
+  }, [autoFitKey, labelMaxTier]);
   const labelEffectiveMaxTier = labelMode === "key" ? Math.min(labelMaxTier, 1) : labelMaxTier;
   // One collector for every eligible industrial label. Candidate shape
   // follows plotPlanLabelLayout.js; the stable id is kind + source id +
@@ -2608,9 +2619,10 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
         fullLabel: candidate.fullLabel || candidate.tag,
         reason: candidate.reason,
         unavailable: !stillExists,
+        forKey: autoFitKey,
       });
     },
-    [labelFitScale, canvasSize, dispatch, design.annotations],
+    [labelFitScale, canvasSize, dispatch, design.annotations, autoFitKey],
   );
   // Tap behaviour for engine tags — the SAME contract as the phone
   // overview tags (#869): the tag is the touch target, tapping selects
@@ -3101,7 +3113,11 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
   // served the old flange geometry while the memoized elevation path
   // already used the new generation (D2 fix-round Gate 3). Calling the
   // domain function directly every render keeps the two paths in lockstep.
-  // Same flange objects, same order.
+  // Same flange objects, same order. (The per-pipe scan this replaced
+  // measured ~930ms/pass on the FCCU plot and starved the fitted
+  // paint in the 2026-12-12 live check — PR #862 fix round 2; the
+  // in-branch useMemo hoist from that round was retired in favour of
+  // this domain-level grouping at transplant.)
   const flangesByRun = connectionFlangesByRun(design);
   // dimension label (length + diameter) on its longest segment. Selected
   // runs show draggable vertex handles.
@@ -4055,7 +4071,7 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
               </ul>
             </details>
           )}
-          {labelFoundDetail && (
+          {labelFoundDetailVisible && (
             // Finding A (PR #862 fix round 1): read-only identity
             // disclosure for a hidden label whose source has no
             // selection kind (annotations). Shows the exact full source
@@ -4069,15 +4085,15 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
               data-testid="label-found-detail"
               className="pointer-events-auto w-[min(16rem,calc(100vw-5rem))] rounded bg-gray-900/90 px-3 py-2 text-xs text-gray-200 shadow outline-none"
             >
-              {labelFoundDetail.unavailable ? (
+              {labelFoundDetailVisible.unavailable ? (
                 <p className="break-words">
-                  “{labelFoundDetail.fullLabel}” is no longer in the design — nothing was selected.
+                  “{labelFoundDetailVisible.fullLabel}” is no longer in the design — nothing was selected.
                 </p>
               ) : (
                 <>
-                  <p className="font-semibold break-words">{labelFoundDetail.fullLabel}</p>
+                  <p className="font-semibold break-words">{labelFoundDetailVisible.fullLabel}</p>
                   <p className="mt-1 text-gray-400">
-                    {labelFoundDetail.kind} · hidden by {labelFoundDetail.reason === "tier" ? "zoom tier" : "collision"}
+                    {labelFoundDetailVisible.kind} · hidden by {labelFoundDetailVisible.reason === "tier" ? "zoom tier" : "collision"}
                   </p>
                 </>
               )}
