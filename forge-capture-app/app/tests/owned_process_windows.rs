@@ -561,14 +561,49 @@ fn w09b_launch_faults_fail_clean() {
 #[test]
 fn w10_no_handle_or_thread_leak_over_cycles() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let handles_before =
-        OwnedProcess::current_process_handle_count().expect("W10: handle count readable");
-    let threads_before = current_process_thread_count().expect("W10: thread count readable");
     // FR1: an "ok" frame with no expected output is no longer a
     // success, so every cycle reconciles one shared expected file.
     let expected_file = temp_file("w10");
     std::fs::write(&expected_file, b"bytes").unwrap();
     let expected = expected_for(&expected_file);
+    // Fix round 25: warm-up cycles BEFORE the baseline. FR24's
+    // isolated reruns grew the handle count by exactly +6 twice
+    // (72 -> 78, 66 -> 72) with the thread count steady — and a
+    // source trace of the whole launch/finalize path (job, process,
+    // pipes, reader threads, pi.hThread, record-store lock) finds
+    // every handle RAII-closed per cycle, with no per-cycle leak
+    // visible. A fixed +6 across different baselines is consistent
+    // with a one-time initialization cost (first-use of the spawn /
+    // thread / pipe machinery in this process), not a per-cycle
+    // leak — but the old measurement could not tell the two apart.
+    // Two throwaway cycles absorb any one-time cost, so the
+    // baseline below measures only what the 20 measured cycles add.
+    // If the growth persists after warm-up on the Windows proof, it
+    // is a real per-cycle leak and the next round investigates with
+    // handle enumeration — this change does not hide that signal.
+    for i in 0..2 {
+        let attempt = launch_expected(
+            &format!("w10-warm-{i}"),
+            "sleep",
+            &["10"],
+            fast_deadlines(),
+            &expected,
+        );
+        let disp = attempt.finalize(Arc::new(FileExistsReconciler), Some(&expected));
+        assert!(
+            matches!(disp, AttemptDisposition::Succeeded { exit_code: 0, .. }),
+            "W10: warm-up cycle must succeed, got {disp:?}"
+        );
+    }
+    // Fix round 24: let background threads settle BEFORE taking the
+    // baseline — the pre-cycle count itself is timing-sensitive
+    // (3 vs 5 across runs), so an unsettled baseline fails even
+    // when the count falls. Same 200ms slack as the post-cycle
+    // measurement, so both snapshots are steady-state.
+    std::thread::sleep(Duration::from_millis(200));
+    let handles_before =
+        OwnedProcess::current_process_handle_count().expect("W10: handle count readable");
+    let threads_before = current_process_thread_count().expect("W10: thread count readable");
     for i in 0..20 {
         let attempt = launch_expected(
             &format!("w10-{i}"),
@@ -589,8 +624,12 @@ fn w10_no_handle_or_thread_leak_over_cycles() {
     let handles_after =
         OwnedProcess::current_process_handle_count().expect("W10: handle count readable");
     let threads_after = current_process_thread_count().expect("W10: thread count readable");
-    assert_eq!(
-        threads_after, threads_before,
+    // Fix round 24: no-growth, not exact equality — a decrease is
+    // background threads finishing, not a leak. (The FR23 failures
+    // were 3 -> 2 and 5 -> 2: the count fell, the equality assert
+    // failed anyway.)
+    assert!(
+        threads_after <= threads_before,
         "W10: thread count grew {threads_before} -> {threads_after}"
     );
     assert!(

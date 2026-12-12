@@ -9,8 +9,15 @@ merge. Do not waive.
 ```powershell
 cd <repo>\forge-capture-app
 cargo check --workspace
-cargo test --workspace
+cargo test --workspace --features forge-capture-app/test-support
 ```
+
+> FR21: the app crate's tests need `--features forge-capture-app/test-support`
+> — the library crate's test-only surface (fault setters, liveness
+> overrides, store-lock probe, `set_fail_proof` / `from_test_child`) is
+> feature-gated, because a bare `#[cfg(test)]` in the library is invisible
+> to the binary crate's test build. The feature is never enabled for
+> release builds, so none of that surface compiles into the shipped binary.
 
 Required outputs:
 - `cargo check` clean for both crates (`core`, `app`).

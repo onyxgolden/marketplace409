@@ -419,6 +419,124 @@ def presenter_id_valid(presenter_id) -> bool:
     )
 
 
+# Fix round 2 (P1.1 residual): the standalone CLI's ``--out-wav``/
+# ``--attempt-id`` arguments were never validated at all before this round
+# -- a direct (non-Rust-mediated) invocation could point ``out_wav``
+# anywhere and ``os.replace`` over an existing final take. This mirrors
+# the Rust side's own ``WINDOWS_RESERVED_NAMES``/ASCII-component rule
+# exactly, so the CLI stops trusting the caller the way the Rust layer
+# already refuses to.
+WINDOWS_RESERVED_NAMES = frozenset(
+    ["con", "prn", "aux", "nul"]
+    + [f"com{d}" for d in "123456789"]
+    + [f"lpt{d}" for d in "123456789"]
+)
+
+
+def attempt_id_valid(attempt_id) -> bool:
+    """Strict ASCII-alnum/hyphen/underscore identity-component check, 1-128
+    chars, never ``.``/``..``, never a Windows-reserved device name (with
+    or without an extension) -- same bar as the Rust side's
+    ``validate_id_component``, applied independently here so the
+    standalone CLI path cannot be tricked by a crafted ``--attempt-id``
+    into writing outside the cache directory it is given."""
+    if not isinstance(attempt_id, str) or not (0 < len(attempt_id) <= 128):
+        return False
+    if attempt_id in (".", ".."):
+        return False
+    if not all(c.isascii() and (c.isalnum() or c in "-_") for c in attempt_id):
+        return False
+    stem = attempt_id.split(".", 1)[0]
+    return stem.lower() not in WINDOWS_RESERVED_NAMES
+
+
+def verify_project_owns_step(local_app_data: str, project_id: str, step_id: str) -> bool:
+    """Fix round 5, P1.1 residual #1: mirrors the Rust side's
+    ``verify_project_owns_step``/``check_manifest_shape`` (see
+    ``app/src/pptx_narration_synthesis.rs``/``app/src/pptx_video.rs``) so a
+    *direct* sidecar CLI invocation -- one that never goes through the Rust
+    layer at all -- cannot be pointed at a made-up project/step pair just
+    because the two path components happen to be syntactically valid
+    identity strings. Reads the SAME on-disk ``project.json`` the Rust side
+    reads (there is no cross-language function call possible here, so this
+    re-implements the identical structural checks against the identical
+    file, rather than trusting a caller-supplied path shape alone).
+
+    Returns ``False`` for ANY failure -- missing/unreadable file, malformed
+    JSON, wrong schema, mismatched embedded ``id``, no/empty ``slides``, or
+    a ``step_id`` that is not ``step-cover``/``step-ending`` and does not
+    match ``step-<slide id>`` for any real slide in the manifest. Never
+    raises -- a verification failure is reported back as a normal refusal,
+    the same way every other check in this module behaves.
+    """
+    if not local_app_data:
+        return False
+    manifest_path = (
+        Path(local_app_data) / "FORGE Capture" / "PptxVideos" / project_id / "project.json"
+    )
+    try:
+        # utf-8-sig, not plain utf-8: same reasoning as narration_runner's
+        # own load_json -- tolerate a BOM if one is ever present, read a
+        # BOM-free file (what the Rust side actually writes) identically.
+        with open(manifest_path, "r", encoding="utf-8-sig") as f:
+            manifest = json.load(f)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(manifest, dict):
+        return False
+    if manifest.get("schemaVersion") != "PptxVideoProjectV1":
+        return False
+    if manifest.get("id") != project_id:
+        return False
+    sha = ((manifest.get("source") or {}).get("sha256") if isinstance(manifest.get("source"), dict) else None)
+    if not isinstance(sha, str) or len(sha) != 64 or not all(c in "0123456789abcdefABCDEF" for c in sha):
+        return False
+    slides = manifest.get("slides")
+    if not isinstance(slides, list) or len(slides) == 0:
+        return False
+    # Fix round 6: mirror Rust's ``check_manifest_shape`` exactly -- every
+    # slide must be a dict with a nonempty STRING ``id`` (unique across the
+    # manifest) and a ``selected`` field that is actually a bool (only the
+    # type is checked, same as Rust's ``v.is_boolean()``). A malformed
+    # manifest (duplicate/missing/non-string id, or a missing/non-bool
+    # ``selected`` on ANY slide) is rejected outright, even if the specific
+    # ``step_id`` being asked about would otherwise look valid -- this is
+    # what the old ``f"step-{slide.get('id')}"`` coercion missed: an f-string
+    # silently turns a numeric or missing id into a matchable string like
+    # ``"step-5"``/``"step-None"`` instead of refusing it.
+    seen_ids: set[str] = set()
+    for slide in slides:
+        if not isinstance(slide, dict):
+            return False
+        slide_id = slide.get("id")
+        if not isinstance(slide_id, str) or slide_id == "" or slide_id in seen_ids:
+            return False
+        seen_ids.add(slide_id)
+        if not isinstance(slide.get("selected"), bool):
+            return False
+    if step_id in ("step-cover", "step-ending"):
+        return True
+    return any(step_id == f"step-{slide_id}" for slide_id in seen_ids)
+
+
+def resolve_contained_path(candidate: Path, root: Path) -> Path | None:
+    """Resolves ``candidate`` and confirms it is contained under
+    ``root`` (both resolved) -- defense in depth against a crafted
+    ``--out-wav`` pointing outside the intended cache tree, or a reparse
+    point/symlink planted at any level. Returns the resolved path on
+    success, ``None`` on any resolution failure or escape. ``root`` need
+    not exist yet; ``candidate``'s PARENT is what gets resolved, since
+    the file itself is not written yet when this check runs."""
+    try:
+        root_resolved = root.resolve()
+        parent_resolved = candidate.parent.resolve()
+    except OSError:
+        return None
+    if parent_resolved != root_resolved and root_resolved not in parent_resolved.parents:
+        return None
+    return parent_resolved / candidate.name
+
+
 def _acquire_lock_fd(fd, timeout, presenter_id) -> None:
     """Block until the advisory lock on ``fd`` is held or ``timeout``
     seconds pass (then raise TimeoutError — fail closed)."""
@@ -490,6 +608,45 @@ def presenter_lock(root, presenter_id, timeout=PRESENTER_LOCK_TIMEOUT_SECONDS):
     fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
     try:
         _acquire_lock_fd(fd, timeout, presenter_id)
+        try:
+            yield
+        finally:
+            _release_lock_fd(fd)
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def output_authority_lock(root, output_file, timeout=PRESENTER_LOCK_TIMEOUT_SECONDS):
+    """Fix round 5, P1.1 residual #3: hold a lock keyed by the FINAL
+    DESTINATION PATH itself, shared across every presenter, for the
+    ``with`` block.
+
+    ``_publish_synthesis_output``'s existence-check-then-``os.replace``
+    was previously serialized only by ``presenter_lock(root,
+    presenter_id)`` -- which means two DIFFERENT presenters racing to
+    publish to the SAME final destination each take a DIFFERENT lock (one
+    keyed to each presenter), so neither one actually excludes the other:
+    both can observe "the file doesn't exist yet" and then both run
+    ``os.replace``, with whichever one runs second silently overwriting
+    the first's bytes. This lock is keyed by the destination identity
+    instead of the presenter, so any two callers racing on the SAME
+    output path genuinely serialize against each other regardless of
+    which presenter each one claims to be, while two callers targeting
+    genuinely DIFFERENT destinations do not contend on this lock at all.
+
+    ``output_file`` is hashed (not used as a literal filename) because an
+    OS path can be long enough, or contain characters, that make an
+    unmodified copy of it an unsafe/invalid lock filename on some
+    platforms.
+    """
+    locks_dir = Path(root) / "locks"
+    locks_dir.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(str(output_file).encode("utf-8")).hexdigest()
+    lock_path = locks_dir / f"{digest}.output-lock"
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        _acquire_lock_fd(fd, timeout, f"output:{output_file}")
         try:
             yield
         finally:
