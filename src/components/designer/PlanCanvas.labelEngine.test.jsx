@@ -194,32 +194,60 @@ describe("PlanCanvas label layout engine", () => {
 
   it("reveals Tier 2 on a 1.5x zoom and hides it again under Key only", () => {
     mockSize = { w: 400, h: 800 };
-    renderCanvas();
-    // Zoom to the 1.5-2.5x band with real wheel events (the zoomRequest
-    // path floors at MIN_SCALE 0.35, far above the band): four wheel
-    // steps of 1.12x land at z ≈ 1.57 — Tier 2 in, Tier 3 out.
-    const svg = container.querySelector("svg");
-    for (let i = 0; i < 4; i += 1) {
+    // Wheel zoom rides the gesture frame scheduler (#868): steps
+    // coalesce into one commit per animation frame, so the burst's
+    // view lands only when a frame fires. Drive rAF manually and
+    // pump it, the way the gesture-coalescing suite does — the
+    // assertion below then reads the committed view, not a pending
+    // one. (On the pre-#868 base the wheel committed synchronously.)
+    const realRaf = window.requestAnimationFrame;
+    const realCancelRaf = window.cancelAnimationFrame;
+    const frameQueue = [];
+    window.requestAnimationFrame = (cb) => {
+      frameQueue.push(cb);
+      return frameQueue.length;
+    };
+    window.cancelAnimationFrame = () => {};
+    const pumpFrames = () => {
       act(() => {
-        svg.dispatchEvent(
-          new window.WheelEvent("wheel", { deltaY: -240, clientX: 200, clientY: 400, bubbles: true, cancelable: true }),
-        );
+        for (let round = 0; round < 10 && frameQueue.length > 0; round += 1) {
+          for (const cb of frameQueue.splice(0)) cb(performance.now());
+        }
       });
-    }
-    const shown = engineTags(container).map((t) => t.textContent);
+    };
+    try {
+      renderCanvas();
+      pumpFrames();
+      // Zoom to the 1.5-2.5x band with real wheel events (the zoomRequest
+      // path floors at MIN_SCALE 0.35, far above the band): four wheel
+      // steps of 1.12x land at z ≈ 1.57 — Tier 2 in, Tier 3 out.
+      const svg = container.querySelector("svg");
+      for (let i = 0; i < 4; i += 1) {
+        act(() => {
+          svg.dispatchEvent(
+            new window.WheelEvent("wheel", { deltaY: -240, clientX: 200, clientY: 400, bubbles: true, cancelable: true }),
+          );
+        });
+      }
+      pumpFrames();
+      const shown = engineTags(container).map((t) => t.textContent);
     const tier2Shown = TIER_2.filter((tag) => shown.includes(tag));
-    expect(tier2Shown.length).toBeGreaterThanOrEqual(1);
-    expect(textsByKind(container, "pipe-label")).toEqual([]);
-    // Key only drops back to Tier 1: the Tier 2 tags leave.
-    const keyButton = [...container.querySelectorAll('[data-testid="label-engine-controls"] button')].find(
-      (b) => b.textContent.trim() === "Key only",
-    );
-    act(() => {
-      keyButton.dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
-    });
-    const shownAfter = engineTags(container).map((t) => t.textContent);
-    expect(TIER_2.filter((tag) => shownAfter.includes(tag))).toEqual([]);
-    expect(TIER_1.filter((tag) => shownAfter.includes(tag)).length).toBeGreaterThanOrEqual(1);
+      expect(tier2Shown.length).toBeGreaterThanOrEqual(1);
+      expect(textsByKind(container, "pipe-label")).toEqual([]);
+      // Key only drops back to Tier 1: the Tier 2 tags leave.
+      const keyButton = [...container.querySelectorAll('[data-testid="label-engine-controls"] button')].find(
+        (b) => b.textContent.trim() === "Key only",
+      );
+      act(() => {
+        keyButton.dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+      });
+      const shownAfter = engineTags(container).map((t) => t.textContent);
+      expect(TIER_2.filter((tag) => shownAfter.includes(tag))).toEqual([]);
+      expect(TIER_1.filter((tag) => shownAfter.includes(tag)).length).toBeGreaterThanOrEqual(1);
+    } finally {
+      window.requestAnimationFrame = realRaf;
+      window.cancelAnimationFrame = realCancelRaf;
+    }
   }, 30000);
 
   it("Find on a hidden label selects its source and writes nothing", () => {
