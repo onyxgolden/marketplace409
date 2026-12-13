@@ -845,43 +845,101 @@ async function computeDeletionEligibility(db, { ownerId, actor, pkg }) {
 // (20261212000000); the 23503 arm here covers databases where that
 // migration has not applied yet.
 const DELETE_NOT_APPLIED_ERROR = "Package deletion isn't available yet — the database change for this feature hasn't been applied.";
-const DELETE_PROVEN_NOT_DELETED_ERROR = "Delete didn't go through — the package was not deleted. Try again, and if it keeps failing, note the package code and report it.";
 const DELETE_UNCONFIRMED_ERROR = "We couldn't confirm whether the package was deleted. Refresh the page to check before trying again.";
+const DELETE_STILL_PRESENT_ERROR = "We couldn't confirm whether the package was deleted. It's still here right now — a delete may still be finishing. Refresh the page to check before trying again.";
+const DELETE_MOVED_ERROR = "We couldn't confirm whether the package was deleted. It still exists, now under a different project. Refresh the page to check before trying again.";
 
-// FR2 (ChatGPT P2): an unknown RPC failure or a missing/malformed
-// result does not prove the delete rolled back -- a transport
-// failure can land after the RPC committed. Reconcile against the
-// database before answering: package still present proves the
-// delete did not commit (safe to retry); package gone with its
-// forge_work_package_deletions tombstone proves it did (report the
-// deletion); anything else is honestly unconfirmed.
+// FR2/FR3 (ChatGPT P2): an unknown RPC failure or a missing/
+// malformed result does not prove the delete rolled back -- a
+// transport failure can land after the RPC committed. Reconcile
+// against the database before answering. The ONLY terminal proof
+// available is the forge_work_package_deletions tombstone, which
+// the RPC writes in the same transaction as the delete: tombstone
+// present + package gone proves the deletion. Everything else is
+// honestly unconfirmed:
+//   - package still present (read UNSCOPED, owner-only, so a
+//     package that moved to another project is distinguished from
+//     a deleted one -- a scoped read 404s both) proves only that
+//     the delete had not committed at read time; an in-flight
+//     delete transaction can still commit a moment later, so
+//     presence is never worded as proof the delete failed.
+//   - package gone with no tombstone proves nothing (the package
+//     may never have existed under this owner).
+// There is no server-side terminal proof of non-deletion, so no
+// wording below claims one.
+async function readDeletionStatus(db, { ownerId, packageId, scope }) {
+  const pkg = await getPackage(db, ownerId, packageId);
+  const { data: tombstone, error: tombstoneError } = await db
+    .from("forge_work_package_deletions")
+    .select("package_id, code, title, prior_status, deleted_at")
+    .eq("owner_id", ownerId)
+    .eq("package_id", packageId)
+    .maybeSingle();
+  if (!tombstoneError && tombstone && !pkg) {
+    return {
+      status: "deleted",
+      deletion: {
+        package_id: tombstone.package_id,
+        code: tombstone.code,
+        title: tombstone.title,
+        prior_status: tombstone.prior_status,
+        deleted_at: tombstone.deleted_at,
+      },
+    };
+  }
+  if (pkg) {
+    const moved = Boolean(scope) && (
+      (scope.kind === SCOPE_KINDS.PROJECT && pkg.forge_project_id !== scope.projectId)
+      || (scope.kind === SCOPE_KINDS.UNASSIGNED && pkg.forge_project_id != null)
+    );
+    return { status: moved ? "moved" : "present", deletion: null };
+  }
+  return { status: "unconfirmed", deletion: null };
+}
+
+const DELETION_STATUS_MESSAGES = Object.freeze({
+  present: DELETE_STILL_PRESENT_ERROR,
+  moved: DELETE_MOVED_ERROR,
+  unconfirmed: DELETE_UNCONFIRMED_ERROR,
+});
+
 export async function reconcileDeleteOutcome(db, { ownerId, packageId, scope }) {
   try {
-    const pkg = await getPackage(db, ownerId, packageId, scope);
-    if (pkg) {
-      return { ok: false, httpStatus: 500, error: DELETE_PROVEN_NOT_DELETED_ERROR };
+    const { status, deletion } = await readDeletionStatus(db, { ownerId, packageId, scope });
+    if (status === "deleted") {
+      return { ok: true, deletion };
     }
-    const { data: tombstone, error: tombstoneError } = await db
-      .from("forge_work_package_deletions")
-      .select("package_id, code, title, prior_status, deleted_at")
-      .eq("owner_id", ownerId)
-      .eq("package_id", packageId)
-      .maybeSingle();
-    if (!tombstoneError && tombstone) {
-      return {
-        ok: true,
-        deletion: {
-          package_id: tombstone.package_id,
-          code: tombstone.code,
-          title: tombstone.title,
-          prior_status: tombstone.prior_status,
-          deleted_at: tombstone.deleted_at,
-        },
-      };
-    }
-    return { ok: false, httpStatus: 500, unconfirmed: true, error: DELETE_UNCONFIRMED_ERROR };
+    return {
+      ok: false, httpStatus: 500, unconfirmed: true, deletionStatus: status,
+      error: DELETION_STATUS_MESSAGES[status],
+    };
   } catch {
-    return { ok: false, httpStatus: 500, unconfirmed: true, error: DELETE_UNCONFIRMED_ERROR };
+    return {
+      ok: false, httpStatus: 500, unconfirmed: true, deletionStatus: "unconfirmed",
+      error: DELETE_UNCONFIRMED_ERROR,
+    };
+  }
+}
+
+// FR3 (ChatGPT P2): authoritative deletion status for the client's
+// network-failure reconcile. The client must never treat a scoped
+// GET 404 as proof of deletion -- scope movement 404s identically.
+// Only the tombstone confirms. Owner-only: deletion state is the
+// owner's record; anyone else gets the non-disclosing 404.
+export async function getWorkPackageDeletionStatus(db, { ownerId, actor, packageId, scope }) {
+  if (actor !== ownerId) {
+    return { ok: false, httpStatus: 404, error: "Work package not found." };
+  }
+  try {
+    const { status, deletion } = await readDeletionStatus(db, { ownerId, packageId, scope });
+    return {
+      ok: true,
+      status,
+      deletion,
+      message: status === "deleted" ? null : DELETION_STATUS_MESSAGES[status],
+    };
+  } catch {
+    return { ok: true, status: "unconfirmed", deletion: null, message: DELETE_UNCONFIRMED_ERROR };
   }
 }
 
