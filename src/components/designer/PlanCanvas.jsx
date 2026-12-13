@@ -38,7 +38,6 @@ import {
   underlayDisplaySizeIn,
   underlayRotationDeg,
   wallLength,
-  zoomToFitRect,
 } from "@/domains/roomDesigner/designerGeometry";
 import {
   applyOrthoSnap,
@@ -382,6 +381,22 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
   useEffect(() => flushGestureView, [flushGestureView]);
   const [spaceDown, setSpaceDown] = useState(false);
   const [canvasSize, setCanvasSize] = useState({ w: 0, h: 0 });
+  // The bounds, canvas size, and view the open-time fit last framed,
+  // for the resize reframe below: when the canvas changes size after
+  // the fit lands while the view is still the fit's, the same bounds
+  // are reframed at the new size so the plan stays in view. Cleared on
+  // identity change and when a zoom request takes over the view.
+  // State, not a ref: the fit blocks read and write it during render
+  // (the same adjust-state-during-render pattern as the fit itself).
+  const [fitFrame, setFitFrame] = useState(null);
+  // Interactive zoom floor while an open-time fit is in effect: a fitted
+  // scale can sit far below MIN_SCALE (a very large drawing on a small
+  // canvas), and flooring the first wheel zoom at MIN_SCALE would snap
+  // the view. Null when no fit is in effect / after a fit at or above
+  // MIN_SCALE, where the floor is exactly MIN_SCALE as before. Declared
+  // here (ahead of the zoom-request block) because that block now sets
+  // it too.
+  const [fitFloor, setFitFloor] = useState(null);
 
   // Leaving the pipe tool abandons the in-progress run. React's sanctioned
   // "adjust state during render" pattern (no effect) so we don't set state
@@ -445,13 +460,25 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
   const [appliedZoomNonce, setAppliedZoomNonce] = useState(0);
   if (zoomRequest && zoomRequest.nonce !== appliedZoomNonce && canvasSize.w > 0 && canvasSize.h > 0) {
     setAppliedZoomNonce(zoomRequest.nonce);
-    const zoomed = zoomToFitRect(zoomRequest.rect, canvasSize, {
+    // Containment-safe floor (fitViewToBounds), never MIN_SCALE: Zoom
+    // Extents on a large plan (the FCCU sample needs ~0.12-0.19, below
+    // MIN_SCALE) must frame the whole plan, not crop to its center at
+    // MIN_SCALE (#862 Check 1). fitViewToBounds derives its floor from
+    // the rect itself, so the scale can never clamp above containment.
+    const zoomed = fitViewToBounds(zoomRequest.rect, canvasSize, {
       paddingPx: 48,
-      minScale: MIN_SCALE,
       maxScale: MAX_SCALE,
     });
-    gestureTrace("setview-zoom-request", { value: { ...zoomed } });
-    setView(zoomed);
+    if (zoomed) {
+      gestureTrace("setview-zoom-request", { value: { ...zoomed } });
+      // A deliberate zoom request takes over the view: the open-time
+      // fit's resize reframe (below) must not yank it back.
+      setFitFrame(null);
+      setView(zoomed);
+      // Same interactive-floor bookkeeping as the open-time fit: an
+      // extents scale below MIN_SCALE must not snap on first wheel zoom.
+      setFitFloor(zoomed.scale < MIN_SCALE ? zoomed.scale : null);
+    }
   }
 
   // Open-time auto-fit: when a design opens (or the open design/level
@@ -491,12 +518,6 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
   // contract allows zero commits mid-burst), and the fit block below
   // reads it on every render anyway.
   const userNavRef = useRef(false);
-  // Interactive zoom floor while an open-time fit is in effect: a fitted
-  // scale can sit far below MIN_SCALE (a very large drawing on a small
-  // canvas), and flooring the first wheel zoom at MIN_SCALE would snap
-  // the view. Null when no fit is in effect / after a fit at or above
-  // MIN_SCALE, where the floor is exactly MIN_SCALE as before.
-  const [fitFloor, setFitFloor] = useState(null);
   // Settlement belongs to the current activation of an identity, not to a
   // remembered matching string: returning to an earlier identity after a
   // pending one (empty, unmeasured, or cancelled) must fit again, even
@@ -519,32 +540,35 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
     // fits again, instead of being skipped as "already settled".
     setFitSettledIdentity(null);
     setFitFloor(null);
+    setFitFrame(null);
     setView({ ...DEFAULT_VIEW });
   }
+  // Read once per render (after the identity-change reset above) for
+  // the fit condition and its trace below.
+  const userNav = userNavRef.current;
   if (
     fitSettledIdentity !== autoFitIdentity &&
     prevAutoFitIdentity === autoFitIdentity &&
     canvasSize.w > 0 &&
     canvasSize.h > 0 &&
-    !userNavRef.current
+    !userNav
   ) {
-    const fitted = fitViewToBounds(
+    const fitBounds =
       // Phone only: on a phone-width pane the fit must include deck/platform
       // outlines, or a deck past the walls on the limiting axis hangs
       // outside the visible pane. Desktop keeps designContentBounds so the
       // desktop fit is byte-identical — the structural bounds shrink it
       // (the bottom deck extends the height) and that introduced a desktop
       // deck-label x 720" collision.
-      canvasSize.w < PHONE_AUTO_FIT_BREAKPOINT_PX ? designStructuralBounds(design) : designContentBounds(design),
-      canvasSize,
-      {
-        paddingPx: canvasSize.w < PHONE_AUTO_FIT_BREAKPOINT_PX ? 24 : 48,
-        maxScale: MAX_SCALE,
-      },
-    );
+      canvasSize.w < PHONE_AUTO_FIT_BREAKPOINT_PX ? designStructuralBounds(design) : designContentBounds(design);
+    const fitted = fitViewToBounds(fitBounds, canvasSize, {
+      paddingPx: canvasSize.w < PHONE_AUTO_FIT_BREAKPOINT_PX ? 24 : 48,
+      maxScale: MAX_SCALE,
+    });
     if (fitted) {
-      gestureTrace("setview-fit-apply", { fitted: { ...fitted }, userNav: userNavRef.current, identity: autoFitIdentity, fitSettledBefore: fitSettledIdentity });
+      gestureTrace("setview-fit-apply", { fitted: { ...fitted }, userNav, identity: autoFitIdentity, fitSettledBefore: fitSettledIdentity });
       setFitSettledIdentity(autoFitIdentity);
+      setFitFrame({ bounds: fitBounds, size: { ...canvasSize }, view: fitted });
       setView(fitted);
       setFitFloor(fitted.scale < MIN_SCALE ? fitted.scale : null);
     } else if (
@@ -558,6 +582,49 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
       // keeps this from re-setting state on every render while pending.
       setView({ ...DEFAULT_VIEW });
       setFitFloor(null);
+    }
+  }
+
+  // Resize rescue: the settled fit framed its bounds at the canvas
+  // size measured when it landed. If the canvas changes size afterward
+  // (layout settling, split toggle, window resize) and the change
+  // strands the plan — its center outside the new viewport — reframe
+  // the SAME bounds at the new size so the plan is back in view: a fit
+  // computed against a pre-settle size otherwise leaves the plan
+  // off-screen (#862 Check 1). A resize that keeps the plan's center
+  // visible never reframes (the v1 contract: orientation changes and
+  // window resizes do not refit), and edits never reframe either: the
+  // stored bounds are the fit-time bounds. The view-equality gate is
+  // what ends the rescue: any pan, zoom, or zoom request moves the
+  // view off the fit's, and from then on the view is the user's. (No
+  // ref read or handler state write needed, so gesture bursts keep
+  // their zero-commit cadence.)
+  const fitCenterScreen = fitFrame
+    ? {
+        x: view.ox + (fitFrame.bounds.x + fitFrame.bounds.widthIn / 2) * view.scale,
+        y: view.oy + (fitFrame.bounds.y + fitFrame.bounds.heightIn / 2) * view.scale,
+      }
+    : null;
+  if (
+    fitSettledIdentity === autoFitIdentity &&
+    prevAutoFitIdentity === autoFitIdentity &&
+    fitFrame &&
+    view.scale === fitFrame.view.scale &&
+    view.ox === fitFrame.view.ox &&
+    view.oy === fitFrame.view.oy &&
+    canvasSize.w > 0 &&
+    canvasSize.h > 0 &&
+    (fitFrame.size.w !== canvasSize.w || fitFrame.size.h !== canvasSize.h) &&
+    (fitCenterScreen.x < 0 || fitCenterScreen.x > canvasSize.w || fitCenterScreen.y < 0 || fitCenterScreen.y > canvasSize.h)
+  ) {
+    const reframed = fitViewToBounds(fitFrame.bounds, canvasSize, {
+      paddingPx: canvasSize.w < PHONE_AUTO_FIT_BREAKPOINT_PX ? 24 : 48,
+      maxScale: MAX_SCALE,
+    });
+    if (reframed) {
+      setFitFrame({ bounds: fitFrame.bounds, size: { ...canvasSize }, view: reframed });
+      setView(reframed);
+      setFitFloor(reframed.scale < MIN_SCALE ? reframed.scale : null);
     }
   }
 

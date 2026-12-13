@@ -959,7 +959,19 @@ export default function DesignerScreen({ projectId, initialName, userId = null }
   }, [design]);
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col bg-gray-950 text-gray-100">
+    // md:max-h-screen caps the Designer at the viewport height. Without
+    // a definite-height link, the height chain (shell min-h-screen ->
+    // content column -> this root -> the palette/canvas/panel row) is
+    // content-driven: the row takes the tallest child's content height
+    // (the tool palette / right panel run ~2900px in process mode), so
+    // the canvas wrapper measures ~2900px tall while only ~790px is
+    // visible. The open-time fit and Zoom Extents then center the plan
+    // in the tall virtual canvas and the plan opens below the fold
+    // (#862 Check 1). The cap makes the row height definite; the
+    // palette and right panel scroll internally (overflow-y-auto) and
+    // the canvas measures exactly the visible size. Below md the
+    // slim-rail phone layout already fits via flex-1, untouched.
+    <div className="flex min-h-0 flex-1 flex-col bg-gray-950 text-gray-100 md:max-h-screen">
       {/* top bar: scrolls horizontally on phones so the canvas keeps its width */}
       <header className="flex items-center gap-2 overflow-x-auto border-b border-gray-800 bg-gray-900 px-3 py-2 md:gap-3 md:px-4">
         <Link href="/forge/designer" className="shrink-0 text-sm text-gray-400 hover:text-white">← Designs</Link>

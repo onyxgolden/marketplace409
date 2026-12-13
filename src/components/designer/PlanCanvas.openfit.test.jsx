@@ -341,6 +341,103 @@ describe("PlanCanvas open-time fit (all sizes)", () => {
     expect(coords(wallLine(container)).x1).toBeCloseTo(88, 6);
   });
 
+  // #862 Check 1: a fit that lands against a pre-settle canvas size
+  // (the wrapper measured far taller than its visible size while the
+  // layout chain was content-driven) framed the plan in the tall
+  // virtual canvas; at the settled size the plan sat below the fold.
+  // When a resize strands the plan's center off-screen, the settled
+  // fit reframes its stored bounds at the new size.
+  it("reframes the settled fit when a resize strands the plan off-screen", () => {
+    mockSize = { w: 1200, h: 2900 };
+    renderCanvas(largeDesign(), { autoFitKey: "p1:level1" });
+    // Fit at the tall size: scale = 1104 / 7680, second wall far below
+    // an 800px fold.
+    expect(coords(wallLine(container, 1)).y1).toBeGreaterThan(800);
+    mockSize = { w: 1200, h: 800 };
+    triggerResize();
+    // Reframed at the settled size: identical to a fit computed there.
+    const first = coords(wallLine(container, 0));
+    expect(first.x1).toBeCloseTo(88, 6);
+    expect(first.x2).toBeCloseTo(1112, 6);
+    expect(first.y1).toBeCloseTo(48, 6);
+    expect(coords(wallLine(container, 1)).y1).toBeCloseTo(752, 6);
+  });
+
+  // The v1 contract (pinned by PlanCanvas.phonefit): a resize that
+  // keeps the plan visible does not refit — orientation changes and
+  // window resizes leave the settled framing alone.
+  it("a resize that keeps the plan's center visible does not reframe", () => {
+    mockSize = { w: 1200, h: 800 };
+    renderCanvas(largeDesign(), { autoFitKey: "p1:level1" });
+    // Fit: scale 704 / 5280, plan center on screen at (600, 400).
+    mockSize = { w: 1200, h: 600 };
+    triggerResize();
+    const first = coords(wallLine(container, 0));
+    expect(first.x1).toBeCloseTo(88, 6);
+    expect(first.y1).toBeCloseTo(48, 6);
+    expect(coords(wallLine(container, 1)).y1).toBeCloseTo(752, 6);
+  });
+
+  it("a resize after a user wheel-zoom does not reframe (the view is the user's)", () => {
+    mockSize = { w: 1200, h: 800 };
+    renderCanvas(largeDesign(), { autoFitKey: "p1:level1" });
+    const svg = container.querySelector("svg");
+    act(() => {
+      svg.dispatchEvent(
+        new window.WheelEvent("wheel", {
+          bubbles: true,
+          deltaY: -100,
+          clientX: 100,
+          clientY: 100,
+        }),
+      );
+    });
+    fireFrames();
+    // Wheeled: scale 704/5280 * 1.12 around (100, 100) → ox 86.56, oy 41.76.
+    expect(coords(wallLine(container)).x1).toBeCloseTo(86.56, 3);
+    expect(coords(wallLine(container)).y1).toBeCloseTo(41.76, 3);
+    mockSize = { w: 1200, h: 600 };
+    triggerResize();
+    // No reframe: the wheeled view is untouched by the resize.
+    expect(coords(wallLine(container)).x1).toBeCloseTo(86.56, 3);
+    expect(coords(wallLine(container)).y1).toBeCloseTo(41.76, 3);
+  });
+
+  // #862 Check 1: Zoom Extents clamped its scale to MIN_SCALE (0.35),
+  // so a plan needing a smaller fit scale could never be framed — it
+  // cropped to the plan center. The zoom-request path must use the
+  // containment-safe floor and frame the whole rect.
+  it("Zoom Extents frames a plan larger than MIN_SCALE allows", () => {
+    mockSize = { w: 1200, h: 800 };
+    renderCanvas(largeDesign(), { autoFitKey: "p1:level1" });
+    renderCanvas(largeDesign(), {
+      autoFitKey: "p1:level1",
+      zoomRequest: { rect: { x: 0, y: 0, widthIn: 7680, heightIn: 5280 }, nonce: 1 },
+    });
+    const first = coords(wallLine(container, 0));
+    expect(first.x1).toBeCloseTo(88, 6);
+    expect(first.x2).toBeCloseTo(1112, 6);
+    expect(first.y1).toBeCloseTo(48, 6);
+    expect(coords(wallLine(container, 1)).y1).toBeCloseTo(752, 6);
+  });
+
+  it("a resize after a zoom request does not yank the view back to the open-time fit", () => {
+    mockSize = { w: 1200, h: 800 };
+    renderCanvas(largeDesign(), { autoFitKey: "p1:level1" });
+    renderCanvas(largeDesign(), {
+      autoFitKey: "p1:level1",
+      zoomRequest: { rect: { x: 0, y: 0, widthIn: 240, heightIn: 120 }, nonce: 1 },
+    });
+    // Zoomed to the small rect: scale 1104 / 240 = 4.6, ox 48, oy 124.
+    expect(coords(wallLine(container)).x1).toBeCloseTo(48, 6);
+    expect(coords(wallLine(container)).y1).toBeCloseTo(124, 6);
+    mockSize = { w: 1200, h: 600 };
+    triggerResize();
+    // The deliberate zoom survives the resize (no fit reframe).
+    expect(coords(wallLine(container)).x1).toBeCloseTo(48, 6);
+    expect(coords(wallLine(container)).y1).toBeCloseTo(124, 6);
+  });
+
   it("a refit after returning to A settles the new activation: later edits do not refit", () => {
     mockSize = { w: 1200, h: 800 };
     renderCanvas(largeDesign(), { autoFitKey: "A" });

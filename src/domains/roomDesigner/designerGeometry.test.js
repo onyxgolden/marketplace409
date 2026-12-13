@@ -700,6 +700,28 @@ describe("fitViewToBounds", () => {
     expect(view.oy + (bounds.y + bounds.heightIn) * view.scale).toBeLessThanOrEqual(800 - 48 + 1e-6);
   });
 
+  it("frames the FCCU sample bounds inside the viewport (bounds -> viewport contains the plan)", () => {
+    // The FCCU sample's content bounds (rooms at the extremes): x
+    // 0..640 ft, y 8..430 ft. The fitted viewport must contain the
+    // whole plan on both axes at desktop and phone sizes, at a scale
+    // below the interactive MIN_SCALE (0.35) — containment, never the
+    // interactive floor, decides the fit scale (#862 Check 1).
+    const bounds = { x: 0, y: 96, widthIn: 7680, heightIn: 5064 };
+    for (const vp of [{ w: 1400, h: 800 }, { w: 1920, h: 1080 }, { w: 390, h: 700 }]) {
+      const view = fitViewToBounds(bounds, vp, { paddingPx: vp.w < 768 ? 24 : 48 });
+      expect(view).not.toBeNull();
+      expect(view.scale).toBeLessThan(0.35);
+      const vx0 = -view.ox / view.scale;
+      const vx1 = (vp.w - view.ox) / view.scale;
+      const vy0 = -view.oy / view.scale;
+      const vy1 = (vp.h - view.oy) / view.scale;
+      expect(vx0).toBeLessThanOrEqual(bounds.x);
+      expect(vx1).toBeGreaterThanOrEqual(bounds.x + bounds.widthIn);
+      expect(vy0).toBeLessThanOrEqual(bounds.y);
+      expect(vy1).toBeGreaterThanOrEqual(bounds.y + bounds.heightIn);
+    }
+  });
+
   it("matches phoneAutoFitView on a phone-sized viewport", () => {
     const bounds = { x: 10, y: 20, widthIn: 100, heightIn: 400 };
     const phone = { w: 390, h: 700 };
