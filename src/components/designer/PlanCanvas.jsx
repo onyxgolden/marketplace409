@@ -29,6 +29,8 @@ import {
   fitViewToBounds,
   phoneLabelScreenRectForAnchor,
   phoneOverviewTagCandidates,
+  phonePolicySuppressesIndustrialText,
+  polygonArea,
   selectPhoneLabels,
   showPlanDetailLabels,
   showPlanTagLabels,
@@ -36,7 +38,6 @@ import {
   underlayDisplaySizeIn,
   underlayRotationDeg,
   wallLength,
-  zoomToFitRect,
 } from "@/domains/roomDesigner/designerGeometry";
 import {
   applyOrthoSnap,
@@ -46,7 +47,15 @@ import {
 import { measureAreaSummary } from "@/domains/roomDesigner/measureArea";
 import { formatArea } from "@/domains/roomDesigner/homeQuantities";
 import { splitWallByOpenings } from "@/domains/roomDesigner/designerThreeModel";
-import { renderSymbol2D, drawOrgChart } from "./symbolDrawRoutines";
+import { renderSymbol2D, centroid, drawOrgChart } from "./symbolDrawRoutines";
+import {
+  TIER_FONT_PX,
+  createTextMeasurer,
+  layoutPlotPlanLabels,
+  maxTierForRelativeZoom,
+  tierForRelativeZoom,
+} from "@/domains/roomDesigner/plotPlanLabelLayout";
+import { tierForEquipmentTag } from "@/domains/roomDesigner/fccuLabelTierOverrides";
 import { effectiveColor, systemLegend } from "@/domains/roomDesigner/designSystems";
 import { nearestVisibleConnectionAnchor } from "@/domains/roomDesigner/temaInstances";
 import { connectionFlangesByRun, segmentElevationsForDesign } from "@/domains/roomDesigner/pipeCrossings";
@@ -150,7 +159,7 @@ export function autoPanViewForPoint(point, size, view, margin = 16) {
   };
 }
 
-export default function PlanCanvas({ design, tool, selection, multiSelection, calibration, pendingCatalogId, pendingRoomTemplate, pendingPipe, pendingSymbol, pendingCustomShape, orthoSnap, layerVisibility, dispatch, zoomRequest, autoFitKey = null, onViewCenterChange = null }) {
+export default function PlanCanvas({ design, tool, selection, multiSelection, calibration, pendingCatalogId, pendingRoomTemplate, pendingPipe, pendingSymbol, pendingCustomShape, orthoSnap, layerVisibility, dispatch, zoomRequest, autoFitKey = null, onViewCenterChange = null, labelSourceProjectId = null }) {
   const svgRef = useRef(null);
   const wrapRef = useRef(null);
   const [view, setView] = useState({ ...DEFAULT_VIEW });
@@ -372,6 +381,22 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
   useEffect(() => flushGestureView, [flushGestureView]);
   const [spaceDown, setSpaceDown] = useState(false);
   const [canvasSize, setCanvasSize] = useState({ w: 0, h: 0 });
+  // The bounds, canvas size, and view the open-time fit last framed,
+  // for the resize reframe below: when the canvas changes size after
+  // the fit lands while the view is still the fit's, the same bounds
+  // are reframed at the new size so the plan stays in view. Cleared on
+  // identity change and when a zoom request takes over the view.
+  // State, not a ref: the fit blocks read and write it during render
+  // (the same adjust-state-during-render pattern as the fit itself).
+  const [fitFrame, setFitFrame] = useState(null);
+  // Interactive zoom floor while an open-time fit is in effect: a fitted
+  // scale can sit far below MIN_SCALE (a very large drawing on a small
+  // canvas), and flooring the first wheel zoom at MIN_SCALE would snap
+  // the view. Null when no fit is in effect / after a fit at or above
+  // MIN_SCALE, where the floor is exactly MIN_SCALE as before. Declared
+  // here (ahead of the zoom-request block) because that block now sets
+  // it too.
+  const [fitFloor, setFitFloor] = useState(null);
 
   // Leaving the pipe tool abandons the in-progress run. React's sanctioned
   // "adjust state during render" pattern (no effect) so we don't set state
@@ -435,13 +460,25 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
   const [appliedZoomNonce, setAppliedZoomNonce] = useState(0);
   if (zoomRequest && zoomRequest.nonce !== appliedZoomNonce && canvasSize.w > 0 && canvasSize.h > 0) {
     setAppliedZoomNonce(zoomRequest.nonce);
-    const zoomed = zoomToFitRect(zoomRequest.rect, canvasSize, {
+    // Containment-safe floor (fitViewToBounds), never MIN_SCALE: Zoom
+    // Extents on a large plan (the FCCU sample needs ~0.12-0.19, below
+    // MIN_SCALE) must frame the whole plan, not crop to its center at
+    // MIN_SCALE (#862 Check 1). fitViewToBounds derives its floor from
+    // the rect itself, so the scale can never clamp above containment.
+    const zoomed = fitViewToBounds(zoomRequest.rect, canvasSize, {
       paddingPx: 48,
-      minScale: MIN_SCALE,
       maxScale: MAX_SCALE,
     });
-    gestureTrace("setview-zoom-request", { value: { ...zoomed } });
-    setView(zoomed);
+    if (zoomed) {
+      gestureTrace("setview-zoom-request", { value: { ...zoomed } });
+      // A deliberate zoom request takes over the view: the open-time
+      // fit's resize reframe (below) must not yank it back.
+      setFitFrame(null);
+      setView(zoomed);
+      // Same interactive-floor bookkeeping as the open-time fit: an
+      // extents scale below MIN_SCALE must not snap on first wheel zoom.
+      setFitFloor(zoomed.scale < MIN_SCALE ? zoomed.scale : null);
+    }
   }
 
   // Open-time auto-fit: when a design opens (or the open design/level
@@ -481,12 +518,6 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
   // contract allows zero commits mid-burst), and the fit block below
   // reads it on every render anyway.
   const userNavRef = useRef(false);
-  // Interactive zoom floor while an open-time fit is in effect: a fitted
-  // scale can sit far below MIN_SCALE (a very large drawing on a small
-  // canvas), and flooring the first wheel zoom at MIN_SCALE would snap
-  // the view. Null when no fit is in effect / after a fit at or above
-  // MIN_SCALE, where the floor is exactly MIN_SCALE as before.
-  const [fitFloor, setFitFloor] = useState(null);
   // Settlement belongs to the current activation of an identity, not to a
   // remembered matching string: returning to an earlier identity after a
   // pending one (empty, unmeasured, or cancelled) must fit again, even
@@ -509,32 +540,35 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
     // fits again, instead of being skipped as "already settled".
     setFitSettledIdentity(null);
     setFitFloor(null);
+    setFitFrame(null);
     setView({ ...DEFAULT_VIEW });
   }
+  // Read once per render (after the identity-change reset above) for
+  // the fit condition and its trace below.
+  const userNav = userNavRef.current;
   if (
     fitSettledIdentity !== autoFitIdentity &&
     prevAutoFitIdentity === autoFitIdentity &&
     canvasSize.w > 0 &&
     canvasSize.h > 0 &&
-    !userNavRef.current
+    !userNav
   ) {
-    const fitted = fitViewToBounds(
+    const fitBounds =
       // Phone only: on a phone-width pane the fit must include deck/platform
       // outlines, or a deck past the walls on the limiting axis hangs
       // outside the visible pane. Desktop keeps designContentBounds so the
       // desktop fit is byte-identical — the structural bounds shrink it
       // (the bottom deck extends the height) and that introduced a desktop
       // deck-label x 720" collision.
-      canvasSize.w < PHONE_AUTO_FIT_BREAKPOINT_PX ? designStructuralBounds(design) : designContentBounds(design),
-      canvasSize,
-      {
-        paddingPx: canvasSize.w < PHONE_AUTO_FIT_BREAKPOINT_PX ? 24 : 48,
-        maxScale: MAX_SCALE,
-      },
-    );
+      canvasSize.w < PHONE_AUTO_FIT_BREAKPOINT_PX ? designStructuralBounds(design) : designContentBounds(design);
+    const fitted = fitViewToBounds(fitBounds, canvasSize, {
+      paddingPx: canvasSize.w < PHONE_AUTO_FIT_BREAKPOINT_PX ? 24 : 48,
+      maxScale: MAX_SCALE,
+    });
     if (fitted) {
-      gestureTrace("setview-fit-apply", { fitted: { ...fitted }, userNav: userNavRef.current, identity: autoFitIdentity, fitSettledBefore: fitSettledIdentity });
+      gestureTrace("setview-fit-apply", { fitted: { ...fitted }, userNav, identity: autoFitIdentity, fitSettledBefore: fitSettledIdentity });
       setFitSettledIdentity(autoFitIdentity);
+      setFitFrame({ bounds: fitBounds, size: { ...canvasSize }, view: fitted });
       setView(fitted);
       setFitFloor(fitted.scale < MIN_SCALE ? fitted.scale : null);
     } else if (
@@ -548,6 +582,49 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
       // keeps this from re-setting state on every render while pending.
       setView({ ...DEFAULT_VIEW });
       setFitFloor(null);
+    }
+  }
+
+  // Resize rescue: the settled fit framed its bounds at the canvas
+  // size measured when it landed. If the canvas changes size afterward
+  // (layout settling, split toggle, window resize) and the change
+  // strands the plan — its center outside the new viewport — reframe
+  // the SAME bounds at the new size so the plan is back in view: a fit
+  // computed against a pre-settle size otherwise leaves the plan
+  // off-screen (#862 Check 1). A resize that keeps the plan's center
+  // visible never reframes (the v1 contract: orientation changes and
+  // window resizes do not refit), and edits never reframe either: the
+  // stored bounds are the fit-time bounds. The view-equality gate is
+  // what ends the rescue: any pan, zoom, or zoom request moves the
+  // view off the fit's, and from then on the view is the user's. (No
+  // ref read or handler state write needed, so gesture bursts keep
+  // their zero-commit cadence.)
+  const fitCenterScreen = fitFrame
+    ? {
+        x: view.ox + (fitFrame.bounds.x + fitFrame.bounds.widthIn / 2) * view.scale,
+        y: view.oy + (fitFrame.bounds.y + fitFrame.bounds.heightIn / 2) * view.scale,
+      }
+    : null;
+  if (
+    fitSettledIdentity === autoFitIdentity &&
+    prevAutoFitIdentity === autoFitIdentity &&
+    fitFrame &&
+    view.scale === fitFrame.view.scale &&
+    view.ox === fitFrame.view.ox &&
+    view.oy === fitFrame.view.oy &&
+    canvasSize.w > 0 &&
+    canvasSize.h > 0 &&
+    (fitFrame.size.w !== canvasSize.w || fitFrame.size.h !== canvasSize.h) &&
+    (fitCenterScreen.x < 0 || fitCenterScreen.x > canvasSize.w || fitCenterScreen.y < 0 || fitCenterScreen.y > canvasSize.h)
+  ) {
+    const reframed = fitViewToBounds(fitFrame.bounds, canvasSize, {
+      paddingPx: canvasSize.w < PHONE_AUTO_FIT_BREAKPOINT_PX ? 24 : 48,
+      maxScale: MAX_SCALE,
+    });
+    if (reframed) {
+      setFitFrame({ bounds: fitFrame.bounds, size: { ...canvasSize }, view: reframed });
+      setView(reframed);
+      setFitFloor(reframed.scale < MIN_SCALE ? reframed.scale : null);
     }
   }
 
@@ -2075,6 +2152,16 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
   // symbol routines (see symbolDrawRoutines.jsx), which receive `scale`.
   const showDetailLabels = showPlanDetailLabels(view.scale);
 
+  // The plot-plan label engine is active for EVERY industrial design
+  // on a phone-width pane (defined here, ahead of the legacy wall/deck
+  // selector, because the engine owns ALL industrial labels while
+  // active — Finding C, PR #862 fix round 1). The full engine comment
+  // lives below with the collector; this is the same condition.
+  const labelEngineActive =
+    design?.mode === "industrial" &&
+    canvasSize.w > 0 &&
+    canvasSize.w < PHONE_AUTO_FIT_BREAKPOINT_PX;
+
   // Phone label deconfliction (Phone Slice 5): on a phone-width pane the
   // fit scale (~0.35-0.7) stays ABOVE the 0.25 hide gate, so the fixed-size
   // labels of adjacent walls still pile up (144/216/168/24/60/84/72 and the
@@ -2085,7 +2172,13 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
   // lost: tapping its wall/deck selects it (selected-first) and the
   // selection panel shows its length/material. Null on non-phone panes
   // and when detail labels are hidden — desktop behavior is untouched.
+  // Null also while the label engine is active (Finding C): the engine
+  // owns every industrial label then, and the legacy wall/deck pass
+  // must not paint a second, independently collision-free set that can
+  // overlap the engine's labels. Wall/deck identities stay recoverable
+  // by tapping the wall/deck itself (selection panel).
   const phoneLabelAccepted = useMemo(() => {
+    if (labelEngineActive) return null;
     if (!showDetailLabels) return null;
     if (!(canvasSize.w > 0 && canvasSize.w < PHONE_AUTO_FIT_BREAKPOINT_PX)) return null;
     const candidates = [];
@@ -2128,7 +2221,7 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
       });
     }
     return selectPhoneLabels(candidates, { left: 0, top: 0, right: canvasSize.w, bottom: canvasSize.h });
-  }, [showDetailLabels, canvasSize, design, toScreen, selection]);
+  }, [labelEngineActive, showDetailLabels, canvasSize, design, toScreen, selection]);
 
   // Phone whole-plot overview equipment tags (Phone Slice 5 follow-up):
   // on a phone-width pane at far-out plot scale the in-glyph symbol tags
@@ -2143,11 +2236,24 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
   // the routines coordinate with it instead of deciding independently.
   // Desktop is untouched: the policy is null unless the pane is
   // phone-width AND the scale is below the tag gate.
+  //
+  // The plot-plan label engine (below) takes precedence for industrial
+  // designs on a phone-width pane: it owns ALL industrial labels
+  // (equipment, piping, pipes, annotations, rooms) with ranked tiers
+  // and greedy deconfliction, so the overview's 12-tag kind-priority
+  // set never runs alongside it. Non-industrial designs keep the
+  // overview exactly as before. (labelEngineActive is defined above,
+  // ahead of the legacy wall/deck selector — Finding C.)
   const phoneOverviewActive =
+    !labelEngineActive &&
     !showPlanTagLabels(view.scale) &&
     canvasSize.w > 0 &&
     canvasSize.w < PHONE_AUTO_FIT_BREAKPOINT_PX;
-  const phoneLabelPolicy = phoneOverviewActive ? { mode: "phone-overview" } : undefined;
+  const phoneLabelPolicy = labelEngineActive
+    ? { mode: "label-engine" }
+    : phoneOverviewActive
+      ? { mode: "phone-overview" }
+      : undefined;
   const phoneOverviewTags = useMemo(() => {
     if (!phoneOverviewActive) return null;
     const equipment = (design.symbols || []).filter((s) => s.layer === "equipment" && s.tag);
@@ -2234,6 +2340,429 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
     lastPanPointRef.current = screen;
     scheduleGestureView({ ...gv, ox: gv.ox + (screen.x - downPoint.x), oy: gv.oy + (screen.y - downPoint.y) });
   };
+  // ---- Plot-plan label layout engine ----
+  // On a phone-width pane an industrial design's labels are owned by
+  // one deterministic, screen-space ranked greedy layout (see
+  // src/domains/roomDesigner/plotPlanLabelLayout.js): Tier 1 key
+  // equipment at fit, Tier 2 at 1.5x, Tier 3 details at 2.5x, ~5%
+  // hysteresis at the transitions. The collector below is the ONLY
+  // producer of engine candidates — never scraped from rendered SVG.
+  // The symbol routines render NO industrial text of their own while
+  // the engine is active (phoneLabelPolicy.mode === "label-engine");
+  // the engine overlay below renders the placed labels instead.
+  const [textMeasurer] = useState(() => createTextMeasurer());
+  const [labelMode, setLabelMode] = useState("all"); // "all" | "key" (session-only)
+  const [labelSearch, setLabelSearch] = useState("");
+  // Hidden-labels disclosure (Finding B, PR #862 fix round 1): the
+  // browser owns the <details> open state — no `open` prop and no
+  // onToggle state sync. A controlled `open` prop plus onToggle
+  // re-sync loses to the toggle event's timing: a summary-click
+  // toggle queued before a programmatic close re-opens the panel
+  // after Close/Find/Escape set state false (proven in jsdom, and
+  // the toggle event is queued the same way in Chromium). Escape,
+  // Close and Find therefore close the panel imperatively through
+  // this ref and return focus to the summary trigger.
+  const labelHiddenDetailsRef = useRef(null);
+  const labelHiddenSummaryRef = useRef(null);
+  const closeLabelHidden = useCallback(() => {
+    if (labelHiddenDetailsRef.current) labelHiddenDetailsRef.current.open = false;
+    labelHiddenSummaryRef.current?.focus();
+  }, []);
+  // Read-only identity disclosure for a hidden label whose source has
+  // no selection kind (annotations — Finding A, PR #862 fix round 1):
+  // { id, kind, tag, fullLabel, reason, unavailable } | null. It is
+  // set by Find, never by selection, and shows the exact full source
+  // text whether or not the layout can place the label.
+  const [labelFoundDetail, setLabelFoundDetail] = useState(null);
+  const labelFoundDetailRef = useRef(null);
+  // A recovered identity belongs to the design/level it was found
+  // under: it renders only while that autoFitKey is current, so a
+  // design switch hides it without a render-phase state clear
+  // (PR #862 fix round 2 — render-phase setState on this canvas
+  // multiplies full render passes).
+  const labelFoundDetailVisible =
+    labelFoundDetail && labelFoundDetail.forKey === autoFitKey ? labelFoundDetail : null;
+  // Permanent dismissal on a committed key change: the forKey check
+  // above only HIDES the disclosure under another design/level —
+  // without destroying the state, switching back (A->B->A) would
+  // resurrect a recovery the user never re-asked for, possibly for a
+  // label whose state changed in the meantime. Destroy it with
+  // React's sanctioned render-phase adjustment (the prevTool pattern
+  // above): it re-renders once before commit, and only on a design/
+  // level switch — never per frame, so it cannot multiply the
+  // per-pass cost the tier derivation below avoids.
+  const [labelFoundKeySeen, setLabelFoundKeySeen] = useState(autoFitKey);
+  if (labelFoundKeySeen !== autoFitKey) {
+    setLabelFoundKeySeen(autoFitKey);
+    setLabelFoundDetail(null);
+  }
+  // Focus the identity disclosure as soon as Find opens it, so a
+  // keyboard/screen-reader user lands on the recovered text.
+  useEffect(() => {
+    if (labelFoundDetailVisible && labelFoundDetailRef.current) labelFoundDetailRef.current.focus();
+  }, [labelFoundDetailVisible]);
+  // The fit scale this pane's open-time auto-fit computes (same bounds,
+  // padding and maxScale as the auto-fit above): the tier thresholds
+  // are relative to it, so a resize re-derives them from the new fit.
+  const labelFitScale = useMemo(() => {
+    if (!labelEngineActive) return null;
+    const bounds = designStructuralBounds(design);
+    if (!bounds || !(canvasSize.w > 0) || !(canvasSize.h > 0)) return null;
+    return fitViewToBounds(bounds, canvasSize, { paddingPx: 24, maxScale: MAX_SCALE })?.scale ?? null;
+  }, [labelEngineActive, design, canvasSize]);
+  const labelRelativeZoom = labelFitScale && view.scale > 0 ? view.scale / labelFitScale : 1;
+  // Hysteresis-aware settled tier. The hysteresis memory lives in a
+  // ref synced after commit, NOT in render-phase setState: the tier
+  // is derived during render from the last committed tier, so a tier
+  // transition costs no extra render pass. (The previous render-time
+  // setState adjustment forced a second full pass on mount and on
+  // every transition; multiplied by this canvas's per-pass cost, the
+  // fitted paint starved in the 2026-12-12 live check — blank
+  // canvas, PR #862 fix round 2.) Semantics unchanged: a new
+  // design/level starts from Tier 1, then the tier moves only across
+  // the 5% hysteresis bands, so a pinch settling near a threshold
+  // does not flicker tiers.
+  /* eslint-disable react-hooks/refs -- deliberate (PR #862 FR2, accepted at review): the tier derives during render from the last COMMITTED tier. The ref is written only in the effect below (post-commit), so the read is stable across re-renders; holding the tier in state instead would cost an extra render pass on every tier transition — multiplied by this canvas's per-pass cost, that starved the fitted paint in the 2026-12-12 live check. */
+  const labelTierRef = useRef({ key: null, tier: 1 });
+  const committedLabelTier = labelTierRef.current;
+  const labelPrevTier = committedLabelTier.key === autoFitKey ? committedLabelTier.tier : 1;
+  const labelMaxTier =
+    labelEngineActive && labelFitScale
+      ? tierForRelativeZoom(labelRelativeZoom, labelPrevTier)
+      : labelPrevTier;
+  useEffect(() => {
+    labelTierRef.current = { key: autoFitKey, tier: labelMaxTier };
+  }, [autoFitKey, labelMaxTier]);
+  const labelEffectiveMaxTier = labelMode === "key" ? Math.min(labelMaxTier, 1) : labelMaxTier;
+  /* eslint-enable react-hooks/refs */
+  // One collector for every eligible industrial label. Candidate shape
+  // follows plotPlanLabelLayout.js; the stable id is kind + source id +
+  // role, never display text. Excluded, by design: ruler/HUD text,
+  // drag ghosts, selection hints and transient drafting overlays (none
+  // of those are industrial labels). Furniture/building/site/MEP text
+  // is not collected — those routines never check the policy and keep
+  // rendering their own labels (house plans are not industrial).
+  const labelCandidates = useMemo(() => {
+    if (!labelEngineActive) return [];
+    const list = [];
+    const glyphAnchor = (inst, symbol) => {
+      const c = toScreen({ x: inst.x, y: inst.y });
+      return {
+        x: c.x,
+        y: c.y,
+        halfW: (((inst.widthIn ?? symbol.widthIn ?? 24) * view.scale) / 2) || 0,
+        halfH: (((inst.depthIn ?? symbol.depthIn ?? 24) * view.scale) / 2) || 0,
+      };
+    };
+    for (const inst of design.symbols || []) {
+      if (!layerVisible(inst.layer)) continue;
+      const symbol = findSymbol(inst.domain, inst.symbolId) || {
+        id: inst.symbolId || "unknown",
+        label: inst.symbolId || "Unknown",
+        widthIn: 24,
+        depthIn: 24,
+      };
+      const anchor = glyphAnchor(inst, symbol);
+      const plan = { x: inst.x, y: inst.y };
+      if (inst.layer === "equipment" && inst.tag) {
+        const { tier, rank } = tierForEquipmentTag({ sourceProjectId: labelSourceProjectId, tag: inst.tag });
+        const fullLabel = `${inst.tag} — ${symbol.label || inst.symbolId}`;
+        list.push({
+          id: `equipment-tag:${inst.id}`,
+          kind: "equipment-tag",
+          tier,
+          rank,
+          tag: inst.tag,
+          fullLabel,
+          text: inst.tag,
+          fontSizePx: TIER_FONT_PX[tier] || 12,
+          fontWeight: 700,
+          anchor,
+          segment: null,
+          sourceId: inst.id,
+          sourceKind: "symbol",
+          source: { plan },
+        });
+        if (symbol.label && symbol.label !== inst.tag) {
+          list.push({
+            id: `symbol-caption:${inst.id}`,
+            kind: "symbol-caption",
+            tier: 3,
+            rank: 0,
+            tag: inst.tag,
+            fullLabel,
+            text: symbol.label,
+            fontSizePx: 12,
+            fontWeight: 400,
+            anchor,
+            segment: null,
+            sourceId: inst.id,
+            sourceKind: "symbol",
+            source: { plan },
+          });
+        }
+      } else if (inst.tag) {
+        // Piping symbol (valve, hydrant, reducer…): Tier 3 tag + caption.
+        const fullLabel = `${inst.tag} — ${symbol.label || inst.symbolId}`;
+        list.push({
+          id: `symbol-tag:${inst.id}`,
+          kind: "symbol-tag",
+          tier: 3,
+          rank: 0,
+          tag: inst.tag,
+          fullLabel,
+          text: inst.tag.slice(0, 12),
+          fontSizePx: 12,
+          fontWeight: 700,
+          anchor,
+          segment: null,
+          sourceId: inst.id,
+          sourceKind: "symbol",
+          source: { plan },
+        });
+        if (symbol.label && symbol.label !== inst.tag) {
+          list.push({
+            id: `symbol-caption:${inst.id}`,
+            kind: "symbol-caption",
+            tier: 3,
+            rank: 0,
+            tag: inst.tag,
+            fullLabel,
+            text: symbol.label,
+            fontSizePx: 12,
+            fontWeight: 400,
+            anchor,
+            segment: null,
+            sourceId: inst.id,
+            sourceKind: "symbol",
+            source: { plan },
+          });
+        }
+      }
+    }
+    for (const run of design.pipes || []) {
+      if (!layerVisible(run.layer)) continue;
+      const seg = longestPipeSegment(run.points);
+      if (!seg || seg.length < 1) continue;
+      const a = toScreen(seg.a);
+      const b = toScreen(seg.b);
+      const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+      let angle = (Math.atan2(b.y - a.y, b.x - a.x) * 180) / Math.PI;
+      if (angle > 90) angle -= 180;
+      if (angle < -90) angle += 180;
+      const text = `${run.underground ? "UG · " : ""}${feetInchesLabel(seg.length)} ⌀${run.diameterIn}″`;
+      list.push({
+        id: `pipe-label:${run.id}`,
+        kind: "pipe-label",
+        tier: 3,
+        rank: 0,
+        tag: run.id,
+        fullLabel: `Pipe ${run.id} — ${run.service || "pipe"} · ⌀${run.diameterIn ?? "?"}″`,
+        text,
+        fontSizePx: 12,
+        fontWeight: 600,
+        anchor: { x: mid.x, y: mid.y, halfW: 0, halfH: 0 },
+        segment: { angleDeg: angle, lengthPx: Math.hypot(b.x - a.x, b.y - a.y) },
+        sourceId: run.id,
+        sourceKind: "pipe",
+        source: { plan: { x: (seg.a.x + seg.b.x) / 2, y: (seg.a.y + seg.b.y) / 2 } },
+      });
+    }
+    for (const a of design.annotations || []) {
+      if (!a || a.kind !== "label" || !Array.isArray(a.points) || a.points.length === 0) continue;
+      const p = toScreen(a.points[0]);
+      list.push({
+        id: `annotation:${a.id}`,
+        kind: "annotation",
+        tier: 3,
+        rank: 0,
+        tag: a.text || "",
+        fullLabel: a.text || a.id,
+        text: a.text || "",
+        fontSizePx: 13,
+        fontWeight: 400,
+        anchor: { x: p.x, y: p.y, halfW: 0, halfH: 0 },
+        segment: null,
+        sourceId: a.id,
+        sourceKind: "annotation",
+        source: { plan: a.points[0] },
+      });
+    }
+    for (const room of design.rooms || []) {
+      if (!room || !Array.isArray(room.polygon) || room.polygon.length < 3) continue;
+      const c = toScreen(centroid(room.polygon));
+      const area = polygonArea(room.polygon) / 144;
+      const plan = centroid(room.polygon);
+      list.push({
+        id: `room-label:${room.id}`,
+        kind: "room-label",
+        tier: 3,
+        rank: 0,
+        tag: room.label,
+        fullLabel: room.label,
+        text: room.label,
+        fontSizePx: 13,
+        fontWeight: 600,
+        anchor: { x: c.x, y: c.y, halfW: 0, halfH: 0 },
+        segment: null,
+        sourceId: room.id,
+        sourceKind: "room",
+        source: { plan },
+      });
+      list.push({
+        id: `room-area:${room.id}`,
+        kind: "room-area",
+        tier: 3,
+        rank: 0,
+        tag: room.label,
+        fullLabel: `${room.label} — ${area.toFixed(0)} sq ft`,
+        text: `${area.toFixed(0)} sq ft`,
+        fontSizePx: 12,
+        fontWeight: 400,
+        anchor: { x: c.x, y: c.y + 16, halfW: 0, halfH: 0 },
+        segment: null,
+        sourceId: room.id,
+        sourceKind: "room",
+        source: { plan },
+      });
+    }
+    return list;
+  }, [labelEngineActive, design, toScreen, view.scale, labelSourceProjectId, layerVisible]);
+  /* eslint-disable react-hooks/refs -- no ref is read here; the compiler's taint tracking carries the committed-tier derivation above (see its disable) into labelEffectiveMaxTier. */
+  const labelLayout = useMemo(() => {
+    if (!labelEngineActive || labelCandidates.length === 0) return null;
+    return layoutPlotPlanLabels({
+      candidates: labelCandidates,
+      viewport: { left: 0, top: 0, right: canvasSize.w, bottom: canvasSize.h },
+      maxTier: labelEffectiveMaxTier,
+      measureTextWidth: textMeasurer.measure,
+    });
+  }, [labelEngineActive, labelCandidates, canvasSize, labelEffectiveMaxTier, textMeasurer]);
+  /* eslint-enable react-hooks/refs */
+  // Every label the layout did not place, with the reason it was
+  // withheld — "collision" (eligible at this zoom, no legal spot) or
+  // "tier" (not eligible at this zoom). The disclosure lists exactly
+  // these, never a count of labels that merely do not exist; the two
+  // reasons are shown separately so a Tier 2 tag hidden by zoom is
+  // never confused with a Tier 1 tag hidden by collision.
+  const labelHidden = useMemo(() => {
+    if (!labelLayout) return [];
+    return [...labelLayout.withheld, ...labelLayout.tierHidden];
+  }, [labelLayout]);
+  const labelHiddenByCollision = useMemo(
+    () => labelHidden.filter((h) => h.reason === "collision"),
+    [labelHidden],
+  );
+  const labelHiddenByTier = useMemo(
+    () => labelHidden.filter((h) => h.reason === "tier"),
+    [labelHidden],
+  );
+  const labelHiddenFiltered = useMemo(() => {
+    const q = labelSearch.trim().toLowerCase();
+    if (!q) return labelHidden;
+    return labelHidden.filter((h) => `${h.fullLabel || ""} ${h.tag || ""}`.toLowerCase().includes(q));
+  }, [labelHidden, labelSearch]);
+  // Find (read-only): select the hidden label's source object and centre
+  // it at a scale that reveals its tier — fit for Tier 1, 1.6x fit for
+  // Tier 2, 2.6x fit for Tier 3 — clamped to [fitScale, MAX_SCALE].
+  // Marks user navigation so the open-time auto-fit never re-fits over
+  // it. No design mutation, no undo entry.
+  //
+  // Finding A (PR #862 fix round 1): not every persistent label has
+  // a selection kind. Annotations have no reducer SELECT kind (do not
+  // invent one), so for them — and any other nonselectable persistent
+  // label — Find shows a read-only identity disclosure with the exact
+  // full source text instead of selecting, whether or not the layout
+  // can place the label. If the source is gone from the design, the
+  // disclosure says so honestly and nothing is selected: a
+  // missing-source label never resolves to a different object.
+  const findLabel = (candidate) => {
+      const plan = candidate?.source?.plan;
+      if (!plan || !labelFitScale) return;
+      const factor = candidate.tier === 3 ? 2.6 : candidate.tier === 2 ? 1.6 : 1.0;
+      const scale = Math.min(MAX_SCALE, Math.max(labelFitScale, labelFitScale * factor));
+      setView({
+        scale,
+        ox: canvasSize.w / 2 - plan.x * scale,
+        oy: canvasSize.h / 2 - plan.y * scale,
+      });
+      // eslint-disable-next-line react-hooks/immutability -- gesture bookkeeping ref, written from event handlers exactly like onWheel's userNavRef write; Find centres the view, so it must cancel the pending fit the same way.
+      userNavRef.current = true;
+      if (candidate.sourceKind === "symbol" || candidate.sourceKind === "pipe" || candidate.sourceKind === "room") {
+        dispatch({ type: "SELECT", selection: { kind: candidate.sourceKind, id: candidate.sourceId } });
+        setLabelFoundDetail(null);
+        return;
+      }
+      const stillExists =
+        candidate.sourceKind === "annotation"
+          ? (design.annotations || []).some((a) => a.id === candidate.sourceId)
+          : false;
+      setLabelFoundDetail({
+        id: candidate.id,
+        kind: candidate.kind,
+        tag: candidate.tag,
+        fullLabel: candidate.fullLabel || candidate.tag,
+        reason: candidate.reason,
+        unavailable: !stillExists,
+        forKey: autoFitKey,
+      });
+  };
+  // Shared pointer handlers for EVERY tappable tag on this canvas —
+  // phone-overview tags and label-engine tags alike (#869 contract,
+  // unified at the PR #862 transplant so the two tag kinds can never
+  // drift apart): the tag is the touch target, tapping selects its
+  // object, and a drag starting on the tag pans from the DOWN point.
+  // Explicit pan intent (middle button, Pan tool, Space held) is
+  // navigation, not selection: it arms the pan at the down point
+  // without dispatching SELECT (dispatching first would silently
+  // reselect under a drag that only meant to move the view). A plain
+  // left-button / touch press selects at down — the preexisting
+  // canvas policy, so a touch drag from a tag keeps its object
+  // selected — and arms its pan on move via maybeArmTagPan
+  // (canvas-level move handler with svg capture; the tag's own
+  // onPointerMove is the no-capture fallback). A fresh press clears
+  // any stale capture-loss flag for its pointerId (ids are reused
+  // after release; the svg-level down handler never fires for a tag
+  // press) and records the drag owner. Pointer capture lives on the
+  // stable svg, not the transient tag <g>: the tag can disappear
+  // mid-drag (threshold, collision filtering, selection change) and
+  // removal would release a tag-owned capture, losing pointerup
+  // outside the canvas and stranding the drag refs. Read-only:
+  // selection only, no edits.
+  // Plain function (not useCallback): the handlers must see the
+  // current render's drag/tool/spaceDown state through
+  // maybeArmTagPan — a memoized binder could arm a pan against a
+  // stale drag.
+  const bindTagPointerHandlers = (selection) => ({
+      onPointerDown: (e) => {
+        e.stopPropagation();
+        deadPointersRef.current.delete(e.pointerId);
+        dragPointerRef.current = e.pointerId;
+        tagDragStart.current = { pointerId: e.pointerId, x: e.clientX, y: e.clientY };
+        tagPanArmedRef.current = null;
+        const explicitPan = e.button === 1 || tool === "pan" || spaceDown;
+        if (!explicitPan) {
+          dispatch({ type: "SELECT", selection });
+        }
+        if (explicitPan) {
+          const gv = gestureView();
+          const start = eventPoint(e);
+          tagPanArmedRef.current = e.pointerId;
+          setDrag({ kind: "pan", start, ox: gv.ox, oy: gv.oy });
+          lastPanPointRef.current = start;
+          gestureTrace("pan-start", { drag: { kind: "pan", start: { ...start }, ox: gv.ox, oy: gv.oy }, gestureView: { ...gv }, tag: true });
+        }
+        try {
+          svgRef.current?.setPointerCapture(e.pointerId);
+        } catch {
+          // Not implemented (jsdom) — the tag's own onPointerMove
+          // remains as the no-capture fallback arming path.
+        }
+      },
+      onPointerMove: (e) => {
+        maybeArmTagPan(e);
+      },
+  });
 
   // Render the accepted overview tags above the glyphs: one short tag per
   // accepted equipment symbol, on a dark halo so it stays legible over the
@@ -2256,75 +2785,7 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
           <g
             key={t.id}
             style={{ cursor: "pointer" }}
-            onPointerDown={(e) => {
-              e.stopPropagation();
-              // FR1/FR2: a fresh press starts a new gesture for this
-              // pointer — clear a stale capture-loss flag (pointerIds
-              // are reused after release; the svg-level down handler
-              // never fires for a tag press) and record the drag owner
-              // (see dragPointerRef).
-              deadPointersRef.current.delete(e.pointerId);
-              dragPointerRef.current = e.pointerId;
-              tagDragStart.current = { pointerId: e.pointerId, x: e.clientX, y: e.clientY };
-              tagPanArmedRef.current = null;
-              // FR1 P1 (selection side effect): explicit pan intent
-              // (middle button, Pan tool, Space held) is navigation, not
-              // selection — the canvas-level pan branch in
-              // handlePointerDownAction returns without SELECT, and a tag
-              // press must match. Dispatching SELECT first silently
-              // reselects the tag's symbol (and swaps the RightPanel)
-              // under a drag that only meant to move the view. A plain
-              // left-button / touch press still selects at down: that is
-              // the preexisting canvas policy — a touch pan from a hit
-              // selects it (see handlePointerDownAction) — so a touch
-              // drag from a tag keeps the tag's symbol selected; only
-              // explicit pan intent skips selection.
-              const explicitPan = e.button === 1 || tool === "pan" || spaceDown;
-              if (!explicitPan) {
-                dispatch({ type: "SELECT", selection: { kind: "symbol", id: t.symbolId } });
-              }
-              // Explicit pan intent starts the drag at the DOWN point,
-              // exactly like the canvas-level pan branch in
-              // handlePointerDownAction: middle button, the Pan tool, or a
-              // held Space bar. A plain left-button / touch press stays
-              // tap-select — its pan arms on move, below.
-              if (explicitPan) {
-                const gv = gestureView();
-                const start = eventPoint(e);
-                tagPanArmedRef.current = e.pointerId;
-                setDrag({ kind: "pan", start, ox: gv.ox, oy: gv.oy });
-                lastPanPointRef.current = start;
-                gestureTrace("pan-start", { drag: { kind: "pan", start: { ...start }, ox: gv.ox, oy: gv.oy }, gestureView: { ...gv }, tag: true });
-              }
-              // FR1 P1 (capture lifecycle): capture the pointer on the
-              // STABLE svg, not on the transient tag <g>. The tag can
-              // disappear mid-drag (wheel/pinch threshold, collision
-              // filtering, selection change) and removal releases a
-              // capture owned by the tag — pointerup outside the canvas
-              // can then be lost and drag refs survive as a stuck drag.
-              // The svg outlives the tag, so capture survives tag
-              // visibility changes, and the svg's onPointerLeave guard
-              // checks hasPointerCapture on the same element — a
-              // consistent guard. (The canvas-level down handler
-              // captures on the svg the same way; the tag swallows
-              // that down, so it captures here instead. Touch already
-              // has implicit capture; this covers the mouse.)
-              try {
-                svgRef.current?.setPointerCapture(e.pointerId);
-              } catch {
-                // Not implemented (jsdom) — gestures still work; the
-                // tag's own onPointerMove remains as the no-capture
-                // fallback arming path (see maybeArmTagPan).
-              }
-            }}
-            onPointerMove={(e) => {
-              // No-capture fallback only: with capture on the svg, moves
-              // retarget to the svg and the canvas-level onPointerMove
-              // arms the pan (see maybeArmTagPan). When capture is
-              // unavailable (jsdom), moves still target the tag and this
-              // arms them. Idempotent via tagPanArmedRef.
-              maybeArmTagPan(e);
-            }}
+            {...bindTagPointerHandlers({ kind: "symbol", id: t.symbolId })}
           >
             <rect
               x={t.screenX - t.widthPx / 2}
@@ -2350,6 +2811,76 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
             </text>
           </g>
         ))}
+      </g>
+    );
+  };
+
+  // Render the engine's placed labels above the glyphs. Each label is
+  // the text the layout computed, at the font size its tier requires
+  // (Tier 1 13px, Tier 2/3 12px — never smaller), with a narrow ~2px
+  // halo (paintOrder="stroke") so it stays legible over the dense
+  // cluster. data-label-kind classifies each text for the geometry
+  // guard, exactly like the routines' own labels did; data-tier records
+  // the tier that placed it. A label placed below its glyph carries a
+  // thin leader back to a small dot on the glyph's edge (at most four
+  // leaders per viewport — the layout enforces the cap). Rotated pipe
+  // labels carry their angle as an SVG rotate about the text anchor.
+  // Tap behaviour is bindTagPointerHandlers above (shared with the
+  // overview tags);
+  // annotations are not selectable, so they carry no handlers.
+  const renderLabelEngineTags = () => {
+    if (!labelLayout || labelLayout.placed.length === 0) return null;
+    return (
+      <g key="label-engine-tags" data-label-engine-tags>
+        {labelLayout.placed.map((p) => {
+          const selectable =
+            p.sourceKind === "symbol" || p.sourceKind === "pipe" || p.sourceKind === "room";
+          const tap = selectable
+            ? bindTagPointerHandlers({ kind: p.sourceKind, id: p.sourceId })
+            : {};
+          return (
+            <g key={p.id} style={selectable ? { cursor: "pointer" } : undefined} {...tap}>
+              {p.leader && (
+                <g pointerEvents="none">
+                  <line
+                    x1={p.leader.x1}
+                    y1={p.leader.y1}
+                    x2={p.leader.x2}
+                    y2={p.leader.y2}
+                    stroke="#e2e8f0"
+                    strokeWidth={1}
+                  />
+                  <circle cx={p.leader.dotX} cy={p.leader.dotY} r={1.5} fill="#e2e8f0" />
+                </g>
+              )}
+              <text
+                x={p.textX}
+                y={p.textY}
+                textAnchor="middle"
+                fontSize={p.fontSizePx}
+                fontWeight={p.fontWeight}
+                fill={p.kind === "equipment-tag" ? "#fde68a" : p.kind === "annotation" ? "#94a3b8" : "#e0f2fe"}
+                stroke="#0f172a"
+                strokeWidth={2}
+                paintOrder="stroke"
+                strokeLinejoin="round"
+                data-label-kind={p.kind}
+                data-tier={p.tier}
+                data-symbol-id={p.sourceKind === "symbol" ? p.sourceId : undefined}
+                data-run-id={p.sourceKind === "pipe" ? p.sourceId : undefined}
+                data-room-id={p.sourceKind === "room" ? p.sourceId : undefined}
+                data-annotation-id={p.sourceKind === "annotation" ? p.sourceId : undefined}
+                transform={
+                  p.position === "rotated" && Number.isFinite(p.angleDeg)
+                    ? `rotate(${p.angleDeg.toFixed(1)} ${p.textX} ${p.textY})`
+                    : undefined
+                }
+              >
+                {p.text}
+              </text>
+            </g>
+          );
+        })}
       </g>
     );
   };
@@ -2413,8 +2944,11 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
           fill="rgba(160,116,74,0.12)" stroke={color} strokeWidth={thicknessPx} strokeDasharray="10 6" />
         {/* Deck label — a detail label, hidden at fit-to-view scales; on a
             phone pane the selector may withhold it when it would collide or
-            clip (tapping the deck selects it, selected-first). */}
-        {showDetailLabels && (!phoneLabelAccepted || phoneLabelAccepted.has(`deck:${deck.id}`)) && (
+            clip (tapping the deck selects it, selected-first). While the
+            label engine is active the deck text stays off entirely
+            (Finding C): the engine owns every industrial label and the
+            legacy pass must not paint a second set that can overlap it. */}
+        {showDetailLabels && !labelEngineActive && (!phoneLabelAccepted || phoneLabelAccepted.has(`deck:${deck.id}`)) && (
           <text x={x + 6} y={y + 16} fontSize={13} fontWeight={600} fill={color} data-label-kind="deck-label" data-deck-id={deck.id}>
             {`${DECK_MATERIALS[deck.material]?.label || "Deck"}, top ${deck.dropIn}″ below threshold`}
           </text>
@@ -2472,8 +3006,12 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
               <line x1={t2a.x} y1={t2a.y} x2={t2b.x} y2={t2b.y} strokeWidth={1.5} />
               {/* Dimension text — on a phone pane the selector may withhold
                   it when it would collide or clip; the line stays, and
-                  tapping the wall selects it (selected-first). */}
-              {(!phoneLabelAccepted || phoneLabelAccepted.has(`wall:${wall.id}`)) && (
+                  tapping the wall selects it (selected-first). While the
+                  label engine is active the dimension text stays off
+                  entirely (Finding C): the engine owns every industrial
+                  label and the legacy pass must not paint a second set
+                  that can overlap it. */}
+              {!labelEngineActive && (!phoneLabelAccepted || phoneLabelAccepted.has(`wall:${wall.id}`)) && (
               <text
                 x={lp.x} y={lp.y}
                 textAnchor="middle"
@@ -2602,7 +3140,11 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
   // served the old flange geometry while the memoized elevation path
   // already used the new generation (D2 fix-round Gate 3). Calling the
   // domain function directly every render keeps the two paths in lockstep.
-  // Same flange objects, same order.
+  // Same flange objects, same order. (The per-pipe scan this replaced
+  // measured ~930ms/pass on the FCCU plot and starved the fitted
+  // paint in the 2026-12-12 live check — PR #862 fix round 2; the
+  // in-branch useMemo hoist from that round was retired in favour of
+  // this domain-level grouping at transplant.)
   const flangesByRun = connectionFlangesByRun(design);
   // dimension label (length + diameter) on its longest segment. Selected
   // runs show draggable vertex handles.
@@ -2690,8 +3232,10 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
           );
         })}
         {/* Pipe dimension label — a detail label, hidden at fit-to-view
-            scales, where dozens of them stack into an unreadable pile. */}
-        {showDetailLabels && label}
+            scales, where dozens of them stack into an unreadable pile.
+            While a phone label policy owns industrial text, the policy's
+            overlay renders it deconflicted instead. */}
+        {showDetailLabels && !phonePolicySuppressesIndustrialText(phoneLabelPolicy) && label}
         {isSelected &&
           (run.points || []).map((v, i) => {
             const s = toScreen(v);
@@ -2773,7 +3317,9 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
             const p = pts[0];
             // VSDX annotation label — a detail label, hidden at
             // fit-to-view scales; the annotation path itself still draws.
-            return showDetailLabels ? (
+            // While a phone label policy owns industrial text, the
+            // policy's overlay renders it deconflicted instead.
+            return showDetailLabels && !phonePolicySuppressesIndustrialText(phoneLabelPolicy) ? (
               <text key={a.id} x={p.x} y={p.y} fontSize={13} fill="#94a3b8" textAnchor="middle" data-label-kind="annotation" data-annotation-id={a.id}>
                 {a.text || ""}
               </text>
@@ -3338,6 +3884,7 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
         {(design.orgCharts || []).map(renderOrgChart)}
         {(design.sheets || []).map(renderSheet)}
         {renderPhoneOverviewTags()}
+        {renderLabelEngineTags()}
         {renderPipePreview()}
         {renderGhost()}
         {renderResizeHandles()}
@@ -3444,6 +3991,151 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
         {renderCrosshair()}
       </svg>
       <SystemsLegend design={design} narrow={canvasSize.w > 0 && canvasSize.w < PHONE_AUTO_FIT_BREAKPOINT_PX} />
+      {labelEngineActive && labelLayout && (
+        <div
+          className="pointer-events-none absolute right-3 top-3 z-10 flex flex-col items-end gap-2"
+          data-testid="label-engine-controls"
+        >
+          <div className="pointer-events-auto flex items-center gap-1 rounded bg-gray-900/85 px-2 py-1 text-xs text-gray-300">
+            <span className="font-semibold">Labels:</span>
+            <button
+              onClick={() => setLabelMode("all")}
+              aria-pressed={labelMode === "all"}
+              title="Show all label tiers allowed at this zoom"
+              className={`min-h-[44px] rounded px-3 font-semibold ${
+                labelMode === "all" ? "bg-emerald-600 text-white" : "bg-gray-700 text-gray-300 hover:bg-gray-600"
+              }`}
+            >
+              All
+            </button>
+            <button
+              onClick={() => setLabelMode("key")}
+              aria-pressed={labelMode === "key"}
+              title="Show key (Tier 1) labels only"
+              className={`min-h-[44px] rounded px-3 font-semibold ${
+                labelMode === "key" ? "bg-emerald-600 text-white" : "bg-gray-700 text-gray-300 hover:bg-gray-600"
+              }`}
+            >
+              Key only
+            </button>
+          </div>
+          {labelHidden.length > 0 && (
+            // Finding B (PR #862 fix round 1): the disclosure is
+            // closed imperatively — Escape and the Close button shut it
+            // and return focus to the summary trigger, and Find closes
+            // it so the panel never obstructs the newly centred object.
+            // Every tap target in it is ≥44px. The panel is
+            // width/height capped so it stays inside a 360px pane and
+            // scrolls. (The browser owns the open state — see the
+            // closeLabelHidden comment above — so there is no `open`
+            // prop and no onToggle here.)
+            <details
+              ref={labelHiddenDetailsRef}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  e.stopPropagation();
+                  closeLabelHidden();
+                }
+              }}
+              className="pointer-events-auto max-h-[min(22rem,62vh)] w-[min(16rem,calc(100vw-5rem))] overflow-y-auto rounded bg-gray-900/90 px-3 py-2 text-xs text-gray-200 shadow"
+            >
+              <summary ref={labelHiddenSummaryRef} className="flex min-h-[44px] cursor-pointer items-center font-semibold">
+                Hidden labels ({labelHidden.length})
+              </summary>
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={closeLabelHidden}
+                  aria-label="Close hidden labels"
+                  className="min-h-[44px] rounded bg-gray-700 px-3 font-semibold text-gray-200 hover:bg-gray-600"
+                >
+                  Close
+                </button>
+              </div>
+              <p className="mt-1 text-gray-400">
+                {labelHiddenByCollision.length} hidden by collision · {labelHiddenByTier.length} hidden by zoom tier
+              </p>
+              <input
+                value={labelSearch}
+                onChange={(e) => setLabelSearch(e.target.value)}
+                placeholder="Search hidden labels"
+                aria-label="Search hidden labels"
+                className="mt-2 min-h-[44px] w-full rounded bg-gray-800 px-2 py-1 text-xs text-gray-100 placeholder:text-gray-500"
+              />
+              <ul className="mt-2 max-h-80 space-y-1 overflow-y-auto">
+                {labelHiddenFiltered.map((h) => (
+                  <li key={h.id} className="flex min-h-[44px] items-center gap-2">
+                    <button
+                      onClick={() => {
+                        findLabel(h);
+                        // Close the panel so it never obstructs the
+                        // newly centred object. Selectable kinds return
+                        // focus to the disclosure trigger; annotations
+                        // open the identity disclosure instead, which
+                        // the focus effect above moves focus into.
+                        if (h.sourceKind === "symbol" || h.sourceKind === "pipe" || h.sourceKind === "room") {
+                          closeLabelHidden();
+                        } else if (labelHiddenDetailsRef.current) {
+                          labelHiddenDetailsRef.current.open = false;
+                        }
+                      }}
+                      title={`Find ${h.fullLabel || h.tag} on the plan`}
+                      className="min-h-[44px] shrink-0 rounded bg-gray-700 px-3 font-semibold text-gray-200 hover:bg-gray-600"
+                    >
+                      Find
+                    </button>
+                    <span className="min-w-0 flex-1 truncate" title={h.fullLabel || h.tag}>
+                      {h.fullLabel || h.tag}
+                    </span>
+                    <span className="shrink-0 text-gray-500">
+                      {h.reason === "tier" ? "zoom" : "collision"}
+                    </span>
+                  </li>
+                ))}
+                {labelHiddenFiltered.length === 0 && (
+                  <li className="text-gray-500">No hidden labels match “{labelSearch}”.</li>
+                )}
+              </ul>
+            </details>
+          )}
+          {labelFoundDetailVisible && (
+            // Finding A (PR #862 fix round 1): read-only identity
+            // disclosure for a hidden label whose source has no
+            // selection kind (annotations). Shows the exact full source
+            // text immediately on Find, whether or not the layout can
+            // place the label; the drawing is untouched and no SELECT
+            // is ever dispatched for it.
+            <div
+              ref={labelFoundDetailRef}
+              tabIndex={-1}
+              role="status"
+              data-testid="label-found-detail"
+              className="pointer-events-auto w-[min(16rem,calc(100vw-5rem))] rounded bg-gray-900/90 px-3 py-2 text-xs text-gray-200 shadow outline-none"
+            >
+              {labelFoundDetailVisible.unavailable ? (
+                <p className="break-words">
+                  “{labelFoundDetailVisible.fullLabel}” is no longer in the design — nothing was selected.
+                </p>
+              ) : (
+                <>
+                  <p className="font-semibold break-words">{labelFoundDetailVisible.fullLabel}</p>
+                  <p className="mt-1 text-gray-400">
+                    {labelFoundDetailVisible.kind} · hidden by {labelFoundDetailVisible.reason === "tier" ? "zoom tier" : "collision"}
+                  </p>
+                </>
+              )}
+              <button
+                type="button"
+                onClick={() => setLabelFoundDetail(null)}
+                aria-label="Close label detail"
+                className="mt-2 min-h-[44px] rounded bg-gray-700 px-3 font-semibold text-gray-200 hover:bg-gray-600"
+              >
+                Close
+              </button>
+            </div>
+          )}
+        </div>
+      )}
       {isEmpty && (
         <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
           <div className="max-w-md rounded-lg bg-gray-900/90 p-6 text-center shadow-xl">
