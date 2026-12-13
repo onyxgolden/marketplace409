@@ -322,6 +322,16 @@ export function useDesignerImmersive() {
 // are never clipped by the collapse wrapper (PR #883 FR1 advisory).
 // A timeout fallback settles the row if transitionend is ever
 // missed (interrupted transition), so clipping can never stick.
+//
+// The column track is minmax(0,1fr) and the inner wrapper min-w-0:
+// without them the grid item's automatic minimum width is its
+// min-content when settled (overflow-visible), so the track sizes
+// to the Designer header's ~1130px min-content instead of the
+// container — defeating the header's overflow-x-auto, giving the
+// page a 1130px scrollable overflow width, and Chrome fits that
+// width on pinch-out, shrinking the whole app to the top-left
+// (Jason's S26+ FR3 check, 2026-12-13). min-w-0 is the width twin
+// of the min-h-0 the row animation already relies on.
 export function ImmersiveCollapsible({ collapsed, testId, children }) {
   const [settled, setSettled] = useState(!collapsed);
   // Collapsing clips immediately (the shrink must hide content);
@@ -341,12 +351,12 @@ export function ImmersiveCollapsible({ collapsed, testId, children }) {
       onTransitionEnd={(event) => {
         if (!collapsed && event.propertyName === "grid-template-rows") setSettled(true);
       }}
-      className={`grid shrink-0 transition-[grid-template-rows,opacity] duration-300 ${
+      className={`grid shrink-0 grid-cols-[minmax(0,1fr)] transition-[grid-template-rows,opacity] duration-300 ${
         collapsed ? "grid-rows-[0fr] opacity-0" : "grid-rows-[1fr] opacity-100"
       }`}
     >
       <div
-        className={`min-h-0 ${clipping ? "overflow-hidden" : "overflow-visible"} ${
+        className={`min-h-0 min-w-0 ${clipping ? "overflow-hidden" : "overflow-visible"} ${
           collapsed ? "invisible pointer-events-none" : ""
         }`}
       >

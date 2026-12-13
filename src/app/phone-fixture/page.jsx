@@ -103,7 +103,7 @@ import ProjectsList from "@/components/designer/ProjectsList";
 import { buildSlice5FixtureDesign } from "@/domains/roomDesigner/slice5FixtureDesign";
 import { loadVerifiedFccuLevelDesign } from "./fccuFixture";
 import { zoomExtentsRect } from "@/domains/roomDesigner/designerDocument";
-import {
+import DesignerScreen, {
   ImmersiveCollapsible,
   ImmersiveRestoreButton,
   LevelTabBar,
@@ -326,6 +326,27 @@ function DesignerImmersiveCase() {
           </main>
         </div>
       </div>
+    </WorkspaceShell>
+  );
+}
+
+// Designer-screen case — the REAL production composition: the real
+// WorkspaceShell wrapping the real DesignerScreen (the composition
+// /forge/designer renders), which no other case mounts
+// (designer-immersive hand-wires a simplified header). The geometry
+// guard intercepts GET /api/forge/designer/fixture-fccu with the
+// FCCU snapshot design and asserts mount-time geometry: the
+// Designer header fills the viewport and scrolls internally, its
+// ImmersiveCollapsible grid track equals the container width, and
+// the canvas fills its container to the viewport edges. Added for
+// the PR #883 FR3 S26+ defect: the collapsible's grid track sized
+// to the header's ~1130px min-content, the page scrolled 1130px
+// wide at a 360px viewport, and Chrome's pinch-out fit that width,
+// shrinking the app to the top-left of the phone.
+function DesignerScreenCase() {
+  return (
+    <WorkspaceShell forgeCommandPalette isProgrammer={false}>
+      <DesignerScreen projectId="fixture-fccu" initialName="FCCU Plot Plan" userId={null} />
     </WorkspaceShell>
   );
 }
@@ -695,6 +716,7 @@ const CASES = {
   designer: DesignerCase,
   fccu: FccuCase,
   "designer-immersive": DesignerImmersiveCase,
+  "designer-screen": DesignerScreenCase,
   "room-designs": RoomDesignsCase,
   "work-header": WorkHeaderCase,
   "app-header": AppHeaderCase,
