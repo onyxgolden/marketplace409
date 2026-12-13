@@ -726,6 +726,15 @@ const DELETION_BLOCKER_INFO = Object.freeze({
     label: "Work step history",
     action: "Retire the work step(s) in Work Steps, then try again.",
   },
+  // Revision children of the retire-only families above (added on
+  // main by PR #784), plus the families 20261212000000 counts
+  // directly (busts, budget allocations). Every counted type gets
+  // its own plain-words label and the real next step, never the
+  // generic fallback. Semantics after 20261212000000: retired bust
+  // and allocation families purge with the package, so their copy
+  // names the retire step that now actually clears the block --
+  // replacing PR #784's "kept for audit" stopgap copy, which was
+  // written when no purge existed for those rows.
   permit_annotation_revisions: {
     label: "Permit annotation history",
     action: "Retire the permit annotation(s) in Permits, then try again.",
@@ -746,17 +755,17 @@ const DELETION_BLOCKER_INFO = Object.freeze({
     label: "Craft rate history",
     action: "Retire the craft rate(s) in Budget & Change Orders, then try again.",
   },
-  // Fix round for the 20261111000000 review (PR #784): bust links,
-  // verification links, and budget allocations reference a retired change
-  // order or control estimate with ON DELETE RESTRICT and are never
-  // hard-deleted, so they keep blocking with a clean 409 instead of
-  // purging. No user action clears them -- unlinking or retiring a link
-  // only soft-retires the row, and the FK fires on the row in any soft
-  // state -- so the copy says so plainly instead of promising a next
-  // step that does not work.
+  busts: {
+    label: "Open busts",
+    action: "Resolve or retire the bust(s) in Busts, then try again.",
+  },
+  bust_revisions: {
+    label: "Bust history",
+    action: "Resolve or retire the bust(s) in Busts, then try again.",
+  },
   bust_change_order_links: {
     label: "Bust change-order links",
-    action: "Bust change-order links are kept for audit and can't be removed.",
+    action: "Resolve or retire the bust(s) in Busts, then try again.",
   },
   field_verification_change_order_links: {
     label: "Field verification change-order links",
@@ -764,7 +773,35 @@ const DELETION_BLOCKER_INFO = Object.freeze({
   },
   budget_allocations: {
     label: "Budget allocations",
-    action: "Budget allocations are kept for audit and can't be removed.",
+    action: "Retire the budget allocation(s) in Budget & Change Orders, then try again.",
+  },
+  budget_allocation_revisions: {
+    label: "Budget allocation history",
+    action: "Retire the budget allocation(s) in Budget & Change Orders, then try again.",
+  },
+  budget_lines: {
+    label: "Budget lines",
+    action: "Retire the budget allocation(s) in Budget & Change Orders, then try again.",
+  },
+  field_verifications: {
+    label: "Field verifications",
+    action: "Field verifications are audit evidence and can't be removed.",
+  },
+  field_verification_revisions: {
+    label: "Field verification history",
+    action: "Field verifications are audit evidence and can't be removed.",
+  },
+  field_verification_links: {
+    label: "Field verification links",
+    action: "Field verifications are audit evidence and can't be removed.",
+  },
+  milestones: {
+    label: "Milestones",
+    action: "Retire the milestone(s) in Milestones, then try again.",
+  },
+  milestone_revisions: {
+    label: "Milestone history",
+    action: "Retire the milestone(s) in Milestones, then try again.",
   },
 });
 
@@ -800,11 +837,184 @@ async function computeDeletionEligibility(db, { ownerId, actor, pkg }) {
   };
 }
 
+// PR #861 fix round: every delete-path RPC failure maps to a specific,
+// plain-words result -- never a bare throw the route genericizes into
+// "Unable to complete the request." (the live-check 500). Mirrors
+// mapSetProjectRpcError in projectScope.js. The SQL side now also
+// converts foreign_key_violation into a 'blocked' result in-RPC
+// (20261212000000); the 23503 arm here covers databases where that
+// migration has not applied yet.
+const DELETE_NOT_APPLIED_ERROR = "Package deletion isn't available yet — the database change for this feature hasn't been applied.";
+const DELETE_UNCONFIRMED_ERROR = "We couldn't confirm whether the package was deleted. Refresh the page to check before trying again.";
+const DELETE_STILL_PRESENT_ERROR = "We couldn't confirm whether the package was deleted. It's still here right now — a delete may still be finishing. Refresh the page to check before trying again.";
+const DELETE_MOVED_ERROR = "We couldn't confirm whether the package was deleted. It still exists, now under a different project. Refresh the page to check before trying again.";
+
+// FR2/FR3 (ChatGPT P2): an unknown RPC failure or a missing/
+// malformed result does not prove the delete rolled back -- a
+// transport failure can land after the RPC committed. Reconcile
+// against the database before answering. The ONLY terminal proof
+// available is the forge_work_package_deletions tombstone, which
+// the RPC writes in the same transaction as the delete: tombstone
+// present + package gone proves the deletion. Everything else is
+// honestly unconfirmed:
+//   - package still present (read UNSCOPED, owner-only, so a
+//     package that moved to another project is distinguished from
+//     a deleted one -- a scoped read 404s both) proves only that
+//     the delete had not committed at read time; an in-flight
+//     delete transaction can still commit a moment later, so
+//     presence is never worded as proof the delete failed.
+//   - package gone with no tombstone proves nothing (the package
+//     may never have existed under this owner).
+// There is no server-side terminal proof of non-deletion, so no
+// wording below claims one.
+async function readDeletionStatus(db, { ownerId, packageId, scope }) {
+  const pkg = await getPackage(db, ownerId, packageId);
+  const { data: tombstone, error: tombstoneError } = await db
+    .from("forge_work_package_deletions")
+    .select("package_id, code, title, prior_status, deleted_at")
+    .eq("owner_id", ownerId)
+    .eq("package_id", packageId)
+    .maybeSingle();
+  if (!tombstoneError && tombstone && !pkg) {
+    return {
+      status: "deleted",
+      deletion: {
+        package_id: tombstone.package_id,
+        code: tombstone.code,
+        title: tombstone.title,
+        prior_status: tombstone.prior_status,
+        deleted_at: tombstone.deleted_at,
+      },
+    };
+  }
+  if (pkg) {
+    const moved = Boolean(scope) && (
+      (scope.kind === SCOPE_KINDS.PROJECT && pkg.forge_project_id !== scope.projectId)
+      || (scope.kind === SCOPE_KINDS.UNASSIGNED && pkg.forge_project_id != null)
+    );
+    return { status: moved ? "moved" : "present", deletion: null };
+  }
+  return { status: "unconfirmed", deletion: null };
+}
+
+const DELETION_STATUS_MESSAGES = Object.freeze({
+  present: DELETE_STILL_PRESENT_ERROR,
+  moved: DELETE_MOVED_ERROR,
+  unconfirmed: DELETE_UNCONFIRMED_ERROR,
+});
+
+export async function reconcileDeleteOutcome(db, { ownerId, packageId, scope }) {
+  try {
+    const { status, deletion } = await readDeletionStatus(db, { ownerId, packageId, scope });
+    if (status === "deleted") {
+      return { ok: true, deletion };
+    }
+    return {
+      ok: false, httpStatus: 500, unconfirmed: true, deletionStatus: status,
+      error: DELETION_STATUS_MESSAGES[status],
+    };
+  } catch {
+    return {
+      ok: false, httpStatus: 500, unconfirmed: true, deletionStatus: "unconfirmed",
+      error: DELETE_UNCONFIRMED_ERROR,
+    };
+  }
+}
+
+// FR3 (ChatGPT P2): authoritative deletion status for the client's
+// network-failure reconcile. The client must never treat a scoped
+// GET 404 as proof of deletion -- scope movement 404s identically.
+// Only the tombstone confirms. Owner-only: deletion state is the
+// owner's record; anyone else gets the non-disclosing 404.
+export async function getWorkPackageDeletionStatus(db, { ownerId, actor, packageId, scope }) {
+  if (actor !== ownerId) {
+    return { ok: false, httpStatus: 404, error: "Work package not found." };
+  }
+  try {
+    const { status, deletion } = await readDeletionStatus(db, { ownerId, packageId, scope });
+    return {
+      ok: true,
+      status,
+      deletion,
+      message: status === "deleted" ? null : DELETION_STATUS_MESSAGES[status],
+    };
+  } catch {
+    return { ok: true, status: "unconfirmed", deletion: null, message: DELETE_UNCONFIRMED_ERROR };
+  }
+}
+
+function isMissingDeleteRpcError(error) {
+  if (!error) return false;
+  if (error.code === "PGRST202" || error.code === "42883") return true;
+  const message = String(error.message || error || "");
+  return message.includes("Could not find the function");
+}
+
+export async function mapDeleteRpcError(db, { ownerId, packageId }, error, opts = {}) {
+  const message = String(error?.message || error || "");
+  if (error?.code === "23503" || error?.code === "23001") {
+    // A dependency the blocker check did not count still references
+    // the package. (23503 = NO ACTION FK violation; 23001 = RESTRICT
+    // FK violation -- this schema's FKs are RESTRICT, so both codes
+    // mean the same thing here.) Recompute the blockers so the owner
+    // sees the real reasons; if even that fails, answer a plain
+    // blocked 409 rather than a 500 -- the package was not deleted
+    // either way.
+    console.error(
+      `deleteWorkPackage: foreign key blocked deletion (package ${packageId}, owner ${ownerId}):`,
+      error,
+    );
+    let blockers = [];
+    try {
+      const { data, error: blockersError } = await db.rpc("forge_work_package_deletion_blockers", {
+        p_owner_id: ownerId,
+        p_package_id: packageId,
+      });
+      if (!blockersError) blockers = annotateDeletionBlockers(data);
+    } catch {
+      // Best-effort only: the 409 below stands without the list.
+    }
+    return {
+      ok: false, httpStatus: 409,
+      error: "This package has records that must be kept, so it can't be deleted.",
+      blockers,
+    };
+  }
+  if (error?.code === "42501" || message.includes("FORGE_TRIAL_ENTITLEMENT_REQUIRED")) {
+    return {
+      ok: false, httpStatus: 403,
+      error: "This workspace's Planner plan isn't active, so packages can't be deleted right now. Renew or reactivate the plan, then try again.",
+    };
+  }
+  if (isMissingDeleteRpcError(error)) {
+    return { ok: false, httpStatus: 503, error: DELETE_NOT_APPLIED_ERROR };
+  }
+  console.error(
+    `deleteWorkPackage: unexpected RPC failure (package ${packageId}, owner ${ownerId}):`,
+    error,
+  );
+  // FR2 (ChatGPT P2): an unknown failure does not prove the delete
+  // rolled back. On the delete path, reconcile package + tombstone
+  // before answering; on read paths (eligibility), answer neutrally
+  // without claiming anything about a delete that never ran.
+  if (opts.reconcileUnknown) {
+    return reconcileDeleteOutcome(db, { ownerId, packageId, scope: opts.scope });
+  }
+  return {
+    ok: false, httpStatus: 500,
+    error: "Couldn't check whether this package can be deleted. Try again, and if it keeps failing, note the package code and report it.",
+  };
+}
+
 export async function getWorkPackageDeletionEligibility(db, { ownerId, actor, packageId, scope }) {
   const pkg = await getPackage(db, ownerId, packageId, scope);
   if (!pkg) return { ok: false, httpStatus: 404, error: "Work package not found." };
-  const eligibility = await computeDeletionEligibility(db, { ownerId, actor, pkg });
-  return { ok: true, eligibility };
+  try {
+    const eligibility = await computeDeletionEligibility(db, { ownerId, actor, pkg });
+    return { ok: true, eligibility };
+  } catch (error) {
+    return mapDeleteRpcError(db, { ownerId, packageId }, error);
+  }
 }
 
 export async function deleteWorkPackage(db, { ownerId, actor, packageId, confirmCode, expectedVersion, scope }) {
@@ -843,7 +1053,7 @@ export async function deleteWorkPackage(db, { ownerId, actor, packageId, confirm
     p_expected_version: expectedVersion,
     p_confirm_code: confirmToSend,
   });
-  if (error) throw error;
+  if (error) return mapDeleteRpcError(db, { ownerId, packageId }, error, { scope, reconcileUnknown: true });
   if (!data || data.ok !== true) {
     const err = (data && data.error) || "unknown";
     if (err === "forbidden") {
@@ -863,13 +1073,27 @@ export async function deleteWorkPackage(db, { ownerId, actor, packageId, confirm
       return { ok: false, httpStatus: 409, error: "The typed code does not match this package code." };
     }
     if (err === "blocked") {
+      // The RPC's foreign_key_violation defense names the constraint
+      // that fired; log it server-side so the next uncounted FK is
+      // diagnosable, while the owner sees only plain words.
+      if (data.constraint) {
+        console.error(
+          `deleteWorkPackage: uncounted foreign key blocked deletion (package ${packageId}, owner ${ownerId}, constraint ${data.constraint})`,
+        );
+      }
       return {
         ok: false, httpStatus: 409,
         error: "This package has records that must be kept, so it can't be deleted.",
         blockers: annotateDeletionBlockers(data.blockers),
       };
     }
-    throw new Error(`forge_work_delete_empty_draft_package: ${err}`);
+    console.error(
+      `deleteWorkPackage: unknown RPC outcome "${err}" (package ${packageId}, owner ${ownerId})`,
+    );
+    // FR2 (ChatGPT P2): a missing or malformed result proves
+    // nothing about whether the delete committed -- reconcile
+    // package + tombstone before answering.
+    return reconcileDeleteOutcome(db, { ownerId, packageId, scope });
   }
   return { ok: true, deletion: data.deletion || null };
 }
@@ -899,12 +1123,26 @@ export async function getWorkPackageDetail(db, { ownerId, packageId, actor, scop
   };
   if (actor) {
     // Advisory delete affordance for the detail UI — never authorization
-    // (the delete RPC revalidates everything in SQL). A failure here hides
-    // the affordance instead of breaking the detail view.
+    // (the delete RPC revalidates everything in SQL). A failure here must
+    // not silently vanish the affordance with no trace (that read live as
+    // "no danger zone, no delete" with nothing to diagnose) — log it and
+    // tell the owner the check failed, defaulting to not-deletable rather
+    // than guessing blockers are clear.
     try {
       result.deletionEligibility = await computeDeletionEligibility(db, { ownerId, actor, pkg });
-    } catch {
-      result.deletionEligibility = null;
+    } catch (err) {
+      console.error(
+        `getWorkPackageDetail: deletion eligibility check failed (package ${pkg.id}, owner ${ownerId}):`,
+        err,
+      );
+      result.deletionEligibility = {
+        isOwner: actor === ownerId,
+        canDelete: false,
+        status: pkg.status,
+        packageVersion: pkg.version,
+        blockers: [],
+        error: true,
+      };
     }
   }
   // Planning-process earned value for the Overview tab (the package's

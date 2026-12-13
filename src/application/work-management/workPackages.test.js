@@ -3,7 +3,7 @@ import { SCOPE_KINDS } from "./projectScope.js";
 import {
   createWorkPackage, updateWorkPackage, transitionWorkPackage,
   getWorkPackageDetail, listWorkPackages, listPackagePropertyOptions,
-  getWorkPackageDeletionEligibility, deleteWorkPackage,
+  getWorkPackageDeletionEligibility, deleteWorkPackage, getWorkPackageDeletionStatus,
   recordGateAttestation,
   freezeScopeBaseline, proposeScopeChange, decideScopeChange,
   createAsset, createAssetComponent, createLocation, recordInspectionObservation,
@@ -1033,14 +1033,14 @@ describe("proposeScopeChange + decideScopeChange", () => {
   });
 
   it("maps baseline_moved to 409", async () => {
-    const db = mockDb([], async () => ({ data: { ok: false, error: "baseline_moved" }, error: null }));
+    const db = mockDb([chain({ data: PKG, error: null })], async () => ({ data: { ok: false, error: "baseline_moved" }, error: null }));
     const result = await decideScopeChange(db, { ownerId: "owner_1", actor: "user_9",
       changeId: "forge_wsc_1", approve: true, newMembership: [{ key: "x" }] });
     expect(result.httpStatus).toBe(409);
   });
 
   it("maps a racing decision to 409", async () => {
-    const db = mockDb([], async () => ({ data: { ok: false, error: "already_decided" }, error: null }));
+    const db = mockDb([chain({ data: PKG, error: null })], async () => ({ data: { ok: false, error: "already_decided" }, error: null }));
     const result = await decideScopeChange(db, { ownerId: "owner_1", actor: "user_9",
       changeId: "forge_wsc_1", approve: true, newMembership: [{ key: "x" }] });
     expect(result.ok).toBe(false);
@@ -1051,7 +1051,7 @@ describe("proposeScopeChange + decideScopeChange", () => {
     // The SQL advances the package pointer BEFORE inserting the new baseline,
     // so a conflict return happens before any row is written: no partial
     // baseline can survive a lost race. The service only needs to map it.
-    const db = mockDb([], async () => ({ data: { ok: false, error: "conflict" }, error: null }));
+    const db = mockDb([chain({ data: PKG, error: null })], async () => ({ data: { ok: false, error: "conflict" }, error: null }));
     const result = await decideScopeChange(db, { ownerId: "owner_1", actor: "user_9",
       changeId: "forge_wsc_1", approve: true, newMembership: [{ key: "x" }] });
     expect(result.ok).toBe(false);
@@ -1060,7 +1060,7 @@ describe("proposeScopeChange + decideScopeChange", () => {
   });
 
   it("rejects a change through the atomic decide RPC", async () => {
-    const db = mockDb([], async () => ({ data: { ok: true,
+    const db = mockDb([chain({ data: PKG, error: null })], async () => ({ data: { ok: true,
       change: { ...CHANGE, status: "rejected" } }, error: null }));
     const result = await decideScopeChange(db, { ownerId: "owner_1", actor: "user_9",
       changeId: "forge_wsc_1", approve: false });
@@ -1081,7 +1081,7 @@ describe("proposeScopeChange + decideScopeChange", () => {
     ["plan_dates_missing", /planned start and finish dates/],
     ["plan_estimate_missing", /control estimate/],
   ])("maps %s to a plain-words 400 on approval", async (code, message) => {
-    const db = mockDb([], async () => ({ data: { ok: false, error: code }, error: null }));
+    const db = mockDb([chain({ data: PKG, error: null })], async () => ({ data: { ok: false, error: code }, error: null }));
     const result = await decideScopeChange(db, { ownerId: "owner_1", actor: "user_9",
       changeId: "forge_wsc_1", approve: true, newMembership: [{ key: "x" }] });
     expect(result.ok).toBe(false);
@@ -1358,7 +1358,11 @@ describe("getWorkPackageDeletionEligibility (D7)", () => {
   // must say plainly that they can't be removed, not promise a retire /
   // unlink step that does not clear the blocker (the RESTRICT FK fires
   // on the link row in any soft state).
-  it("gives the fix-round link/allocation blocker types their own audit copy, not the generic fallback", async () => {
+  // 20261212000000 supersedes PR #784's stopgap: retired bust links
+  // and allocations now purge with the package, so their copy names
+  // the retire step that clears the block. Field-verification links
+  // stay audit-permanent (verifications never purge).
+  it("gives the link/allocation blocker types their own copy, not the generic fallback", async () => {
     const db = mockDb(
       [chain({ data: { ...PKG, status: "planned" }, error: null })],
       rpcReturning([
@@ -1372,11 +1376,11 @@ describe("getWorkPackageDeletionEligibility (D7)", () => {
     });
     expect(result.eligibility.blockers).toEqual([
       { type: "bust_change_order_links", count: 1, label: "Bust change-order links",
-        action: "Bust change-order links are kept for audit and can't be removed." },
+        action: "Resolve or retire the bust(s) in Busts, then try again." },
       { type: "field_verification_change_order_links", count: 2, label: "Field verification change-order links",
         action: "Field verification links are kept for audit and can't be removed." },
       { type: "budget_allocations", count: 1, label: "Budget allocations",
-        action: "Budget allocations are kept for audit and can't be removed." },
+        action: "Retire the budget allocation(s) in Budget & Change Orders, then try again." },
     ]);
   });
 
@@ -1405,7 +1409,8 @@ describe("getWorkPackageDeletionEligibility (D7)", () => {
     expect(withoutActor.rpc).not.toHaveBeenCalled();
   });
 
-  it("hides the affordance (null) instead of failing detail when eligibility errors", async () => {
+  it("degrades to a logged, not-deletable eligibility (never a silent null) when the RPC errors", async () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
     const db = mockDb([
       chain({ data: PKG, error: null }),
       chain({ data: [], error: null }),
@@ -1418,7 +1423,22 @@ describe("getWorkPackageDeletionEligibility (D7)", () => {
       ownerId: "owner_1", packageId: "forge_wp_1", actor: "owner_1",
     });
     expect(detail.ok).toBe(true);
-    expect(detail.deletionEligibility).toBeNull();
+    // The owner still sees the Danger zone (so the affordance isn't just
+    // invisible with zero explanation), but it reports the check failed
+    // and never guesses deletable while blockers are unknown.
+    expect(detail.deletionEligibility).toEqual({
+      isOwner: true,
+      canDelete: false,
+      status: PKG.status,
+      packageVersion: PKG.version,
+      blockers: [],
+      error: true,
+    });
+    expect(consoleError).toHaveBeenCalledWith(
+      expect.stringContaining("deletion eligibility check failed"),
+      expect.any(Error),
+    );
+    consoleError.mockRestore();
   });
 });
 
@@ -1533,11 +1553,336 @@ describe("deleteWorkPackage (D7)", () => {
     ]);
   });
 
-  it("fails closed (throws) on database errors and unknown RPC outcomes", async () => {
-    const dbError = mockDb([chain({ data: PKG, error: null })], async () => ({ data: null, error: new Error("rpc down") }));
-    await expect(deleteWorkPackage(dbError, args)).rejects.toThrow(/rpc down/);
-    const unknown = mockDb([chain({ data: PKG, error: null })], rpcReturning({ ok: false, error: "mystery" }));
-    await expect(deleteWorkPackage(unknown, args)).rejects.toThrow(/mystery/);
+  // PR #861 fix round: database errors no longer bare-throw into the
+  // route's generic 500 ("Unable to complete the request." — the
+  // live-check symptom). Each failure class maps to a specific,
+  // plain-words result; the package is never deleted on any of them.
+  it("maps a foreign-key violation (23503) to 409 with recomputed blockers, never a 500", async () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    const db = mockDb([chain({ data: PKG, error: null })], async (name) => {
+      if (name === "forge_work_delete_empty_draft_package") {
+        return { data: null, error: { code: "23503", message: 'update or delete on table "forge_work_packages" violates foreign key constraint' } };
+      }
+      return { data: [{ type: "busts", count: 1 }], error: null };
+    });
+    const result = await deleteWorkPackage(db, args);
+    expect(result.ok).toBe(false);
+    expect(result.httpStatus).toBe(409);
+    expect(result.blockers).toEqual([
+      { type: "busts", count: 1, label: "Open busts",
+        action: "Resolve or retire the bust(s) in Busts, then try again." },
+    ]);
+    expect(consoleError).toHaveBeenCalledWith(
+      expect.stringContaining("foreign key blocked deletion"),
+      expect.anything(),
+    );
+    consoleError.mockRestore();
+  });
+
+  it("maps a RESTRICT violation (23001) to 409 exactly like 23503", async () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    const db = mockDb([chain({ data: PKG, error: null })], async (name) => {
+      if (name === "forge_work_delete_empty_draft_package") {
+        return { data: null, error: { code: "23001", message: 'update or delete on table "forge_work_packages" violates RESTRICT setting of foreign key constraint' } };
+      }
+      return { data: [{ type: "budget_allocations", count: 1 }], error: null };
+    });
+    const result = await deleteWorkPackage(db, args);
+    expect(result.httpStatus).toBe(409);
+    expect(result.blockers).toEqual([
+      { type: "budget_allocations", count: 1, label: "Budget allocations",
+        action: "Retire the budget allocation(s) in Budget & Change Orders, then try again." },
+    ]);
+    consoleError.mockRestore();
+  });
+
+  it("maps a 23503 to a plain blocked 409 even when the blocker re-read also fails", async () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    const db = mockDb([chain({ data: PKG, error: null })], async () => ({
+      data: null,
+      error: { code: "23503", message: "violates foreign key constraint" },
+    }));
+    const result = await deleteWorkPackage(db, args);
+    expect(result.httpStatus).toBe(409);
+    expect(result.blockers).toEqual([]);
+    consoleError.mockRestore();
+  });
+
+  it("maps the entitlement failure (42501) to a specific 403", async () => {
+    const db = mockDb([chain({ data: PKG, error: null })], async () => ({
+      data: null,
+      error: { code: "42501", message: "FORGE_TRIAL_ENTITLEMENT_REQUIRED" },
+    }));
+    const result = await deleteWorkPackage(db, args);
+    expect(result.httpStatus).toBe(403);
+    expect(result.error).toContain("Planner plan isn't active");
+  });
+
+  it("maps a missing delete RPC to a specific 503", async () => {
+    for (const error of [
+      { code: "PGRST202", message: "Could not find the function public.forge_work_delete_empty_draft_package" },
+      { code: "42883", message: "function forge_work_delete_empty_draft_package does not exist" },
+    ]) {
+      const db = mockDb([chain({ data: PKG, error: null })], async () => ({ data: null, error }));
+      const result = await deleteWorkPackage(db, args);
+      expect(result.httpStatus).toBe(503);
+      expect(result.error).toContain("hasn't been applied");
+    }
+  });
+
+  it("reconciles an unknown RPC failure: package still present is unconfirmed, never proven not-deleted (FR3)", async () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    // Chains: initial getPackage, reconcile's unscoped getPackage,
+    // reconcile's tombstone read (absent). Presence at a point in
+    // time does not prove an in-flight delete rolled back, so the
+    // wording stays unconfirmed (ChatGPT FR2 P2).
+    const db = mockDb(
+      [
+        chain({ data: PKG, error: null }),
+        chain({ data: PKG, error: null }),
+        chain({ data: null, error: null }),
+      ],
+      async () => ({ data: null, error: new Error("rpc down") }),
+    );
+    const result = await deleteWorkPackage(db, args);
+    expect(result.ok).toBe(false);
+    expect(result.httpStatus).toBe(500);
+    expect(result.unconfirmed).toBe(true);
+    expect(result.deletionStatus).toBe("present");
+    expect(result.error).toContain("still here right now");
+    expect(result.error).not.toContain("the package was not deleted");
+    expect(consoleError).toHaveBeenCalledWith(
+      expect.stringContaining("unexpected RPC failure"),
+      expect.any(Error),
+    );
+    consoleError.mockRestore();
+  });
+
+  it("reconciles a scope move during the delete: moved is distinguished from deleted (FR3)", async () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    const scope = { kind: SCOPE_KINDS.PROJECT, projectId: "forge_proj_9" };
+    // Initial scoped read finds the package in proj_9; by reconcile
+    // time the unscoped read finds it under proj_2 (moved mid-
+    // flight). A scoped re-read would 404 exactly like a deletion.
+    const db = mockDb(
+      [
+        chain({ data: { ...PKG, forge_project_id: "forge_proj_9" }, error: null }),
+        chain({ data: { ...PKG, forge_project_id: "forge_proj_2" }, error: null }),
+        chain({ data: null, error: null }),
+      ],
+      async () => ({ data: null, error: new Error("socket hang up") }),
+    );
+    const result = await deleteWorkPackage(db, { ...args, scope });
+    expect(result.ok).toBe(false);
+    expect(result.unconfirmed).toBe(true);
+    expect(result.deletionStatus).toBe("moved");
+    expect(result.error).toContain("now under a different project");
+    expect(result.error).not.toContain("was not deleted");
+    consoleError.mockRestore();
+  });
+
+  it("reconciles an in-flight delete: present now, tombstone a moment later (FR3)", async () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    const tombstone = {
+      package_id: "forge_wp_1", code: "WP-0007", title: "Turnover",
+      prior_status: "draft", deleted_at: "2026-12-12T23:00:00Z",
+    };
+    // First reconcile: the delete transaction is still in flight --
+    // package present, no tombstone. The answer must not claim the
+    // delete failed.
+    const inFlight = mockDb(
+      [
+        chain({ data: PKG, error: null }),
+        chain({ data: PKG, error: null }),
+        chain({ data: null, error: null }),
+      ],
+      async () => ({ data: null, error: new Error("socket hang up") }),
+    );
+    const first = await deleteWorkPackage(inFlight, args);
+    expect(first.ok).toBe(false);
+    expect(first.deletionStatus).toBe("present");
+    expect(first.error).not.toContain("was not deleted");
+    // The in-flight transaction commits; a later status read sees
+    // the tombstone and confirms the deletion.
+    const committed = mockDb([
+      chain({ data: null, error: null }),
+      chain({ data: tombstone, error: null }),
+    ]);
+    const status = await getWorkPackageDeletionStatus(committed, {
+      ownerId: "owner_1", actor: "owner_1", packageId: "forge_wp_1",
+    });
+    expect(status.ok).toBe(true);
+    expect(status.status).toBe("deleted");
+    expect(status.deletion).toEqual(tombstone);
+    consoleError.mockRestore();
+  });
+
+  it("reconciles a transport failure after commit: package gone + tombstone reports the deletion", async () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    const tombstone = {
+      package_id: "forge_wp_1", code: "WP-0007", title: "Turnover",
+      prior_status: "draft", deleted_at: "2026-12-12T23:00:00Z",
+    };
+    // Chains: initial getPackage, reconcile getPackage (gone),
+    // reconcile tombstone read (present).
+    const db = mockDb(
+      [
+        chain({ data: PKG, error: null }),
+        chain({ data: null, error: null }),
+        chain({ data: tombstone, error: null }),
+      ],
+      async () => ({ data: null, error: new Error("socket hang up") }),
+    );
+    const result = await deleteWorkPackage(db, args);
+    expect(result.ok).toBe(true);
+    expect(result.deletion).toEqual(tombstone);
+    consoleError.mockRestore();
+  });
+
+  it("reconciles a missing RPC result: package gone without tombstone is unconfirmed, never 'not deleted'", async () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    const db = mockDb(
+      [
+        chain({ data: PKG, error: null }),
+        chain({ data: null, error: null }),
+        chain({ data: null, error: null }),
+      ],
+      async () => ({ data: null, error: null }),
+    );
+    const result = await deleteWorkPackage(db, args);
+    expect(result.ok).toBe(false);
+    expect(result.httpStatus).toBe(500);
+    expect(result.unconfirmed).toBe(true);
+    expect(result.error).toContain("couldn't confirm whether the package was deleted");
+    expect(result.error).not.toContain("was not deleted. Try again");
+    consoleError.mockRestore();
+  });
+
+  it("reconciles an unknown RPC outcome string the same way (package present -> unconfirmed)", async () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    const db = mockDb(
+      [
+        chain({ data: PKG, error: null }),
+        chain({ data: PKG, error: null }),
+        chain({ data: null, error: null }),
+      ],
+      rpcReturning({ ok: false, error: "mystery" }),
+    );
+    const result = await deleteWorkPackage(db, args);
+    expect(result.httpStatus).toBe(500);
+    expect(result.unconfirmed).toBe(true);
+    expect(result.deletionStatus).toBe("present");
+    expect(result.error).toContain("still here right now");
+    expect(result.error).not.toContain("the package was not deleted");
+    expect(consoleError).toHaveBeenCalledWith(
+      expect.stringContaining('unknown RPC outcome "mystery"'),
+    );
+    consoleError.mockRestore();
+  });
+
+  it("answers unconfirmed when even the reconcile read fails", async () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    const db = mockDb(
+      [chain({ data: PKG, error: null }), chain({ data: null, error: new Error("read down") })],
+      async () => ({ data: null, error: new Error("rpc down") }),
+    );
+    const result = await deleteWorkPackage(db, args);
+    expect(result.ok).toBe(false);
+    expect(result.httpStatus).toBe(500);
+    expect(result.unconfirmed).toBe(true);
+    expect(result.error).toContain("couldn't confirm whether the package was deleted");
+    consoleError.mockRestore();
+  });
+
+  it("deletion status: tombstone confirms, presence and moves stay unconfirmed (FR3)", async () => {
+    const statusArgs = { ownerId: "owner_1", actor: "owner_1", packageId: "forge_wp_1" };
+    const tombstone = {
+      package_id: "forge_wp_1", code: "WP-0007", title: "Turnover",
+      prior_status: "draft", deleted_at: "2026-12-12T23:00:00Z",
+    };
+    const deleted = await getWorkPackageDeletionStatus(mockDb([
+      chain({ data: null, error: null }),
+      chain({ data: tombstone, error: null }),
+    ]), statusArgs);
+    expect(deleted).toMatchObject({ ok: true, status: "deleted", deletion: tombstone, message: null });
+
+    const present = await getWorkPackageDeletionStatus(mockDb([
+      chain({ data: { ...PKG, forge_project_id: "forge_proj_9" }, error: null }),
+      chain({ data: null, error: null }),
+    ]), { ...statusArgs, scope: { kind: SCOPE_KINDS.PROJECT, projectId: "forge_proj_9" } });
+    expect(present.status).toBe("present");
+    expect(present.message).toContain("still here right now");
+
+    const moved = await getWorkPackageDeletionStatus(mockDb([
+      chain({ data: { ...PKG, forge_project_id: "forge_proj_2" }, error: null }),
+      chain({ data: null, error: null }),
+    ]), { ...statusArgs, scope: { kind: SCOPE_KINDS.PROJECT, projectId: "forge_proj_9" } });
+    expect(moved.status).toBe("moved");
+    expect(moved.message).toContain("now under a different project");
+
+    const unconfirmed = await getWorkPackageDeletionStatus(mockDb([
+      chain({ data: null, error: null }),
+      chain({ data: null, error: null }),
+    ]), statusArgs);
+    expect(unconfirmed.status).toBe("unconfirmed");
+
+    // Non-owner actors learn nothing (non-disclosing 404, no reads).
+    const forbidden = await getWorkPackageDeletionStatus(mockDb([]), {
+      ...statusArgs, actor: "member_2",
+    });
+    expect(forbidden).toMatchObject({ ok: false, httpStatus: 404 });
+  });
+
+  it("logs the constraint name when the RPC's FK defense reports blocked", async () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    const db = mockDb([chain({ data: PKG, error: null })], rpcReturning({
+      ok: false, error: "blocked", blockers: [],
+      constraint: "forge_work_future_table_package_fk",
+    }));
+    const result = await deleteWorkPackage(db, args);
+    expect(result.httpStatus).toBe(409);
+    expect(consoleError).toHaveBeenCalledWith(
+      expect.stringContaining("forge_work_future_table_package_fk"),
+    );
+    consoleError.mockRestore();
+  });
+
+  it("maps an eligibility entitlement failure to 403 instead of throwing to a 500", async () => {
+    const db = mockDb(
+      [chain({ data: PKG, error: null })],
+      async () => ({ data: null, error: { code: "42501", message: "FORGE_TRIAL_ENTITLEMENT_REQUIRED" } }),
+    );
+    const result = await getWorkPackageDeletionEligibility(db, {
+      ownerId: "owner_1", actor: "owner_1", packageId: "forge_wp_1",
+    });
+    expect(result.ok).toBe(false);
+    expect(result.httpStatus).toBe(403);
+    expect(result.error).toContain("Planner plan isn't active");
+  });
+
+  it("gives the newly counted families (busts, allocations, field verifications) actionable copy", async () => {
+    const db = mockDb(
+      [chain({ data: PKG, error: null })],
+      rpcReturning([
+        { type: "busts", count: 1 },
+        { type: "budget_allocations", count: 2 },
+        { type: "budget_lines", count: 5 },
+        { type: "field_verifications", count: 1 },
+      ]),
+    );
+    const result = await getWorkPackageDeletionEligibility(db, {
+      ownerId: "owner_1", actor: "owner_1", packageId: "forge_wp_1",
+    });
+    expect(result.eligibility.blockers).toEqual([
+      { type: "busts", count: 1, label: "Open busts",
+        action: "Resolve or retire the bust(s) in Busts, then try again." },
+      { type: "budget_allocations", count: 2, label: "Budget allocations",
+        action: "Retire the budget allocation(s) in Budget & Change Orders, then try again." },
+      { type: "budget_lines", count: 5, label: "Budget lines",
+        action: "Retire the budget allocation(s) in Budget & Change Orders, then try again." },
+      { type: "field_verifications", count: 1, label: "Field verifications",
+        action: "Field verifications are audit evidence and can't be removed." },
+    ]);
   });
 });
 

@@ -275,9 +275,23 @@ export default function WorkPackageDetailClient({ initial, initialLinks = [], in
   // provider wraps its returned tree), so its own fetches cannot read the
   // context — they use the server-validated scope straight from props.
   // Child panels read the same scope from the provider via usePageQuery().
+  //
+  // PR #861 fix round: the scope for package-scoped fetches comes from
+  // the package's OWN current forge_project_id first, not only the
+  // static page prop. The prop is validated at page load, but an
+  // in-page project assignment (or a move in another tab) changes the
+  // package's true scope immediately while the prop catches up only
+  // after navigation — fetches in that window sent the stale scope
+  // and failed closed 404 ("Work package not found" on a package
+  // plainly on screen). pkg state is the freshest truth this page
+  // has: initial.package is in-scope by construction, and every
+  // refresh/link update rewrites it. When the package is unassigned,
+  // the validated prop stands (the server only rendered this page
+  // under a scope the package belonged to).
+  const effectiveForgeProject = pkg?.forge_project_id ?? forgeProjectParam ?? "unassigned";
   const pageQuery = useCallback(
-    (path) => withPageQuery(path, { workspace: workspaceParam, forgeProject: forgeProjectParam }),
-    [workspaceParam, forgeProjectParam],
+    (path) => withPageQuery(path, { workspace: workspaceParam, forgeProject: effectiveForgeProject }),
+    [workspaceParam, effectiveForgeProject],
   );
 
   function switchTab(tab, options = {}) {
@@ -294,7 +308,13 @@ export default function WorkPackageDetailClient({ initial, initialLinks = [], in
     else params.delete("tab");
     if (!options.keepFocus) params.delete("detailFocus");
     if (workspaceParam) params.set("workspace", workspaceParam);
-    if (forgeProjectParam) params.set("forgeProject", forgeProjectParam);
+    // Re-assert the package's true scope (see effectiveForgeProject),
+    // so the URL can never keep a scope the package has moved out of.
+    // With no scope known at all (never in production — the page
+    // redirects to the chooser first), leave the URL untouched.
+    if (pkg?.forge_project_id || forgeProjectParam) {
+      params.set("forgeProject", effectiveForgeProject);
+    }
     const query = params.toString();
     const url = query ? `${window.location.pathname}?${query}` : window.location.pathname;
     // D10: router.replace() goes through the App Router's navigation
@@ -492,27 +512,80 @@ export default function WorkPackageDetailClient({ initial, initialLinks = [], in
       const data = await response.json().catch(() => ({}));
       if (response.ok) {
         // Leave only after the server confirmed the delete. Keep the
-        // current scope (workspace + project) so the list lands where
-        // the user was working, not on the chooser.
-        const back = window.location.search;
-        router.push(back ? `/forge/work${back}` : "/forge/work");
+        // current scope (workspace + the package's true project) so
+        // the list lands where the user was working, not on the
+        // chooser, and carry the deleted package's code so the list
+        // can show the visible success confirmation (FORGE rule:
+        // every save/delete confirms in plain words, naming the
+        // record, where the user is looking after the action).
+        const back = new URLSearchParams(window.location.search);
+        back.delete("tab");
+        back.set("forgeProject", effectiveForgeProject);
+        back.set("deleted", formatPackageCode(pkg.code));
+        router.push(`/forge/work?${back.toString()}`);
         return;
       }
       if (response.status === 409) {
         // State changed under us (edit, dependency, status): close the
-        // dialog, refresh detail + eligibility, and keep the package
-        // visible with the fresh explanation.
+        // dialog and keep the package visible with the fresh
+        // explanation. The response's blockers render immediately --
+        // they are the server's mutation-time truth -- then refresh
+        // reconciles the rest of the page. (Previously the blockers
+        // only appeared if the refresh succeeded; a failed refresh
+        // left a bare error with no reasons.)
         setDeleteOpen(false);
         setDeleteConfirmCode("");
+        if (Array.isArray(data.blockers)) {
+          setDeletionEligibility((prev) => (prev ? {
+            ...prev, canDelete: false, blockers: data.blockers,
+          } : prev));
+        }
         await refresh();
+        // The delete outcome is the message that matters here; a
+        // refresh failure's generic page error ("Work package not
+        // found") would only contradict it. The blockers above came
+        // from the delete response itself when the refresh failed.
+        setError("");
         setDeleteError(
           data.error || "This package changed and can't be deleted right now. The details above are up to date.",
         );
         return;
       }
-      setDeleteError(data.error || "Delete failed. The package was not deleted.");
+      // FR2 (ChatGPT P2): never assert "was not deleted" without
+      // proof. The server reconciles its own unknown outcomes; a
+      // response with no error text is unconfirmed, not a safe retry.
+      setDeleteError(data.error || "We couldn't confirm whether the package was deleted. Refresh the page to check before trying again.");
     } catch {
-      setDeleteError("Delete didn't go through. Check your connection and try again — the package was not deleted.");
+      // A network failure can land after the server committed the
+      // delete, so reconcile before answering. FR3 (ChatGPT P2):
+      // only the server's tombstone-backed deletion status
+      // confirms -- a scoped GET 404s for a package that merely
+      // moved to another project exactly as it does for a deleted
+      // one, so 404 is never read as success here. "deleted" lands
+      // on the list with the success confirmation; present/moved/
+      // unconfirmed (and a failed status read) stay on the page
+      // with the server's honest wording -- presence at a point in
+      // time does not prove an in-flight delete rolled back.
+      try {
+        const { response: statusResponse, data: statusData } = await call(
+          `/api/work-packages/${pkg.id}/deletion-status`, "GET",
+        );
+        if (statusResponse.ok && statusData?.status === "deleted") {
+          const back = new URLSearchParams(window.location.search);
+          back.delete("tab");
+          back.set("forgeProject", effectiveForgeProject);
+          back.set("deleted", formatPackageCode(pkg.code));
+          router.push(`/forge/work?${back.toString()}`);
+          return;
+        }
+        if (statusResponse.ok && statusData?.message) {
+          setDeleteError(statusData.message);
+          return;
+        }
+      } catch {
+        // fall through to the unconfirmed wording below
+      }
+      setDeleteError("We couldn't confirm whether the package was deleted. Refresh the page to check before trying again.");
     } finally {
       setDeleteBusy(false);
       deleteBusyRef.current = false;
@@ -682,8 +755,69 @@ export default function WorkPackageDetailClient({ initial, initialLinks = [], in
 
   const isTerminal = pkg.status === WP_STATUS.VERIFIED_CLOSED || pkg.status === WP_STATUS.CANCELLED;
 
+  // D7 follow-up: delete lives where the work happens, not buried in a
+  // tab — the same body (guards, blocker reasons, trigger) is reused in
+  // the Edit form (Overview) and the Activity tab's Danger zone, which
+  // never render at once (Edit form shows only while not viewing Activity).
+  const dangerZoneBody = deletionEligibility?.isOwner ? (
+    <>
+      <h2 className="text-sm font-semibold text-red-700">Danger zone</h2>
+      <h3 className="mt-3 text-sm font-medium text-slate-900">Delete work package</h3>
+      {deletionEligibility.error ? (
+        <p className="mt-1 text-sm text-slate-600">
+          We couldn&apos;t check whether this package can be deleted right now. Reload the
+          page and try again.
+        </p>
+      ) : deletionEligibility.canDelete ? (
+        <>
+          <p className="mt-1 text-sm text-slate-600">
+            This draft package has no budget, links, or history yet, so it can be
+            deleted permanently. A short audit record of the deletion is kept.
+          </p>
+          <button
+            ref={deleteTriggerRef}
+            type="button"
+            className={`${btn} mt-3 bg-red-600 text-white hover:bg-red-500`}
+            onClick={openDeleteDialog}
+          >
+            Delete work package
+          </button>
+        </>
+      ) : (
+        <div className="mt-1 text-sm text-slate-600">
+          <p>This package can&apos;t be deleted:</p>
+          {deletionEligibility.status !== WP_STATUS.DRAFT && (
+            <p className="mt-2">
+              Only draft packages can be deleted — this package is{" "}
+              <span className="font-medium">
+                {deletionEligibility.status.replace(/_/g, " ")}
+              </span>
+              . If it is no longer needed, cancel it instead of deleting it.
+            </p>
+          )}
+          {deletionEligibility.blockers.length > 0 && (
+            <ul className="mt-2 list-disc space-y-1 pl-5">
+              {deletionEligibility.blockers.map((blocker) => (
+                <li key={blocker.type}>
+                  <span className="font-medium">{blocker.label}</span> ({blocker.count})
+                  {" — "}
+                  {blocker.action}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+      {!deleteOpen && deleteError && (
+        <p role="alert" className="mt-3 rounded-lg bg-red-50 p-3 text-sm text-red-700">
+          {deleteError}
+        </p>
+      )}
+    </>
+  ) : null;
+
   return (
-    <PackagePageProvider workspace={workspaceParam} forgeProject={forgeProjectParam}>
+    <PackagePageProvider workspace={workspaceParam} forgeProject={effectiveForgeProject}>
     <div className="mt-6">
       <div id="package-dashboard" className="scroll-mt-4">
         <PackageDashboard
@@ -880,6 +1014,13 @@ export default function WorkPackageDetailClient({ initial, initialLinks = [], in
                 <Field title="Equipment tag" value={pkg.equipment_tag} />
                 <Field title="Work order ref" value={pkg.work_order_ref} />
               </dl>
+            )}
+            {/* Delete also lives here, not only on the Activity tab — it's
+               part of editing the package, not a separate destination. */}
+            {editing && dangerZoneBody && (
+              <section aria-label="Danger zone" className="mt-6 rounded-lg border border-red-200 bg-white p-5">
+                {dangerZoneBody}
+              </section>
             )}
             {pkg.description && !editing && <p className="mt-4 text-sm text-slate-600">{pkg.description}</p>}
             {/* Slice-7 confirmation-placement fix (R1/R3): the Package
@@ -1213,119 +1354,73 @@ export default function WorkPackageDetailClient({ initial, initialLinks = [], in
             )}
           </section>
 
-          {deletionEligibility?.isOwner && (
+          {dangerZoneBody && (
             <section aria-label="Danger zone" className="rounded-lg border border-red-200 bg-white p-5">
-              <h2 className="text-sm font-semibold text-red-700">Danger zone</h2>
-              <h3 className="mt-3 text-sm font-medium text-slate-900">Delete work package</h3>
-              {deletionEligibility.canDelete ? (
-                <>
-                  <p className="mt-1 text-sm text-slate-600">
-                    This draft package has no budget, links, or history yet, so it can be
-                    deleted permanently. A short audit record of the deletion is kept.
-                  </p>
-                  <button
-                    ref={deleteTriggerRef}
-                    type="button"
-                    className={`${btn} mt-3 bg-red-600 text-white hover:bg-red-500`}
-                    onClick={openDeleteDialog}
-                  >
-                    Delete work package
-                  </button>
-                </>
-              ) : (
-                <div className="mt-1 text-sm text-slate-600">
-                  <p>This package can&apos;t be deleted:</p>
-                  {deletionEligibility.status !== WP_STATUS.DRAFT && (
-                    <p className="mt-2">
-                      Only draft packages can be deleted — this package is{" "}
-                      <span className="font-medium">
-                        {deletionEligibility.status.replace(/_/g, " ")}
-                      </span>
-                      . If it is no longer needed, cancel it instead of deleting it.
-                    </p>
-                  )}
-                  {deletionEligibility.blockers.length > 0 && (
-                    <ul className="mt-2 list-disc space-y-1 pl-5">
-                      {deletionEligibility.blockers.map((blocker) => (
-                        <li key={blocker.type}>
-                          <span className="font-medium">{blocker.label}</span> ({blocker.count})
-                          {" — "}
-                          {blocker.action}
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                </div>
-              )}
-              {!deleteOpen && deleteError && (
-                <p role="alert" className="mt-3 rounded-lg bg-red-50 p-3 text-sm text-red-700">
-                  {deleteError}
-                </p>
-              )}
+              {dangerZoneBody}
             </section>
           )}
+        </div>
+      )}
 
-          {deleteOpen && deletionEligibility?.isOwner && (
-            <div
-              className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4"
-              onClick={(event) => {
-                if (event.target === event.currentTarget) closeDeleteDialog();
-              }}
-            >
-              <div
-                role="dialog"
-                aria-modal="true"
-                aria-labelledby="delete-package-title"
-                className="w-full max-w-md rounded-lg bg-white p-5 shadow-xl"
-              >
-                <h2 id="delete-package-title" className="text-base font-semibold text-slate-900">
-                  Delete work package
-                </h2>
-                <p className="mt-2 text-sm text-slate-600">
-                  Delete <span className="font-mono font-medium">{formatPackageCode(pkg.code)}</span> — {pkg.title}?
-                  This permanently deletes the draft package. A short audit record (code,
-                  title, who deleted it, and when) is kept. This can&apos;t be undone.
-                </p>
-                <div className="mt-4">
-                  <label className={label} htmlFor="delete_confirm_code">
-                    Type the package code ({formatPackageCode(pkg.code)}) to confirm
-                  </label>
-                  <input
-                    id="delete_confirm_code"
-                    className={input}
-                    value={deleteConfirmCode}
-                    onChange={(event) => setDeleteConfirmCode(event.target.value)}
-                    disabled={deleteBusy}
-                    autoComplete="off"
-                  />
-                </div>
-                {deleteError && (
-                  <p role="alert" className="mt-3 rounded-lg bg-red-50 p-3 text-sm text-red-700">
-                    {deleteError}
-                  </p>
-                )}
-                <div className="mt-4 flex justify-end gap-2">
-                  <button
-                    type="button"
-                    className={btnGhost}
-                    onClick={closeDeleteDialog}
-                    disabled={deleteBusy}
-                    autoFocus
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="button"
-                    className={`${btn} bg-red-600 text-white hover:bg-red-500`}
-                    onClick={onConfirmDelete}
-                    disabled={deleteBusy || deleteConfirmCode !== formatPackageCode(pkg.code)}
-                  >
-                    {deleteBusy ? "Deleting…" : "Delete"}
-                  </button>
-                </div>
-              </div>
+      {deleteOpen && deletionEligibility?.isOwner && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4"
+          onClick={(event) => {
+            if (event.target === event.currentTarget) closeDeleteDialog();
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="delete-package-title"
+            className="w-full max-w-md rounded-lg bg-white p-5 shadow-xl"
+          >
+            <h2 id="delete-package-title" className="text-base font-semibold text-slate-900">
+              Delete work package
+            </h2>
+            <p className="mt-2 text-sm text-slate-600">
+              Delete <span className="font-mono font-medium">{formatPackageCode(pkg.code)}</span> — {pkg.title}?
+              This permanently deletes the draft package. A short audit record (code,
+              title, who deleted it, and when) is kept. This can&apos;t be undone.
+            </p>
+            <div className="mt-4">
+              <label className={label} htmlFor="delete_confirm_code">
+                Type the package code ({formatPackageCode(pkg.code)}) to confirm
+              </label>
+              <input
+                id="delete_confirm_code"
+                className={input}
+                value={deleteConfirmCode}
+                onChange={(event) => setDeleteConfirmCode(event.target.value)}
+                disabled={deleteBusy}
+                autoComplete="off"
+              />
             </div>
-          )}
+            {deleteError && (
+              <p role="alert" className="mt-3 rounded-lg bg-red-50 p-3 text-sm text-red-700">
+                {deleteError}
+              </p>
+            )}
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                type="button"
+                className={btnGhost}
+                onClick={closeDeleteDialog}
+                disabled={deleteBusy}
+                autoFocus
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className={`${btn} bg-red-600 text-white hover:bg-red-500`}
+                onClick={onConfirmDelete}
+                disabled={deleteBusy || deleteConfirmCode !== formatPackageCode(pkg.code)}
+              >
+                {deleteBusy ? "Deleting…" : "Delete"}
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

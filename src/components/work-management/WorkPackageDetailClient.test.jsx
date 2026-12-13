@@ -43,9 +43,10 @@ const BASE_PKG = {
 
 const OPTIONS = [{ slug: "1900-w-decker", label: "1900 W. Decker" }];
 
-function stubFetch({ properties = OPTIONS, failOptions = false, failPatch = false, patchImpl = null, deleteImpl = null, getEligibility = undefined, freezeImpl = null, seedBaselines = [], seedChanges = [], decideImpl = null, steps = [], allocationBefore = null, allocationAfter = null, changeSummary = null } = {}) {
+function stubFetch({ properties = OPTIONS, failOptions = false, failPatch = false, patchImpl = null, deleteImpl = null, getEligibility = undefined, failGet = false, goneAfterDelete = false, getErrorAfterDelete = false, deletionStatusImpl = null, freezeImpl = null, seedBaselines = [], seedChanges = [], decideImpl = null, steps = [], allocationBefore = null, allocationAfter = null, changeSummary = null } = {}) {
   const patches = [];
   const deletes = [];
+  const deleteUrls = [];
   const freezeRequests = [];
   const decideRequests = [];
   // E4 (D4.1 fix round): held/controlled budget responses. The
@@ -124,12 +125,30 @@ function stubFetch({ properties = OPTIONS, failOptions = false, failPatch = fals
       if (failPatch) return { ok: false, json: async () => ({ error: "Package changed while editing; refresh and retry." }) };
       return { ok: true, json: async () => ({ package: { ...BASE_PKG, ...patches[patches.length - 1], property_id: patches[patches.length - 1].property_id ?? null } }) };
     }
+    if (bare === `/api/work-packages/${BASE_PKG.id}/deletion-status` && (!options.method || options.method === "GET")) {
+      // FR3: tombstone-backed deletion status. Default: still present.
+      if (deletionStatusImpl) return deletionStatusImpl();
+      return {
+        ok: true,
+        json: async () => ({
+          status: "present", deletion: null,
+          message: "We couldn't confirm whether the package was deleted. It's still here right now — a delete may still be finishing. Refresh the page to check before trying again.",
+        }),
+      };
+    }
     if (bare === `/api/work-packages/${BASE_PKG.id}` && options.method === "DELETE") {
       deletes.push(JSON.parse(options.body));
+      deleteUrls.push(url);
       if (deleteImpl) return deleteImpl();
       return { ok: true, json: async () => ({ success: true, deletion: { package_id: BASE_PKG.id, code: BASE_PKG.code } }) };
     }
     if (bare === `/api/work-packages/${BASE_PKG.id}` && (!options.method || options.method === "GET")) {
+      if (failGet) return { ok: false, status: 404, json: async () => ({ error: "Work package not found." }) };
+      // FR2 reconcile fixtures: after a DELETE attempt, the package
+      // reads gone (the delete committed despite the lost response)
+      // or the re-read itself errors (outcome unprovable).
+      if (goneAfterDelete && deletes.length > 0) return { ok: false, status: 404, json: async () => ({ error: "Work package not found." }) };
+      if (getErrorAfterDelete && deletes.length > 0) return { ok: false, status: 500, json: async () => ({ error: "Unable to complete the request." }) };
       return { ok: true, json: async () => ({ package: BASE_PKG, transitions: [], attestations: [], baselines: [...seedBaselines, ...committedBaselines], scopeChanges: committedChanges, observations: [], ...(getEligibility !== undefined ? { deletionEligibility: getEligibility } : {}) }) };
     }
     if (typeof url === "string" && url.startsWith("/api/work-links")) {
@@ -222,7 +241,7 @@ function stubFetch({ properties = OPTIONS, failOptions = false, failPatch = fals
     }
     throw new Error(`unexpected fetch ${url}`);
   }));
-  return { patches, deletes, freezeRequests, decideRequests, budgetCalls, stepPatches };
+  return { patches, deletes, deleteUrls, freezeRequests, decideRequests, budgetCalls, stepPatches };
 }
 
 // D9: the unsaved-changes guard attaches a document-level click listener
@@ -837,7 +856,51 @@ describe("WorkPackageDetailClient delete danger zone (D7)", () => {
     await settle();
     expect(deletes).toHaveLength(1);
     expect(deletes[0]).toEqual({ confirmCode: "0001", expectedVersion: 1 });
-    expect(routerMocks.push).toHaveBeenCalledWith("/forge/work");
+    // PR #861 fix round: the success landing carries the deleted
+    // package's code (visible confirmation on the list) and the
+    // package's true scope.
+    expect(routerMocks.push).toHaveBeenCalledWith("/forge/work?forgeProject=unassigned&deleted=0001");
+  });
+
+  it("sends the package's true project scope on DELETE even when the page prop is stale", async () => {
+    const { deleteUrls } = stubFetch();
+    const assigned = { ...BASE_PKG, forge_project_id: "forge_proj_9" };
+    const { container } = renderDangerZone(assigned, {
+      deletionEligibility: ELIGIBLE,
+      forgeProjectParam: "unassigned",
+    });
+    act(() => { deleteTrigger(container).click(); });
+    typeCode(container, "0001");
+    await act(async () => { dialogButton(container, "Delete").click(); });
+    await settle();
+    expect(deleteUrls).toHaveLength(1);
+    expect(deleteUrls[0]).toContain("forgeProject=forge_proj_9");
+    expect(deleteUrls[0]).not.toContain("forgeProject=unassigned");
+    expect(routerMocks.push).toHaveBeenCalledWith("/forge/work?forgeProject=forge_proj_9&deleted=0001");
+  });
+
+  it("on 409 shows the response's blockers even when the follow-up refresh fails", async () => {
+    stubFetch({
+      deleteImpl: async () => ({
+        ok: false, status: 409,
+        json: async () => ({
+          error: "This package has records that must be kept, so it can't be deleted.",
+          blockers: BLOCKED.blockers,
+        }),
+      }),
+      failGet: true,
+    });
+    const { container } = renderDangerZone(BASE_PKG, { deletionEligibility: ELIGIBLE });
+    act(() => { deleteTrigger(container).click(); });
+    typeCode(container, "0001");
+    await act(async () => { dialogButton(container, "Delete").click(); });
+    await settle();
+    expect(dialogEl(container)).toBeNull();
+    expect(routerMocks.push).not.toHaveBeenCalled();
+    const zone = dangerZone(container);
+    expect(zone.textContent).toContain("Budget history (1)");
+    expect(container.querySelector('[role="alert"]').textContent)
+      .toContain("This package has records that must be kept");
   });
 
   it("keeps the dialog open on a 500 and never claims success", async () => {
@@ -857,7 +920,7 @@ describe("WorkPackageDetailClient delete danger zone (D7)", () => {
     expect(routerMocks.push).not.toHaveBeenCalled();
   });
 
-  it("keeps the dialog open when the network fails", async () => {
+  it("keeps the dialog open when the network fails (FR3: present is unconfirmed, not proven)", async () => {
     stubFetch({ deleteImpl: async () => { throw new Error("offline"); } });
     const { container } = renderDangerZone(BASE_PKG, { deletionEligibility: ELIGIBLE });
     act(() => { deleteTrigger(container).click(); });
@@ -865,7 +928,74 @@ describe("WorkPackageDetailClient delete danger zone (D7)", () => {
     await act(async () => { dialogButton(container, "Delete").click(); });
     await settle();
     expect(dialogEl(container)).not.toBeNull();
-    expect(dialogEl(container).textContent).toContain("package was not deleted");
+    // FR3: the deletion-status read says the package is still
+    // present, but presence does not prove an in-flight delete
+    // rolled back -- the wording stays unconfirmed.
+    expect(dialogEl(container).textContent).toContain("still here right now");
+    expect(dialogEl(container).textContent).not.toContain("was not deleted");
+    expect(routerMocks.push).not.toHaveBeenCalled();
+  });
+
+  it("treats a lost delete response as success only on tombstone confirmation (FR3)", async () => {
+    stubFetch({
+      deleteImpl: async () => { throw new Error("offline"); },
+      deletionStatusImpl: async () => ({
+        ok: true,
+        json: async () => ({
+          status: "deleted",
+          deletion: { package_id: BASE_PKG.id, code: BASE_PKG.code },
+          message: null,
+        }),
+      }),
+    });
+    const { container } = renderDangerZone(BASE_PKG, { deletionEligibility: ELIGIBLE });
+    act(() => { deleteTrigger(container).click(); });
+    typeCode(container, "0001");
+    await act(async () => { dialogButton(container, "Delete").click(); });
+    await settle();
+    expect(routerMocks.push).toHaveBeenCalledWith(
+      expect.stringContaining("deleted=0001"),
+    );
+  });
+
+  it("never reads a scope move as a deletion, even when the detail GET 404s (FR3)", async () => {
+    stubFetch({
+      deleteImpl: async () => { throw new Error("offline"); },
+      // The scoped detail GET 404s after the delete attempt (the
+      // FR2 code navigated to the success banner on exactly this);
+      // the tombstone-backed status says the package moved instead.
+      goneAfterDelete: true,
+      deletionStatusImpl: async () => ({
+        ok: true,
+        json: async () => ({
+          status: "moved", deletion: null,
+          message: "We couldn't confirm whether the package was deleted. It still exists, now under a different project. Refresh the page to check before trying again.",
+        }),
+      }),
+    });
+    const { container } = renderDangerZone(BASE_PKG, { deletionEligibility: ELIGIBLE });
+    act(() => { deleteTrigger(container).click(); });
+    typeCode(container, "0001");
+    await act(async () => { dialogButton(container, "Delete").click(); });
+    await settle();
+    expect(dialogEl(container)).not.toBeNull();
+    expect(dialogEl(container).textContent).toContain("now under a different project");
+    expect(routerMocks.push).not.toHaveBeenCalled();
+  });
+
+  it("answers unconfirmed when the delete response and the status read both fail (FR3)", async () => {
+    stubFetch({
+      deleteImpl: async () => { throw new Error("offline"); },
+      deletionStatusImpl: async () => { throw new Error("offline"); },
+    });
+    const { container } = renderDangerZone(BASE_PKG, { deletionEligibility: ELIGIBLE });
+    act(() => { deleteTrigger(container).click(); });
+    typeCode(container, "0001");
+    await act(async () => { dialogButton(container, "Delete").click(); });
+    await settle();
+    expect(dialogEl(container)).not.toBeNull();
+    expect(dialogEl(container).textContent).toContain("couldn't confirm whether the package was deleted");
+    expect(dialogEl(container).textContent).not.toContain("was not deleted");
     expect(routerMocks.push).not.toHaveBeenCalled();
   });
 
@@ -894,6 +1024,37 @@ describe("WorkPackageDetailClient delete danger zone (D7)", () => {
     expect(container.querySelector('[role="alert"]').textContent)
       .toContain("This package has records that must be kept");
     expect(container.querySelector('[role="tablist"]')).not.toBeNull();
+  });
+
+  it("shows a distinct error message (never a silent blank) when the eligibility check itself failed", () => {
+    stubFetch();
+    const { container } = renderDangerZone(BASE_PKG, {
+      deletionEligibility: {
+        isOwner: true, canDelete: false, status: "draft", packageVersion: 1, blockers: [], error: true,
+      },
+    });
+    const zone = dangerZone(container);
+    expect(zone).not.toBeNull();
+    expect(zone.textContent).toContain("couldn't check whether this package can be deleted");
+    // Never guesses deletable, and never claims a specific blocker that
+    // was never actually determined.
+    expect(deleteTrigger(container)).toBeNull();
+    expect(zone.textContent).not.toContain("can't be deleted:");
+  });
+
+  it("offers the same Delete affordance from the Edit form on Overview, not only the Activity tab", () => {
+    stubFetch();
+    const { container } = renderDetail(BASE_PKG, { deletionEligibility: ELIGIBLE });
+    // Not editing yet: no Danger zone on Overview.
+    expect(dangerZone(container)).toBeNull();
+    const editButton = [...container.querySelectorAll("button")].find((b) => b.textContent === "Edit");
+    act(() => { editButton.click(); });
+    const zone = dangerZone(container);
+    expect(zone).not.toBeNull();
+    expect(zone.textContent).toContain("Delete work package");
+    act(() => { deleteTrigger(container).click(); });
+    expect(dialogEl(container)).not.toBeNull();
+    expect(dialogEl(container).textContent).toContain("0001");
   });
 });
 
