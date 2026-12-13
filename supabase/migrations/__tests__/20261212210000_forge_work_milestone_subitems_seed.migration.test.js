@@ -12,9 +12,13 @@
 //       offset and week-based rows keep their own values;
 //   (4) idempotency: a second run inserts 0 rows; a pre-existing
 //       active sub-item number is skipped and left untouched; a
-//       retired sub-item is re-seeded (retired rows never block
-//       re-adding, matching the active-number unique index);
+//       retired sub-item is NOT resurrected — any existing number
+//       (active or retired) is skipped, preserving owner retirement
+//       intent, and the historical retired row is left unchanged;
 //   (5) an owner without Standard masters receives nothing;
+//   (5b) partial master set: an owner with some masters retired or
+//       missing receives only the sub-items whose matching master is
+//       active — no orphaned rows, retired masters never recreated;
 //   (6) instantiation produces masters + sub-items (360) with planned
 //       dates computed from each row's own offset, including a
 //       week-based milestone-13 sub-item and a negative-offset
@@ -40,6 +44,7 @@ const seedSql = readFileSync(SEED_PATH, "utf8");
 const OWNER_A = "11111111-1111-4111-8111-111111111111";
 const OWNER_B = "22222222-2222-4222-8222-222222222222";
 const OWNER_LATE = "55555555-5555-4555-8555-555555555555";
+const OWNER_PARTIAL = "66666666-6666-4666-8666-666666666666";
 
 const EXPECTED_PER_PARENT = {
   1: 12, 2: 16, 3: 15, 4: 24, 5: 16, 6: 35, 7: 11,
@@ -236,17 +241,41 @@ describe("20261212210000 milestone sub-items seed", () => {
     expect(after).toBe(before);
   });
 
-  it("re-seeds a retired sub-item (retired rows never block re-adding)", async () => {
+  it("never resurrects a retired sub-item (retired-skip semantics)", async () => {
+    // Owner B retires sub-item 2.01; a re-run must preserve that
+    // retirement intent: no new active replacement, and the
+    // historical retired row stays byte-identical.
     await db.exec(`
       update forge_work_milestone_templates
       set retired_at = now(), retired_by = 'test', version = 2
-      where owner_id = '${OWNER_A}' and milestone_number = 2.01 and retired_at is null
+      where owner_id = '${OWNER_B}' and milestone_number = 2.01 and retired_at is null
     `);
+    const { rows: before } = await db.query(`
+      select id, version, retired_at::text as retired_at, retired_by, description
+      from forge_work_milestone_templates
+      where owner_id = '${OWNER_B}' and milestone_number = 2.01
+    `);
+    expect(before.length).toBe(1);
+
     await db.exec(seedSql);
+
+    // No active replacement was seeded.
     expect(await count(db, `
       select count(*)::int as n from forge_work_milestone_templates
-      where owner_id = '${OWNER_A}' and milestone_number = 2.01 and retired_at is null
-    `)).toBe(1);
+      where owner_id = '${OWNER_B}' and milestone_number = 2.01 and retired_at is null
+    `)).toBe(0);
+    // The historical retired row is unchanged (same row, no rewrite).
+    const { rows: after } = await db.query(`
+      select id, version, retired_at::text as retired_at, retired_by, description
+      from forge_work_milestone_templates
+      where owner_id = '${OWNER_B}' and milestone_number = 2.01
+    `);
+    expect(after).toEqual(before);
+    // Owner B's active sub-item count reflects the retirement.
+    expect(await count(db, `
+      select count(*)::int as n from forge_work_milestone_templates
+      where owner_id = '${OWNER_B}' and not is_master and retired_at is null
+    `)).toBe(EXPECTED_TOTAL - 1);
   });
 
   it("gives nothing to an owner without Standard masters", async () => {
@@ -289,15 +318,106 @@ describe("20261212210000 milestone sub-items seed", () => {
     expect(rows.filter((r) => !r.is_master).length).toBe(EXPECTED_TOTAL);
   });
 
+  it("seeds only under active masters for a partial master set", async () => {
+    // Owner with a full slice-9 master set, then masters 5 and 13
+    // retired and master 7 removed outright (missing). The seed must
+    // add sub-items only under the 11 active masters: no orphans, no
+    // recreated masters.
+    await db.exec(`
+      insert into forge_work_packages (owner_id, id, status)
+      values ('${OWNER_PARTIAL}', 'pkg_partial', 'in_progress')
+    `);
+    await db.exec(slice9Sql);
+    expect(await count(db, `
+      select count(*)::int as n from forge_work_milestone_templates
+      where owner_id = '${OWNER_PARTIAL}' and is_master and retired_at is null
+    `)).toBe(14);
+
+    await db.exec(`
+      update forge_work_milestone_templates
+      set retired_at = now(), retired_by = 'test', version = 2
+      where owner_id = '${OWNER_PARTIAL}' and is_master
+        and milestone_number in (5, 13) and retired_at is null;
+      delete from forge_work_milestone_template_complexity_offsets
+      where owner_id = '${OWNER_PARTIAL}' and template_milestone_id in (
+        select id from forge_work_milestone_templates
+        where owner_id = '${OWNER_PARTIAL}' and is_master and milestone_number = 7
+      );
+      delete from forge_work_milestone_template_revisions
+      where owner_id = '${OWNER_PARTIAL}' and template_milestone_id in (
+        select id from forge_work_milestone_templates
+        where owner_id = '${OWNER_PARTIAL}' and is_master and milestone_number = 7
+      );
+      delete from forge_work_milestone_templates
+      where owner_id = '${OWNER_PARTIAL}' and is_master and milestone_number = 7;
+    `);
+
+    await db.exec(seedSql);
+
+    // Only sub-items under the 11 active masters were seeded.
+    const expectedPartial =
+      EXPECTED_TOTAL - EXPECTED_PER_PARENT[5] - EXPECTED_PER_PARENT[7] - EXPECTED_PER_PARENT[13];
+    expect(await count(db, `
+      select count(*)::int as n from forge_work_milestone_templates
+      where owner_id = '${OWNER_PARTIAL}' and not is_master and retired_at is null
+    `)).toBe(expectedPartial);
+    expect(await count(db, `
+      select count(*)::int as n from forge_work_milestone_templates
+      where owner_id = '${OWNER_PARTIAL}' and not is_master
+        and parent_milestone_number in (5, 7, 13)
+    `)).toBe(0);
+    // No orphaned rows: every seeded sub-item resolves to an active master.
+    expect(await count(db, `
+      select count(*)::int as n
+      from forge_work_milestone_templates s
+      where s.owner_id = '${OWNER_PARTIAL}' and not s.is_master and s.retired_at is null
+        and not exists (
+          select 1 from forge_work_milestone_templates m
+          where m.owner_id = s.owner_id and m.template_name = s.template_name
+            and m.is_master and m.retired_at is null
+            and m.milestone_number = s.parent_milestone_number
+        )
+    `)).toBe(0);
+    // Masters were not recreated: 13 master rows remain (7 deleted),
+    // 11 active, the two retired masters still retired.
+    expect(await count(db, `
+      select count(*)::int as n from forge_work_milestone_templates
+      where owner_id = '${OWNER_PARTIAL}' and is_master
+    `)).toBe(13);
+    expect(await count(db, `
+      select count(*)::int as n from forge_work_milestone_templates
+      where owner_id = '${OWNER_PARTIAL}' and is_master and retired_at is null
+    `)).toBe(11);
+    expect(await count(db, `
+      select count(*)::int as n from forge_work_milestone_templates
+      where owner_id = '${OWNER_PARTIAL}' and is_master and retired_at is not null
+    `)).toBe(2);
+  });
+
   it("contains no proprietary source terms (genericization scan)", () => {
     const denylist = [
       "XOM", "BTAP", "TASC", "BAP", "AES", "P3E", "TBM", "RLT", "ESDP",
       "BTES", "BEO", "RATW", "WON", "EIL", "GRS", "Tabware", "GEMS",
       "CDMS", "Exxon", "Loc Worked", "?????", "SLS", "PDG", "OSD", "SEP",
+      // Round-1 cleanup: proprietary systems/acronyms, site-specific
+      // locations, and source abbreviations replaced with generic terms.
+      "BestNet", "RBWS", "TAEB", "HBR", "IMPACT", "UMI", "Zone 9",
+      "SU/SD", "S/U-S/D", "S/D-S/U", "SD/TA", "S/TA", "Super-Major",
+      "mtce", "5YP", "LME", "ROTE", "RIT", "EOL", "cap/exp", "CER",
+      "G2", "G3",
     ];
     for (const term of denylist) {
       const re = new RegExp(`\\b${term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`);
       expect(re.test(seedSql), `proprietary term present: ${term}`).toBe(false);
     }
+    // Editorial artifacts: doubled question marks, stewardship-review
+    // numbering, capital-gate dollar brackets, milestone shorthand,
+    // and startup/shutdown slash abbreviations.
+    expect(/\?{2,}/.test(seedSql), "editorial question marks present").toBe(false);
+    expect(/Stewardship #\d/.test(seedSql), "stewardship numbering present").toBe(false);
+    expect(/\$\d/.test(seedSql), "dollar bracket present").toBe(false);
+    expect(/\bMS #\d/.test(seedSql), "milestone shorthand present").toBe(false);
+    expect(/\bS\/D\b/.test(seedSql), "S/D abbreviation present").toBe(false);
+    expect(/\bS\/U\b/.test(seedSql), "S/U abbreviation present").toBe(false);
   });
 });
