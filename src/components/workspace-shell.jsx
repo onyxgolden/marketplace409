@@ -319,13 +319,71 @@ export default function WorkspaceShell({ children, forgeCommandPalette = false, 
   // so every other app's header renders exactly as before. The
   // Designer's restore button (or zooming back to fit) clears it.
   const [immersiveChrome, setImmersiveChrome] = useState(false);
+  // Measured natural height of the mobile header, captured the first
+  // time immersive engages. null = immersive has never engaged: the
+  // header keeps its normal expanded layout with NO max-height cap,
+  // so other apps' layout contract is untouched (a taller header
+  // elsewhere must never clip). The cap exists only to animate the
+  // collapse/expand transition once immersive state exists
+  // (PR #883 FR1, P2-1).
+  const [immersiveCapPx, setImmersiveCapPx] = useState(null);
+  // True once the expand transition has finished: only then may the
+  // header overflow visibly, so the account/theme popovers inside it
+  // are never clipped by the collapse animation's overflow-hidden.
+  const [immersiveSettled, setImmersiveSettled] = useState(true);
+  const mobileHeaderRef = useRef(null);
+  const collapseFrameRef = useRef(null);
   useEffect(() => {
     function onImmersiveChrome(event) {
-      setImmersiveChrome(event?.detail?.active === true);
+      const detail = event?.detail;
+      // Only the Designer's own well-formed signal counts: the
+      // expected source marker AND a boolean active. Anything else —
+      // missing/wrong source, non-boolean active, no detail — is
+      // ignored WITHOUT mutating current state, so a stray event can
+      // never collapse or restore the header (PR #883 FR1, P2-1).
+      if (!detail || detail.source !== "designer" || typeof detail.active !== "boolean") return;
+      if (detail.active) {
+        setImmersiveCapPx((cap) => {
+          if (cap !== null) return cap;
+          const measured = mobileHeaderRef.current?.offsetHeight;
+          return measured > 0 ? measured : 160;
+        });
+        // The measured cap must commit first (expanded, capped at the
+        // natural height) and the collapse flip a frame later, or
+        // the first collapse snaps instead of transitioning
+        // (max-height: none → 0 does not interpolate).
+        if (collapseFrameRef.current !== null) cancelAnimationFrame(collapseFrameRef.current);
+        collapseFrameRef.current = requestAnimationFrame(() => {
+          collapseFrameRef.current = null;
+          setImmersiveSettled(false);
+          setImmersiveChrome(true);
+        });
+      } else {
+        if (collapseFrameRef.current !== null) {
+          cancelAnimationFrame(collapseFrameRef.current);
+          collapseFrameRef.current = null;
+        }
+        setImmersiveChrome(false);
+      }
     }
     window.addEventListener("forge:immersive-chrome", onImmersiveChrome);
-    return () => window.removeEventListener("forge:immersive-chrome", onImmersiveChrome);
+    return () => {
+      window.removeEventListener("forge:immersive-chrome", onImmersiveChrome);
+      if (collapseFrameRef.current !== null) cancelAnimationFrame(collapseFrameRef.current);
+    };
   }, []);
+  const settleImmersiveHeader = () => {
+    setImmersiveSettled(true);
+    const measured = mobileHeaderRef.current?.offsetHeight;
+    if (measured > 0) setImmersiveCapPx(measured);
+  };
+  // Fallback if transitionend is ever missed (interrupted
+  // transition): settle just after the 300ms animation would end.
+  useEffect(() => {
+    if (immersiveChrome || immersiveCapPx === null || immersiveSettled) return undefined;
+    const timer = setTimeout(settleImmersiveHeader, 350);
+    return () => clearTimeout(timer);
+  }, [immersiveChrome, immersiveCapPx, immersiveSettled]);
 
   // Mobile drawer: Escape closes it, tapping the backdrop closes it, and focus moves to the
   // close control when it opens so keyboard users land inside the drawer instead of staying
@@ -398,13 +456,31 @@ export default function WorkspaceShell({ children, forgeCommandPalette = false, 
          and scroll normally. */}
       <div className="flex min-w-0 flex-1 flex-col">
         <header
+          ref={mobileHeaderRef}
           data-immersive-collapsed={immersiveChrome ? "true" : undefined}
           aria-hidden={immersiveChrome || undefined}
-          className={`sticky top-0 z-40 flex flex-wrap items-center justify-between gap-2 bg-white/95 px-4 shadow-sm backdrop-blur transition-[max-height,opacity,padding] duration-300 lg:hidden ${
-            immersiveChrome
-              ? "invisible pointer-events-none max-h-0 overflow-hidden border-b-0 border-transparent py-0 opacity-0"
-              : "max-h-40 border-b border-slate-200 py-3 opacity-100"
-          }`}
+          onTransitionEnd={(event) => {
+            if (!immersiveChrome && event.propertyName === "max-height") settleImmersiveHeader();
+          }}
+          style={
+            immersiveCapPx === null
+              ? undefined
+              : { maxHeight: immersiveChrome ? 0 : immersiveCapPx }
+          }
+          className={
+            immersiveCapPx === null
+              ? // Immersive has never engaged: the normal expanded
+                // header, byte-identical to the pre-immersive layout
+                // (no cap, no transition classes).
+                "sticky top-0 z-40 flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-white/95 px-4 py-3 shadow-sm backdrop-blur lg:hidden"
+              : `sticky top-0 z-40 flex flex-wrap items-center justify-between gap-2 bg-white/95 px-4 shadow-sm backdrop-blur transition-[max-height,opacity,padding] duration-300 lg:hidden ${
+                  immersiveChrome
+                    ? "invisible pointer-events-none overflow-hidden border-b-0 border-transparent py-0 opacity-0"
+                    : `border-b border-slate-200 py-3 opacity-100 ${
+                        immersiveSettled ? "overflow-visible" : "overflow-hidden"
+                      }`
+                }`
+          }
         >
           <Link href="/" className="order-1 font-black tracking-[0.16em] text-slate-950">
             409 MARKETPLACE

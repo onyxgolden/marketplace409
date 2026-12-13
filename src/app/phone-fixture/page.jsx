@@ -97,11 +97,12 @@
  */
 
 import { notFound } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import PlanCanvas from "@/components/designer/PlanCanvas";
 import ProjectsList from "@/components/designer/ProjectsList";
 import { buildSlice5FixtureDesign } from "@/domains/roomDesigner/slice5FixtureDesign";
 import { loadVerifiedFccuLevelDesign } from "./fccuFixture";
+import { zoomExtentsRect } from "@/domains/roomDesigner/designerDocument";
 import {
   ImmersiveCollapsible,
   ImmersiveRestoreButton,
@@ -237,6 +238,8 @@ function FccuCase() {
 function DesignerImmersiveCase() {
   const [loaded, setLoaded] = useState(null);
   const [selection, setSelection] = useState(null);
+  const [zoomRequest, setZoomRequest] = useState(null);
+  const zoomSeq = useRef(0);
   const { immersive, onZoomedChange, restoreChrome } = useDesignerImmersive();
   useEffect(() => {
     let cancelled = false;
@@ -270,6 +273,20 @@ function DesignerImmersiveCase() {
             <button type="button" className="rounded bg-emerald-600 px-3 py-1 text-sm font-semibold text-white">
               Save
             </button>
+            {/* The real Designer's Zoom Extents: a deterministic
+                reset-to-fit for the geometry guard's re-engagement
+                sequence (PR #883 FR1, P2-2). */}
+            <button
+              type="button"
+              data-testid="zoom-extents"
+              onClick={() => {
+                const rect = zoomExtentsRect(loaded.design);
+                if (rect) setZoomRequest({ rect, nonce: (zoomSeq.current += 1) });
+              }}
+              className="rounded bg-gray-700 px-3 py-1 text-sm font-semibold text-gray-100"
+            >
+              Zoom Extents
+            </button>
           </header>
         </ImmersiveCollapsible>
         <ImmersiveCollapsible collapsed={immersive} testId="designer-levels-chrome">
@@ -294,6 +311,7 @@ function DesignerImmersiveCase() {
                 tool="select"
                 selection={selection}
                 dispatch={dispatch}
+                zoomRequest={zoomRequest}
                 autoFitKey="fccu-immersive-fixture:level_1"
                 labelSourceProjectId={loaded.sourceProjectId}
                 immersive={immersive}

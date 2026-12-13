@@ -1102,8 +1102,8 @@ function assertFccuEngineFit(f, width, fail, warn, label) {
 // all three chrome rows collapse to 0, the pane grows by their
 // combined height, the hidden-labels chip + restore button appear,
 // the hint hides. Restore tap: chrome returns. Zoom back to fit:
-// chrome returns on its own. Desktop (1919): zooming engages
-// nothing — LEVELS stays, no chip, no restore button.
+// chrome returns on its own. Desktop (>=1024, the lg gate): zooming
+// engages nothing — LEVELS stays, no chip, no restore button.
 async function measureDesignerImmersive(page, width) {
   const snapshot = () =>
     page.evaluate(() => {
@@ -1130,25 +1130,27 @@ async function measureDesignerImmersive(page, width) {
       };
     });
   const fit = await snapshot();
-  const paneBox = await page.evaluate(() => {
-    const r = document.querySelector('[data-testid="designer-pane"]').getBoundingClientRect();
-    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
-  });
+  const paneCenter = () =>
+    page.evaluate(() => {
+      const r = document.querySelector('[data-testid="designer-pane"]').getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    });
+  const phoneWidth = width < 1024;
   // Zoom in until immersive engages (chip appears) or steps run out.
   // The chip renders the moment immersive engages, but the shell
-  // header's max-height transition (160px → 0) only starts shrinking
-  // the box in its last stretch — wait for the header to actually
-  // reach 0 before snapshotting, or the measurement races the
-  // animation.
+  // header's max-height transition only starts shrinking the box in
+  // its last stretch — wait for the header to actually reach 0
+  // before snapshotting, or the measurement races the animation.
   let zoomed = fit;
   for (let step = 0; step < 12; step += 1) {
     if (zoomed.chip || zoomed.restore) break;
+    const paneBox = await paneCenter();
     await page.mouse.move(paneBox.x, paneBox.y);
     await page.mouse.wheel(0, -240);
     await page.waitForTimeout(450); // 300ms chrome transition + settle
     zoomed = await snapshot();
   }
-  if (width !== 1919 && (zoomed.chip || zoomed.restore)) {
+  if (phoneWidth && (zoomed.chip || zoomed.restore)) {
     await page.waitForFunction(
       () => {
         const h = document.querySelector("header");
@@ -1159,31 +1161,68 @@ async function measureDesignerImmersive(page, width) {
     zoomed = await snapshot();
   }
   let restored = null;
+  let fitReset = null;
+  let reengaged = null;
   let zoomedBackToFit = null;
-  if (width !== 1919 && zoomed.restore) {
+  if (phoneWidth && zoomed.restore) {
+    // Restore tap: chrome returns while still zoomed (the manual
+    // override holds until the view returns to fit).
     await page.click('[data-testid="immersive-restore"]');
     await page.waitForTimeout(600);
     restored = await snapshot();
-    // Re-engage, then zoom back out to fit: chrome must return on
-    // its own (exit threshold ≤ fit × 1.08).
+    // Reset to fit via Zoom Extents: the view lands exactly at fit,
+    // which clears the override. (The FR0 sequence zoomed IN from
+    // the restored state — the override makes re-engagement
+    // impossible there — then its zoom-out loop broke immediately
+    // on the already-expanded chrome, so "zoom back to fit restores"
+    // passed without immersive ever re-engaging. PR #883 FR1, P2-2.)
+    await page.click('[data-testid="zoom-extents"]');
+    await page.waitForTimeout(600);
+    fitReset = await snapshot();
+    // Zoom in again and REQUIRE re-engagement to be observed:
+    // restore button present AND shell header height 0. If immersive
+    // does not re-engage, reengaged stays null and the assertions
+    // fail loud — the zoom-back leg must never pass vacuously.
     for (let step = 0; step < 12; step += 1) {
       const s = await snapshot();
       if (s.restore) break;
+      const paneBox = await paneCenter();
       await page.mouse.move(paneBox.x, paneBox.y);
       await page.mouse.wheel(0, -240);
       await page.waitForTimeout(450);
     }
-    for (let step = 0; step < 20; step += 1) {
-      const s = await snapshot();
-      if (!s.restore && !s.shellCollapsed) break;
-      await page.mouse.move(paneBox.x, paneBox.y);
-      await page.mouse.wheel(0, 240);
-      await page.waitForTimeout(350);
+    const engaged = await snapshot();
+    if (engaged.restore) {
+      await page
+        .waitForFunction(
+          () => {
+            const h = document.querySelector("header");
+            return h && h.getBoundingClientRect().height === 0;
+          },
+          { timeout: 5000 },
+        )
+        .catch(() => {});
+      const settled = await snapshot();
+      if (settled.shellHeaderH === 0 && settled.shellCollapsed) reengaged = settled;
     }
-    await page.waitForTimeout(600);
-    zoomedBackToFit = await snapshot();
+    if (reengaged) {
+      // Zoom back out to fit: chrome must return on its own (exit
+      // threshold ≤ fit × 1.08). The loop starts from the OBSERVED
+      // collapsed state, so its exit condition cannot be satisfied
+      // by chrome that was never collapsed.
+      for (let step = 0; step < 20; step += 1) {
+        const s = await snapshot();
+        if (!s.restore && !s.shellCollapsed) break;
+        const paneBox = await paneCenter();
+        await page.mouse.move(paneBox.x, paneBox.y);
+        await page.mouse.wheel(0, 240);
+        await page.waitForTimeout(350);
+      }
+      await page.waitForTimeout(600);
+      zoomedBackToFit = await snapshot();
+    }
   }
-  return { fit, zoomed, restored, zoomedBackToFit };
+  return { fit, zoomed, restored, fitReset, reengaged, zoomedBackToFit };
 }
 
 async function measureFccuZoomStates(page, fitScale) {
@@ -1755,8 +1794,8 @@ async function main() {
         }
         if (c === "designer-immersive" && check.immersive) {
           const im = check.immersive;
-          const { fit, zoomed, restored, zoomedBackToFit } = im;
-          if (width === 1919) {
+          const { fit, zoomed, restored, fitReset, reengaged, zoomedBackToFit } = im;
+          if (width >= 1024) {
             // Desktop: zooming must engage nothing.
             if (zoomed.chip) fail(`desktop zoom engaged the hidden-labels chip (${zoomed.chip})`);
             if (zoomed.restore) fail("desktop zoom showed the immersive restore button");
@@ -1794,7 +1833,25 @@ async function main() {
               if (Math.abs(restored.paneH - fit.paneH) > 4) fail(`restored: pane height ${restored.paneH} != fit ${fit.paneH}`);
               if (restored.chip) fail("restored: chip still shown after restore");
             }
-            // Zoom back to fit: chrome returns on its own.
+            // Zoom back to fit: chrome returns on its own. The leg
+            // is only meaningful from an OBSERVED re-engagement —
+            // without it the zoom-back assertions would pass on
+            // chrome that never collapsed (PR #883 FR1, P2-2).
+            if (!fitReset) fail("fit reset (Zoom Extents) was not exercised");
+            else {
+              if (fitReset.restore) fail("fit reset: restore button still shown at fit");
+              if (!(fitReset.shellHeaderH > 0)) fail(`fit reset: shell header still collapsed (h=${fitReset.shellHeaderH})`);
+              if (fitReset.chip) fail("fit reset: chip still shown at fit");
+              if (!fitReset.details) fail("fit reset: Hidden-labels disclosure missing");
+            }
+            if (!reengaged) fail("re-engagement after fit reset not observed (restore button + shell header height 0 required) — zoom-back proof would be vacuous");
+            else {
+              if (reengaged.shellHeaderH !== 0) fail(`reengaged: shell header not collapsed (h=${reengaged.shellHeaderH})`);
+              if (reengaged.levelsH !== 0) fail(`reengaged: LEVELS bar not collapsed (h=${reengaged.levelsH})`);
+              if (reengaged.designerHeaderH !== 0) fail(`reengaged: Designer header row not collapsed (h=${reengaged.designerHeaderH})`);
+              if (!reengaged.chip || !/\d+ hidden/.test(reengaged.chip)) fail(`reengaged: hidden-labels chip missing/countless (${reengaged.chip})`);
+              if (!reengaged.restore) fail("reengaged: restore button missing (user would be trapped)");
+            }
             if (!zoomedBackToFit) fail("zoom-back-to-fit was not exercised");
             else {
               if (zoomedBackToFit.restore) fail("zoom-back: restore button still shown at fit");

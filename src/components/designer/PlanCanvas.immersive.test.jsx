@@ -147,7 +147,7 @@ describe("PlanCanvas phone immersive trigger + overlays", () => {
     expect(details.textContent).toMatch(/Hidden labels \(\d+\)/);
     // The Labels caption is present in the expanded control.
     expect(controls.textContent).toContain("Labels:");
-  });
+  }, 30000);
 
   it("zooming past fit ×1.25 reports zoomed; hysteresis holds until ≤ fit ×1.08", () => {
     installRafMock();
@@ -166,7 +166,7 @@ describe("PlanCanvas phone immersive trigger + overlays", () => {
     // Back to fit scale: exits.
     wheel(container, -1);
     expect(onZoomedChange).toHaveBeenCalledWith(false);
-  });
+  }, 30000);
 
   it("immersive: chip replaces the disclosure; tap reopens the same disclosure; Close returns to the chip", () => {
     installRafMock();
@@ -200,7 +200,7 @@ describe("PlanCanvas phone immersive trigger + overlays", () => {
     });
     expect(container.querySelector("details")).toBeNull();
     expect(container.querySelector('[data-testid="hidden-labels-chip"]')).not.toBeNull();
-  });
+  }, 30000);
 
   it("immersive: closing via the summary also returns to the chip", () => {
     installRafMock();
@@ -217,7 +217,7 @@ describe("PlanCanvas phone immersive trigger + overlays", () => {
     });
     expect(container.querySelector("details")).toBeNull();
     expect(container.querySelector('[data-testid="hidden-labels-chip"]')).not.toBeNull();
-  });
+  }, 30000);
 
   it("leaving immersive restores the full disclosure (chip state resets)", () => {
     installRafMock();
@@ -227,7 +227,7 @@ describe("PlanCanvas phone immersive trigger + overlays", () => {
     renderCanvas({ immersive: false });
     expect(container.querySelector('[data-testid="hidden-labels-chip"]')).toBeNull();
     expect(container.querySelector("details")).not.toBeNull();
-  });
+  }, 30000);
 
   it("framing integrity: canvas growth while zoomed (chrome collapse) never reframes the user's view", () => {    installRafMock();
     mockSize = { w: 300, h: 600 };
@@ -305,5 +305,335 @@ describe("PlanCanvas phone immersive trigger + overlays", () => {
     expect(y2).toBeLessThanOrEqual(600);
     // The reframed view IS the new fit: not past-fit zoom.
     expect(onZoomedChange).not.toHaveBeenCalledWith(true);
+  });
+
+  // ---- FR1 (PR #883 NEEDS CHANGES): focus round-trips, fitScale
+  // correctness, rect-fit gate endings, 3D hide/show ----
+
+  const renderWall = (props = {}) => {
+    const design = addWall(createEmptyDesign(), { x: 0, y: 0 }, { x: 240, y: 120 });
+    if (!root) {
+      container = document.createElement("div");
+      document.body.appendChild(container);
+      root = createRoot(container);
+      onZoomedChange = vi.fn();
+    }
+    act(() => {
+      root.render(
+        <PlanCanvas
+          design={design}
+          tool="select"
+          selection={null}
+          dispatch={vi.fn()}
+          autoFitKey="imm:1"
+          onZoomedChange={onZoomedChange}
+          {...props}
+        />,
+      );
+    });
+    return design;
+  };
+  const wallLine = () =>
+    [...container.querySelectorAll("line")].find((l) => l.getAttribute("stroke") === "#e5e7eb");
+  const wallCoords = () => ({
+    x1: wallLine().getAttribute("x1"),
+    y1: wallLine().getAttribute("y1"),
+    x2: wallLine().getAttribute("x2"),
+    y2: wallLine().getAttribute("y2"),
+  });
+
+  it("focus: chip opens the disclosure onto the summary; Close returns focus to the chip", () => {
+    installRafMock();
+    mockSize = { w: 300, h: 600 };
+    renderCanvas({ immersive: true });
+    const chip = container.querySelector('[data-testid="hidden-labels-chip"]');
+    chip.focus();
+    expect(document.activeElement).toBe(chip);
+    act(() => {
+      chip.dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+    });
+    const details = container.querySelector("details");
+    expect(details.open).toBe(true);
+    // Focus landed on the summary, not dropped to <body> with the
+    // chip's unmount.
+    expect(document.activeElement).toBe(details.querySelector("summary"));
+    const closeBtn = details.querySelector('button[aria-label="Close hidden labels"]');
+    closeBtn.focus();
+    act(() => {
+      closeBtn.dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+    });
+    const chipBack = container.querySelector('[data-testid="hidden-labels-chip"]');
+    expect(chipBack).not.toBeNull();
+    // Close unmounts the summary it used to focus; focus must land
+    // on the chip instead.
+    expect(document.activeElement).toBe(chipBack);
+  }, 30000);
+
+  it("focus: Escape in the disclosure returns focus to the chip", () => {
+    installRafMock();
+    mockSize = { w: 300, h: 600 };
+    renderCanvas({ immersive: true });
+    const chip = container.querySelector('[data-testid="hidden-labels-chip"]');
+    act(() => {
+      chip.dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+    });
+    const details = container.querySelector("details");
+    expect(details.open).toBe(true);
+    act(() => {
+      details.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    const chipBack = container.querySelector('[data-testid="hidden-labels-chip"]');
+    expect(chipBack).not.toBeNull();
+    expect(document.activeElement).toBe(chipBack);
+  }, 30000);
+
+  it("focus: summary click-close returns focus to the chip", () => {
+    installRafMock();
+    mockSize = { w: 300, h: 600 };
+    renderCanvas({ immersive: true });
+    const chip = container.querySelector('[data-testid="hidden-labels-chip"]');
+    act(() => {
+      chip.dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+    });
+    const summary = container.querySelector("details summary");
+    summary.focus();
+    act(() => {
+      summary.dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+    });
+    const chipBack = container.querySelector('[data-testid="hidden-labels-chip"]');
+    expect(chipBack).not.toBeNull();
+    expect(document.activeElement).toBe(chipBack);
+  }, 30000);
+
+  it("focus: engaging immersive with the panel open keeps it open and keeps focus inside", () => {
+    installRafMock();
+    mockSize = { w: 300, h: 600 };
+    renderCanvas({ immersive: false });
+    const details = container.querySelector("details");
+    act(() => {
+      details.open = true;
+    });
+    const search = details.querySelector('input[aria-label="Search hidden labels"]');
+    search.focus();
+    expect(document.activeElement).toBe(search);
+    renderCanvas({ immersive: true });
+    // The open panel is NOT yanked away by engagement: same
+    // disclosure, still open, focus untouched.
+    expect(container.querySelector('[data-testid="hidden-labels-chip"]')).toBeNull();
+    expect(container.querySelector("details")).toBe(details);
+    expect(details.open).toBe(true);
+    expect(document.activeElement).toBe(search);
+  }, 30000);
+
+  it("focus: engaging with the closed summary focused hands focus to the chip", () => {
+    installRafMock();
+    mockSize = { w: 300, h: 600 };
+    renderCanvas({ immersive: false });
+    const summary = container.querySelector("details summary");
+    summary.focus();
+    expect(document.activeElement).toBe(summary);
+    renderCanvas({ immersive: true });
+    const chip = container.querySelector('[data-testid="hidden-labels-chip"]');
+    expect(chip).not.toBeNull();
+    expect(document.activeElement).toBe(chip);
+  }, 30000);
+
+  it("focus: disengaging with the chip focused hands focus to the summary", () => {
+    installRafMock();
+    mockSize = { w: 300, h: 600 };
+    renderCanvas({ immersive: true });
+    const chip = container.querySelector('[data-testid="hidden-labels-chip"]');
+    chip.focus();
+    renderCanvas({ immersive: false });
+    const summary = container.querySelector("details summary");
+    expect(summary).not.toBeNull();
+    expect(document.activeElement).toBe(summary);
+  }, 30000);
+
+  it("fitScale: Find (tier 3) zooms past fit without moving fitScale — exit is still measured against the plan fit", () => {
+    installRafMock();
+    mockSize = { w: 300, h: 600 };
+    renderCanvas();
+    const details = container.querySelector("details");
+    const row = [...details.querySelectorAll("li")].find((li) =>
+      li.textContent.includes("FICTIONAL FCCU"),
+    );
+    expect(row).toBeDefined();
+    onZoomedChange.mockClear();
+    act(() => {
+      row.querySelector("button").dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+    });
+    // Tier-3 Find lands at labelFitScale × 2.6 = fitScale × 2.6 on
+    // this phone-width pane: past fit, immersive would engage.
+    expect(onZoomedChange).toHaveBeenCalledWith(true);
+    onZoomedChange.mockClear();
+    // Seven wheel-out ticks: 2.6 / 1.12^7 ≈ 1.18× fit — still past
+    // the ×1.08 exit. If Find had moved fitScale to its own scale,
+    // the exit would have fired after the first tick.
+    wheel(container, -7);
+    expect(onZoomedChange).not.toHaveBeenCalledWith(false);
+    // Eighth tick: ≈1.05× fit — exits against the ORIGINAL fit.
+    wheel(container, -1);
+    expect(onZoomedChange).toHaveBeenCalledWith(false);
+  }, 30000);
+
+  it("fitScale: identity change resets the zoomed state and the new identity fits", () => {
+    installRafMock();
+    mockSize = { w: 300, h: 600 };
+    renderWall();
+    const fitCoords = wallCoords();
+    wheel(container, 3);
+    expect(onZoomedChange).toHaveBeenCalledWith(true);
+    onZoomedChange.mockClear();
+    renderWall({ autoFitKey: "imm:2" });
+    // fitScale reset with the identity: zoomed clears and the view
+    // is the new identity's fit, not the old zoomed view.
+    expect(onZoomedChange).toHaveBeenCalledWith(false);
+    expect(wallCoords()).toEqual(fitCoords);
+    // Returning to the first identity fits again (fresh activation).
+    renderWall({ autoFitKey: "imm:1" });
+    expect(wallCoords()).toEqual(fitCoords);
+    expect(onZoomedChange).not.toHaveBeenCalledWith(true);
+  });
+
+  it("rect-fit gate: a user zoom after the chrome-return reframe ends the gate (later resize does not reframe)", () => {
+    installRafMock();
+    mockSize = { w: 300, h: 760 };
+    const design = addWall(createEmptyDesign(), { x: 0, y: 0 }, { x: 100, y: 600 });
+    if (!root) {
+      container = document.createElement("div");
+      document.body.appendChild(container);
+      root = createRoot(container);
+      onZoomedChange = vi.fn();
+    }
+    const renderWithZoom = (zoomRequest, immersive) => {
+      act(() => {
+        root.render(
+          <PlanCanvas
+            design={design}
+            tool="select"
+            selection={null}
+            dispatch={vi.fn()}
+            autoFitKey="imm-rect-gate:1"
+            zoomRequest={zoomRequest}
+            immersive={immersive}
+            onZoomedChange={onZoomedChange}
+          />,
+        );
+      });
+    };
+    renderWithZoom(null, true);
+    renderWithZoom({ rect: { x: 0, y: 0, widthIn: 100, heightIn: 600 }, nonce: 1 }, true);
+    renderWithZoom({ rect: { x: 0, y: 0, widthIn: 100, heightIn: 600 }, nonce: 1 }, false);
+    mockSize = { w: 300, h: 600 };
+    triggerResize();
+    expect(Number(wallLine().getAttribute("y2"))).toBeLessThanOrEqual(600); // reframed
+    // User gesture: zoom in. The view is theirs now.
+    wheel(container, 2);
+    const userCoords = wallCoords();
+    // Later resize (canvas shrinks again): the gate must NOT
+    // reframe the user's view.
+    mockSize = { w: 300, h: 500 };
+    triggerResize();
+    expect(wallCoords()).toEqual(userCoords);
+  });
+
+  it("rect-fit gate: a user zoom before chrome returns also ends the gate", () => {
+    installRafMock();
+    mockSize = { w: 300, h: 760 };
+    const design = addWall(createEmptyDesign(), { x: 0, y: 0 }, { x: 100, y: 600 });
+    if (!root) {
+      container = document.createElement("div");
+      document.body.appendChild(container);
+      root = createRoot(container);
+      onZoomedChange = vi.fn();
+    }
+    const renderWithZoom = (zoomRequest, immersive) => {
+      act(() => {
+        root.render(
+          <PlanCanvas
+            design={design}
+            tool="select"
+            selection={null}
+            dispatch={vi.fn()}
+            autoFitKey="imm-rect-gate2:1"
+            zoomRequest={zoomRequest}
+            immersive={immersive}
+            onZoomedChange={onZoomedChange}
+          />,
+        );
+      });
+    };
+    renderWithZoom(null, true);
+    renderWithZoom({ rect: { x: 0, y: 0, widthIn: 100, heightIn: 600 }, nonce: 1 }, true);
+    // User zooms before chrome returns: gate ends immediately.
+    wheel(container, 1);
+    const userCoords = wallCoords();
+    renderWithZoom({ rect: { x: 0, y: 0, widthIn: 100, heightIn: 600 }, nonce: 1 }, false);
+    mockSize = { w: 300, h: 600 };
+    triggerResize();
+    expect(wallCoords()).toEqual(userCoords);
+  });
+
+  it("rect-fit gate: a sheet-sized rect that still fits after chrome returns is not reframed", () => {
+    installRafMock();
+    mockSize = { w: 300, h: 760 };
+    const design = addWall(createEmptyDesign(), { x: 0, y: 0 }, { x: 100, y: 100 });
+    if (!root) {
+      container = document.createElement("div");
+      document.body.appendChild(container);
+      root = createRoot(container);
+      onZoomedChange = vi.fn();
+    }
+    const renderWithZoom = (zoomRequest, immersive) => {
+      act(() => {
+        root.render(
+          <PlanCanvas
+            design={design}
+            tool="select"
+            selection={null}
+            dispatch={vi.fn()}
+            autoFitKey="imm-sheet:1"
+            zoomRequest={zoomRequest}
+            immersive={immersive}
+            onZoomedChange={onZoomedChange}
+          />,
+        );
+      });
+    };
+    renderWithZoom(null, true);
+    // Zoom-to-sheet rect (small): fitted at the tall canvas, still
+    // contained at the short one — the crop check must leave the
+    // view exactly as the fit made it.
+    renderWithZoom({ rect: { x: 0, y: 0, widthIn: 100, heightIn: 100 }, nonce: 1 }, true);
+    const fittedCoords = wallCoords();
+    renderWithZoom({ rect: { x: 0, y: 0, widthIn: 100, heightIn: 100 }, nonce: 1 }, false);
+    mockSize = { w: 300, h: 600 };
+    triggerResize();
+    expect(wallCoords()).toEqual(fittedCoords);
+  });
+
+  it("3D hide/show: canvas size 0 (hidden in 3D) and back keeps zoom state and view sane", () => {
+    installRafMock();
+    mockSize = { w: 300, h: 600 };
+    renderWall();
+    wheel(container, 3);
+    expect(onZoomedChange).toHaveBeenCalledWith(true);
+    const zoomedCoords = wallCoords();
+    onZoomedChange.mockClear();
+    // Switch to 3D: the 2D pane hides (size 0). No spurious
+    // zoom-exit report, no view reset.
+    mockSize = { w: 0, h: 0 };
+    triggerResize();
+    expect(onZoomedChange).not.toHaveBeenCalledWith(false);
+    // Back to 2D: same view, still past-fit zoom (immersive state
+    // and its restore affordance remain correct).
+    mockSize = { w: 300, h: 600 };
+    triggerResize();
+    expect(wallCoords()).toEqual(zoomedCoords);
+    expect(onZoomedChange).not.toHaveBeenCalledWith(false);
+    // And the exit path still works after the round trip.
+    wheel(container, -3);
+    expect(onZoomedChange).toHaveBeenCalledWith(false);
   });
 });

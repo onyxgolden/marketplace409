@@ -315,17 +315,43 @@ export function useDesignerImmersive() {
 // plan, and PlanCanvas remeasures through its ResizeObserver —
 // framing always uses the new visible geometry (#862's resize
 // rescue still guards the fit view).
+//
+// Overflow is hidden only while the row is collapsed or animating:
+// once the expand transition settles, the inner wrapper goes
+// overflow-visible so popovers/focus rings inside the expanded row
+// are never clipped by the collapse wrapper (PR #883 FR1 advisory).
+// A timeout fallback settles the row if transitionend is ever
+// missed (interrupted transition), so clipping can never stick.
 export function ImmersiveCollapsible({ collapsed, testId, children }) {
+  const [settled, setSettled] = useState(!collapsed);
+  // Collapsing clips immediately (the shrink must hide content);
+  // expanding clips until the transition ends.
+  if (collapsed && settled) setSettled(false);
+  useEffect(() => {
+    if (collapsed || settled) return undefined;
+    const timer = setTimeout(() => setSettled(true), 350);
+    return () => clearTimeout(timer);
+  }, [collapsed, settled]);
+  const clipping = collapsed || !settled;
   return (
     <div
       data-testid={testId}
       data-collapsed={collapsed ? "true" : undefined}
       aria-hidden={collapsed || undefined}
+      onTransitionEnd={(event) => {
+        if (!collapsed && event.propertyName === "grid-template-rows") setSettled(true);
+      }}
       className={`grid shrink-0 transition-[grid-template-rows,opacity] duration-300 ${
         collapsed ? "grid-rows-[0fr] opacity-0" : "grid-rows-[1fr] opacity-100"
       }`}
     >
-      <div className={`min-h-0 overflow-hidden ${collapsed ? "invisible pointer-events-none" : ""}`}>{children}</div>
+      <div
+        className={`min-h-0 ${clipping ? "overflow-hidden" : "overflow-visible"} ${
+          collapsed ? "invisible pointer-events-none" : ""
+        }`}
+      >
+        {children}
+      </div>
     </div>
   );
 }

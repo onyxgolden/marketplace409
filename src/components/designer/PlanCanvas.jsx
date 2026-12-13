@@ -2452,21 +2452,71 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
   // this ref and return focus to the summary trigger.
   const labelHiddenDetailsRef = useRef(null);
   const labelHiddenSummaryRef = useRef(null);
+  const hiddenChipRef = useRef(null);
+  // Focus round-trips across the chip<->disclosure swap (PR #883 FR1
+  // advisory): closing to the chip unmounts the summary the Finding B
+  // contract focuses, which would drop keyboard focus to <body>.
+  // labelFocusTarget carries the focus intent across the remount —
+  // "chip" after a close, "summary" after an open — and the effect
+  // below lands it once the target element exists.
+  const [labelFocusTarget, setLabelFocusTarget] = useState(null);
   const closeLabelHidden = useCallback(() => {
     if (labelHiddenDetailsRef.current) labelHiddenDetailsRef.current.open = false;
-    // Immersive: closing the disclosure returns to the compact chip
-    // instead of leaving the closed 256px box over the plan.
-    setHiddenChipOpen(false);
-    labelHiddenSummaryRef.current?.focus();
-  }, []);
+    if (immersive) {
+      // The disclosure unmounts and the chip takes its place: focus
+      // must land on the chip, not the about-to-unmount summary.
+      setLabelFocusTarget("chip");
+      setHiddenChipOpen(false);
+    } else {
+      labelHiddenSummaryRef.current?.focus();
+    }
+  }, [immersive]);
   // Immersive chip tap: the disclosure mounts in place of the chip;
   // open it imperatively (the same browser-owns-open-state contract
-  // as the imperative close above — no `open` prop, no onToggle sync).
+  // as the imperative close above — no `open` prop, no onToggle sync)
+  // and land the pending focus intent on whichever element the swap
+  // produced.
   useEffect(() => {
     if (hiddenChipOpen && labelHiddenDetailsRef.current) {
       labelHiddenDetailsRef.current.open = true;
     }
-  }, [hiddenChipOpen]);
+    if (labelFocusTarget === "chip" && immersive && !hiddenChipOpen && hiddenChipRef.current) {
+      setLabelFocusTarget(null);
+      hiddenChipRef.current.focus();
+    } else if (labelFocusTarget === "summary" && labelHiddenSummaryRef.current) {
+      setLabelFocusTarget(null);
+      labelHiddenSummaryRef.current.focus();
+    }
+  }, [immersive, hiddenChipOpen, labelFocusTarget]);
+  // Immersive engage/disengage must not strand focus either: engaging
+  // with the panel OPEN keeps it open (chip-expanded state) so focus
+  // inside survives; engaging with the closed summary focused hands
+  // focus to the chip; disengaging with the chip focused hands it to
+  // the summary. Render-adjust (the prevAutoFitIdentity pattern):
+  // the focus read must happen before the swap unmounts the holder.
+  /* eslint-disable react-hooks/refs -- deliberate (PR #883 FR1): the engage decision derives during render from the last COMMITTED DOM state (details.open, document.activeElement against the ref'd nodes), exactly like the accepted label-tier derivation below; the refs are only read, never written, and an effect would run after the swap already unmounted the focus holder. */
+  const [prevImmersive, setPrevImmersive] = useState(immersive);
+  if (prevImmersive !== immersive) {
+    setPrevImmersive(immersive);
+    if (immersive) {
+      if (labelHiddenDetailsRef.current?.open) {
+        setHiddenChipOpen(true);
+      } else if (
+        typeof document !== "undefined" &&
+        labelHiddenSummaryRef.current &&
+        document.activeElement === labelHiddenSummaryRef.current
+      ) {
+        setLabelFocusTarget("chip");
+      }
+    } else if (
+      typeof document !== "undefined" &&
+      hiddenChipRef.current &&
+      document.activeElement === hiddenChipRef.current
+    ) {
+      setLabelFocusTarget("summary");
+    }
+  }
+  /* eslint-enable react-hooks/refs */
   // Read-only identity disclosure for a hidden label whose source has
   // no selection kind (annotations — Finding A, PR #862 fix round 1):
   // { id, kind, tag, fullLabel, reason, unavailable } | null. It is
@@ -4130,8 +4180,12 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
             // (opened imperatively) — the panel itself is not rebuilt.
             <button
               type="button"
+              ref={hiddenChipRef}
               data-testid="hidden-labels-chip"
-              onClick={() => setHiddenChipOpen(true)}
+              onClick={() => {
+                setLabelFocusTarget("summary");
+                setHiddenChipOpen(true);
+              }}
               aria-label={`Show ${labelHidden.length} hidden labels`}
               className="pointer-events-auto flex min-h-[44px] items-center gap-1.5 rounded-full bg-gray-900/90 px-3 text-xs font-semibold text-gray-200 shadow transition-all duration-300 hover:bg-gray-800"
             >
@@ -4162,11 +4216,15 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
                 ref={labelHiddenSummaryRef}
                 onClick={(e) => {
                   // Immersive: a summary tap that closes the panel
-                  // returns to the chip. The click fires before the
+                  // returns to the chip, and the chip inherits the
+                  // summary's focus. The click fires before the
                   // native toggle, so `open` here is the pre-toggle
                   // state; this syncs chip visibility only and never
                   // drives the browser-owned open state.
-                  if (immersive && e.currentTarget.parentElement?.open) setHiddenChipOpen(false);
+                  if (immersive && e.currentTarget.parentElement?.open) {
+                    setLabelFocusTarget("chip");
+                    setHiddenChipOpen(false);
+                  }
                 }}
                 className="flex min-h-[44px] cursor-pointer items-center font-semibold"
               >
@@ -4205,8 +4263,16 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
                         // the focus effect above moves focus into.
                         if (h.sourceKind === "symbol" || h.sourceKind === "pipe" || h.sourceKind === "room") {
                           closeLabelHidden();
-                        } else if (labelHiddenDetailsRef.current) {
-                          labelHiddenDetailsRef.current.open = false;
+                        } else {
+                          // Annotations: the identity disclosure takes
+                          // focus (effect above). In immersive the
+                          // panel also returns to the chip so the
+                          // closed 256px box does not linger over the
+                          // plan next to the identity disclosure.
+                          if (labelHiddenDetailsRef.current) {
+                            labelHiddenDetailsRef.current.open = false;
+                          }
+                          if (immersive) setHiddenChipOpen(false);
                         }
                       }}
                       title={`Find ${h.fullLabel || h.tag} on the plan`}
@@ -4256,7 +4322,13 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
               )}
               <button
                 type="button"
-                onClick={() => setLabelFoundDetail(null)}
+                onClick={() => {
+                  setLabelFoundDetail(null);
+                  // Focus returns to the disclosure trigger — the chip
+                  // in immersive, the summary otherwise — instead of
+                  // dropping to <body> with this button's unmount.
+                  setLabelFocusTarget(immersive ? "chip" : "summary");
+                }}
                 aria-label="Close label detail"
                 className="mt-2 min-h-[44px] rounded bg-gray-700 px-3 font-semibold text-gray-200 hover:bg-gray-600"
               >

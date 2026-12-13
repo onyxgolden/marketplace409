@@ -159,6 +159,69 @@ describe("ImmersiveCollapsible", () => {
     // Children stay mounted (row state survives collapse/expand).
     expect(row.textContent).toContain("Row action");
   });
+
+  // FR1 advisory: the collapse wrapper must not clip popovers inside
+  // the EXPANDED row. Overflow is hidden only while collapsed or
+  // animating; once the expand transition settles it goes visible.
+  // (jsdom cannot measure paint clipping, so the class contract is
+  // the verifiable proxy: overflow-visible on the wrapper is what
+  // lets an absolutely-positioned popover paint below the row.)
+  it("expanded and settled: wrapper is overflow-visible so row popovers are not clipped", () => {
+    const row = renderCollapsible(false);
+    expect(row.firstChild.className).toContain("overflow-visible");
+    expect(row.firstChild.className).not.toContain("overflow-hidden");
+  });
+
+  it("collapse clips immediately; expand clips until the transition settles, then releases", () => {
+    const row = renderCollapsible(false);
+    expect(row.firstChild.className).toContain("overflow-visible");
+    act(() => {
+      root.render(
+        <ImmersiveCollapsible collapsed testId="chrome-row">
+          <button type="button">Row action</button>
+        </ImmersiveCollapsible>,
+      );
+    });
+    expect(row.firstChild.className).toContain("overflow-hidden");
+    act(() => {
+      root.render(
+        <ImmersiveCollapsible collapsed={false} testId="chrome-row">
+          <button type="button">Row action</button>
+        </ImmersiveCollapsible>,
+      );
+    });
+    // Mid-expand: still clipping (content must not spill over the
+    // canvas while the row animates open).
+    expect(row.firstChild.className).toContain("overflow-hidden");
+    act(() => {
+      const event = new window.Event("transitionend", { bubbles: true });
+      Object.defineProperty(event, "propertyName", { value: "grid-template-rows" });
+      row.dispatchEvent(event);
+    });
+    expect(row.firstChild.className).toContain("overflow-visible");
+    expect(row.firstChild.className).not.toContain("overflow-hidden");
+  });
+
+  it("expand settles via the timeout fallback if transitionend never fires", () => {
+    vi.useFakeTimers();
+    try {
+      const row = renderCollapsible(true);
+      act(() => {
+        root.render(
+          <ImmersiveCollapsible collapsed={false} testId="chrome-row">
+            <button type="button">Row action</button>
+          </ImmersiveCollapsible>,
+        );
+      });
+      expect(row.firstChild.className).toContain("overflow-hidden");
+      act(() => {
+        vi.advanceTimersByTime(350);
+      });
+      expect(row.firstChild.className).toContain("overflow-visible");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("ToolHint", () => {

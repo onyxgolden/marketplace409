@@ -482,46 +482,144 @@ describe("WorkspaceShell mobile header", () => {
 
   // Designer phone immersive mode (2026-12-13): the Designer opts in
   // via a window event while zoomed past fit; the mobile header
-  // collapses to zero height so the plan gets the screen. Default
-  // off — with no event the header is the expanded header above.
-  it("immersive signal collapses the mobile header; clearing it restores", async () => {
+  // collapses to zero height so the plan gets the screen. FR1
+  // (P2-1): the shell validates the event (Designer source marker +
+  // boolean active) and ignores anything else without mutating
+  // state, and the max-height transition cap exists only once
+  // immersive has engaged — before that the header is the normal
+  // expanded header, layout contract untouched.
+  const dispatchImmersive = async (detail) => {
+    act(() => {
+      window.dispatchEvent(
+        detail === undefined
+          ? new CustomEvent("forge:immersive-chrome")
+          : new CustomEvent("forge:immersive-chrome", { detail }),
+      );
+    });
+    // The collapse flips one animation frame after the signal (the
+    // measured cap commits first); flush that frame.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    });
+  };
+  const settleHeaderTransition = (header) =>
+    act(() => {
+      const event = new window.Event("transitionend", { bubbles: true });
+      Object.defineProperty(event, "propertyName", { value: "max-height" });
+      header.dispatchEvent(event);
+    });
+
+  it("before immersive ever engages: normal expanded header, no max-height cap", async () => {
     const container = mountShell();
     await act(async () => {});
     const header = mobileHeader(container);
     expect(header.getAttribute("data-immersive-collapsed")).toBeNull();
-    expect(header.className).toContain("max-h-40");
+    expect(header.getAttribute("aria-hidden")).toBeNull();
+    expect(header.style.maxHeight).toBe("");
+    expect(header.className).not.toContain("max-h-");
+    expect(header.className).not.toContain("transition-[max-height");
+    expect(header.className).toContain("border-b border-slate-200");
     expect(header.className).toContain("py-3");
-    act(() => {
-      window.dispatchEvent(
-        new CustomEvent("forge:immersive-chrome", { detail: { active: true, source: "designer" } }),
-      );
-    });
+  });
+
+  it("valid Designer signal collapses the mobile header; clearing it restores with the measured cap", async () => {
+    const container = mountShell();
+    await act(async () => {});
+    const header = mobileHeader(container);
+    await dispatchImmersive({ active: true, source: "designer" });
     expect(header.getAttribute("data-immersive-collapsed")).toBe("true");
-    expect(header.className).toContain("max-h-0");
+    expect(header.getAttribute("aria-hidden")).toBe("true");
+    expect(header.style.maxHeight).toBe("0px");
     expect(header.className).toContain("py-0");
     expect(header.className).toContain("invisible");
     expect(header.className).toContain("pointer-events-none");
-    act(() => {
-      window.dispatchEvent(
-        new CustomEvent("forge:immersive-chrome", { detail: { active: false, source: "designer" } }),
-      );
-    });
+    expect(header.className).toContain("overflow-hidden");
+    await dispatchImmersive({ active: false, source: "designer" });
     expect(header.getAttribute("data-immersive-collapsed")).toBeNull();
-    expect(header.className).toContain("max-h-40");
+    // The cap is now the measured natural height (jsdom measures 0,
+    // so the 160px fallback applies) — present only post-engagement.
+    expect(header.style.maxHeight).toMatch(/^[1-9]\d*px$/);
     expect(header.className).toContain("py-3");
+    // Still clipping until the expand transition settles, so header
+    // popovers cannot be cut mid-animation...
+    expect(header.className).toContain("overflow-hidden");
+    settleHeaderTransition(header);
+    // ...then overflow-visible: the account/theme popovers inside
+    // the header paint below it unclipped.
+    expect(header.className).toContain("overflow-visible");
+    expect(header.className).not.toContain("overflow-hidden");
     // Apps navigation is back in the same header (one-tap restore).
     expect(header.querySelector('button[aria-label="Open workspace navigation"]')).not.toBeNull();
   });
 
-  it("ignores malformed immersive events (stays expanded)", async () => {
+  it("ignores active:true from a wrong or missing source", async () => {
     const container = mountShell();
     await act(async () => {});
     const header = mobileHeader(container);
-    act(() => {
-      window.dispatchEvent(new CustomEvent("forge:immersive-chrome", { detail: {} }));
-      window.dispatchEvent(new CustomEvent("forge:immersive-chrome"));
-    });
+    await dispatchImmersive({ active: true, source: "rental" });
+    await dispatchImmersive({ active: true });
+    await dispatchImmersive({ active: true, source: "" });
     expect(header.getAttribute("data-immersive-collapsed")).toBeNull();
-    expect(header.className).toContain("max-h-40");
+    // Never engaged: no cap was captured either.
+    expect(header.style.maxHeight).toBe("");
+    expect(header.className).not.toContain("max-h-");
+  });
+
+  it("ignores non-boolean active even with the Designer source", async () => {
+    const container = mountShell();
+    await act(async () => {});
+    const header = mobileHeader(container);
+    await dispatchImmersive({ active: "true", source: "designer" });
+    await dispatchImmersive({ active: 1, source: "designer" });
+    await dispatchImmersive({ source: "designer" });
+    expect(header.getAttribute("data-immersive-collapsed")).toBeNull();
+    expect(header.style.maxHeight).toBe("");
+  });
+
+  it("malformed or foreign events while immersive is active do not restore the header", async () => {
+    const container = mountShell();
+    await act(async () => {});
+    const header = mobileHeader(container);
+    await dispatchImmersive({ active: true, source: "designer" });
+    expect(header.getAttribute("data-immersive-collapsed")).toBe("true");
+    await dispatchImmersive({});
+    await dispatchImmersive(undefined);
+    await dispatchImmersive({ active: false, source: "rental" });
+    await dispatchImmersive({ active: "false", source: "designer" });
+    await dispatchImmersive(null);
+    // State unmutated: still collapsed.
+    expect(header.getAttribute("data-immersive-collapsed")).toBe("true");
+    expect(header.style.maxHeight).toBe("0px");
+    // The Designer's own clear (route transition away: the hook
+    // dispatches active:false on unmount) restores it.
+    await dispatchImmersive({ active: false, source: "designer" });
+    expect(header.getAttribute("data-immersive-collapsed")).toBeNull();
+  });
+
+  it("unmount removes the immersive listener; a remounted shell starts never-engaged", async () => {
+    const removeSpy = vi.spyOn(window, "removeEventListener");
+    const container = mountShell();
+    await act(async () => {});
+    const header = mobileHeader(container);
+    await dispatchImmersive({ active: true, source: "designer" });
+    expect(header.getAttribute("data-immersive-collapsed")).toBe("true");
+    act(() => {
+      mounted.root.unmount();
+    });
+    expect(removeSpy).toHaveBeenCalledWith("forge:immersive-chrome", expect.any(Function));
+    removeSpy.mockRestore();
+    // A stray event after unmount is inert (no listener, no throw).
+    expect(() =>
+      window.dispatchEvent(
+        new CustomEvent("forge:immersive-chrome", { detail: { active: true, source: "designer" } }),
+      ),
+    ).not.toThrow();
+    mounted.container.remove();
+    mounted = null;
+    const fresh = mountShell();
+    await act(async () => {});
+    const freshHeader = mobileHeader(fresh);
+    expect(freshHeader.getAttribute("data-immersive-collapsed")).toBeNull();
+    expect(freshHeader.style.maxHeight).toBe("");
   });
 });
