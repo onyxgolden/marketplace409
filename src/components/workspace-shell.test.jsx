@@ -536,18 +536,25 @@ describe("WorkspaceShell mobile header", () => {
     expect(header.className).toContain("overflow-hidden");
     await dispatchImmersive({ active: false, source: "designer" });
     expect(header.getAttribute("data-immersive-collapsed")).toBeNull();
-    // The cap is now the measured natural height (jsdom measures 0,
-    // so the 160px fallback applies) — present only post-engagement.
+    // Mid-expand the cap is the measured natural height (jsdom
+    // measures 0, so the 160px fallback applies) — the animation
+    // target, present only while the transition is in flight.
     expect(header.style.maxHeight).toMatch(/^[1-9]\d*px$/);
     expect(header.className).toContain("py-3");
     // Still clipping until the expand transition settles, so header
     // popovers cannot be cut mid-animation...
     expect(header.className).toContain("overflow-hidden");
     settleHeaderTransition(header);
-    // ...then overflow-visible: the account/theme popovers inside
-    // the header paint below it unclipped.
-    expect(header.className).toContain("overflow-visible");
+    // ...then FR2 removes the cap entirely: settled layout is the
+    // normal expanded header again (no max-height, no transition
+    // classes, no overflow clipping), so the account/theme popovers
+    // paint below it unclipped and a taller natural height can
+    // never be trapped under a stale measurement.
+    expect(header.style.maxHeight).toBe("");
+    expect(header.className).not.toContain("transition-[max-height");
     expect(header.className).not.toContain("overflow-hidden");
+    expect(header.className).toContain("border-b border-slate-200");
+    expect(header.className).toContain("py-3");
     // Apps navigation is back in the same header (one-tap restore).
     expect(header.querySelector('button[aria-label="Open workspace navigation"]')).not.toBeNull();
   });
@@ -621,5 +628,146 @@ describe("WorkspaceShell mobile header", () => {
     const freshHeader = mobileHeader(fresh);
     expect(freshHeader.getAttribute("data-immersive-collapsed")).toBeNull();
     expect(freshHeader.style.maxHeight).toBe("");
+  });
+
+  // FR2 (cap-lifecycle residual): the measured cap must exist only
+  // while a transition is in flight. FR1 left it applied after
+  // expansion settled and re-measured under it, so a header that
+  // grew taller (narrower viewport, more content) stayed clipped
+  // at the stale cap — including after navigating to another app
+  // in the same mounted shell. These regressions fail on FR1.
+  const dispatchImmersiveRaw = (detail) =>
+    act(() => {
+      window.dispatchEvent(new CustomEvent("forge:immersive-chrome", { detail }));
+    });
+  const flushFrames = async () => {
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 60));
+    });
+  };
+  // jsdom has no layout (offsetHeight is always 0), so simulate the
+  // one layout rule under test: a max-height cap bounds the
+  // measured height. naturalHeight is mutable so a test can grow
+  // the header the way a narrower viewport would.
+  const mockHeaderHeight = (header, initialNaturalHeight) => {
+    const state = { naturalHeight: initialNaturalHeight };
+    Object.defineProperty(header, "offsetHeight", {
+      configurable: true,
+      get() {
+        const cap = header.style.maxHeight;
+        if (cap === "") return state.naturalHeight;
+        const capPx = Number.parseFloat(cap);
+        return Number.isFinite(capPx) ? Math.min(state.naturalHeight, capPx) : state.naturalHeight;
+      },
+    });
+    return state;
+  };
+
+  it("FR2: post-cycle growth — settled header takes its full new natural height, next engage re-measures uncapped", async () => {
+    const container = mountShell();
+    await act(async () => {});
+    const header = mobileHeader(container);
+    const height = mockHeaderHeight(header, 115);
+    // Full cycle at the original height.
+    await dispatchImmersive({ active: true, source: "designer" });
+    expect(header.getAttribute("data-immersive-collapsed")).toBe("true");
+    await dispatchImmersive({ active: false, source: "designer" });
+    expect(header.style.maxHeight).toBe("115px");
+    settleHeaderTransition(header);
+    // Settled: cap gone, header at full natural height.
+    expect(header.style.maxHeight).toBe("");
+    expect(header.offsetHeight).toBe(115);
+    // The header grows taller (narrower viewport wraps a second
+    // row). With no cap applied it simply takes the new height —
+    // FR1 kept the 115px cap and clipped it here.
+    height.naturalHeight = 160;
+    expect(header.offsetHeight).toBe(160);
+    // The next engagement measures the CURRENT uncapped height:
+    // the expand animation targets 160, not the stale 115.
+    await dispatchImmersive({ active: true, source: "designer" });
+    expect(header.getAttribute("data-immersive-collapsed")).toBe("true");
+    await dispatchImmersive({ active: false, source: "designer" });
+    expect(header.style.maxHeight).toBe("160px");
+    settleHeaderTransition(header);
+    expect(header.style.maxHeight).toBe("");
+    expect(header.offsetHeight).toBe(160);
+  });
+
+  it("FR2: persistent-shell navigation — no cap survives a route change in the same mounted shell", async () => {
+    const container = mountShell();
+    await act(async () => {});
+    const header = mobileHeader(container);
+    await dispatchImmersive({ active: true, source: "designer" });
+    expect(header.getAttribute("data-immersive-collapsed")).toBe("true");
+    // Leaving the Designer while immersive: its unmount clear
+    // restores the header; settle completes the cycle.
+    await dispatchImmersive({ active: false, source: "designer" });
+    settleHeaderTransition(header);
+    expect(header.style.maxHeight).toBe("");
+    // Navigate within the same mounted shell (layout persists,
+    // children swap — the Next.js same-layout route change). The
+    // other app's header must render the untouched normal layout:
+    // no cap, no transition classes. FR1 carried the cap across.
+    act(() => {
+      mounted.root.render(
+        <WorkspaceShell>
+          <main>another app</main>
+        </WorkspaceShell>,
+      );
+    });
+    await act(async () => {});
+    const navHeader = mobileHeader(container);
+    expect(navHeader).toBe(header);
+    expect(navHeader.getAttribute("data-immersive-collapsed")).toBeNull();
+    expect(navHeader.style.maxHeight).toBe("");
+    expect(navHeader.className).not.toContain("transition-[max-height");
+    expect(navHeader.className).not.toContain("max-h-");
+    expect(navHeader.className).toContain("border-b border-slate-200");
+    expect(navHeader.className).toContain("py-3");
+    expect(container.textContent).toContain("another app");
+  });
+
+  it("FR2: restore racing the engage frame leaves no cap behind", async () => {
+    const container = mountShell();
+    await act(async () => {});
+    const header = mobileHeader(container);
+    // Engage and restore in the same tick — the restore lands
+    // before the collapse-flip animation frame runs.
+    dispatchImmersiveRaw({ active: true, source: "designer" });
+    dispatchImmersiveRaw({ active: false, source: "designer" });
+    await flushFrames();
+    // The header never collapsed, and the just-committed cap was
+    // dropped instead of surviving into settled layout (FR1 kept
+    // it: maxHeight stayed at the measured fallback).
+    expect(header.getAttribute("data-immersive-collapsed")).toBeNull();
+    expect(header.style.maxHeight).toBe("");
+    expect(header.className).not.toContain("transition-[max-height");
+    expect(header.className).toContain("py-3");
+  });
+
+  it("FR2: interrupted transitions end consistent — mid-expand re-engage and mid-collapse restore", async () => {
+    const container = mountShell();
+    await act(async () => {});
+    const header = mobileHeader(container);
+    await dispatchImmersive({ active: true, source: "designer" });
+    expect(header.getAttribute("data-immersive-collapsed")).toBe("true");
+    // Restore, then re-engage BEFORE the expand settles: the cap
+    // stays as the animation target and the collapse reverses.
+    await dispatchImmersive({ active: false, source: "designer" });
+    expect(header.style.maxHeight).toMatch(/^[1-9]\d*px$/);
+    expect(header.className).toContain("overflow-hidden");
+    await dispatchImmersive({ active: true, source: "designer" });
+    expect(header.getAttribute("data-immersive-collapsed")).toBe("true");
+    expect(header.style.maxHeight).toBe("0px");
+    // Restore mid-collapse (flip ran, transition in flight), then
+    // settle: expanded, cap removed, normal layout.
+    await dispatchImmersive({ active: false, source: "designer" });
+    expect(header.getAttribute("data-immersive-collapsed")).toBeNull();
+    expect(header.style.maxHeight).toMatch(/^[1-9]\d*px$/);
+    settleHeaderTransition(header);
+    expect(header.style.maxHeight).toBe("");
+    expect(header.className).not.toContain("transition-[max-height");
+    expect(header.className).not.toContain("overflow-hidden");
+    expect(header.className).toContain("py-3");
   });
 });

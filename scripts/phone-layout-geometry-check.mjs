@@ -1118,6 +1118,11 @@ async function measureDesignerImmersive(page, width) {
       return {
         shellHeaderH: h("header"),
         shellCollapsed: shellHeader?.getAttribute("data-immersive-collapsed") === "true",
+        // FR2 cap lifecycle: the inline max-height cap exists only
+        // while a collapse/expand transition is in flight. Settled
+        // snapshots must show no inline cap and computed "none".
+        shellMaxHeightStyle: shellHeader ? shellHeader.style.maxHeight : null,
+        shellComputedMaxHeight: shellHeader ? getComputedStyle(shellHeader).maxHeight : null,
         designerHeaderH: h('[data-testid="designer-header-chrome"]'),
         levelsH: h('[data-testid="designer-levels-chrome"]'),
         paneH: pane ? Math.round(pane.getBoundingClientRect().height) : null,
@@ -1169,6 +1174,14 @@ async function measureDesignerImmersive(page, width) {
     // override holds until the view returns to fit).
     await page.click('[data-testid="immersive-restore"]');
     await page.waitForTimeout(600);
+    // FR2: wait for the expand settle to be OBSERVED (cap removed)
+    // before snapshotting — under load the 300ms transitionend /
+    // 350ms fallback can land past a fixed 600ms wait. If settle
+    // never lands the wait times out and the cap assertions fail
+    // loud on the snapshot.
+    await page
+      .waitForFunction(() => document.querySelector("header")?.style.maxHeight === "", { timeout: 5000 })
+      .catch(() => {});
     restored = await snapshot();
     // Reset to fit via Zoom Extents: the view lands exactly at fit,
     // which clears the override. (The FR0 sequence zoomed IN from
@@ -1219,10 +1232,53 @@ async function measureDesignerImmersive(page, width) {
         await page.waitForTimeout(350);
       }
       await page.waitForTimeout(600);
+      // Same observed-settle wait as the restore leg (FR2).
+      await page
+        .waitForFunction(() => document.querySelector("header")?.style.maxHeight === "", { timeout: 5000 })
+        .catch(() => {});
       zoomedBackToFit = await snapshot();
     }
   }
-  return { fit, zoomed, restored, fitReset, reengaged, zoomedBackToFit };
+  // FR2 resize leg (768px only): a full immersive cycle has run at
+  // 768, where the shell header is single-row (69px measured).
+  // Narrow to 360 — the header wraps to two rows and its natural
+  // height GROWS (115px). The settled header must take the full
+  // new height with no max-height cap applied (FR1 kept the
+  // 768-measured cap and clipped the second row), the pane math
+  // must still add up, and immersive must re-engage at the new
+  // width (fresh uncapped measurement). Runs last: it changes the
+  // page viewport. (430 cannot host this leg: the fixture header
+  // already measures 115px there, so nothing grows.)
+  let resized = null;
+  let resizedReengaged = null;
+  if (width === 768 && zoomedBackToFit) {
+    await page.setViewportSize({ width: 360, height: 800 });
+    await page.waitForTimeout(600);
+    resized = await snapshot();
+    for (let step = 0; step < 12; step += 1) {
+      const s = await snapshot();
+      if (s.restore) break;
+      const paneBox = await paneCenter();
+      await page.mouse.move(paneBox.x, paneBox.y);
+      await page.mouse.wheel(0, -240);
+      await page.waitForTimeout(450);
+    }
+    const engaged = await snapshot();
+    if (engaged.restore) {
+      await page
+        .waitForFunction(
+          () => {
+            const h = document.querySelector("header");
+            return h && h.getBoundingClientRect().height === 0;
+          },
+          { timeout: 5000 },
+        )
+        .catch(() => {});
+      const settled = await snapshot();
+      if (settled.shellHeaderH === 0 && settled.shellCollapsed) resizedReengaged = settled;
+    }
+  }
+  return { fit, zoomed, restored, fitReset, reengaged, zoomedBackToFit, resized, resizedReengaged };
 }
 
 async function measureFccuZoomStates(page, fitScale) {
@@ -1794,7 +1850,13 @@ async function main() {
         }
         if (c === "designer-immersive" && check.immersive) {
           const im = check.immersive;
-          const { fit, zoomed, restored, fitReset, reengaged, zoomedBackToFit } = im;
+          const { fit, zoomed, restored, fitReset, reengaged, zoomedBackToFit, resized, resizedReengaged } = im;
+          // FR2: once expansion settles the max-height cap must be
+          // gone entirely — inline style empty, computed "none".
+          const capFree = (label, s) => {
+            if (s.shellMaxHeightStyle !== "") fail(`${label}: max-height cap still applied after settle (inline=${JSON.stringify(s.shellMaxHeightStyle)})`);
+            if (s.shellComputedMaxHeight !== "none") fail(`${label}: computed max-height not "none" after settle (${s.shellComputedMaxHeight})`);
+          };
           if (width >= 1024) {
             // Desktop: zooming must engage nothing.
             if (zoomed.chip) fail(`desktop zoom engaged the hidden-labels chip (${zoomed.chip})`);
@@ -1832,6 +1894,7 @@ async function main() {
               if (!restored.appsReachable) fail("restored: Apps navigation not reachable");
               if (Math.abs(restored.paneH - fit.paneH) > 4) fail(`restored: pane height ${restored.paneH} != fit ${fit.paneH}`);
               if (restored.chip) fail("restored: chip still shown after restore");
+              capFree("restored", restored);
             }
             // Zoom back to fit: chrome returns on its own. The leg
             // is only meaningful from an OBSERVED re-engagement —
@@ -1843,6 +1906,7 @@ async function main() {
               if (!(fitReset.shellHeaderH > 0)) fail(`fit reset: shell header still collapsed (h=${fitReset.shellHeaderH})`);
               if (fitReset.chip) fail("fit reset: chip still shown at fit");
               if (!fitReset.details) fail("fit reset: Hidden-labels disclosure missing");
+              capFree("fit reset", fitReset);
             }
             if (!reengaged) fail("re-engagement after fit reset not observed (restore button + shell header height 0 required) — zoom-back proof would be vacuous");
             else {
@@ -1857,6 +1921,27 @@ async function main() {
               if (zoomedBackToFit.restore) fail("zoom-back: restore button still shown at fit");
               if (!(zoomedBackToFit.shellHeaderH > 0)) fail(`zoom-back: shell header still collapsed (h=${zoomedBackToFit.shellHeaderH})`);
               if (zoomedBackToFit.chip) fail("zoom-back: chip still shown at fit");
+              capFree("zoom-back", zoomedBackToFit);
+            }
+            // FR2 resize leg (768 → 360): after a full cycle at 768
+            // the header must grow to its full two-row 360 height
+            // with no cap, pane math intact, and immersive must
+            // re-engage at the new width. FR1 kept the 768 cap and
+            // clipped the header at the old height.
+            if (width === 768) {
+              if (!resized) fail("resize leg (768 → 360) was not exercised");
+              else {
+                if (!(resized.shellHeaderH > fit.shellHeaderH + 20)) fail(`resized: shell header did not grow to its two-row 360 height (768 fit=${fit.shellHeaderH}, resized=${resized.shellHeaderH})`);
+                capFree("resized", resized);
+                const resizedChrome = resized.shellHeaderH + resized.designerHeaderH + resized.levelsH;
+                if (Math.abs(resized.paneH - (800 - resizedChrome)) > 4) fail(`resized: pane height ${resized.paneH} != 800 - chrome ${resizedChrome}`);
+                if (!resized.appsReachable) fail("resized: Apps navigation not reachable");
+              }
+              if (!resizedReengaged) fail("resized: immersive did not re-engage at 360 after resize (restore button + shell header height 0 required)");
+              else {
+                if (resizedReengaged.shellHeaderH !== 0) fail(`resized re-engaged: shell header not collapsed (h=${resizedReengaged.shellHeaderH})`);
+                if (!resizedReengaged.restore) fail("resized re-engaged: restore button missing (user would be trapped)");
+              }
             }
           }
         }
