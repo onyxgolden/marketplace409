@@ -33,7 +33,9 @@
 //     stacked below sm / row at sm+, no page overflow
 //   - work-header: Document library / Admin / New package fully visible
 //   - app-header / forge-header: Apps / Applications always visible, all
-//     header controls inside the viewport
+//     header controls inside the viewport; the theme menu (opened for
+//     real) and the account menu (anchor read off the always-rendered
+//     tooltip, applied to its 224px width) fully inside the viewport
 //   - rental-23: Slice 2 regression guard (7 icons + +16, metrics line,
 //     billing Active)
 //   - projects-list: Slice 3 guard — the REAL ProjectsScreen (Scheduling
@@ -387,6 +389,91 @@ async function measureHeader(page, triggerText) {
       triggerRect: triggerRect ? { left: Math.round(triggerRect.left), right: Math.round(triggerRect.right) } : null,
     };
   }, triggerText);
+}
+
+// --- Header menu containment (Jason's S26+ report, 2026-12-13) ---
+// The mobile headers' account and theme menus were right-anchored to
+// triggers that sit at the LEFT of the sub-400px header row, so both
+// menus rendered off the left viewport edge (account ~164px out, theme
+// ~36px out at 360px). The fix anchors each menu left below a flip
+// width and right at/above it, with a viewport max-width guard.
+//
+// The theme menu opens without auth, so it is measured for real. The
+// account menu needs a signed-in user the fixture does not have, so its
+// containment is computed from live-measured rects: the account tooltip
+// is always rendered with the same anchor classes as the menu, so its
+// rect reveals which anchor the CSS selected at this width; that anchor
+// is then applied to the menu's fixed width (w-56 = 224px, capped by
+// the max-w guard at 100vw - 2rem). Anchor detection that matches
+// neither side fails loudly instead of passing silently.
+const ACCOUNT_MENU_WIDTH_PX = 224; // w-56 in workspace-shell.jsx AccountMenu
+
+async function measureHeaderMenus(page) {
+  const base = await page.evaluate(() => {
+    const header = document.querySelector("header");
+    if (!header) return null;
+    const rectOf = (el) => {
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return { left: Math.round(r.left), top: Math.round(r.top), right: Math.round(r.right), width: Math.round(r.width), height: Math.round(r.height) };
+    };
+    const accountButton = header.querySelector('button[aria-label^="Account"]');
+    const accountWrapper = accountButton ? accountButton.parentElement : null;
+    const tooltip = accountWrapper ? accountWrapper.querySelector('div[aria-hidden="true"]') : null;
+    const themeButton = header.querySelector('button[aria-label^="Theme:"]');
+    // Which anchor did the CSS select? Read the tooltip's computed
+    // left/right (used values): left-anchored resolves left to 0px,
+    // right-anchored resolves right to 0px. Rect comparison alone is
+    // ambiguous once the viewport clamp translate shifts the box.
+    let tooltipAnchor = null;
+    if (tooltip) {
+      const cs = window.getComputedStyle(tooltip);
+      const leftPx = parseFloat(cs.left);
+      const rightPx = parseFloat(cs.right);
+      if (leftPx === 0 && rightPx !== 0) tooltipAnchor = "left";
+      else if (rightPx === 0 && leftPx !== 0) tooltipAnchor = "right";
+      else tooltipAnchor = "undetected";
+    }
+    return {
+      innerWidth: window.innerWidth,
+      accountTrigger: rectOf(accountButton),
+      accountTooltip: rectOf(tooltip),
+      accountTooltipAnchor: tooltipAnchor,
+      themeTrigger: rectOf(themeButton),
+    };
+  });
+  if (!base || !base.themeTrigger || base.themeTrigger.width === 0) {
+    return { present: false, base };
+  }
+  // Open the real theme menu and measure it, then close it.
+  const t = base.themeTrigger;
+  await page.mouse.click(t.left + t.width / 2, t.top + t.height / 2);
+  await page.waitForTimeout(250);
+  const themeMenu = await page.evaluate(() => {
+    const menu = document.querySelector('[role="menu"][aria-label="Color theme"]');
+    if (!menu) return null;
+    const r = menu.getBoundingClientRect();
+    return { left: Math.round(r.left), right: Math.round(r.right), width: Math.round(r.width) };
+  });
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(150);
+  // Account menu containment: the tooltip shares the menu's anchor and
+  // clamp, so the menu's anchored edge equals the tooltip's measured
+  // edge on that side; the other edge follows from the menu's width.
+  let accountMenu = null;
+  const a = base.accountTrigger;
+  const tip = base.accountTooltip;
+  if (a && tip && tip.width > 0 && base.accountTooltipAnchor) {
+    const menuWidth = Math.min(ACCOUNT_MENU_WIDTH_PX, base.innerWidth - 32);
+    if (base.accountTooltipAnchor === "right") {
+      accountMenu = { anchor: "right", left: tip.right - menuWidth, right: tip.right, width: menuWidth };
+    } else if (base.accountTooltipAnchor === "left") {
+      accountMenu = { anchor: "left", left: tip.left, right: tip.left + menuWidth, width: menuWidth };
+    } else {
+      accountMenu = { anchor: "undetected", left: null, right: null, width: menuWidth };
+    }
+  }
+  return { present: true, innerWidth: base.innerWidth, accountTrigger: a, accountTooltip: tip, themeTrigger: t, themeMenu, accountMenu };
 }
 
 async function measureWorkHeader(page) {
@@ -1303,8 +1390,10 @@ async function main() {
           check.workHeader = await measureWorkHeader(page);
         } else if (c === "app-header") {
           check.header = await measureHeader(page, "Apps");
+          check.headerMenus = await measureHeaderMenus(page);
         } else if (c === "forge-header") {
           check.header = await measureHeader(page, "Applications");
+          check.headerMenus = await measureHeaderMenus(page);
         } else if (c === "rental-23") {
           check.rental = await measureRental(page);
         } else if (c === "projects-list") {
@@ -1599,6 +1688,25 @@ async function main() {
           // all (every control zero-size). That is the desktop layout, not
           // a failure — only check the trigger where the header exists.
           if (anyVisible && !check.header.triggerVisible) fail(`header trigger not visible: ${JSON.stringify(check.header)}`);
+          // Menu containment (2026-12-13 S26+ report): where the mobile
+          // header renders, the theme menu (measured open, for real) and
+          // the account menu (computed from the tooltip's revealed
+          // anchor) must sit fully inside the viewport.
+          if (anyVisible && check.headerMenus) {
+            const m = check.headerMenus;
+            if (!m.present) fail(`header menus not measurable: ${JSON.stringify(m.base)}`);
+            else {
+              if (!m.themeMenu) fail("theme menu did not open for measurement");
+              else if (m.themeMenu.left < -1 || m.themeMenu.right > m.innerWidth + 1) {
+                fail(`theme menu outside viewport: left=${m.themeMenu.left} right=${m.themeMenu.right} innerWidth=${m.innerWidth}`);
+              }
+              if (!m.accountMenu) fail(`account menu anchor not measurable (trigger/tooltip missing): ${JSON.stringify({ accountTrigger: m.accountTrigger, accountTooltip: m.accountTooltip })}`);
+              else if (m.accountMenu.anchor === "undetected") fail(`account menu anchor undetected from tooltip rect: ${JSON.stringify({ accountTrigger: m.accountTrigger, accountTooltip: m.accountTooltip })}`);
+              else if (m.accountMenu.left < -1 || m.accountMenu.right > m.innerWidth + 1) {
+                fail(`account menu outside viewport (${m.accountMenu.anchor}-anchored): left=${m.accountMenu.left} right=${m.accountMenu.right} innerWidth=${m.innerWidth}`);
+              }
+            }
+          }
         }
         if (c === "rental-23" && check.rental) {
           const r = check.rental;

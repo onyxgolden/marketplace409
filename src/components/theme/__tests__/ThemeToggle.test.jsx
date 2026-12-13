@@ -163,3 +163,60 @@ describe("ThemeToggle compact icon-only mode", () => {
     unmount(mounted);
   });
 });
+
+// Jason's S26+ report, 2026-12-13: in the WorkspaceShell mobile header
+// the trigger sits at the left edge below 400px, so the right-anchored
+// menu rendered 40px off-screen at 360px. The responsive variant anchors
+// left below 400px and right at 400px+. Plain bottom-right (the
+// ForgeApplicationRail header, whose trigger sits near the right edge
+// at every width) must keep its exact current anchoring. Pixel
+// containment is pinned by scripts/phone-layout-geometry-check.mjs.
+describe("ThemeToggle menu alignment", () => {
+  function openMenu(container) {
+    act(() => {
+      trigger(container).click();
+    });
+    return container.querySelector('[role="menu"][aria-label="Color theme"]');
+  }
+
+  it("bottom-right-responsive anchors left below 400px and right at 400px+, with the max-width guard", () => {
+    mockMatchMedia(false);
+    const mounted = mount(<ThemeToggle compact menuAlign="bottom-right-responsive" variant="onLight" />);
+
+    const menu = openMenu(mounted.container);
+    expect(menu).not.toBeNull();
+    expect(menu.className).toContain("left-0");
+    expect(menu.className).toContain("min-[400px]:left-auto");
+    expect(menu.className).toContain("min-[400px]:right-0");
+    expect(menu.className).toContain("max-w-[calc(100vw-2rem)]");
+
+    unmount(mounted);
+  });
+
+  it("bottom-right keeps plain right anchoring at every width (ForgeApplicationRail header)", () => {
+    mockMatchMedia(false);
+    const mounted = mount(<ThemeToggle compact menuAlign="bottom-right" variant="onLight" />);
+
+    const menu = openMenu(mounted.container);
+    expect(menu).not.toBeNull();
+    expect(menu.className).toContain("right-0");
+    expect(menu.className).not.toContain("min-[400px]");
+    expect(menu.className).not.toContain("left-0");
+    expect(menu.className).toContain("max-w-[calc(100vw-2rem)]");
+
+    unmount(mounted);
+  });
+
+  it("bottom-left (the default) is unchanged apart from the max-width guard", () => {
+    mockMatchMedia(false);
+    const mounted = mount(<ThemeToggle />);
+
+    const menu = openMenu(mounted.container);
+    expect(menu).not.toBeNull();
+    expect(menu.className).toContain("left-0");
+    expect(menu.className).not.toContain("min-[400px]");
+    expect(menu.className).toContain("max-w-[calc(100vw-2rem)]");
+
+    unmount(mounted);
+  });
+});

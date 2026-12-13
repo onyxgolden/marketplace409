@@ -195,6 +195,33 @@ describe("CommandPaletteHost", () => {
     expect(dialog()).toBeNull();
   });
 
+  // Jason's S26+ report, 2026-12-13: the esc chip was a dead <kbd>
+  // label — phones have no Esc key, so touch users had no visible
+  // close control. It is a real button now; Escape still works too.
+  it("the esc chip is a real close button for touch users", () => {
+    mountHost();
+    openWithShortcut();
+    expect(dialog()).not.toBeNull();
+    const closeButton = dialog().querySelector('button[aria-label="Close"]');
+    expect(closeButton).not.toBeNull();
+    expect(closeButton.tagName).toBe("BUTTON");
+    expect(closeButton.textContent.trim()).toBe("esc");
+    act(() => {
+      closeButton.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    expect(dialog()).toBeNull();
+  });
+
+  it("hides the keyboard hint bar below sm (dead hints on touch)", () => {
+    mountHost();
+    openWithShortcut();
+    const hints = document.querySelector('[data-testid="command-palette-hints"]');
+    expect(hints).not.toBeNull();
+    expect(hints.textContent).toContain("navigate");
+    expect(hints.className).toContain("hidden");
+    expect(hints.className).toContain("sm:flex");
+  });
+
   it("clicking an option activates it (mouse fallback)", () => {
     mountHost();
     openWithShortcut();
