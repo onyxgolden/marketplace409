@@ -312,6 +312,20 @@ export default function WorkspaceShell({ children, forgeCommandPalette = false, 
   const [expanded, setExpanded] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
   const drawerCloseRef = useRef(null);
+  // Designer phone immersive mode (opt-in, Designer-scoped): the
+  // Designer dispatches "forge:immersive-chrome" while zoomed past
+  // fit view on a phone, and the mobile header collapses so the plan
+  // gets the screen. Default off — no other app dispatches the event,
+  // so every other app's header renders exactly as before. The
+  // Designer's restore button (or zooming back to fit) clears it.
+  const [immersiveChrome, setImmersiveChrome] = useState(false);
+  useEffect(() => {
+    function onImmersiveChrome(event) {
+      setImmersiveChrome(event?.detail?.active === true);
+    }
+    window.addEventListener("forge:immersive-chrome", onImmersiveChrome);
+    return () => window.removeEventListener("forge:immersive-chrome", onImmersiveChrome);
+  }, []);
 
   // Mobile drawer: Escape closes it, tapping the backdrop closes it, and focus moves to the
   // close control when it opens so keyboard users land inside the drawer instead of staying
@@ -383,7 +397,15 @@ export default function WorkspaceShell({ children, forgeCommandPalette = false, 
          Taller pages still grow the shell (min-h-screen is a minimum)
          and scroll normally. */}
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="sticky top-0 z-40 flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-white/95 px-4 py-3 shadow-sm backdrop-blur lg:hidden">
+        <header
+          data-immersive-collapsed={immersiveChrome ? "true" : undefined}
+          aria-hidden={immersiveChrome || undefined}
+          className={`sticky top-0 z-40 flex flex-wrap items-center justify-between gap-2 bg-white/95 px-4 shadow-sm backdrop-blur transition-[max-height,opacity,padding] duration-300 lg:hidden ${
+            immersiveChrome
+              ? "invisible pointer-events-none max-h-0 overflow-hidden border-b-0 border-transparent py-0 opacity-0"
+              : "max-h-40 border-b border-slate-200 py-3 opacity-100"
+          }`}
+        >
           <Link href="/" className="order-1 font-black tracking-[0.16em] text-slate-950">
             409 MARKETPLACE
           </Link>

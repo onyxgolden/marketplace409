@@ -249,6 +249,120 @@ import {
   writeSidebarWidth,
 } from "@/domains/roomDesigner/designerSidebarWidth";
 
+// Phone immersive mode (Jason's S26+ report, 2026-12-13: "top banner
+// takes up 25% of the screen — reduce that upon zoom"). Below the lg
+// breakpoint (where the shell's mobile header shows), zooming past
+// fit view collapses the chrome rows — shell mobile header, this
+// screen's header, the LEVELS bar — and compacts the canvas overlays
+// (PlanCanvas), so the plan gets the screen. Zooming back to fit view
+// restores everything; the floating restore button brings it back in
+// one tap without changing the zoom. Desktop (lg+) never engages:
+// phoneViewport gates the whole mechanism, and the shell header it
+// collapses is lg:hidden anyway.
+//
+// The shell half of the signal is a window CustomEvent — opt-in and
+// Designer-scoped: WorkspaceShell defaults to expanded and only
+// collapses while this event says active. No other app dispatches it,
+// so every other app's header renders exactly as before. Unmount
+// always clears the signal.
+export const IMMERSIVE_CHROME_EVENT = "forge:immersive-chrome";
+
+export function useDesignerImmersive() {
+  const [pastFitZoom, setPastFitZoom] = useState(false);
+  const [restoreOverride, setRestoreOverride] = useState(false);
+  const [phoneViewport, setPhoneViewport] = useState(false);
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return undefined;
+    const mq = window.matchMedia("(max-width: 1023px)");
+    const apply = () => setPhoneViewport(mq.matches);
+    apply();
+    mq.addEventListener?.("change", apply);
+    return () => mq.removeEventListener?.("change", apply);
+  }, []);
+  const onZoomedChange = useCallback((zoomed) => {
+    setPastFitZoom(zoomed);
+    // Returning to fit view ends the manual-restore override: the
+    // next zoom past fit collapses chrome again.
+    if (!zoomed) setRestoreOverride(false);
+  }, []);
+  const immersive = phoneViewport && pastFitZoom && !restoreOverride;
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    window.dispatchEvent(
+      new CustomEvent(IMMERSIVE_CHROME_EVENT, { detail: { active: immersive, source: "designer" } }),
+    );
+  }, [immersive]);
+  useEffect(
+    () => () => {
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(
+          new CustomEvent(IMMERSIVE_CHROME_EVENT, { detail: { active: false, source: "designer" } }),
+        );
+      }
+    },
+    [],
+  );
+  const restoreChrome = useCallback(() => setRestoreOverride(true), []);
+  return { immersive, phoneViewport, pastFitZoom, onZoomedChange, restoreChrome };
+}
+
+// One chrome row that collapses to zero height in immersive mode.
+// The grid-rows 1fr→0fr transition animates the real height (no
+// max-height guesswork); the inner overflow-hidden + invisible keeps
+// collapsed controls out of hit-testing and the tab order while
+// mounted, so no row state is lost across a collapse/expand cycle.
+// The canvas below is flex-1, so every collapsed pixel goes to the
+// plan, and PlanCanvas remeasures through its ResizeObserver —
+// framing always uses the new visible geometry (#862's resize
+// rescue still guards the fit view).
+export function ImmersiveCollapsible({ collapsed, testId, children }) {
+  return (
+    <div
+      data-testid={testId}
+      data-collapsed={collapsed ? "true" : undefined}
+      aria-hidden={collapsed || undefined}
+      className={`grid shrink-0 transition-[grid-template-rows,opacity] duration-300 ${
+        collapsed ? "grid-rows-[0fr] opacity-0" : "grid-rows-[1fr] opacity-100"
+      }`}
+    >
+      <div className={`min-h-0 overflow-hidden ${collapsed ? "invisible pointer-events-none" : ""}`}>{children}</div>
+    </div>
+  );
+}
+
+// The active-tool hint overlay (canvas top-left). In immersive mode
+// it fades out — at 360px it also ran underneath the Labels control
+// (Jason's S26+ screenshots), so hiding it fixes that overlap too.
+export function ToolHint({ tool, immersive = false }) {
+  if (!tool) return null;
+  return (
+    <div
+      data-testid="tool-hint"
+      aria-hidden={immersive || undefined}
+      className={`absolute left-3 top-3 max-w-md rounded bg-gray-900/85 px-3 py-1.5 text-xs text-gray-300 transition-opacity duration-300 ${immersive ? "pointer-events-none opacity-0" : "opacity-100"}`}
+    >
+      <span className="font-semibold text-white">{tool.label}:</span> {tool.hint}
+    </div>
+  );
+}
+
+// The one-tap way back: visible whenever chrome is collapsed, in the
+// hint line's spot. Apps navigation and account access are one tap
+// away through it at all times — immersive never traps the user.
+export function ImmersiveRestoreButton({ onRestore }) {
+  return (
+    <button
+      type="button"
+      data-testid="immersive-restore"
+      onClick={onRestore}
+      aria-label="Show toolbars"
+      className="absolute left-3 top-3 z-40 flex min-h-[44px] items-center gap-1.5 rounded-full bg-gray-900/90 px-3 text-xs font-semibold text-white shadow transition-all duration-300 hover:bg-gray-800"
+    >
+      <span aria-hidden="true">▾</span> Show bars
+    </button>
+  );
+}
+
 export default function DesignerScreen({ projectId, initialName, userId = null }) {
   const [state, dispatch] = useReducer(designerReducer, undefined, () => createInitialState());
   // Tool-palette (left sidebar) width in px, or null for the default.
@@ -942,6 +1056,9 @@ export default function DesignerScreen({ projectId, initialName, userId = null }
   // "Zoom to sheet" requests from the Paper sheets panel: consumed by PlanCanvas.
   const [zoomRequest, setZoomRequest] = useState(null);
   const zoomSeq = useRef(0);
+  // Phone immersive mode: PlanCanvas reports zoomed-past-fit; this
+  // hook turns it into chrome collapse + the shell signal.
+  const { immersive, onZoomedChange, restoreChrome } = useDesignerImmersive();
   // Open-time auto-fit identity for PlanCanvas: the open project + current
   // level. It changes when a design opens or the level switches (the
   // canvas is never remounted for either — its view state is deliberately
@@ -972,7 +1089,10 @@ export default function DesignerScreen({ projectId, initialName, userId = null }
     // the canvas measures exactly the visible size. Below md the
     // slim-rail phone layout already fits via flex-1, untouched.
     <div className="flex min-h-0 flex-1 flex-col bg-gray-950 text-gray-100 md:max-h-screen">
-      {/* top bar: scrolls horizontally on phones so the canvas keeps its width */}
+      {/* top bar: scrolls horizontally on phones so the canvas keeps its width.
+          Phone immersive collapses it (with the LEVELS bar and the shell
+          header) when zoomed past fit; the restore button brings it back. */}
+      <ImmersiveCollapsible collapsed={immersive} testId="designer-header-chrome">
       <header className="flex items-center gap-2 overflow-x-auto border-b border-gray-800 bg-gray-900 px-3 py-2 md:gap-3 md:px-4">
         <Link href="/forge/designer" className="shrink-0 text-sm text-gray-400 hover:text-white">← Designs</Link>
         <input
@@ -1139,6 +1259,7 @@ export default function DesignerScreen({ projectId, initialName, userId = null }
           </button>
         </div>
       </header>
+      </ImmersiveCollapsible>
 
       {/* HOME DESIGNER slice 2: level switcher. One slim tab bar — no extra
           toolbars, no competing coordinate systems. Double-click a tab to
@@ -1147,6 +1268,7 @@ export default function DesignerScreen({ projectId, initialName, userId = null }
           metadata and is NOT undoable — see the TOUCH reducer note and the
           "Levels" label tooltip. */}
       {project && (
+        <ImmersiveCollapsible collapsed={immersive} testId="designer-levels-chrome">
         <LevelTabBar
           project={project}
           renamingLevelId={renamingLevelId}
@@ -1158,6 +1280,7 @@ export default function DesignerScreen({ projectId, initialName, userId = null }
           onCancelRename={() => setRenamingLevelId(null)}
           onDeleteLevel={deleteLevelUi}
         />
+        </ImmersiveCollapsible>
       )}
       {status.kind === "error" && (
         <div className="bg-red-900/60 px-4 py-2 text-sm text-red-200">{status.message}</div>
@@ -1283,14 +1406,13 @@ export default function DesignerScreen({ projectId, initialName, userId = null }
               onPlanCenterChange={reportPlanCenter}
               onFloorCenterChange={reportFloorCenter}
               onFileImport={onCanvasFileImport}
+              immersive={immersive}
+              onZoomedChange={onZoomedChange}
             />
           )}
           </DesignerErrorBoundary>
-          {activeTool && (
-            <div className="absolute left-3 top-3 max-w-md rounded bg-gray-900/85 px-3 py-1.5 text-xs text-gray-300">
-              <span className="font-semibold text-white">{activeTool.label}:</span> {activeTool.hint}
-            </div>
-          )}
+          {activeTool && <ToolHint tool={activeTool} immersive={immersive} />}
+          {immersive && <ImmersiveRestoreButton onRestore={restoreChrome} />}
         </main>
 
         {/* right panel: docked at md+, slide-over drawer below md */}

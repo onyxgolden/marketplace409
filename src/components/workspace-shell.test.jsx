@@ -479,4 +479,49 @@ describe("WorkspaceShell mobile header", () => {
     expect(menu.className).not.toContain("min-[400px]");
     expect(menu.className).not.toContain("translate-x-[max(0px");
   });
+
+  // Designer phone immersive mode (2026-12-13): the Designer opts in
+  // via a window event while zoomed past fit; the mobile header
+  // collapses to zero height so the plan gets the screen. Default
+  // off — with no event the header is the expanded header above.
+  it("immersive signal collapses the mobile header; clearing it restores", async () => {
+    const container = mountShell();
+    await act(async () => {});
+    const header = mobileHeader(container);
+    expect(header.getAttribute("data-immersive-collapsed")).toBeNull();
+    expect(header.className).toContain("max-h-40");
+    expect(header.className).toContain("py-3");
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent("forge:immersive-chrome", { detail: { active: true, source: "designer" } }),
+      );
+    });
+    expect(header.getAttribute("data-immersive-collapsed")).toBe("true");
+    expect(header.className).toContain("max-h-0");
+    expect(header.className).toContain("py-0");
+    expect(header.className).toContain("invisible");
+    expect(header.className).toContain("pointer-events-none");
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent("forge:immersive-chrome", { detail: { active: false, source: "designer" } }),
+      );
+    });
+    expect(header.getAttribute("data-immersive-collapsed")).toBeNull();
+    expect(header.className).toContain("max-h-40");
+    expect(header.className).toContain("py-3");
+    // Apps navigation is back in the same header (one-tap restore).
+    expect(header.querySelector('button[aria-label="Open workspace navigation"]')).not.toBeNull();
+  });
+
+  it("ignores malformed immersive events (stays expanded)", async () => {
+    const container = mountShell();
+    await act(async () => {});
+    const header = mobileHeader(container);
+    act(() => {
+      window.dispatchEvent(new CustomEvent("forge:immersive-chrome", { detail: {} }));
+      window.dispatchEvent(new CustomEvent("forge:immersive-chrome"));
+    });
+    expect(header.getAttribute("data-immersive-collapsed")).toBeNull();
+    expect(header.className).toContain("max-h-40");
+  });
 });

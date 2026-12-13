@@ -102,6 +102,13 @@ import PlanCanvas from "@/components/designer/PlanCanvas";
 import ProjectsList from "@/components/designer/ProjectsList";
 import { buildSlice5FixtureDesign } from "@/domains/roomDesigner/slice5FixtureDesign";
 import { loadVerifiedFccuLevelDesign } from "./fccuFixture";
+import {
+  ImmersiveCollapsible,
+  ImmersiveRestoreButton,
+  LevelTabBar,
+  ToolHint,
+  useDesignerImmersive,
+} from "@/components/designer/DesignerScreen";
 import WorkPackagePageHeader from "@/app/forge/work/page-header";
 import WorkspaceShell from "@/components/workspace-shell";
 import ForgeApplicationRail from "@/components/forge/ForgeApplicationRail";
@@ -217,6 +224,91 @@ function FccuCase() {
         )}
       </div>
     </div>
+  );
+}
+
+// Designer immersive case — the real WorkspaceShell + the real
+// Designer chrome stack (header row, LevelTabBar, ToolHint, restore
+// button, useDesignerImmersive) + the real PlanCanvas on the FCCU
+// design, wired exactly as DesignerScreen wires them. The geometry
+// guard measures: chrome heights at fit, zoom past fit → chrome
+// collapses to zero and the pane grows, restore tap brings it back,
+// zoom back to fit restores, and at desktop width nothing engages.
+function DesignerImmersiveCase() {
+  const [loaded, setLoaded] = useState(null);
+  const [selection, setSelection] = useState(null);
+  const { immersive, onZoomedChange, restoreChrome } = useDesignerImmersive();
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const loadedDesign = await loadVerifiedFccuLevelDesign();
+        if (!cancelled) setLoaded({ ok: true, ...loadedDesign });
+      } catch (err) {
+        if (!cancelled) setLoaded({ ok: false, error: err.message });
+      }
+    })();
+    return () => { cancelled = true; };
+  }, []);
+  const dispatch = (action) => {
+    if (action?.type === "SELECT") setSelection(action.selection ?? null);
+    else if (action?.type === "CLEAR_SELECTION") setSelection(null);
+  };
+  if (!loaded) return <main data-fccu-state="verifying">Verifying FCCU fixture…</main>;
+  if (!loaded.ok) return <main data-fccu-state="error">{loaded.error}</main>;
+  const project = { levels: [{ id: "level_1", name: "Plot Plan" }], currentLevelId: "level_1" };
+  return (
+    <WorkspaceShell forgeCommandPalette isProgrammer={false}>
+      <div
+        className="flex min-h-0 flex-1 flex-col bg-gray-950 text-gray-100"
+        data-testid="designer-immersive-fixture"
+        data-fccu-state="ready"
+      >
+        <ImmersiveCollapsible collapsed={immersive} testId="designer-header-chrome">
+          <header className="flex items-center gap-2 overflow-x-auto border-b border-gray-800 bg-gray-900 px-3 py-2">
+            <span className="text-sm font-semibold">FCCU Plot Plan</span>
+            <button type="button" className="rounded bg-emerald-600 px-3 py-1 text-sm font-semibold text-white">
+              Save
+            </button>
+          </header>
+        </ImmersiveCollapsible>
+        <ImmersiveCollapsible collapsed={immersive} testId="designer-levels-chrome">
+          <LevelTabBar
+            project={project}
+            renamingLevelId={null}
+            confirmDeleteLevelId={null}
+            onSwitchLevel={() => {}}
+            onAddLevel={() => {}}
+            onStartRename={() => {}}
+            onCommitRename={() => {}}
+            onCancelRename={() => {}}
+            onDeleteLevel={() => {}}
+          />
+        </ImmersiveCollapsible>
+        <div className="flex min-h-0 flex-1">
+          <div className="h-full w-[60px] shrink-0 bg-slate-900" aria-hidden="true" />
+          <main className="relative min-h-0 min-w-0 flex-1">
+            <div className="relative h-full min-w-0" data-testid="designer-pane">
+              <PlanCanvas
+                design={loaded.design}
+                tool="select"
+                selection={selection}
+                dispatch={dispatch}
+                autoFitKey="fccu-immersive-fixture:level_1"
+                labelSourceProjectId={loaded.sourceProjectId}
+                immersive={immersive}
+                onZoomedChange={onZoomedChange}
+              />
+            </div>
+            <ToolHint
+              tool={{ label: "Select", hint: "Click to select · drag endpoints & furniture · double-click furniture to rotate" }}
+              immersive={immersive}
+            />
+            {immersive && <ImmersiveRestoreButton onRestore={restoreChrome} />}
+          </main>
+        </div>
+      </div>
+    </WorkspaceShell>
   );
 }
 
@@ -584,6 +676,7 @@ function WorkGridCase() {
 const CASES = {
   designer: DesignerCase,
   fccu: FccuCase,
+  "designer-immersive": DesignerImmersiveCase,
   "room-designs": RoomDesignsCase,
   "work-header": WorkHeaderCase,
   "app-header": AppHeaderCase,

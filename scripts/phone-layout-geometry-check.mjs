@@ -155,7 +155,7 @@ const keepServer = args.includes("--keep-server");
 const BASE = `http://localhost:${port}/phone-fixture`;
 
 const WIDTHS = widthsArg ? widthsArg.split(",").map(Number) : [360, 390, 400, 412, 430, 768, 1919];
-const CASES = casesArg ? casesArg.split(",") : ["designer", "fccu", "room-designs", "work-header", "app-header", "forge-header", "rental-23", "projects-list"];
+const CASES = casesArg ? casesArg.split(",") : ["designer", "fccu", "designer-immersive", "room-designs", "work-header", "app-header", "forge-header", "rental-23", "projects-list"];
 
 // Evidence goes under the repo by default (git-ignored), or wherever
 // --out points. Never a hardcoded builder path.
@@ -1094,6 +1094,98 @@ function assertFccuEngineFit(f, width, fail, warn, label) {
 // pane centre — after a Find jump the pane centre is the flare, and a
 // close-up there never exercises the known exchanger pile. The wheel
 // zooms around the pointer, so the mouse goes to the cluster centre.
+// Designer immersive measurement (Jason's S26+ 2026-12-13: "top
+// banner takes up 25% of the screen"). Real shell + real Designer
+// chrome + real PlanCanvas (FCCU). At fit: shell header, Designer
+// header row, LEVELS bar all take height; the Hidden-labels
+// disclosure is full; the hint shows. Zoom past fit (phone widths):
+// all three chrome rows collapse to 0, the pane grows by their
+// combined height, the hidden-labels chip + restore button appear,
+// the hint hides. Restore tap: chrome returns. Zoom back to fit:
+// chrome returns on its own. Desktop (1919): zooming engages
+// nothing — LEVELS stays, no chip, no restore button.
+async function measureDesignerImmersive(page, width) {
+  const snapshot = () =>
+    page.evaluate(() => {
+      const h = (sel) => {
+        const el = document.querySelector(sel);
+        return el ? Math.round(el.getBoundingClientRect().height) : null;
+      };
+      const pane = document.querySelector('[data-testid="designer-pane"]');
+      const chip = document.querySelector('[data-testid="hidden-labels-chip"]');
+      const hint = document.querySelector('[data-testid="tool-hint"]');
+      const shellHeader = document.querySelector("header");
+      return {
+        shellHeaderH: h("header"),
+        shellCollapsed: shellHeader?.getAttribute("data-immersive-collapsed") === "true",
+        designerHeaderH: h('[data-testid="designer-header-chrome"]'),
+        levelsH: h('[data-testid="designer-levels-chrome"]'),
+        paneH: pane ? Math.round(pane.getBoundingClientRect().height) : null,
+        paneW: pane ? Math.round(pane.getBoundingClientRect().width) : null,
+        chip: chip ? chip.textContent.trim() : null,
+        details: !!document.querySelector("details"),
+        restore: !!document.querySelector('[data-testid="immersive-restore"]'),
+        hintOpacity: hint ? getComputedStyle(hint).opacity : null,
+        appsReachable: !!document.querySelector('button[aria-label="Open workspace navigation"]'),
+      };
+    });
+  const fit = await snapshot();
+  const paneBox = await page.evaluate(() => {
+    const r = document.querySelector('[data-testid="designer-pane"]').getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  });
+  // Zoom in until immersive engages (chip appears) or steps run out.
+  // The chip renders the moment immersive engages, but the shell
+  // header's max-height transition (160px → 0) only starts shrinking
+  // the box in its last stretch — wait for the header to actually
+  // reach 0 before snapshotting, or the measurement races the
+  // animation.
+  let zoomed = fit;
+  for (let step = 0; step < 12; step += 1) {
+    if (zoomed.chip || zoomed.restore) break;
+    await page.mouse.move(paneBox.x, paneBox.y);
+    await page.mouse.wheel(0, -240);
+    await page.waitForTimeout(450); // 300ms chrome transition + settle
+    zoomed = await snapshot();
+  }
+  if (width !== 1919 && (zoomed.chip || zoomed.restore)) {
+    await page.waitForFunction(
+      () => {
+        const h = document.querySelector("header");
+        return h && h.getBoundingClientRect().height === 0;
+      },
+      { timeout: 5000 },
+    );
+    zoomed = await snapshot();
+  }
+  let restored = null;
+  let zoomedBackToFit = null;
+  if (width !== 1919 && zoomed.restore) {
+    await page.click('[data-testid="immersive-restore"]');
+    await page.waitForTimeout(600);
+    restored = await snapshot();
+    // Re-engage, then zoom back out to fit: chrome must return on
+    // its own (exit threshold ≤ fit × 1.08).
+    for (let step = 0; step < 12; step += 1) {
+      const s = await snapshot();
+      if (s.restore) break;
+      await page.mouse.move(paneBox.x, paneBox.y);
+      await page.mouse.wheel(0, -240);
+      await page.waitForTimeout(450);
+    }
+    for (let step = 0; step < 20; step += 1) {
+      const s = await snapshot();
+      if (!s.restore && !s.shellCollapsed) break;
+      await page.mouse.move(paneBox.x, paneBox.y);
+      await page.mouse.wheel(0, 240);
+      await page.waitForTimeout(350);
+    }
+    await page.waitForTimeout(600);
+    zoomedBackToFit = await snapshot();
+  }
+  return { fit, zoomed, restored, zoomedBackToFit };
+}
+
 async function measureFccuZoomStates(page, fitScale) {
   const paneBox = await page.evaluate(() => {
     const r = document.querySelector('[data-testid="designer-pane"]').getBoundingClientRect();
@@ -1344,7 +1436,7 @@ async function main() {
             { timeout: 60000 },
           );
         }
-        if (c === "fccu") {
+        if (c === "fccu" || c === "designer-immersive") {
           await page.waitForFunction(() => {
             const el = document.querySelector("[data-fccu-state]");
             return el && (el.getAttribute("data-fccu-state") === "ready" || el.getAttribute("data-fccu-state") === "error");
@@ -1384,6 +1476,8 @@ async function main() {
               await reloadFccuFixture(page);
             }
           }
+        } else if (c === "designer-immersive") {
+          check.immersive = await measureDesignerImmersive(page, width);
         } else if (c === "room-designs") {
           check.roomDesigns = await measureRoomDesigns(page);
         } else if (c === "work-header") {
@@ -1656,6 +1750,56 @@ async function main() {
               } else if (!lc.tap.detailsClosed) {
                 fail("FCCU label controls: touchscreen tap on Find did not close the disclosure");
               }
+            }
+          }
+        }
+        if (c === "designer-immersive" && check.immersive) {
+          const im = check.immersive;
+          const { fit, zoomed, restored, zoomedBackToFit } = im;
+          if (width === 1919) {
+            // Desktop: zooming must engage nothing.
+            if (zoomed.chip) fail(`desktop zoom engaged the hidden-labels chip (${zoomed.chip})`);
+            if (zoomed.restore) fail("desktop zoom showed the immersive restore button");
+            if (zoomed.shellCollapsed) fail("desktop zoom collapsed the shell header");
+            if (!(zoomed.levelsH > 0)) fail(`desktop LEVELS bar collapsed (h=${zoomed.levelsH})`);
+            if (zoomed.paneH !== fit.paneH) fail(`desktop pane height changed on zoom (${fit.paneH} → ${zoomed.paneH})`);
+          } else {
+            // Fit view: full chrome.
+            if (!(fit.shellHeaderH > 0)) fail(`fit: shell header not visible (h=${fit.shellHeaderH})`);
+            if (!(fit.levelsH > 0)) fail(`fit: LEVELS bar not visible (h=${fit.levelsH})`);
+            if (!(fit.designerHeaderH > 0)) fail(`fit: Designer header row not visible (h=${fit.designerHeaderH})`);
+            if (!fit.details) fail("fit: Hidden-labels disclosure missing");
+            if (fit.chip) fail(`fit: chip shown instead of disclosure (${fit.chip})`);
+            if (fit.restore) fail("fit: restore button shown while chrome expanded");
+            if (fit.hintOpacity !== "1") fail(`fit: hint not visible (opacity=${fit.hintOpacity})`);
+            // Zoomed past fit: chrome gone, pane grew by the chrome.
+            if (zoomed.shellHeaderH !== 0) fail(`zoomed: shell header not collapsed (h=${zoomed.shellHeaderH})`);
+            if (!zoomed.shellCollapsed) fail("zoomed: shell header missing data-immersive-collapsed");
+            if (zoomed.levelsH !== 0) fail(`zoomed: LEVELS bar not collapsed (h=${zoomed.levelsH})`);
+            if (zoomed.designerHeaderH !== 0) fail(`zoomed: Designer header row not collapsed (h=${zoomed.designerHeaderH})`);
+            const gain = zoomed.paneH - fit.paneH;
+            const chrome = fit.shellHeaderH + fit.levelsH + fit.designerHeaderH;
+            if (gain < chrome - 4) fail(`zoomed: pane grew ${gain}px but chrome was ${chrome}px (canvas did not reclaim the chrome)`);
+            if (gain < 150) fail(`zoomed: pane gain ${gain}px < 150px (immersive not reclaiming the banner)`);
+            if (!zoomed.chip || !/\d+ hidden/.test(zoomed.chip)) fail(`zoomed: hidden-labels chip missing/countless (${zoomed.chip})`);
+            if (zoomed.details) fail("zoomed: full disclosure still rendered alongside the chip");
+            if (!zoomed.restore) fail("zoomed: restore button missing (user would be trapped)");
+            if (zoomed.hintOpacity !== "0") fail(`zoomed: hint still visible (opacity=${zoomed.hintOpacity})`);
+            // Restore tap: chrome returns, Apps reachable.
+            if (!restored) fail("restore tap was not exercised");
+            else {
+              if (!(restored.shellHeaderH > 0)) fail(`restored: shell header still collapsed (h=${restored.shellHeaderH})`);
+              if (!(restored.levelsH > 0)) fail(`restored: LEVELS bar still collapsed (h=${restored.levelsH})`);
+              if (!restored.appsReachable) fail("restored: Apps navigation not reachable");
+              if (Math.abs(restored.paneH - fit.paneH) > 4) fail(`restored: pane height ${restored.paneH} != fit ${fit.paneH}`);
+              if (restored.chip) fail("restored: chip still shown after restore");
+            }
+            // Zoom back to fit: chrome returns on its own.
+            if (!zoomedBackToFit) fail("zoom-back-to-fit was not exercised");
+            else {
+              if (zoomedBackToFit.restore) fail("zoom-back: restore button still shown at fit");
+              if (!(zoomedBackToFit.shellHeaderH > 0)) fail(`zoom-back: shell header still collapsed (h=${zoomedBackToFit.shellHeaderH})`);
+              if (zoomedBackToFit.chip) fail("zoom-back: chip still shown at fit");
             }
           }
         }
