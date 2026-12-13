@@ -61,6 +61,8 @@ export default function DesignerCanvasArea({
   onPlanCenterChange = null,
   onFloorCenterChange = null,
   onFileImport = null,
+  immersive = false,
+  onZoomedChange = null,
 }) {
   const [ratio, setRatio] = useState(readSplitRatio);
   const containerRef = useRef(null);
@@ -272,6 +274,8 @@ export default function DesignerCanvasArea({
           autoFitKey={autoFitKey}
           labelSourceProjectId={labelSourceProjectId}
           onViewCenterChange={onPlanCenterChange}
+          immersive={immersive}
+          onZoomedChange={onZoomedChange}
         />
       </div>
 

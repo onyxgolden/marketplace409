@@ -159,7 +159,7 @@ export function autoPanViewForPoint(point, size, view, margin = 16) {
   };
 }
 
-export default function PlanCanvas({ design, tool, selection, multiSelection, calibration, pendingCatalogId, pendingRoomTemplate, pendingPipe, pendingSymbol, pendingCustomShape, orthoSnap, layerVisibility, dispatch, zoomRequest, autoFitKey = null, onViewCenterChange = null, labelSourceProjectId = null }) {
+export default function PlanCanvas({ design, tool, selection, multiSelection, calibration, pendingCatalogId, pendingRoomTemplate, pendingPipe, pendingSymbol, pendingCustomShape, orthoSnap, layerVisibility, dispatch, zoomRequest, autoFitKey = null, onViewCenterChange = null, labelSourceProjectId = null, immersive = false, onZoomedChange = null }) {
   const svgRef = useRef(null);
   const wrapRef = useRef(null);
   const [view, setView] = useState({ ...DEFAULT_VIEW });
@@ -397,6 +397,50 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
   // here (ahead of the zoom-request block) because that block now sets
   // it too.
   const [fitFloor, setFitFloor] = useState(null);
+  // Scale of the most recent fit (open-time fit, resize reframe, or a
+  // zoom-to-rect request). Unlike fitFrame it survives a zoom request
+  // taking over the view, so "zoomed past fit" stays measurable after
+  // Zoom Extents. Drives the phone immersive trigger below: past-fit
+  // zoom enters at fitScale × 1.25 and exits at fitScale × 1.08
+  // (hysteresis, so hovering at the boundary cannot flicker chrome).
+  const [fitScale, setFitScale] = useState(null);
+  const [pastFitZoom, setPastFitZoom] = useState(false);
+  // The most recent deliberate zoom-to-rect fit (Zoom Extents / zoom
+  // to sheet): {bounds, size, view, whileImmersive}. A zoom request
+  // made WHILE immersive is computed against the tall
+  // collapsed-chrome canvas; the request itself exits past-fit zoom,
+  // chrome returns, and the canvas shrinks out from under the fit —
+  // the rect would crop (center visible, edges cut: the #862
+  // stranded-center rescue cannot see it). So a fit made while
+  // immersive is reframed at the post-chrome size, keeping the
+  // rect's containment promise. A zoom request made with chrome up
+  // never reframes on resize — the #862 contract stands (a resize
+  // after a zoom request does not move the deliberate view).
+  // Cleared on identity change; any pan/zoom ends it via the
+  // view-equality gate.
+  const [rectFitFrame, setRectFitFrame] = useState(null);
+  // Immersive overlay state: the Hidden-labels chip expands back into
+  // the existing disclosure on tap. Reset whenever immersive ends so
+  // re-entering immersive starts from the chip again.
+  const [hiddenChipOpen, setHiddenChipOpen] = useState(false);
+  if (!immersive && hiddenChipOpen) setHiddenChipOpen(false);
+  // Hysteresis band around the fit scale. Render-adjust pattern (the
+  // same one the fit blocks use): setState with an unchanged value is
+  // a no-op, so gesture bursts stay commit-free unless the band is
+  // actually crossed.
+  if (fitScale !== null && fitScale > 0) {
+    if (!pastFitZoom && view.scale > fitScale * 1.25) setPastFitZoom(true);
+    else if (pastFitZoom && view.scale <= fitScale * 1.08) setPastFitZoom(false);
+  } else if (pastFitZoom) {
+    setPastFitZoom(false);
+  }
+  const reportedZoomedRef = useRef(null);
+  useEffect(() => {
+    if (reportedZoomedRef.current !== pastFitZoom) {
+      reportedZoomedRef.current = pastFitZoom;
+      onZoomedChange?.(pastFitZoom);
+    }
+  }, [pastFitZoom, onZoomedChange]);
 
   // Leaving the pipe tool abandons the in-progress run. React's sanctioned
   // "adjust state during render" pattern (no effect) so we don't set state
@@ -474,6 +518,8 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
       // A deliberate zoom request takes over the view: the open-time
       // fit's resize reframe (below) must not yank it back.
       setFitFrame(null);
+      setRectFitFrame({ bounds: zoomRequest.rect, size: { ...canvasSize }, view: zoomed, whileImmersive: immersive });
+      setFitScale(zoomed.scale);
       setView(zoomed);
       // Same interactive-floor bookkeeping as the open-time fit: an
       // extents scale below MIN_SCALE must not snap on first wheel zoom.
@@ -541,6 +587,8 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
     setFitSettledIdentity(null);
     setFitFloor(null);
     setFitFrame(null);
+    setRectFitFrame(null);
+    setFitScale(null);
     setView({ ...DEFAULT_VIEW });
   }
   // Read once per render (after the identity-change reset above) for
@@ -569,6 +617,7 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
       gestureTrace("setview-fit-apply", { fitted: { ...fitted }, userNav, identity: autoFitIdentity, fitSettledBefore: fitSettledIdentity });
       setFitSettledIdentity(autoFitIdentity);
       setFitFrame({ bounds: fitBounds, size: { ...canvasSize }, view: fitted });
+      setFitScale(fitted.scale);
       setView(fitted);
       setFitFloor(fitted.scale < MIN_SCALE ? fitted.scale : null);
     } else if (
@@ -623,8 +672,47 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
     });
     if (reframed) {
       setFitFrame({ bounds: fitFrame.bounds, size: { ...canvasSize }, view: reframed });
+      setFitScale(reframed.scale);
       setView(reframed);
       setFitFloor(reframed.scale < MIN_SCALE ? reframed.scale : null);
+    }
+  }
+
+  // Rect-fit containment reframe (immersive only): a zoom-to-rect
+  // fit made while immersive promised the whole rect on screen at
+  // the tall collapsed-chrome canvas. When chrome returns and the
+  // canvas shrinks, reframe the SAME rect at the new size so the
+  // promise holds instead of cropping the edges. Fires repeatedly
+  // through the 300ms chrome transition (each step keeps the rect
+  // contained; the last one lands the final fit). Never fires for a
+  // fit made with chrome up, and any pan/zoom ends it via the
+  // view-equality gate — from then on the view is the user's.
+  if (
+    rectFitFrame &&
+    rectFitFrame.whileImmersive &&
+    !immersive &&
+    view.scale === rectFitFrame.view.scale &&
+    view.ox === rectFitFrame.view.ox &&
+    view.oy === rectFitFrame.view.oy &&
+    canvasSize.w > 0 &&
+    canvasSize.h > 0 &&
+    (rectFitFrame.size.w !== canvasSize.w || rectFitFrame.size.h !== canvasSize.h)
+  ) {
+    const rectLeft = view.ox + rectFitFrame.bounds.x * view.scale;
+    const rectTop = view.oy + rectFitFrame.bounds.y * view.scale;
+    const rectRight = rectLeft + rectFitFrame.bounds.widthIn * view.scale;
+    const rectBottom = rectTop + rectFitFrame.bounds.heightIn * view.scale;
+    if (rectLeft < 0 || rectTop < 0 || rectRight > canvasSize.w || rectBottom > canvasSize.h) {
+      const reframed = fitViewToBounds(rectFitFrame.bounds, canvasSize, {
+        paddingPx: 48,
+        maxScale: MAX_SCALE,
+      });
+      if (reframed) {
+        setRectFitFrame({ bounds: rectFitFrame.bounds, size: { ...canvasSize }, view: reframed, whileImmersive: true });
+        setFitScale(reframed.scale);
+        setView(reframed);
+        setFitFloor(reframed.scale < MIN_SCALE ? reframed.scale : null);
+      }
     }
   }
 
@@ -2364,10 +2452,71 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
   // this ref and return focus to the summary trigger.
   const labelHiddenDetailsRef = useRef(null);
   const labelHiddenSummaryRef = useRef(null);
+  const hiddenChipRef = useRef(null);
+  // Focus round-trips across the chip<->disclosure swap (PR #883 FR1
+  // advisory): closing to the chip unmounts the summary the Finding B
+  // contract focuses, which would drop keyboard focus to <body>.
+  // labelFocusTarget carries the focus intent across the remount —
+  // "chip" after a close, "summary" after an open — and the effect
+  // below lands it once the target element exists.
+  const [labelFocusTarget, setLabelFocusTarget] = useState(null);
   const closeLabelHidden = useCallback(() => {
     if (labelHiddenDetailsRef.current) labelHiddenDetailsRef.current.open = false;
-    labelHiddenSummaryRef.current?.focus();
-  }, []);
+    if (immersive) {
+      // The disclosure unmounts and the chip takes its place: focus
+      // must land on the chip, not the about-to-unmount summary.
+      setLabelFocusTarget("chip");
+      setHiddenChipOpen(false);
+    } else {
+      labelHiddenSummaryRef.current?.focus();
+    }
+  }, [immersive]);
+  // Immersive chip tap: the disclosure mounts in place of the chip;
+  // open it imperatively (the same browser-owns-open-state contract
+  // as the imperative close above — no `open` prop, no onToggle sync)
+  // and land the pending focus intent on whichever element the swap
+  // produced.
+  useEffect(() => {
+    if (hiddenChipOpen && labelHiddenDetailsRef.current) {
+      labelHiddenDetailsRef.current.open = true;
+    }
+    if (labelFocusTarget === "chip" && immersive && !hiddenChipOpen && hiddenChipRef.current) {
+      setLabelFocusTarget(null);
+      hiddenChipRef.current.focus();
+    } else if (labelFocusTarget === "summary" && labelHiddenSummaryRef.current) {
+      setLabelFocusTarget(null);
+      labelHiddenSummaryRef.current.focus();
+    }
+  }, [immersive, hiddenChipOpen, labelFocusTarget]);
+  // Immersive engage/disengage must not strand focus either: engaging
+  // with the panel OPEN keeps it open (chip-expanded state) so focus
+  // inside survives; engaging with the closed summary focused hands
+  // focus to the chip; disengaging with the chip focused hands it to
+  // the summary. Render-adjust (the prevAutoFitIdentity pattern):
+  // the focus read must happen before the swap unmounts the holder.
+  /* eslint-disable react-hooks/refs -- deliberate (PR #883 FR1): the engage decision derives during render from the last COMMITTED DOM state (details.open, document.activeElement against the ref'd nodes), exactly like the accepted label-tier derivation below; the refs are only read, never written, and an effect would run after the swap already unmounted the focus holder. */
+  const [prevImmersive, setPrevImmersive] = useState(immersive);
+  if (prevImmersive !== immersive) {
+    setPrevImmersive(immersive);
+    if (immersive) {
+      if (labelHiddenDetailsRef.current?.open) {
+        setHiddenChipOpen(true);
+      } else if (
+        typeof document !== "undefined" &&
+        labelHiddenSummaryRef.current &&
+        document.activeElement === labelHiddenSummaryRef.current
+      ) {
+        setLabelFocusTarget("chip");
+      }
+    } else if (
+      typeof document !== "undefined" &&
+      hiddenChipRef.current &&
+      document.activeElement === hiddenChipRef.current
+    ) {
+      setLabelFocusTarget("summary");
+    }
+  }
+  /* eslint-enable react-hooks/refs */
   // Read-only identity disclosure for a hidden label whose source has
   // no selection kind (annotations — Finding A, PR #862 fix round 1):
   // { id, kind, tag, fullLabel, reason, unavailable } | null. It is
@@ -3993,16 +4142,21 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
       <SystemsLegend design={design} narrow={canvasSize.w > 0 && canvasSize.w < PHONE_AUTO_FIT_BREAKPOINT_PX} />
       {labelEngineActive && labelLayout && (
         <div
-          className="pointer-events-none absolute right-3 top-3 z-10 flex flex-col items-end gap-2"
+          className={`pointer-events-none absolute right-3 top-3 z-10 flex flex-col items-end transition-all duration-300 ${immersive ? "gap-1" : "gap-2"}`}
           data-testid="label-engine-controls"
+          data-immersive={immersive ? "true" : undefined}
         >
-          <div className="pointer-events-auto flex items-center gap-1 rounded bg-gray-900/85 px-2 py-1 text-xs text-gray-300">
-            <span className="font-semibold">Labels:</span>
+          <div
+            role="group"
+            aria-label="Label tiers"
+            className={`pointer-events-auto flex items-center rounded bg-gray-900/85 text-gray-300 transition-all duration-300 ${immersive ? "gap-0.5 px-1.5 py-0.5 text-[11px]" : "gap-1 px-2 py-1 text-xs"}`}
+          >
+            {!immersive && <span className="font-semibold">Labels:</span>}
             <button
               onClick={() => setLabelMode("all")}
               aria-pressed={labelMode === "all"}
               title="Show all label tiers allowed at this zoom"
-              className={`min-h-[44px] rounded px-3 font-semibold ${
+              className={`min-h-[44px] rounded font-semibold ${immersive ? "min-w-[44px] px-2" : "px-3"} ${
                 labelMode === "all" ? "bg-emerald-600 text-white" : "bg-gray-700 text-gray-300 hover:bg-gray-600"
               }`}
             >
@@ -4012,14 +4166,33 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
               onClick={() => setLabelMode("key")}
               aria-pressed={labelMode === "key"}
               title="Show key (Tier 1) labels only"
-              className={`min-h-[44px] rounded px-3 font-semibold ${
+              className={`min-h-[44px] rounded font-semibold ${immersive ? "min-w-[44px] px-2" : "px-3"} ${
                 labelMode === "key" ? "bg-emerald-600 text-white" : "bg-gray-700 text-gray-300 hover:bg-gray-600"
               }`}
             >
               Key only
             </button>
           </div>
-          {labelHidden.length > 0 && (
+          {labelHidden.length > 0 && immersive && !hiddenChipOpen ? (
+            // Phone immersive: the closed disclosure box is a 256px
+            // band over the plan; zoomed in, it collapses to this
+            // count chip. Tapping mounts the SAME disclosure below
+            // (opened imperatively) — the panel itself is not rebuilt.
+            <button
+              type="button"
+              ref={hiddenChipRef}
+              data-testid="hidden-labels-chip"
+              onClick={() => {
+                setLabelFocusTarget("summary");
+                setHiddenChipOpen(true);
+              }}
+              aria-label={`Show ${labelHidden.length} hidden labels`}
+              className="pointer-events-auto flex min-h-[44px] items-center gap-1.5 rounded-full bg-gray-900/90 px-3 text-xs font-semibold text-gray-200 shadow transition-all duration-300 hover:bg-gray-800"
+            >
+              {labelHidden.length} hidden
+              <span aria-hidden="true">▾</span>
+            </button>
+          ) : labelHidden.length > 0 && (
             // Finding B (PR #862 fix round 1): the disclosure is
             // closed imperatively — Escape and the Close button shut it
             // and return focus to the summary trigger, and Find closes
@@ -4039,7 +4212,22 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
               }}
               className="pointer-events-auto max-h-[min(22rem,62vh)] w-[min(16rem,calc(100vw-5rem))] overflow-y-auto rounded bg-gray-900/90 px-3 py-2 text-xs text-gray-200 shadow"
             >
-              <summary ref={labelHiddenSummaryRef} className="flex min-h-[44px] cursor-pointer items-center font-semibold">
+              <summary
+                ref={labelHiddenSummaryRef}
+                onClick={(e) => {
+                  // Immersive: a summary tap that closes the panel
+                  // returns to the chip, and the chip inherits the
+                  // summary's focus. The click fires before the
+                  // native toggle, so `open` here is the pre-toggle
+                  // state; this syncs chip visibility only and never
+                  // drives the browser-owned open state.
+                  if (immersive && e.currentTarget.parentElement?.open) {
+                    setLabelFocusTarget("chip");
+                    setHiddenChipOpen(false);
+                  }
+                }}
+                className="flex min-h-[44px] cursor-pointer items-center font-semibold"
+              >
                 Hidden labels ({labelHidden.length})
               </summary>
               <div className="flex justify-end">
@@ -4075,8 +4263,16 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
                         // the focus effect above moves focus into.
                         if (h.sourceKind === "symbol" || h.sourceKind === "pipe" || h.sourceKind === "room") {
                           closeLabelHidden();
-                        } else if (labelHiddenDetailsRef.current) {
-                          labelHiddenDetailsRef.current.open = false;
+                        } else {
+                          // Annotations: the identity disclosure takes
+                          // focus (effect above). In immersive the
+                          // panel also returns to the chip so the
+                          // closed 256px box does not linger over the
+                          // plan next to the identity disclosure.
+                          if (labelHiddenDetailsRef.current) {
+                            labelHiddenDetailsRef.current.open = false;
+                          }
+                          if (immersive) setHiddenChipOpen(false);
                         }
                       }}
                       title={`Find ${h.fullLabel || h.tag} on the plan`}
@@ -4126,7 +4322,13 @@ export default function PlanCanvas({ design, tool, selection, multiSelection, ca
               )}
               <button
                 type="button"
-                onClick={() => setLabelFoundDetail(null)}
+                onClick={() => {
+                  setLabelFoundDetail(null);
+                  // Focus returns to the disclosure trigger — the chip
+                  // in immersive, the summary otherwise — instead of
+                  // dropping to <body> with this button's unmount.
+                  setLabelFocusTarget(immersive ? "chip" : "summary");
+                }}
                 aria-label="Close label detail"
                 className="mt-2 min-h-[44px] rounded bg-gray-700 px-3 font-semibold text-gray-200 hover:bg-gray-600"
               >

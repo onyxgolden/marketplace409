@@ -312,6 +312,147 @@ export default function WorkspaceShell({ children, forgeCommandPalette = false, 
   const [expanded, setExpanded] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
   const drawerCloseRef = useRef(null);
+  // Designer phone immersive mode (opt-in, Designer-scoped): the
+  // Designer dispatches "forge:immersive-chrome" while zoomed past
+  // fit view on a phone, and the mobile header collapses so the plan
+  // gets the screen. Default off — no other app dispatches the event,
+  // so every other app's header renders exactly as before. The
+  // Designer's restore button (or zooming back to fit) clears it.
+  const [immersiveChrome, setImmersiveChrome] = useState(false);
+  // Measured natural height of the mobile header, used ONLY as the
+  // max-height animation target while a collapse/expand transition
+  // is in flight. null = header expanded and settled: NO cap and no
+  // transition classes — the normal expanded layout, byte-identical
+  // to the pre-immersive contract, so a taller header (narrower
+  // viewport, more content, another app in this same mounted shell)
+  // can never clip against a stale measurement. The cap is measured
+  // fresh from the UNCAPPED header at each engagement and removed
+  // entirely when expansion settles; it never survives into settled
+  // layout (PR #883 FR1 P2-1; FR2 cap-lifecycle residual).
+  const [immersiveCapPx, setImmersiveCapPx] = useState(null);
+  // True once the expand transition has finished: only then may the
+  // header overflow visibly, so the account/theme popovers inside it
+  // are never clipped by the collapse animation's overflow-hidden.
+  const [immersiveSettled, setImmersiveSettled] = useState(true);
+  const mobileHeaderRef = useRef(null);
+  const collapseFrameRef = useRef(null);
+  // Mirror of immersiveChrome for the once-registered listener: the
+  // restore path must know whether the collapse flip actually ran
+  // (state in the []-deps closure would be stale).
+  const immersiveChromeRef = useRef(false);
+  // Transition ownership (PR #883 FR3): every immersive intent —
+  // engage or restore — bumps the generation, superseding every
+  // settlement callback armed by earlier intents. Expansion
+  // settlement (the header's own max-height transitionend, or the
+  // 350ms fallback timer) applies only while the generation that
+  // started the expansion is still current, so an obsolete
+  // expansion completion can never clear the cap a newer pending
+  // collapse owns (FR2 residual P2: re-engage during expansion,
+  // old settlement fires before the collapse frame, cap cleared,
+  // flip renders the expanded header despite the collapsed state).
+  const immersiveGenerationRef = useRef(0);
+  // Generation that started the current expansion; settlement is
+  // fenced against it.
+  const expansionGenerationRef = useRef(0);
+  useEffect(() => {
+    function onImmersiveChrome(event) {
+      const detail = event?.detail;
+      // Only the Designer's own well-formed signal counts: the
+      // expected source marker AND a boolean active. Anything else —
+      // missing/wrong source, non-boolean active, no detail — is
+      // ignored WITHOUT mutating current state, so a stray event can
+      // never collapse or restore the header (PR #883 FR1, P2-1).
+      if (!detail || detail.source !== "designer" || typeof detail.active !== "boolean") return;
+      if (detail.active) {
+        // New intent: supersede any pending expansion settlement
+        // and any earlier collapse frame (FR3).
+        const generation = ++immersiveGenerationRef.current;
+        setImmersiveCapPx((cap) => {
+          // Non-null cap = a transition is already in flight; keep
+          // its target so the animation reverses from the current
+          // height instead of re-measuring mid-flight. Null cap =
+          // expanded and settled, so offsetHeight is the header's
+          // true current natural height — measure it fresh, uncapped,
+          // on every engagement (FR2).
+          if (cap !== null) return cap;
+          const measured = mobileHeaderRef.current?.offsetHeight;
+          return measured > 0 ? measured : 160;
+        });
+        // The measured cap must commit first (expanded, capped at the
+        // natural height) and the collapse flip a frame later, or
+        // the first collapse snaps instead of transitioning
+        // (max-height: none → 0 does not interpolate).
+        if (collapseFrameRef.current !== null) cancelAnimationFrame(collapseFrameRef.current);
+        collapseFrameRef.current = requestAnimationFrame(() => {
+          collapseFrameRef.current = null;
+          // A newer intent superseded this collapse while the frame
+          // was pending: the cap it committed belongs to that
+          // intent now — do not flip (FR3).
+          if (immersiveGenerationRef.current !== generation) return;
+          setImmersiveSettled(false);
+          immersiveChromeRef.current = true;
+          setImmersiveChrome(true);
+        });
+      } else {
+        // New intent: supersede any pending collapse frame and any
+        // settlement armed by an earlier expansion (FR3).
+        const generation = ++immersiveGenerationRef.current;
+        if (collapseFrameRef.current !== null) {
+          cancelAnimationFrame(collapseFrameRef.current);
+          collapseFrameRef.current = null;
+        }
+        if (immersiveChromeRef.current) {
+          // Collapsed (or mid-collapse): expand back to the cap;
+          // settle removes the cap when the transition finishes.
+          // This generation owns the expansion's settlement.
+          expansionGenerationRef.current = generation;
+          setImmersiveSettled(false);
+          immersiveChromeRef.current = false;
+          setImmersiveChrome(false);
+        } else {
+          // The collapse flip never ran (restore raced the engage
+          // frame) or immersive never engaged: the header is already
+          // expanded and settled, so drop any just-committed cap —
+          // no stale cap may survive into normal layout (FR2).
+          setImmersiveCapPx(null);
+          setImmersiveSettled(true);
+        }
+      }
+    }
+    window.addEventListener("forge:immersive-chrome", onImmersiveChrome);
+    return () => {
+      window.removeEventListener("forge:immersive-chrome", onImmersiveChrome);
+      // Invalidate every armed settlement/frame callback so nothing
+      // can settle (or flip) after unmount (FR3).
+      immersiveGenerationRef.current += 1;
+      if (collapseFrameRef.current !== null) cancelAnimationFrame(collapseFrameRef.current);
+    };
+  }, []);
+  const settleImmersiveHeader = () => {
+    // Ownership fence (FR3): only the current expansion's own
+    // completion may settle. If a newer intent (a pending or
+    // completed collapse) superseded this expansion, its late
+    // transitionend / fallback-timer completion is inert — the
+    // cap stays with the transition that owns it now.
+    if (immersiveGenerationRef.current !== expansionGenerationRef.current) return;
+    setImmersiveSettled(true);
+    // Expansion finished: remove the cap entirely. Measuring here
+    // would read offsetHeight UNDER the cap and could never discover
+    // a natural height larger than it (FR2) — the next engagement
+    // measures the uncapped header instead.
+    setImmersiveCapPx(null);
+  };
+  // Fallback if transitionend is ever missed (interrupted
+  // transition): settle just after the 300ms animation would end.
+  // The settle call is generation-fenced (FR3): if a collapse
+  // intent superseded this expansion while the timer was armed,
+  // the timer's completion is inert and the cap stays with the
+  // pending collapse.
+  useEffect(() => {
+    if (immersiveChrome || immersiveCapPx === null || immersiveSettled) return undefined;
+    const timer = setTimeout(settleImmersiveHeader, 350);
+    return () => clearTimeout(timer);
+  }, [immersiveChrome, immersiveCapPx, immersiveSettled]);
 
   // Mobile drawer: Escape closes it, tapping the backdrop closes it, and focus moves to the
   // close control when it opens so keyboard users land inside the drawer instead of staying
@@ -383,7 +524,47 @@ export default function WorkspaceShell({ children, forgeCommandPalette = false, 
          Taller pages still grow the shell (min-h-screen is a minimum)
          and scroll normally. */}
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="sticky top-0 z-40 flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-white/95 px-4 py-3 shadow-sm backdrop-blur lg:hidden">
+        <header
+          ref={mobileHeaderRef}
+          data-immersive-collapsed={immersiveChrome ? "true" : undefined}
+          aria-hidden={immersiveChrome || undefined}
+          onTransitionEnd={(event) => {
+            // Only the header's OWN max-height completion settles
+            // it — a child's bubbled transitionend is not the
+            // expansion's completion — and settleImmersiveHeader
+            // fences it against the current generation, so a
+            // completion superseded by a pending collapse is
+            // inert (FR3).
+            if (
+              !immersiveChrome &&
+              event.target === event.currentTarget &&
+              event.propertyName === "max-height"
+            ) {
+              settleImmersiveHeader();
+            }
+          }}
+          style={
+            immersiveCapPx === null
+              ? undefined
+              : { maxHeight: immersiveChrome ? 0 : immersiveCapPx }
+          }
+          className={
+            immersiveCapPx === null
+              ? // Expanded and settled (never engaged, or a cycle has
+                // fully settled): the normal expanded header,
+                // byte-identical to the pre-immersive layout (no
+                // cap, no transition classes) — FR2 removes the cap
+                // at settle so this is also the post-cycle state.
+                "sticky top-0 z-40 flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-white/95 px-4 py-3 shadow-sm backdrop-blur lg:hidden"
+              : `sticky top-0 z-40 flex flex-wrap items-center justify-between gap-2 bg-white/95 px-4 shadow-sm backdrop-blur transition-[max-height,opacity,padding] duration-300 lg:hidden ${
+                  immersiveChrome
+                    ? "invisible pointer-events-none overflow-hidden border-b-0 border-transparent py-0 opacity-0"
+                    : `border-b border-slate-200 py-3 opacity-100 ${
+                        immersiveSettled ? "overflow-visible" : "overflow-hidden"
+                      }`
+                }`
+          }
+        >
           <Link href="/" className="order-1 font-black tracking-[0.16em] text-slate-950">
             409 MARKETPLACE
           </Link>

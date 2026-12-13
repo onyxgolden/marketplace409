@@ -28,6 +28,15 @@
 //     (no non-GET requests, excluding Next dev's own stack-frame
 //     reporter) check. Ruler/HUD texts are excluded by semantic
 //     classification and reported, never counted.
+//   - designer-screen: the REAL production composition — WorkspaceShell
+//     wrapping the real DesignerScreen, project load intercepted with
+//     the FCCU snapshot. Mount-time geometry: Designer header fills
+//     the viewport and scrolls internally, its ImmersiveCollapsible
+//     grid track equals the container width (never the header's
+//     min-content), canvas fills its container to the viewport's
+//     right/bottom edges. Regression guard for the PR #883 FR3 S26+
+//     defect (track sized to ~1130px min-content; page scrolled
+//     1130px wide at 360px; Chrome pinch-out shrank the app).
 //   - room-designs: the real ProjectsList — subtitle fully wrapped and
 //     visible, input + New design button fully inside the viewport, form
 //     stacked below sm / row at sm+, no page overflow
@@ -155,13 +164,26 @@ const keepServer = args.includes("--keep-server");
 const BASE = `http://localhost:${port}/phone-fixture`;
 
 const WIDTHS = widthsArg ? widthsArg.split(",").map(Number) : [360, 390, 400, 412, 430, 768, 1919];
-const CASES = casesArg ? casesArg.split(",") : ["designer", "fccu", "room-designs", "work-header", "app-header", "forge-header", "rental-23", "projects-list"];
+const CASES = casesArg ? casesArg.split(",") : ["designer", "fccu", "designer-immersive", "designer-screen", "room-designs", "work-header", "app-header", "forge-header", "rental-23", "projects-list"];
 
 // Evidence goes under the repo by default (git-ignored), or wherever
 // --out points. Never a hardcoded builder path.
 const OUT = outArg ? path.resolve(outArg) : path.join(ROOT, ".phone-layout-evidence");
 
 const BASELINE = loadDesktopBaseline();
+
+// The designer-screen case feeds the real DesignerScreen the same
+// provenance-verified FCCU snapshot the fccu case loads in-browser
+// (public/phone-fixture/fccu-design-snapshot.json, committed bytes).
+// Read once at startup; a missing/unreadable snapshot is a hard
+// error like the baseline — the case must never measure a stand-in.
+const FCCU_SNAPSHOT_PATH = path.join(ROOT, "public", "phone-fixture", "fccu-design-snapshot.json");
+let FCCU_SNAPSHOT_DESIGN;
+try {
+  FCCU_SNAPSHOT_DESIGN = JSON.parse(fs.readFileSync(FCCU_SNAPSHOT_PATH, "utf8"));
+} catch (err) {
+  throw new Error(`phone-layout-geometry-check: FCCU snapshot unreadable at ${FCCU_SNAPSHOT_PATH}: ${err.message}`);
+}
 
 // --- FCCU provenance manifest (Phone Slice 5 follow-up): the guard
 // independently checks the fixture's runtime SHA + counts against this
@@ -205,10 +227,28 @@ async function measurePage(page) {
   return page.evaluate(() => {
     const doc = document.documentElement;
     const bad = [];
+    // A control inside a horizontally scrollable ancestor that itself
+    // fits the viewport is reachable by scrolling that ancestor (the
+    // Designer toolbar's designed phone behavior) — not an overflow
+    // defect. The exemption requires the scroll container to be fully
+    // inside the viewport: if the container itself overflows (the
+    // PR #883 grid-track defect made the header 1130px wide), its
+    // controls still count, and pageOverflow fails the case anyway.
+    const inFittingScrollContainer = (el) => {
+      for (let n = el.parentElement; n && n !== document.body; n = n.parentElement) {
+        const s = getComputedStyle(n);
+        if ((s.overflowX === "auto" || s.overflowX === "scroll") && n.scrollWidth > n.clientWidth) {
+          const nr = n.getBoundingClientRect();
+          if (nr.left >= -1 && nr.right <= window.innerWidth + 1) return true;
+        }
+      }
+      return false;
+    };
     for (const el of document.querySelectorAll("button, input, select, a[href], textarea")) {
       const r = el.getBoundingClientRect();
       if (r.width === 0 && r.height === 0) continue;
       if (r.right > window.innerWidth + 1 || r.left < -1) {
+        if (inFittingScrollContainer(el)) continue;
         bad.push({ tag: el.tagName, text: (el.textContent || el.value || "").trim().slice(0, 40), left: Math.round(r.left), right: Math.round(r.right) });
       }
     }
@@ -1094,6 +1134,263 @@ function assertFccuEngineFit(f, width, fail, warn, label) {
 // pane centre — after a Find jump the pane centre is the flare, and a
 // close-up there never exercises the known exchanger pile. The wheel
 // zooms around the pointer, so the mouse goes to the cluster centre.
+// Designer immersive measurement (Jason's S26+ 2026-12-13: "top
+// banner takes up 25% of the screen"). Real shell + real Designer
+// chrome + real PlanCanvas (FCCU). At fit: shell header, Designer
+// header row, LEVELS bar all take height; the Hidden-labels
+// disclosure is full; the hint shows. Zoom past fit (phone widths):
+// all three chrome rows collapse to 0, the pane grows by their
+// combined height, the hidden-labels chip + restore button appear,
+// the hint hides. Restore tap: chrome returns. Zoom back to fit:
+// chrome returns on its own. Desktop (>=1024, the lg gate): zooming
+// engages nothing — LEVELS stays, no chip, no restore button.
+async function measureDesignerImmersive(page, width) {
+  const snapshot = () =>
+    page.evaluate(() => {
+      const h = (sel) => {
+        const el = document.querySelector(sel);
+        return el ? Math.round(el.getBoundingClientRect().height) : null;
+      };
+      const pane = document.querySelector('[data-testid="designer-pane"]');
+      const chip = document.querySelector('[data-testid="hidden-labels-chip"]');
+      const hint = document.querySelector('[data-testid="tool-hint"]');
+      const shellHeader = document.querySelector("header");
+      return {
+        shellHeaderH: h("header"),
+        shellCollapsed: shellHeader?.getAttribute("data-immersive-collapsed") === "true",
+        // FR2 cap lifecycle: the inline max-height cap exists only
+        // while a collapse/expand transition is in flight. Settled
+        // snapshots must show no inline cap and computed "none".
+        shellMaxHeightStyle: shellHeader ? shellHeader.style.maxHeight : null,
+        shellComputedMaxHeight: shellHeader ? getComputedStyle(shellHeader).maxHeight : null,
+        designerHeaderH: h('[data-testid="designer-header-chrome"]'),
+        levelsH: h('[data-testid="designer-levels-chrome"]'),
+        paneH: pane ? Math.round(pane.getBoundingClientRect().height) : null,
+        paneW: pane ? Math.round(pane.getBoundingClientRect().width) : null,
+        chip: chip ? chip.textContent.trim() : null,
+        details: !!document.querySelector("details"),
+        restore: !!document.querySelector('[data-testid="immersive-restore"]'),
+        hintOpacity: hint ? getComputedStyle(hint).opacity : null,
+        appsReachable: !!document.querySelector('button[aria-label="Open workspace navigation"]'),
+      };
+    });
+  const fit = await snapshot();
+  const paneCenter = () =>
+    page.evaluate(() => {
+      const r = document.querySelector('[data-testid="designer-pane"]').getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    });
+  const phoneWidth = width < 1024;
+  // Zoom in until immersive engages (chip appears) or steps run out.
+  // The chip renders the moment immersive engages, but the shell
+  // header's max-height transition only starts shrinking the box in
+  // its last stretch — wait for the header to actually reach 0
+  // before snapshotting, or the measurement races the animation.
+  let zoomed = fit;
+  for (let step = 0; step < 12; step += 1) {
+    if (zoomed.chip || zoomed.restore) break;
+    const paneBox = await paneCenter();
+    await page.mouse.move(paneBox.x, paneBox.y);
+    await page.mouse.wheel(0, -240);
+    await page.waitForTimeout(450); // 300ms chrome transition + settle
+    zoomed = await snapshot();
+  }
+  if (phoneWidth && (zoomed.chip || zoomed.restore)) {
+    await page.waitForFunction(
+      () => {
+        const h = document.querySelector("header");
+        return h && h.getBoundingClientRect().height === 0;
+      },
+      { timeout: 5000 },
+    );
+    zoomed = await snapshot();
+  }
+  let restored = null;
+  let fitReset = null;
+  let reengaged = null;
+  let zoomedBackToFit = null;
+  if (phoneWidth && zoomed.restore) {
+    // Restore tap: chrome returns while still zoomed (the manual
+    // override holds until the view returns to fit).
+    await page.click('[data-testid="immersive-restore"]');
+    await page.waitForTimeout(600);
+    // FR2: wait for the expand settle to be OBSERVED (cap removed)
+    // before snapshotting — under load the 300ms transitionend /
+    // 350ms fallback can land past a fixed 600ms wait. If settle
+    // never lands the wait times out and the cap assertions fail
+    // loud on the snapshot.
+    await page
+      .waitForFunction(() => document.querySelector("header")?.style.maxHeight === "", { timeout: 5000 })
+      .catch(() => {});
+    restored = await snapshot();
+    // Reset to fit via Zoom Extents: the view lands exactly at fit,
+    // which clears the override. (The FR0 sequence zoomed IN from
+    // the restored state — the override makes re-engagement
+    // impossible there — then its zoom-out loop broke immediately
+    // on the already-expanded chrome, so "zoom back to fit restores"
+    // passed without immersive ever re-engaging. PR #883 FR1, P2-2.)
+    await page.click('[data-testid="zoom-extents"]');
+    await page.waitForTimeout(600);
+    fitReset = await snapshot();
+    // Zoom in again and REQUIRE re-engagement to be observed:
+    // restore button present AND shell header height 0. If immersive
+    // does not re-engage, reengaged stays null and the assertions
+    // fail loud — the zoom-back leg must never pass vacuously.
+    for (let step = 0; step < 12; step += 1) {
+      const s = await snapshot();
+      if (s.restore) break;
+      const paneBox = await paneCenter();
+      await page.mouse.move(paneBox.x, paneBox.y);
+      await page.mouse.wheel(0, -240);
+      await page.waitForTimeout(450);
+    }
+    const engaged = await snapshot();
+    if (engaged.restore) {
+      await page
+        .waitForFunction(
+          () => {
+            const h = document.querySelector("header");
+            return h && h.getBoundingClientRect().height === 0;
+          },
+          { timeout: 5000 },
+        )
+        .catch(() => {});
+      const settled = await snapshot();
+      if (settled.shellHeaderH === 0 && settled.shellCollapsed) reengaged = settled;
+    }
+    if (reengaged) {
+      // Zoom back out to fit: chrome must return on its own (exit
+      // threshold ≤ fit × 1.08). The loop starts from the OBSERVED
+      // collapsed state, so its exit condition cannot be satisfied
+      // by chrome that was never collapsed.
+      for (let step = 0; step < 20; step += 1) {
+        const s = await snapshot();
+        if (!s.restore && !s.shellCollapsed) break;
+        const paneBox = await paneCenter();
+        await page.mouse.move(paneBox.x, paneBox.y);
+        await page.mouse.wheel(0, 240);
+        await page.waitForTimeout(350);
+      }
+      await page.waitForTimeout(600);
+      // Same observed-settle wait as the restore leg (FR2).
+      await page
+        .waitForFunction(() => document.querySelector("header")?.style.maxHeight === "", { timeout: 5000 })
+        .catch(() => {});
+      zoomedBackToFit = await snapshot();
+    }
+  }
+  // FR3 race leg (phone widths): expansion settlement must not
+  // clear the cap a pending collapse owns. Drive the shell with
+  // the Designer's own signal (the Designer stays at fit
+  // throughout, so it never counter-dispatches): engage, then
+  // restore in one task (expansion render commits), then in the
+  // NEXT task re-engage (collapse intent recorded, flip queued
+  // for the next frame) and immediately deliver the old
+  // expansion's max-height transitionend. The stale settlement
+  // lands strictly between intent and frame — rAF cannot
+  // interleave inside a task — so the interleaving is
+  // deterministic. FR2 settled here (cap cleared) and the flip
+  // then rendered the expanded header despite the collapsed
+  // state; FR3 fences the settlement and the header collapses
+  // for real. (The fallback-timer half of the race cannot be
+  // forced in a browser — rAF beats the 350ms timer — and is
+  // pinned deterministically in workspace-shell.test.jsx with a
+  // held rAF queue.)
+  let raceReengaged = null;
+  let raceRestored = null;
+  if (phoneWidth && zoomedBackToFit) {
+    const fireImmersive = (active) =>
+      page.evaluate((a) => {
+        window.dispatchEvent(
+          new CustomEvent("forge:immersive-chrome", { detail: { active: a, source: "designer" } }),
+        );
+      }, active);
+    await fireImmersive(true);
+    await page
+      .waitForFunction(
+        () => {
+          const h = document.querySelector("header");
+          return h && h.getBoundingClientRect().height === 0;
+        },
+        { timeout: 5000 },
+      )
+      .catch(() => {});
+    // Task 1: restore — the expansion render commits (cap is the
+    // animation target, transition in flight).
+    await fireImmersive(false);
+    // Task 2: re-engage (intent recorded, flip queued) and
+    // deliver the stale expansion settlement in the same task.
+    await page.evaluate(() => {
+      window.dispatchEvent(
+        new CustomEvent("forge:immersive-chrome", { detail: { active: true, source: "designer" } }),
+      );
+      const event = new Event("transitionend", { bubbles: true });
+      Object.defineProperty(event, "propertyName", { value: "max-height" });
+      document.querySelector("header").dispatchEvent(event);
+    });
+    await page
+      .waitForFunction(
+        () => {
+          const h = document.querySelector("header");
+          return (
+            h &&
+            h.getBoundingClientRect().height === 0 &&
+            h.getAttribute("data-immersive-collapsed") === "true"
+          );
+        },
+        { timeout: 5000 },
+      )
+      .catch(() => {});
+    const raceSettled = await snapshot();
+    if (raceSettled.shellHeaderH === 0 && raceSettled.shellCollapsed) raceReengaged = raceSettled;
+    await fireImmersive(false);
+    await page
+      .waitForFunction(() => document.querySelector("header")?.style.maxHeight === "", { timeout: 5000 })
+      .catch(() => {});
+    raceRestored = await snapshot();
+  }
+  // FR2 resize leg (768px only): a full immersive cycle has run at
+  // 768, where the shell header is single-row (69px measured).
+  // Narrow to 360 — the header wraps to two rows and its natural
+  // height GROWS (115px). The settled header must take the full
+  // new height with no max-height cap applied (FR1 kept the
+  // 768-measured cap and clipped the second row), the pane math
+  // must still add up, and immersive must re-engage at the new
+  // width (fresh uncapped measurement). Runs last: it changes the
+  // page viewport. (430 cannot host this leg: the fixture header
+  // already measures 115px there, so nothing grows.)
+  let resized = null;
+  let resizedReengaged = null;
+  if (width === 768 && zoomedBackToFit) {
+    await page.setViewportSize({ width: 360, height: 800 });
+    await page.waitForTimeout(600);
+    resized = await snapshot();
+    for (let step = 0; step < 12; step += 1) {
+      const s = await snapshot();
+      if (s.restore) break;
+      const paneBox = await paneCenter();
+      await page.mouse.move(paneBox.x, paneBox.y);
+      await page.mouse.wheel(0, -240);
+      await page.waitForTimeout(450);
+    }
+    const engaged = await snapshot();
+    if (engaged.restore) {
+      await page
+        .waitForFunction(
+          () => {
+            const h = document.querySelector("header");
+            return h && h.getBoundingClientRect().height === 0;
+          },
+          { timeout: 5000 },
+        )
+        .catch(() => {});
+      const settled = await snapshot();
+      if (settled.shellHeaderH === 0 && settled.shellCollapsed) resizedReengaged = settled;
+    }
+  }
+  return { fit, zoomed, restored, fitReset, reengaged, zoomedBackToFit, raceReengaged, raceRestored, resized, resizedReengaged };
+}
+
 async function measureFccuZoomStates(page, fitScale) {
   const paneBox = await page.evaluate(() => {
     const r = document.querySelector('[data-testid="designer-pane"]').getBoundingClientRect();
@@ -1208,6 +1505,45 @@ async function measureFccuZoomStates(page, fitScale) {
 // --- Room designs case (Phone Slice 5 follow-up) ---
 // Renders the real ProjectsList; the guard intercepts /api/forge/designer
 // with a canned project list (GET only — no production write, no create).
+// Designer-screen mount geometry (PR #883 FR3 S26+ defect): the REAL
+// production composition — WorkspaceShell wrapping the real
+// DesignerScreen, project load intercepted with the FCCU snapshot.
+// At mount (immersive NOT engaged) the Designer header must fill the
+// viewport width and scroll internally, its ImmersiveCollapsible
+// grid track must equal the container width (never the header's
+// min-content), and the canvas must fill its container to the
+// viewport's right and bottom edges. The pre-fix code sized the
+// track to the header's ~1130px min-content: page scrollWidth 1130
+// at a 360px viewport, and Chrome's pinch-out fit that width,
+// shrinking the app to the top-left of Jason's phone.
+async function measureDesignerScreen(page) {
+  return page.evaluate(() => {
+    const r = (el) => {
+      if (!el) return null;
+      const b = el.getBoundingClientRect();
+      return { x: Math.round(b.x), y: Math.round(b.y), w: Math.round(b.width), h: Math.round(b.height), right: Math.round(b.right), bottom: Math.round(b.bottom) };
+    };
+    const col = document.querySelector('[data-testid="designer-header-chrome"]');
+    const header = col?.querySelector("header") || null;
+    const track = col ? parseFloat(getComputedStyle(col).gridTemplateColumns) : null;
+    const shellHeader = document.querySelector("[data-workspace-shell] header");
+    const main = document.querySelector("main");
+    const svg = main?.querySelector("svg");
+    return {
+      innerWidth: window.innerWidth,
+      innerHeight: window.innerHeight,
+      docScrollWidth: document.documentElement.scrollWidth,
+      trackPx: Number.isFinite(track) ? Math.round(track) : null,
+      collapsible: r(col),
+      headerClientWidth: header?.clientWidth ?? null,
+      headerScrollWidth: header?.scrollWidth ?? null,
+      shellHeader: r(shellHeader),
+      main: r(main),
+      svg: r(svg),
+    };
+  });
+}
+
 async function measureRoomDesigns(page) {
   return page.evaluate(() => {
     const root = document.querySelector('[data-testid="room-designs-fixture"]');
@@ -1301,6 +1637,22 @@ async function main() {
             ] }),
           }));
         }
+        // Designer-screen renders the real DesignerScreen inside the
+        // real WorkspaceShell (the production composition); it loads
+        // its project from /api/forge/designer/<id> on mount:
+        // intercept GET with the provenance-verified FCCU snapshot
+        // design (read from the committed public bytes), abort any
+        // write — the guard never saves.
+        if (c === "designer-screen") {
+          await page.route("**/api/forge/designer/fixture-fccu", (route) => {
+            if (route.request().method() !== "GET") return route.abort();
+            return route.fulfill({
+              status: 200,
+              contentType: "application/json",
+              body: JSON.stringify({ project: { name: "FCCU Plot Plan", design: FCCU_SNAPSHOT_DESIGN } }),
+            });
+          });
+        }
         // FCCU must never write: record every non-GET request for the
         // verdict below (the fixture loads its snapshot by GET only).
         // Next.js dev's own stack-frame reporter posts to
@@ -1344,11 +1696,20 @@ async function main() {
             { timeout: 60000 },
           );
         }
-        if (c === "fccu") {
+        if (c === "fccu" || c === "designer-immersive") {
           await page.waitForFunction(() => {
             const el = document.querySelector("[data-fccu-state]");
             return el && (el.getAttribute("data-fccu-state") === "ready" || el.getAttribute("data-fccu-state") === "error");
           }, { timeout: 60000 });
+        }
+        if (c === "designer-screen") {
+          // DesignerScreen renders its chrome after the intercepted
+          // project load resolves — wait for the Save button and the
+          // canvas SVG (first settled paint), not just the mount.
+          await page.waitForFunction(
+            () => [...document.querySelectorAll("button")].some((b) => b.textContent.trim() === "Save") && document.querySelector("main svg"),
+            { timeout: 60000 },
+          );
         }
         await page.waitForTimeout(800); // let the open-time auto-fit settle
         const check = { case: c, width, url };
@@ -1384,6 +1745,10 @@ async function main() {
               await reloadFccuFixture(page);
             }
           }
+        } else if (c === "designer-immersive") {
+          check.immersive = await measureDesignerImmersive(page, width);
+        } else if (c === "designer-screen") {
+          check.designerScreen = await measureDesignerScreen(page);
         } else if (c === "room-designs") {
           check.roomDesigns = await measureRoomDesigns(page);
         } else if (c === "work-header") {
@@ -1655,6 +2020,149 @@ async function main() {
                 results.warnings.push(`fccu@${width}: label controls tap step skipped: ${lc.tap.skipped}`);
               } else if (!lc.tap.detailsClosed) {
                 fail("FCCU label controls: touchscreen tap on Find did not close the disclosure");
+              }
+            }
+          }
+        }
+        if (c === "designer-screen" && check.designerScreen) {
+          const ds = check.designerScreen;
+          // Mount-time mount geometry (PR #883 FR3 S26+ defect): the
+          // collapsible's grid track must equal its container width,
+          // never the header's min-content — pre-fix it measured
+          // 1129.7px in a 360px container and the page scrolled to
+          // 1130px wide. (Container, not viewport: at lg+ the shell
+          // sidebar + right rail narrow the column — 1136px at a
+          // 1280px viewport is correct.) The header fills its
+          // container and scrolls internally; the canvas fills its
+          // container to the viewport's right/bottom edges on first
+          // settled paint.
+          if (ds.trackPx === null || !ds.collapsible || Math.abs(ds.trackPx - ds.collapsible.w) > 1) {
+            fail(`designer-screen: collapsible grid track ${ds.trackPx}px != container ${ds.collapsible?.w}px (min-content track blowout)`);
+          }
+          const expectHeaderW = Math.min(ds.collapsible?.w ?? 0, ds.headerScrollWidth ?? 0);
+          if (ds.headerClientWidth === null || Math.abs(ds.headerClientWidth - expectHeaderW) > 1) {
+            fail(`designer-screen: Designer header clientWidth=${ds.headerClientWidth} scrollWidth=${ds.headerScrollWidth} — want fills-container-and-scrolls-internally (${expectHeaderW})`);
+          }
+          if (width < 1024 && (!ds.shellHeader || Math.abs(ds.shellHeader.w - ds.innerWidth) > 1)) {
+            fail(`designer-screen: shell header width ${ds.shellHeader?.w} != viewport ${ds.innerWidth}`);
+          }
+          if (width < 768) {
+            if (!ds.main || Math.abs(ds.main.right - ds.innerWidth) > 1) fail(`designer-screen: canvas container right=${ds.main?.right} != viewport ${ds.innerWidth}`);
+            if (!ds.main || Math.abs(ds.main.bottom - ds.innerHeight) > 1) fail(`designer-screen: canvas container bottom=${ds.main?.bottom} != viewport height ${ds.innerHeight}`);
+            if (!ds.svg || !ds.main || Math.abs(ds.svg.w - ds.main.w) > 1 || Math.abs(ds.svg.h - ds.main.h) > 1) {
+              fail(`designer-screen: canvas svg ${ds.svg?.w}x${ds.svg?.h} does not fill container ${ds.main?.w}x${ds.main?.h}`);
+            }
+          }
+        }
+        if (c === "designer-immersive" && check.immersive) {
+          const im = check.immersive;
+          const { fit, zoomed, restored, fitReset, reengaged, zoomedBackToFit, raceReengaged, raceRestored, resized, resizedReengaged } = im;
+          // FR2: once expansion settles the max-height cap must be
+          // gone entirely — inline style empty, computed "none".
+          const capFree = (label, s) => {
+            if (s.shellMaxHeightStyle !== "") fail(`${label}: max-height cap still applied after settle (inline=${JSON.stringify(s.shellMaxHeightStyle)})`);
+            if (s.shellComputedMaxHeight !== "none") fail(`${label}: computed max-height not "none" after settle (${s.shellComputedMaxHeight})`);
+          };
+          if (width >= 1024) {
+            // Desktop: zooming must engage nothing.
+            if (zoomed.chip) fail(`desktop zoom engaged the hidden-labels chip (${zoomed.chip})`);
+            if (zoomed.restore) fail("desktop zoom showed the immersive restore button");
+            if (zoomed.shellCollapsed) fail("desktop zoom collapsed the shell header");
+            if (!(zoomed.levelsH > 0)) fail(`desktop LEVELS bar collapsed (h=${zoomed.levelsH})`);
+            if (zoomed.paneH !== fit.paneH) fail(`desktop pane height changed on zoom (${fit.paneH} → ${zoomed.paneH})`);
+          } else {
+            // Fit view: full chrome.
+            if (!(fit.shellHeaderH > 0)) fail(`fit: shell header not visible (h=${fit.shellHeaderH})`);
+            if (!(fit.levelsH > 0)) fail(`fit: LEVELS bar not visible (h=${fit.levelsH})`);
+            if (!(fit.designerHeaderH > 0)) fail(`fit: Designer header row not visible (h=${fit.designerHeaderH})`);
+            if (!fit.details) fail("fit: Hidden-labels disclosure missing");
+            if (fit.chip) fail(`fit: chip shown instead of disclosure (${fit.chip})`);
+            if (fit.restore) fail("fit: restore button shown while chrome expanded");
+            if (fit.hintOpacity !== "1") fail(`fit: hint not visible (opacity=${fit.hintOpacity})`);
+            // Zoomed past fit: chrome gone, pane grew by the chrome.
+            if (zoomed.shellHeaderH !== 0) fail(`zoomed: shell header not collapsed (h=${zoomed.shellHeaderH})`);
+            if (!zoomed.shellCollapsed) fail("zoomed: shell header missing data-immersive-collapsed");
+            if (zoomed.levelsH !== 0) fail(`zoomed: LEVELS bar not collapsed (h=${zoomed.levelsH})`);
+            if (zoomed.designerHeaderH !== 0) fail(`zoomed: Designer header row not collapsed (h=${zoomed.designerHeaderH})`);
+            const gain = zoomed.paneH - fit.paneH;
+            const chrome = fit.shellHeaderH + fit.levelsH + fit.designerHeaderH;
+            if (gain < chrome - 4) fail(`zoomed: pane grew ${gain}px but chrome was ${chrome}px (canvas did not reclaim the chrome)`);
+            if (gain < 150) fail(`zoomed: pane gain ${gain}px < 150px (immersive not reclaiming the banner)`);
+            if (!zoomed.chip || !/\d+ hidden/.test(zoomed.chip)) fail(`zoomed: hidden-labels chip missing/countless (${zoomed.chip})`);
+            if (zoomed.details) fail("zoomed: full disclosure still rendered alongside the chip");
+            if (!zoomed.restore) fail("zoomed: restore button missing (user would be trapped)");
+            if (zoomed.hintOpacity !== "0") fail(`zoomed: hint still visible (opacity=${zoomed.hintOpacity})`);
+            // Restore tap: chrome returns, Apps reachable.
+            if (!restored) fail("restore tap was not exercised");
+            else {
+              if (!(restored.shellHeaderH > 0)) fail(`restored: shell header still collapsed (h=${restored.shellHeaderH})`);
+              if (!(restored.levelsH > 0)) fail(`restored: LEVELS bar still collapsed (h=${restored.levelsH})`);
+              if (!restored.appsReachable) fail("restored: Apps navigation not reachable");
+              if (Math.abs(restored.paneH - fit.paneH) > 4) fail(`restored: pane height ${restored.paneH} != fit ${fit.paneH}`);
+              if (restored.chip) fail("restored: chip still shown after restore");
+              capFree("restored", restored);
+            }
+            // Zoom back to fit: chrome returns on its own. The leg
+            // is only meaningful from an OBSERVED re-engagement —
+            // without it the zoom-back assertions would pass on
+            // chrome that never collapsed (PR #883 FR1, P2-2).
+            if (!fitReset) fail("fit reset (Zoom Extents) was not exercised");
+            else {
+              if (fitReset.restore) fail("fit reset: restore button still shown at fit");
+              if (!(fitReset.shellHeaderH > 0)) fail(`fit reset: shell header still collapsed (h=${fitReset.shellHeaderH})`);
+              if (fitReset.chip) fail("fit reset: chip still shown at fit");
+              if (!fitReset.details) fail("fit reset: Hidden-labels disclosure missing");
+              capFree("fit reset", fitReset);
+            }
+            if (!reengaged) fail("re-engagement after fit reset not observed (restore button + shell header height 0 required) — zoom-back proof would be vacuous");
+            else {
+              if (reengaged.shellHeaderH !== 0) fail(`reengaged: shell header not collapsed (h=${reengaged.shellHeaderH})`);
+              if (reengaged.levelsH !== 0) fail(`reengaged: LEVELS bar not collapsed (h=${reengaged.levelsH})`);
+              if (reengaged.designerHeaderH !== 0) fail(`reengaged: Designer header row not collapsed (h=${reengaged.designerHeaderH})`);
+              if (!reengaged.chip || !/\d+ hidden/.test(reengaged.chip)) fail(`reengaged: hidden-labels chip missing/countless (${reengaged.chip})`);
+              if (!reengaged.restore) fail("reengaged: restore button missing (user would be trapped)");
+            }
+            if (!zoomedBackToFit) fail("zoom-back-to-fit was not exercised");
+            else {
+              if (zoomedBackToFit.restore) fail("zoom-back: restore button still shown at fit");
+              if (!(zoomedBackToFit.shellHeaderH > 0)) fail(`zoom-back: shell header still collapsed (h=${zoomedBackToFit.shellHeaderH})`);
+              if (zoomedBackToFit.chip) fail("zoom-back: chip still shown at fit");
+              capFree("zoom-back", zoomedBackToFit);
+            }
+            // FR3 race leg: a stale expansion settlement delivered
+            // between collapse intent and the collapse frame must
+            // not clear the cap — the header collapses for real
+            // (cap at 0), then restores to the settled cap-free
+            // layout. FR2 settled in that window and the flip
+            // rendered the expanded header.
+            if (!raceReengaged) fail("race leg: header did not collapse after stale settlement between intent and frame (settlement cleared the cap — FR2 race)");
+            else {
+              if (raceReengaged.shellHeaderH !== 0) fail(`race re-engaged: shell header not collapsed (h=${raceReengaged.shellHeaderH})`);
+              if (raceReengaged.shellMaxHeightStyle !== "0px") fail(`race re-engaged: cap not at 0 after flip (inline=${JSON.stringify(raceReengaged.shellMaxHeightStyle)})`);
+            }
+            if (!raceRestored) fail("race leg restore was not exercised");
+            else {
+              if (!(raceRestored.shellHeaderH > 0)) fail(`race restored: shell header still collapsed (h=${raceRestored.shellHeaderH})`);
+              capFree("race restored", raceRestored);
+            }
+            // FR2 resize leg (768 → 360): after a full cycle at 768
+            // the header must grow to its full two-row 360 height
+            // with no cap, pane math intact, and immersive must
+            // re-engage at the new width. FR1 kept the 768 cap and
+            // clipped the header at the old height.
+            if (width === 768) {
+              if (!resized) fail("resize leg (768 → 360) was not exercised");
+              else {
+                if (!(resized.shellHeaderH > fit.shellHeaderH + 20)) fail(`resized: shell header did not grow to its two-row 360 height (768 fit=${fit.shellHeaderH}, resized=${resized.shellHeaderH})`);
+                capFree("resized", resized);
+                const resizedChrome = resized.shellHeaderH + resized.designerHeaderH + resized.levelsH;
+                if (Math.abs(resized.paneH - (800 - resizedChrome)) > 4) fail(`resized: pane height ${resized.paneH} != 800 - chrome ${resizedChrome}`);
+                if (!resized.appsReachable) fail("resized: Apps navigation not reachable");
+              }
+              if (!resizedReengaged) fail("resized: immersive did not re-engage at 360 after resize (restore button + shell header height 0 required)");
+              else {
+                if (resizedReengaged.shellHeaderH !== 0) fail(`resized re-engaged: shell header not collapsed (h=${resizedReengaged.shellHeaderH})`);
+                if (!resizedReengaged.restore) fail("resized re-engaged: restore button missing (user would be trapped)");
               }
             }
           }

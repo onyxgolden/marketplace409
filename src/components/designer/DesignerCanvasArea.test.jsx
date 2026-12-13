@@ -165,6 +165,30 @@ describe("view modes", () => {
   });
 });
 
+describe("phone immersive mode switches (PR #883 FR1 advisory)", () => {
+  it("2d -> 3d -> 2d while immersive: PlanCanvas never remounts and pane visibility toggles", async () => {
+    const onZoomedChange = vi.fn();
+    await render({ view: "2d", immersive: true, onZoomedChange });
+    const svgBefore = container.querySelector("svg");
+    expect(svgBefore).not.toBeNull();
+    expect(container.querySelector('[data-testid="canvas-pane-2d"]').hidden).toBe(false);
+
+    await rerender({ view: "3d", immersive: true, onZoomedChange });
+    // The 2D canvas stays mounted (hidden) in 3D — same svg node,
+    // so its zoom state (and the immersive trigger state) survives.
+    expect(container.querySelector('[data-testid="canvas-pane-2d"]').hidden).toBe(true);
+    expect(container.querySelector("svg")).toBe(svgBefore);
+
+    await rerender({ view: "2d", immersive: true, onZoomedChange });
+    expect(container.querySelector('[data-testid="canvas-pane-2d"]').hidden).toBe(false);
+    expect(container.querySelector("svg")).toBe(svgBefore);
+    // No spurious past-fit report from the mode switches themselves
+    // (the canvas never measured a fit in this harness; a `true`
+    // here would mean the switch fabricated zoom state).
+    expect(onZoomedChange).not.toHaveBeenCalledWith(true);
+  });
+});
+
 describe("selection and design pass-through", () => {
   it("forwards the live design and selection to the 3D viewport", async () => {
     const design = addWall(createEmptyDesign(), { x: 0, y: 0 }, { x: 100, y: 0 }, { id: "w1" });
