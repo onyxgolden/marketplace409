@@ -770,4 +770,234 @@ describe("WorkspaceShell mobile header", () => {
     expect(header.className).not.toContain("overflow-hidden");
     expect(header.className).toContain("py-3");
   });
+
+  // FR3 (transition-settlement ownership): an expansion's
+  // completion — its max-height transitionend or the 350ms
+  // fallback timer — must never clear the cap a newer pending
+  // collapse owns. FR2 left expansion settlement unfenced: during
+  // expansion, active:true kept the cap and queued the collapse
+  // frame, but the old expansion's settlement could fire first,
+  // clearing the cap so the flip rendered the expanded header
+  // despite the collapsed state. The race regressions below
+  // deliver the stale settlement between collapse intent and the
+  // collapse frame (held via a stubbed rAF queue) and fail on FR2.
+  const stubAnimationFrames = () => {
+    const queue = new Map();
+    let nextId = 1;
+    const originalRaf = window.requestAnimationFrame;
+    const originalCancel = window.cancelAnimationFrame;
+    window.requestAnimationFrame = (callback) => {
+      const id = nextId++;
+      queue.set(id, callback);
+      return id;
+    };
+    window.cancelAnimationFrame = (id) => {
+      queue.delete(id);
+    };
+    return {
+      pending: () => queue.size,
+      flush: () =>
+        act(() => {
+          const callbacks = [...queue.values()];
+          queue.clear();
+          callbacks.forEach((callback) => callback(performance.now()));
+        }),
+      restore: () => {
+        window.requestAnimationFrame = originalRaf;
+        window.cancelAnimationFrame = originalCancel;
+      },
+    };
+  };
+
+  it("FR3: stale expansion transitionend between collapse intent and frame cannot clear the cap", async () => {
+    const frames = stubAnimationFrames();
+    try {
+      const container = mountShell();
+      await act(async () => {});
+      const header = mobileHeader(container);
+      // Engage and run the collapse frame: collapsed, cap in flight.
+      dispatchImmersiveRaw({ active: true, source: "designer" });
+      frames.flush();
+      expect(header.getAttribute("data-immersive-collapsed")).toBe("true");
+      expect(header.style.maxHeight).toBe("0px");
+      // Restore: expansion begins (cap is the animation target).
+      dispatchImmersiveRaw({ active: false, source: "designer" });
+      expect(header.getAttribute("data-immersive-collapsed")).toBeNull();
+      expect(header.style.maxHeight).toMatch(/^[1-9]\d*px$/);
+      // Re-engage DURING expansion: collapse intent recorded, the
+      // collapse frame queued but not yet run.
+      dispatchImmersiveRaw({ active: true, source: "designer" });
+      expect(frames.pending()).toBe(1);
+      // The old expansion's transitionend lands now — after the
+      // intent, before the frame. On FR2 this settled the header
+      // (cap cleared) and the frame then flipped the collapsed
+      // state with no cap: expanded layout despite the collapse.
+      settleHeaderTransition(header);
+      // The cap survives the stale settlement...
+      expect(header.style.maxHeight).toMatch(/^[1-9]\d*px$/);
+      // ...and the collapse frame renders the actual collapsed
+      // header: cap at 0, collapsed chrome classes.
+      frames.flush();
+      expect(header.getAttribute("data-immersive-collapsed")).toBe("true");
+      expect(header.style.maxHeight).toBe("0px");
+      expect(header.className).toContain("invisible");
+      expect(header.className).toContain("py-0");
+      // A subsequent restore settles normally: expanded, cap
+      // removed entirely, normal layout.
+      dispatchImmersiveRaw({ active: false, source: "designer" });
+      settleHeaderTransition(header);
+      expect(header.getAttribute("data-immersive-collapsed")).toBeNull();
+      expect(header.style.maxHeight).toBe("");
+      expect(header.className).not.toContain("transition-[max-height");
+      expect(header.className).toContain("py-3");
+    } finally {
+      frames.restore();
+    }
+  });
+
+  it("FR3: stale expansion fallback timer between collapse intent and frame cannot clear the cap", async () => {
+    const frames = stubAnimationFrames();
+    try {
+      const container = mountShell();
+      await act(async () => {});
+      const header = mobileHeader(container);
+      dispatchImmersiveRaw({ active: true, source: "designer" });
+      frames.flush();
+      expect(header.getAttribute("data-immersive-collapsed")).toBe("true");
+      // Restore: expansion begins and arms the 350ms fallback timer.
+      dispatchImmersiveRaw({ active: false, source: "designer" });
+      expect(header.style.maxHeight).toMatch(/^[1-9]\d*px$/);
+      // Re-engage during expansion; hold the collapse frame.
+      dispatchImmersiveRaw({ active: true, source: "designer" });
+      expect(frames.pending()).toBe(1);
+      // Let the fallback timer fire while the frame is still held.
+      // On FR2 the timer settled the header here (cap cleared).
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 450));
+      });
+      // The stale timer completion was inert: cap intact...
+      expect(header.style.maxHeight).toMatch(/^[1-9]\d*px$/);
+      // ...and the held frame collapses the header for real.
+      frames.flush();
+      expect(header.getAttribute("data-immersive-collapsed")).toBe("true");
+      expect(header.style.maxHeight).toBe("0px");
+      // Normal restore afterwards.
+      dispatchImmersiveRaw({ active: false, source: "designer" });
+      settleHeaderTransition(header);
+      expect(header.style.maxHeight).toBe("");
+    } finally {
+      frames.restore();
+    }
+  });
+
+  it("FR3: stale expansion completion after the collapse flip cannot resurrect the expanded header", async () => {
+    const frames = stubAnimationFrames();
+    try {
+      const container = mountShell();
+      await act(async () => {});
+      const header = mobileHeader(container);
+      dispatchImmersiveRaw({ active: true, source: "designer" });
+      frames.flush();
+      dispatchImmersiveRaw({ active: false, source: "designer" }); // expansion
+      dispatchImmersiveRaw({ active: true, source: "designer" }); // intent
+      frames.flush(); // flip: collapsed
+      expect(header.getAttribute("data-immersive-collapsed")).toBe("true");
+      expect(header.style.maxHeight).toBe("0px");
+      // The superseded expansion's completion arrives late, both
+      // as transitionend and via the fallback window passing.
+      settleHeaderTransition(header);
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 450));
+      });
+      expect(header.getAttribute("data-immersive-collapsed")).toBe("true");
+      expect(header.style.maxHeight).toBe("0px");
+      expect(header.className).toContain("invisible");
+    } finally {
+      frames.restore();
+    }
+  });
+
+  it("FR3: rapid engage/restore/engage inside one frame window ends consistent", async () => {
+    const frames = stubAnimationFrames();
+    try {
+      const container = mountShell();
+      await act(async () => {});
+      const header = mobileHeader(container);
+      // Engage, restore, re-engage — all before any frame runs.
+      dispatchImmersiveRaw({ active: true, source: "designer" });
+      dispatchImmersiveRaw({ active: false, source: "designer" });
+      dispatchImmersiveRaw({ active: true, source: "designer" });
+      // Exactly one collapse frame survives (earlier intents were
+      // superseded), header not yet collapsed, cap committed.
+      expect(frames.pending()).toBe(1);
+      expect(header.getAttribute("data-immersive-collapsed")).toBeNull();
+      expect(header.style.maxHeight).toMatch(/^[1-9]\d*px$/);
+      frames.flush();
+      expect(header.getAttribute("data-immersive-collapsed")).toBe("true");
+      expect(header.style.maxHeight).toBe("0px");
+      // Restore, re-engage, restore again inside one frame window:
+      // ends expanded and settled with no cap, no frame pending.
+      dispatchImmersiveRaw({ active: false, source: "designer" });
+      dispatchImmersiveRaw({ active: true, source: "designer" });
+      dispatchImmersiveRaw({ active: false, source: "designer" });
+      expect(frames.pending()).toBe(0);
+      expect(header.getAttribute("data-immersive-collapsed")).toBeNull();
+      expect(header.style.maxHeight).toBe("");
+      expect(header.className).not.toContain("transition-[max-height");
+      // And the shell still engages cleanly afterwards.
+      dispatchImmersiveRaw({ active: true, source: "designer" });
+      frames.flush();
+      expect(header.getAttribute("data-immersive-collapsed")).toBe("true");
+      expect(header.style.maxHeight).toBe("0px");
+    } finally {
+      frames.restore();
+    }
+  });
+
+  it("FR3: a child's bubbled max-height transitionend does not settle the header", async () => {
+    const container = mountShell();
+    await act(async () => {});
+    const header = mobileHeader(container);
+    await dispatchImmersive({ active: true, source: "designer" });
+    await dispatchImmersive({ active: false, source: "designer" });
+    // Mid-expand: cap is the animation target.
+    expect(header.style.maxHeight).toMatch(/^[1-9]\d*px$/);
+    // A max-height transitionend bubbling from a header child is
+    // not the header expansion's completion — it must not settle
+    // (FR2 settled on any bubbled max-height transitionend).
+    const appsButton = header.querySelector('button[aria-label="Open workspace navigation"]');
+    act(() => {
+      const event = new window.Event("transitionend", { bubbles: true });
+      Object.defineProperty(event, "propertyName", { value: "max-height" });
+      appsButton.dispatchEvent(event);
+    });
+    expect(header.style.maxHeight).toMatch(/^[1-9]\d*px$/);
+    expect(header.className).toContain("overflow-hidden");
+    // The header's own completion still settles.
+    settleHeaderTransition(header);
+    expect(header.style.maxHeight).toBe("");
+  });
+
+  it("FR3: unmount with a collapse frame pending cancels it — no flip after unmount", async () => {
+    const frames = stubAnimationFrames();
+    try {
+      const container = mountShell();
+      await act(async () => {});
+      const header = mobileHeader(container);
+      dispatchImmersiveRaw({ active: true, source: "designer" });
+      expect(frames.pending()).toBe(1);
+      act(() => {
+        mounted.root.unmount();
+      });
+      // Cleanup cancelled the pending frame (and invalidated the
+      // generation): flushing is a no-op, header never collapsed.
+      expect(frames.pending()).toBe(0);
+      frames.flush();
+      expect(header.getAttribute("data-immersive-collapsed")).toBeNull();
+      mounted.container.remove();
+      mounted = null;
+    } finally {
+      frames.restore();
+    }
+  });
 });

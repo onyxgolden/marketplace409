@@ -340,6 +340,20 @@ export default function WorkspaceShell({ children, forgeCommandPalette = false, 
   // restore path must know whether the collapse flip actually ran
   // (state in the []-deps closure would be stale).
   const immersiveChromeRef = useRef(false);
+  // Transition ownership (PR #883 FR3): every immersive intent —
+  // engage or restore — bumps the generation, superseding every
+  // settlement callback armed by earlier intents. Expansion
+  // settlement (the header's own max-height transitionend, or the
+  // 350ms fallback timer) applies only while the generation that
+  // started the expansion is still current, so an obsolete
+  // expansion completion can never clear the cap a newer pending
+  // collapse owns (FR2 residual P2: re-engage during expansion,
+  // old settlement fires before the collapse frame, cap cleared,
+  // flip renders the expanded header despite the collapsed state).
+  const immersiveGenerationRef = useRef(0);
+  // Generation that started the current expansion; settlement is
+  // fenced against it.
+  const expansionGenerationRef = useRef(0);
   useEffect(() => {
     function onImmersiveChrome(event) {
       const detail = event?.detail;
@@ -350,6 +364,9 @@ export default function WorkspaceShell({ children, forgeCommandPalette = false, 
       // never collapse or restore the header (PR #883 FR1, P2-1).
       if (!detail || detail.source !== "designer" || typeof detail.active !== "boolean") return;
       if (detail.active) {
+        // New intent: supersede any pending expansion settlement
+        // and any earlier collapse frame (FR3).
+        const generation = ++immersiveGenerationRef.current;
         setImmersiveCapPx((cap) => {
           // Non-null cap = a transition is already in flight; keep
           // its target so the animation reverses from the current
@@ -368,11 +385,18 @@ export default function WorkspaceShell({ children, forgeCommandPalette = false, 
         if (collapseFrameRef.current !== null) cancelAnimationFrame(collapseFrameRef.current);
         collapseFrameRef.current = requestAnimationFrame(() => {
           collapseFrameRef.current = null;
+          // A newer intent superseded this collapse while the frame
+          // was pending: the cap it committed belongs to that
+          // intent now — do not flip (FR3).
+          if (immersiveGenerationRef.current !== generation) return;
           setImmersiveSettled(false);
           immersiveChromeRef.current = true;
           setImmersiveChrome(true);
         });
       } else {
+        // New intent: supersede any pending collapse frame and any
+        // settlement armed by an earlier expansion (FR3).
+        const generation = ++immersiveGenerationRef.current;
         if (collapseFrameRef.current !== null) {
           cancelAnimationFrame(collapseFrameRef.current);
           collapseFrameRef.current = null;
@@ -380,6 +404,8 @@ export default function WorkspaceShell({ children, forgeCommandPalette = false, 
         if (immersiveChromeRef.current) {
           // Collapsed (or mid-collapse): expand back to the cap;
           // settle removes the cap when the transition finishes.
+          // This generation owns the expansion's settlement.
+          expansionGenerationRef.current = generation;
           setImmersiveSettled(false);
           immersiveChromeRef.current = false;
           setImmersiveChrome(false);
@@ -396,10 +422,19 @@ export default function WorkspaceShell({ children, forgeCommandPalette = false, 
     window.addEventListener("forge:immersive-chrome", onImmersiveChrome);
     return () => {
       window.removeEventListener("forge:immersive-chrome", onImmersiveChrome);
+      // Invalidate every armed settlement/frame callback so nothing
+      // can settle (or flip) after unmount (FR3).
+      immersiveGenerationRef.current += 1;
       if (collapseFrameRef.current !== null) cancelAnimationFrame(collapseFrameRef.current);
     };
   }, []);
   const settleImmersiveHeader = () => {
+    // Ownership fence (FR3): only the current expansion's own
+    // completion may settle. If a newer intent (a pending or
+    // completed collapse) superseded this expansion, its late
+    // transitionend / fallback-timer completion is inert — the
+    // cap stays with the transition that owns it now.
+    if (immersiveGenerationRef.current !== expansionGenerationRef.current) return;
     setImmersiveSettled(true);
     // Expansion finished: remove the cap entirely. Measuring here
     // would read offsetHeight UNDER the cap and could never discover
@@ -409,6 +444,10 @@ export default function WorkspaceShell({ children, forgeCommandPalette = false, 
   };
   // Fallback if transitionend is ever missed (interrupted
   // transition): settle just after the 300ms animation would end.
+  // The settle call is generation-fenced (FR3): if a collapse
+  // intent superseded this expansion while the timer was armed,
+  // the timer's completion is inert and the cap stays with the
+  // pending collapse.
   useEffect(() => {
     if (immersiveChrome || immersiveCapPx === null || immersiveSettled) return undefined;
     const timer = setTimeout(settleImmersiveHeader, 350);
@@ -490,7 +529,19 @@ export default function WorkspaceShell({ children, forgeCommandPalette = false, 
           data-immersive-collapsed={immersiveChrome ? "true" : undefined}
           aria-hidden={immersiveChrome || undefined}
           onTransitionEnd={(event) => {
-            if (!immersiveChrome && event.propertyName === "max-height") settleImmersiveHeader();
+            // Only the header's OWN max-height completion settles
+            // it — a child's bubbled transitionend is not the
+            // expansion's completion — and settleImmersiveHeader
+            // fences it against the current generation, so a
+            // completion superseded by a pending collapse is
+            // inert (FR3).
+            if (
+              !immersiveChrome &&
+              event.target === event.currentTarget &&
+              event.propertyName === "max-height"
+            ) {
+              settleImmersiveHeader();
+            }
           }}
           style={
             immersiveCapPx === null

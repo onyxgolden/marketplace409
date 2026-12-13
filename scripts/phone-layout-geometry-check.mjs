@@ -1239,6 +1239,76 @@ async function measureDesignerImmersive(page, width) {
       zoomedBackToFit = await snapshot();
     }
   }
+  // FR3 race leg (phone widths): expansion settlement must not
+  // clear the cap a pending collapse owns. Drive the shell with
+  // the Designer's own signal (the Designer stays at fit
+  // throughout, so it never counter-dispatches): engage, then
+  // restore in one task (expansion render commits), then in the
+  // NEXT task re-engage (collapse intent recorded, flip queued
+  // for the next frame) and immediately deliver the old
+  // expansion's max-height transitionend. The stale settlement
+  // lands strictly between intent and frame — rAF cannot
+  // interleave inside a task — so the interleaving is
+  // deterministic. FR2 settled here (cap cleared) and the flip
+  // then rendered the expanded header despite the collapsed
+  // state; FR3 fences the settlement and the header collapses
+  // for real. (The fallback-timer half of the race cannot be
+  // forced in a browser — rAF beats the 350ms timer — and is
+  // pinned deterministically in workspace-shell.test.jsx with a
+  // held rAF queue.)
+  let raceReengaged = null;
+  let raceRestored = null;
+  if (phoneWidth && zoomedBackToFit) {
+    const fireImmersive = (active) =>
+      page.evaluate((a) => {
+        window.dispatchEvent(
+          new CustomEvent("forge:immersive-chrome", { detail: { active: a, source: "designer" } }),
+        );
+      }, active);
+    await fireImmersive(true);
+    await page
+      .waitForFunction(
+        () => {
+          const h = document.querySelector("header");
+          return h && h.getBoundingClientRect().height === 0;
+        },
+        { timeout: 5000 },
+      )
+      .catch(() => {});
+    // Task 1: restore — the expansion render commits (cap is the
+    // animation target, transition in flight).
+    await fireImmersive(false);
+    // Task 2: re-engage (intent recorded, flip queued) and
+    // deliver the stale expansion settlement in the same task.
+    await page.evaluate(() => {
+      window.dispatchEvent(
+        new CustomEvent("forge:immersive-chrome", { detail: { active: true, source: "designer" } }),
+      );
+      const event = new Event("transitionend", { bubbles: true });
+      Object.defineProperty(event, "propertyName", { value: "max-height" });
+      document.querySelector("header").dispatchEvent(event);
+    });
+    await page
+      .waitForFunction(
+        () => {
+          const h = document.querySelector("header");
+          return (
+            h &&
+            h.getBoundingClientRect().height === 0 &&
+            h.getAttribute("data-immersive-collapsed") === "true"
+          );
+        },
+        { timeout: 5000 },
+      )
+      .catch(() => {});
+    const raceSettled = await snapshot();
+    if (raceSettled.shellHeaderH === 0 && raceSettled.shellCollapsed) raceReengaged = raceSettled;
+    await fireImmersive(false);
+    await page
+      .waitForFunction(() => document.querySelector("header")?.style.maxHeight === "", { timeout: 5000 })
+      .catch(() => {});
+    raceRestored = await snapshot();
+  }
   // FR2 resize leg (768px only): a full immersive cycle has run at
   // 768, where the shell header is single-row (69px measured).
   // Narrow to 360 — the header wraps to two rows and its natural
@@ -1278,7 +1348,7 @@ async function measureDesignerImmersive(page, width) {
       if (settled.shellHeaderH === 0 && settled.shellCollapsed) resizedReengaged = settled;
     }
   }
-  return { fit, zoomed, restored, fitReset, reengaged, zoomedBackToFit, resized, resizedReengaged };
+  return { fit, zoomed, restored, fitReset, reengaged, zoomedBackToFit, raceReengaged, raceRestored, resized, resizedReengaged };
 }
 
 async function measureFccuZoomStates(page, fitScale) {
@@ -1850,7 +1920,7 @@ async function main() {
         }
         if (c === "designer-immersive" && check.immersive) {
           const im = check.immersive;
-          const { fit, zoomed, restored, fitReset, reengaged, zoomedBackToFit, resized, resizedReengaged } = im;
+          const { fit, zoomed, restored, fitReset, reengaged, zoomedBackToFit, raceReengaged, raceRestored, resized, resizedReengaged } = im;
           // FR2: once expansion settles the max-height cap must be
           // gone entirely — inline style empty, computed "none".
           const capFree = (label, s) => {
@@ -1922,6 +1992,22 @@ async function main() {
               if (!(zoomedBackToFit.shellHeaderH > 0)) fail(`zoom-back: shell header still collapsed (h=${zoomedBackToFit.shellHeaderH})`);
               if (zoomedBackToFit.chip) fail("zoom-back: chip still shown at fit");
               capFree("zoom-back", zoomedBackToFit);
+            }
+            // FR3 race leg: a stale expansion settlement delivered
+            // between collapse intent and the collapse frame must
+            // not clear the cap — the header collapses for real
+            // (cap at 0), then restores to the settled cap-free
+            // layout. FR2 settled in that window and the flip
+            // rendered the expanded header.
+            if (!raceReengaged) fail("race leg: header did not collapse after stale settlement between intent and frame (settlement cleared the cap — FR2 race)");
+            else {
+              if (raceReengaged.shellHeaderH !== 0) fail(`race re-engaged: shell header not collapsed (h=${raceReengaged.shellHeaderH})`);
+              if (raceReengaged.shellMaxHeightStyle !== "0px") fail(`race re-engaged: cap not at 0 after flip (inline=${JSON.stringify(raceReengaged.shellMaxHeightStyle)})`);
+            }
+            if (!raceRestored) fail("race leg restore was not exercised");
+            else {
+              if (!(raceRestored.shellHeaderH > 0)) fail(`race restored: shell header still collapsed (h=${raceRestored.shellHeaderH})`);
+              capFree("race restored", raceRestored);
             }
             // FR2 resize leg (768 → 360): after a full cycle at 768
             // the header must grow to its full two-row 360 height
