@@ -43,7 +43,7 @@ const BASE_PKG = {
 
 const OPTIONS = [{ slug: "1900-w-decker", label: "1900 W. Decker" }];
 
-function stubFetch({ properties = OPTIONS, failOptions = false, failPatch = false, patchImpl = null, deleteImpl = null, getEligibility = undefined, failGet = false, freezeImpl = null, seedBaselines = [], seedChanges = [], decideImpl = null, steps = [], allocationBefore = null, allocationAfter = null, changeSummary = null } = {}) {
+function stubFetch({ properties = OPTIONS, failOptions = false, failPatch = false, patchImpl = null, deleteImpl = null, getEligibility = undefined, failGet = false, goneAfterDelete = false, getErrorAfterDelete = false, freezeImpl = null, seedBaselines = [], seedChanges = [], decideImpl = null, steps = [], allocationBefore = null, allocationAfter = null, changeSummary = null } = {}) {
   const patches = [];
   const deletes = [];
   const deleteUrls = [];
@@ -133,6 +133,11 @@ function stubFetch({ properties = OPTIONS, failOptions = false, failPatch = fals
     }
     if (bare === `/api/work-packages/${BASE_PKG.id}` && (!options.method || options.method === "GET")) {
       if (failGet) return { ok: false, status: 404, json: async () => ({ error: "Work package not found." }) };
+      // FR2 reconcile fixtures: after a DELETE attempt, the package
+      // reads gone (the delete committed despite the lost response)
+      // or the re-read itself errors (outcome unprovable).
+      if (goneAfterDelete && deletes.length > 0) return { ok: false, status: 404, json: async () => ({ error: "Work package not found." }) };
+      if (getErrorAfterDelete && deletes.length > 0) return { ok: false, status: 500, json: async () => ({ error: "Unable to complete the request." }) };
       return { ok: true, json: async () => ({ package: BASE_PKG, transitions: [], attestations: [], baselines: [...seedBaselines, ...committedBaselines], scopeChanges: committedChanges, observations: [], ...(getEligibility !== undefined ? { deletionEligibility: getEligibility } : {}) }) };
     }
     if (typeof url === "string" && url.startsWith("/api/work-links")) {
@@ -912,7 +917,40 @@ describe("WorkPackageDetailClient delete danger zone (D7)", () => {
     await act(async () => { dialogButton(container, "Delete").click(); });
     await settle();
     expect(dialogEl(container)).not.toBeNull();
+    // FR2: the reconcile re-read proves the package is still there,
+    // so the safe-retry wording is earned, not assumed.
     expect(dialogEl(container).textContent).toContain("package was not deleted");
+    expect(routerMocks.push).not.toHaveBeenCalled();
+  });
+
+  it("treats a lost delete response as success when the package reads gone (FR2 reconcile)", async () => {
+    stubFetch({
+      deleteImpl: async () => { throw new Error("offline"); },
+      goneAfterDelete: true,
+    });
+    const { container } = renderDangerZone(BASE_PKG, { deletionEligibility: ELIGIBLE });
+    act(() => { deleteTrigger(container).click(); });
+    typeCode(container, "0001");
+    await act(async () => { dialogButton(container, "Delete").click(); });
+    await settle();
+    expect(routerMocks.push).toHaveBeenCalledWith(
+      expect.stringContaining("deleted=0001"),
+    );
+  });
+
+  it("answers unconfirmed when the delete response and the reconcile re-read both fail (FR2)", async () => {
+    stubFetch({
+      deleteImpl: async () => { throw new Error("offline"); },
+      getErrorAfterDelete: true,
+    });
+    const { container } = renderDangerZone(BASE_PKG, { deletionEligibility: ELIGIBLE });
+    act(() => { deleteTrigger(container).click(); });
+    typeCode(container, "0001");
+    await act(async () => { dialogButton(container, "Delete").click(); });
+    await settle();
+    expect(dialogEl(container)).not.toBeNull();
+    expect(dialogEl(container).textContent).toContain("couldn't confirm whether the package was deleted");
+    expect(dialogEl(container).textContent).not.toContain("was not deleted");
     expect(routerMocks.push).not.toHaveBeenCalled();
   });
 

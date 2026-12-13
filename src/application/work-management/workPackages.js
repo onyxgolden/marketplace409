@@ -845,6 +845,45 @@ async function computeDeletionEligibility(db, { ownerId, actor, pkg }) {
 // (20261212000000); the 23503 arm here covers databases where that
 // migration has not applied yet.
 const DELETE_NOT_APPLIED_ERROR = "Package deletion isn't available yet — the database change for this feature hasn't been applied.";
+const DELETE_PROVEN_NOT_DELETED_ERROR = "Delete didn't go through — the package was not deleted. Try again, and if it keeps failing, note the package code and report it.";
+const DELETE_UNCONFIRMED_ERROR = "We couldn't confirm whether the package was deleted. Refresh the page to check before trying again.";
+
+// FR2 (ChatGPT P2): an unknown RPC failure or a missing/malformed
+// result does not prove the delete rolled back -- a transport
+// failure can land after the RPC committed. Reconcile against the
+// database before answering: package still present proves the
+// delete did not commit (safe to retry); package gone with its
+// forge_work_package_deletions tombstone proves it did (report the
+// deletion); anything else is honestly unconfirmed.
+export async function reconcileDeleteOutcome(db, { ownerId, packageId, scope }) {
+  try {
+    const pkg = await getPackage(db, ownerId, packageId, scope);
+    if (pkg) {
+      return { ok: false, httpStatus: 500, error: DELETE_PROVEN_NOT_DELETED_ERROR };
+    }
+    const { data: tombstone, error: tombstoneError } = await db
+      .from("forge_work_package_deletions")
+      .select("package_id, code, title, prior_status, deleted_at")
+      .eq("owner_id", ownerId)
+      .eq("package_id", packageId)
+      .maybeSingle();
+    if (!tombstoneError && tombstone) {
+      return {
+        ok: true,
+        deletion: {
+          package_id: tombstone.package_id,
+          code: tombstone.code,
+          title: tombstone.title,
+          prior_status: tombstone.prior_status,
+          deleted_at: tombstone.deleted_at,
+        },
+      };
+    }
+    return { ok: false, httpStatus: 500, unconfirmed: true, error: DELETE_UNCONFIRMED_ERROR };
+  } catch {
+    return { ok: false, httpStatus: 500, unconfirmed: true, error: DELETE_UNCONFIRMED_ERROR };
+  }
+}
 
 function isMissingDeleteRpcError(error) {
   if (!error) return false;
@@ -853,7 +892,7 @@ function isMissingDeleteRpcError(error) {
   return message.includes("Could not find the function");
 }
 
-export async function mapDeleteRpcError(db, { ownerId, packageId }, error) {
+export async function mapDeleteRpcError(db, { ownerId, packageId }, error, opts = {}) {
   const message = String(error?.message || error || "");
   if (error?.code === "23503" || error?.code === "23001") {
     // A dependency the blocker check did not count still references
@@ -896,9 +935,16 @@ export async function mapDeleteRpcError(db, { ownerId, packageId }, error) {
     `deleteWorkPackage: unexpected RPC failure (package ${packageId}, owner ${ownerId}):`,
     error,
   );
+  // FR2 (ChatGPT P2): an unknown failure does not prove the delete
+  // rolled back. On the delete path, reconcile package + tombstone
+  // before answering; on read paths (eligibility), answer neutrally
+  // without claiming anything about a delete that never ran.
+  if (opts.reconcileUnknown) {
+    return reconcileDeleteOutcome(db, { ownerId, packageId, scope: opts.scope });
+  }
   return {
     ok: false, httpStatus: 500,
-    error: "Delete didn't go through — the package was not deleted. Try again, and if it keeps failing, note the package code and report it.",
+    error: "Couldn't check whether this package can be deleted. Try again, and if it keeps failing, note the package code and report it.",
   };
 }
 
@@ -949,7 +995,7 @@ export async function deleteWorkPackage(db, { ownerId, actor, packageId, confirm
     p_expected_version: expectedVersion,
     p_confirm_code: confirmToSend,
   });
-  if (error) return mapDeleteRpcError(db, { ownerId, packageId }, error);
+  if (error) return mapDeleteRpcError(db, { ownerId, packageId }, error, { scope, reconcileUnknown: true });
   if (!data || data.ok !== true) {
     const err = (data && data.error) || "unknown";
     if (err === "forbidden") {
@@ -986,10 +1032,10 @@ export async function deleteWorkPackage(db, { ownerId, actor, packageId, confirm
     console.error(
       `deleteWorkPackage: unknown RPC outcome "${err}" (package ${packageId}, owner ${ownerId})`,
     );
-    return {
-      ok: false, httpStatus: 500,
-      error: "Delete didn't go through — the package was not deleted. Try again, and if it keeps failing, note the package code and report it.",
-    };
+    // FR2 (ChatGPT P2): a missing or malformed result proves
+    // nothing about whether the delete committed -- reconcile
+    // package + tombstone before answering.
+    return reconcileDeleteOutcome(db, { ownerId, packageId, scope });
   }
   return { ok: true, deletion: data.deletion || null };
 }

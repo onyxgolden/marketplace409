@@ -551,9 +551,35 @@ export default function WorkPackageDetailClient({ initial, initialLinks = [], in
         );
         return;
       }
-      setDeleteError(data.error || "Delete failed. The package was not deleted.");
+      // FR2 (ChatGPT P2): never assert "was not deleted" without
+      // proof. The server reconciles its own unknown outcomes; a
+      // response with no error text is unconfirmed, not a safe retry.
+      setDeleteError(data.error || "We couldn't confirm whether the package was deleted. Refresh the page to check before trying again.");
     } catch {
-      setDeleteError("Delete didn't go through. Check your connection and try again — the package was not deleted.");
+      // A network failure can land after the server committed the
+      // delete, so reconcile before answering: re-read the package.
+      // Gone (404) means the delete went through -- land on the list
+      // with the success confirmation. Still there means it did not
+      // commit and a retry is safe. A failed re-read stays honestly
+      // unconfirmed.
+      try {
+        const { response: checkResponse } = await call(`/api/work-packages/${pkg.id}`, "GET");
+        if (checkResponse.status === 404) {
+          const back = new URLSearchParams(window.location.search);
+          back.delete("tab");
+          back.set("forgeProject", effectiveForgeProject);
+          back.set("deleted", formatPackageCode(pkg.code));
+          router.push(`/forge/work?${back.toString()}`);
+          return;
+        }
+        if (checkResponse.ok) {
+          setDeleteError("Delete didn't go through — the package was not deleted. Check your connection and try again.");
+          return;
+        }
+      } catch {
+        // fall through to the unconfirmed wording below
+      }
+      setDeleteError("We couldn't confirm whether the package was deleted. Refresh the page to check before trying again.");
     } finally {
       setDeleteBusy(false);
       deleteBusyRef.current = false;

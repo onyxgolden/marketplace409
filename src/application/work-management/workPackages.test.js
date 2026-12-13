@@ -1630,24 +1630,93 @@ describe("deleteWorkPackage (D7)", () => {
     }
   });
 
-  it("maps unknown failures to a logged 500 with a plain-words sentence (never a bare throw)", async () => {
+  it("reconciles an unknown RPC failure: package still present proves not-deleted (safe retry)", async () => {
     const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
-    const dbError = mockDb([chain({ data: PKG, error: null })], async () => ({ data: null, error: new Error("rpc down") }));
-    const failed = await deleteWorkPackage(dbError, args);
-    expect(failed.ok).toBe(false);
-    expect(failed.httpStatus).toBe(500);
-    expect(failed.error).toContain("the package was not deleted");
+    // Chains: initial getPackage, then reconcile's getPackage.
+    const db = mockDb(
+      [chain({ data: PKG, error: null }), chain({ data: PKG, error: null })],
+      async () => ({ data: null, error: new Error("rpc down") }),
+    );
+    const result = await deleteWorkPackage(db, args);
+    expect(result.ok).toBe(false);
+    expect(result.httpStatus).toBe(500);
+    expect(result.unconfirmed).toBeUndefined();
+    expect(result.error).toContain("the package was not deleted");
     expect(consoleError).toHaveBeenCalledWith(
       expect.stringContaining("unexpected RPC failure"),
       expect.any(Error),
     );
-    const unknown = mockDb([chain({ data: PKG, error: null })], rpcReturning({ ok: false, error: "mystery" }));
-    const mystery = await deleteWorkPackage(unknown, args);
-    expect(mystery.httpStatus).toBe(500);
-    expect(mystery.error).toContain("the package was not deleted");
+    consoleError.mockRestore();
+  });
+
+  it("reconciles a transport failure after commit: package gone + tombstone reports the deletion", async () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    const tombstone = {
+      package_id: "forge_wp_1", code: "WP-0007", title: "Turnover",
+      prior_status: "draft", deleted_at: "2026-12-12T23:00:00Z",
+    };
+    // Chains: initial getPackage, reconcile getPackage (gone),
+    // reconcile tombstone read (present).
+    const db = mockDb(
+      [
+        chain({ data: PKG, error: null }),
+        chain({ data: null, error: null }),
+        chain({ data: tombstone, error: null }),
+      ],
+      async () => ({ data: null, error: new Error("socket hang up") }),
+    );
+    const result = await deleteWorkPackage(db, args);
+    expect(result.ok).toBe(true);
+    expect(result.deletion).toEqual(tombstone);
+    consoleError.mockRestore();
+  });
+
+  it("reconciles a missing RPC result: package gone without tombstone is unconfirmed, never 'not deleted'", async () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    const db = mockDb(
+      [
+        chain({ data: PKG, error: null }),
+        chain({ data: null, error: null }),
+        chain({ data: null, error: null }),
+      ],
+      async () => ({ data: null, error: null }),
+    );
+    const result = await deleteWorkPackage(db, args);
+    expect(result.ok).toBe(false);
+    expect(result.httpStatus).toBe(500);
+    expect(result.unconfirmed).toBe(true);
+    expect(result.error).toContain("couldn't confirm whether the package was deleted");
+    expect(result.error).not.toContain("was not deleted. Try again");
+    consoleError.mockRestore();
+  });
+
+  it("reconciles an unknown RPC outcome string the same way (package present -> proven)", async () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    const db = mockDb(
+      [chain({ data: PKG, error: null }), chain({ data: PKG, error: null })],
+      rpcReturning({ ok: false, error: "mystery" }),
+    );
+    const result = await deleteWorkPackage(db, args);
+    expect(result.httpStatus).toBe(500);
+    expect(result.unconfirmed).toBeUndefined();
+    expect(result.error).toContain("the package was not deleted");
     expect(consoleError).toHaveBeenCalledWith(
       expect.stringContaining('unknown RPC outcome "mystery"'),
     );
+    consoleError.mockRestore();
+  });
+
+  it("answers unconfirmed when even the reconcile read fails", async () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    const db = mockDb(
+      [chain({ data: PKG, error: null }), chain({ data: null, error: new Error("read down") })],
+      async () => ({ data: null, error: new Error("rpc down") }),
+    );
+    const result = await deleteWorkPackage(db, args);
+    expect(result.ok).toBe(false);
+    expect(result.httpStatus).toBe(500);
+    expect(result.unconfirmed).toBe(true);
+    expect(result.error).toContain("couldn't confirm whether the package was deleted");
     consoleError.mockRestore();
   });
 
