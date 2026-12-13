@@ -177,19 +177,32 @@ export function AccountMenu({ tone = "dark" }) {
         aria-hidden="true"
         className={`pointer-events-none absolute whitespace-nowrap rounded-lg px-3 py-2 text-xs font-bold shadow-xl transition group-hover:opacity-100 ${
           light
-            ? "right-0 top-full z-50 mt-2 bg-white text-slate-800 opacity-0 dark:bg-slate-900 dark:text-white"
+            ? "left-0 top-full z-50 mt-2 max-w-[calc(100vw-2rem)] truncate bg-white text-slate-800 opacity-0 min-[400px]:left-auto min-[400px]:right-0 min-[400px]:translate-x-[max(0px,calc(470px_-_100vw))] dark:bg-slate-900 dark:text-white"
             : "right-full top-1/2 mr-2 -translate-y-1/2 bg-slate-900 text-white opacity-0"
         } ${accountMenuOpen ? "hidden" : ""}`}
       >
         {user ? user.email : "Sign in"}
       </div>
+      {/* Light (mobile-header) menu anchoring — Jason's S26+ report,
+          2026-12-13: below 400px the avatar sits at the header's left
+          edge, so a right-anchored 224px menu rendered ~164px
+          off-screen; anchor left there. At 400px+ the actions cluster
+          moves right and right-anchoring fits in this header (measured
+          menu left edge 64px at 400px) — but ForgeApplicationRail's
+          trigger sits further left (its right-anchored menu still
+          overflows until ~454px), so a viewport clamp shifts the menu
+          right by exactly that shortfall (470px = 454px fit point +
+          16px header margin) across the 400-470px band. The tooltip
+          above carries the same anchoring. The geometry guard
+          (scripts/phone-layout-geometry-check.mjs, header-menu cases)
+          pins both headers' containment if this geometry ever drifts. */}
       {user && accountMenuOpen ? (
         <div
           role="menu"
           aria-label="Account"
           className={`absolute z-50 w-56 rounded-xl border p-2 shadow-2xl ${
             light
-              ? "right-0 top-full mt-2 border-slate-200 bg-white text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-white"
+              ? "left-0 top-full mt-2 max-w-[calc(100vw-2rem)] border-slate-200 bg-white text-slate-900 min-[400px]:left-auto min-[400px]:right-0 min-[400px]:translate-x-[max(0px,calc(470px_-_100vw))] dark:border-slate-700 dark:bg-slate-900 dark:text-white"
               : "right-full top-1/2 mr-2 -translate-y-1/2 border-white/10 bg-slate-900 text-white"
           }`}
         >
@@ -389,7 +402,7 @@ export default function WorkspaceShell({ children, forgeCommandPalette = false, 
 
             <ThemeToggle
               compact
-              menuAlign="bottom-right"
+              menuAlign="bottom-right-responsive"
               variant="onLight"
             />
 

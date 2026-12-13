@@ -31,6 +31,15 @@ const VARIANT_STYLES = {
 const MENU_POSITION = {
   "bottom-left": "left-0 top-full mt-2",
   "bottom-right": "right-0 top-full mt-2",
+  // For triggers that sit at the header's left edge on narrow phones
+  // but move right at 400px+ (the WorkspaceShell mobile header's
+  // two-row layout): anchor left below 400px so the menu cannot render
+  // off the left viewport edge (Jason's S26+ report, 2026-12-13 — the
+  // right-anchored menu sat 40px off-screen at 360px), right at 400px+
+  // where the trigger has room. ForgeApplicationRail's header keeps
+  // plain "bottom-right": its trigger sits near the right edge at
+  // every width, so it never overflows.
+  "bottom-right-responsive": "left-0 top-full mt-2 min-[400px]:left-auto min-[400px]:right-0",
   right: "left-full top-0 ml-2",
 };
 
@@ -97,7 +106,7 @@ export default function ThemeToggle({
           role="menu"
           aria-label="Color theme"
           className={[
-            "absolute z-50 w-36 overflow-hidden rounded-xl border p-1 shadow-xl",
+            "absolute z-50 w-36 max-w-[calc(100vw-2rem)] overflow-hidden rounded-xl border p-1 shadow-xl",
             MENU_POSITION[menuAlign] ?? MENU_POSITION["bottom-left"],
             styles.menu,
           ].join(" ")}

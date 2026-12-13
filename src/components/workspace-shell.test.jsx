@@ -406,4 +406,77 @@ describe("WorkspaceShell mobile header", () => {
     expect(secondaryRow.className).toContain("min-[400px]:ml-auto");
     expect(secondaryRow.className).toContain("min-[400px]:w-auto");
   });
+
+  // Jason's S26+ report, 2026-12-13: the light account menu was
+  // right-anchored to a trigger at the header's left edge below 400px,
+  // rendering ~164px off-screen. The menu (and its tooltip) must anchor
+  // left below 400px, right at 400px+, carry the viewport max-width
+  // guard, and the 400-470px clamp that keeps ForgeApplicationRail's
+  // further-left trigger contained. Pixel containment itself is pinned
+  // by scripts/phone-layout-geometry-check.mjs (header-menu cases).
+  it("anchors the light account menu left below 400px and right at 400px+ with the viewport clamp", async () => {
+    const container = mountShell();
+    await act(async () => {});
+    const header = mobileHeader(container);
+    const accountButton = header.querySelector('button[aria-label^="Account"]');
+    expect(accountButton).not.toBeNull();
+    act(() => {
+      accountButton.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    const menu = container.querySelector('[role="menu"][aria-label="Account"]');
+    expect(menu).not.toBeNull();
+    expect(menu.className).toContain("left-0");
+    expect(menu.className).toContain("min-[400px]:left-auto");
+    expect(menu.className).toContain("min-[400px]:right-0");
+    expect(menu.className).toContain("max-w-[calc(100vw-2rem)]");
+    expect(menu.className).toContain("min-[400px]:translate-x-[max(0px,calc(470px_-_100vw))]");
+  });
+
+  it("anchors the light account tooltip the same way (it shares the menu's anchor)", async () => {
+    const container = mountShell();
+    await act(async () => {});
+    const header = mobileHeader(container);
+    const accountButton = header.querySelector('button[aria-label^="Account"]');
+    expect(accountButton).not.toBeNull();
+    const tooltip = accountButton.parentElement.querySelector('div[aria-hidden="true"]');
+    expect(tooltip).not.toBeNull();
+    expect(tooltip.className).toContain("left-0");
+    expect(tooltip.className).toContain("min-[400px]:left-auto");
+    expect(tooltip.className).toContain("min-[400px]:right-0");
+    expect(tooltip.className).toContain("max-w-[calc(100vw-2rem)]");
+    expect(tooltip.className).toContain("min-[400px]:translate-x-[max(0px,calc(470px_-_100vw))]");
+  });
+
+  it("opens the theme menu with responsive anchoring in the mobile header", async () => {
+    const container = mountShell();
+    await act(async () => {});
+    const header = mobileHeader(container);
+    const themeButton = header.querySelector('button[aria-label^="Theme:"]');
+    expect(themeButton).not.toBeNull();
+    act(() => {
+      themeButton.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    const menu = container.querySelector('[role="menu"][aria-label="Color theme"]');
+    expect(menu).not.toBeNull();
+    expect(menu.className).toContain("left-0");
+    expect(menu.className).toContain("min-[400px]:left-auto");
+    expect(menu.className).toContain("min-[400px]:right-0");
+    expect(menu.className).toContain("max-w-[calc(100vw-2rem)]");
+  });
+
+  it("leaves the dark desktop-rail account menu anchoring unchanged", async () => {
+    const container = mountRail();
+    await act(async () => {});
+    const avatar = container.querySelector('button[aria-label^="Account menu"]');
+    act(() => {
+      avatar.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    const menu = container.querySelector('[role="menu"][aria-label="Account"]');
+    expect(menu).not.toBeNull();
+    // The rail menu hangs off the trigger's left edge (right-full) —
+    // the phone flip/clamp classes belong to the light tone only.
+    expect(menu.className).toContain("right-full");
+    expect(menu.className).not.toContain("min-[400px]");
+    expect(menu.className).not.toContain("translate-x-[max(0px");
+  });
 });
