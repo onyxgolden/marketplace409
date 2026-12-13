@@ -43,7 +43,7 @@ const BASE_PKG = {
 
 const OPTIONS = [{ slug: "1900-w-decker", label: "1900 W. Decker" }];
 
-function stubFetch({ properties = OPTIONS, failOptions = false, failPatch = false, patchImpl = null, deleteImpl = null, getEligibility = undefined, failGet = false, goneAfterDelete = false, getErrorAfterDelete = false, freezeImpl = null, seedBaselines = [], seedChanges = [], decideImpl = null, steps = [], allocationBefore = null, allocationAfter = null, changeSummary = null } = {}) {
+function stubFetch({ properties = OPTIONS, failOptions = false, failPatch = false, patchImpl = null, deleteImpl = null, getEligibility = undefined, failGet = false, goneAfterDelete = false, getErrorAfterDelete = false, deletionStatusImpl = null, freezeImpl = null, seedBaselines = [], seedChanges = [], decideImpl = null, steps = [], allocationBefore = null, allocationAfter = null, changeSummary = null } = {}) {
   const patches = [];
   const deletes = [];
   const deleteUrls = [];
@@ -124,6 +124,17 @@ function stubFetch({ properties = OPTIONS, failOptions = false, failPatch = fals
       if (patchImpl) return patchImpl();
       if (failPatch) return { ok: false, json: async () => ({ error: "Package changed while editing; refresh and retry." }) };
       return { ok: true, json: async () => ({ package: { ...BASE_PKG, ...patches[patches.length - 1], property_id: patches[patches.length - 1].property_id ?? null } }) };
+    }
+    if (bare === `/api/work-packages/${BASE_PKG.id}/deletion-status` && (!options.method || options.method === "GET")) {
+      // FR3: tombstone-backed deletion status. Default: still present.
+      if (deletionStatusImpl) return deletionStatusImpl();
+      return {
+        ok: true,
+        json: async () => ({
+          status: "present", deletion: null,
+          message: "We couldn't confirm whether the package was deleted. It's still here right now — a delete may still be finishing. Refresh the page to check before trying again.",
+        }),
+      };
     }
     if (bare === `/api/work-packages/${BASE_PKG.id}` && options.method === "DELETE") {
       deletes.push(JSON.parse(options.body));
@@ -909,7 +920,7 @@ describe("WorkPackageDetailClient delete danger zone (D7)", () => {
     expect(routerMocks.push).not.toHaveBeenCalled();
   });
 
-  it("keeps the dialog open when the network fails", async () => {
+  it("keeps the dialog open when the network fails (FR3: present is unconfirmed, not proven)", async () => {
     stubFetch({ deleteImpl: async () => { throw new Error("offline"); } });
     const { container } = renderDangerZone(BASE_PKG, { deletionEligibility: ELIGIBLE });
     act(() => { deleteTrigger(container).click(); });
@@ -917,16 +928,25 @@ describe("WorkPackageDetailClient delete danger zone (D7)", () => {
     await act(async () => { dialogButton(container, "Delete").click(); });
     await settle();
     expect(dialogEl(container)).not.toBeNull();
-    // FR2: the reconcile re-read proves the package is still there,
-    // so the safe-retry wording is earned, not assumed.
-    expect(dialogEl(container).textContent).toContain("package was not deleted");
+    // FR3: the deletion-status read says the package is still
+    // present, but presence does not prove an in-flight delete
+    // rolled back -- the wording stays unconfirmed.
+    expect(dialogEl(container).textContent).toContain("still here right now");
+    expect(dialogEl(container).textContent).not.toContain("was not deleted");
     expect(routerMocks.push).not.toHaveBeenCalled();
   });
 
-  it("treats a lost delete response as success when the package reads gone (FR2 reconcile)", async () => {
+  it("treats a lost delete response as success only on tombstone confirmation (FR3)", async () => {
     stubFetch({
       deleteImpl: async () => { throw new Error("offline"); },
-      goneAfterDelete: true,
+      deletionStatusImpl: async () => ({
+        ok: true,
+        json: async () => ({
+          status: "deleted",
+          deletion: { package_id: BASE_PKG.id, code: BASE_PKG.code },
+          message: null,
+        }),
+      }),
     });
     const { container } = renderDangerZone(BASE_PKG, { deletionEligibility: ELIGIBLE });
     act(() => { deleteTrigger(container).click(); });
@@ -938,10 +958,35 @@ describe("WorkPackageDetailClient delete danger zone (D7)", () => {
     );
   });
 
-  it("answers unconfirmed when the delete response and the reconcile re-read both fail (FR2)", async () => {
+  it("never reads a scope move as a deletion, even when the detail GET 404s (FR3)", async () => {
     stubFetch({
       deleteImpl: async () => { throw new Error("offline"); },
-      getErrorAfterDelete: true,
+      // The scoped detail GET 404s after the delete attempt (the
+      // FR2 code navigated to the success banner on exactly this);
+      // the tombstone-backed status says the package moved instead.
+      goneAfterDelete: true,
+      deletionStatusImpl: async () => ({
+        ok: true,
+        json: async () => ({
+          status: "moved", deletion: null,
+          message: "We couldn't confirm whether the package was deleted. It still exists, now under a different project. Refresh the page to check before trying again.",
+        }),
+      }),
+    });
+    const { container } = renderDangerZone(BASE_PKG, { deletionEligibility: ELIGIBLE });
+    act(() => { deleteTrigger(container).click(); });
+    typeCode(container, "0001");
+    await act(async () => { dialogButton(container, "Delete").click(); });
+    await settle();
+    expect(dialogEl(container)).not.toBeNull();
+    expect(dialogEl(container).textContent).toContain("now under a different project");
+    expect(routerMocks.push).not.toHaveBeenCalled();
+  });
+
+  it("answers unconfirmed when the delete response and the status read both fail (FR3)", async () => {
+    stubFetch({
+      deleteImpl: async () => { throw new Error("offline"); },
+      deletionStatusImpl: async () => { throw new Error("offline"); },
     });
     const { container } = renderDangerZone(BASE_PKG, { deletionEligibility: ELIGIBLE });
     act(() => { deleteTrigger(container).click(); });

@@ -557,14 +557,20 @@ export default function WorkPackageDetailClient({ initial, initialLinks = [], in
       setDeleteError(data.error || "We couldn't confirm whether the package was deleted. Refresh the page to check before trying again.");
     } catch {
       // A network failure can land after the server committed the
-      // delete, so reconcile before answering: re-read the package.
-      // Gone (404) means the delete went through -- land on the list
-      // with the success confirmation. Still there means it did not
-      // commit and a retry is safe. A failed re-read stays honestly
-      // unconfirmed.
+      // delete, so reconcile before answering. FR3 (ChatGPT P2):
+      // only the server's tombstone-backed deletion status
+      // confirms -- a scoped GET 404s for a package that merely
+      // moved to another project exactly as it does for a deleted
+      // one, so 404 is never read as success here. "deleted" lands
+      // on the list with the success confirmation; present/moved/
+      // unconfirmed (and a failed status read) stay on the page
+      // with the server's honest wording -- presence at a point in
+      // time does not prove an in-flight delete rolled back.
       try {
-        const { response: checkResponse } = await call(`/api/work-packages/${pkg.id}`, "GET");
-        if (checkResponse.status === 404) {
+        const { response: statusResponse, data: statusData } = await call(
+          `/api/work-packages/${pkg.id}/deletion-status`, "GET",
+        );
+        if (statusResponse.ok && statusData?.status === "deleted") {
           const back = new URLSearchParams(window.location.search);
           back.delete("tab");
           back.set("forgeProject", effectiveForgeProject);
@@ -572,8 +578,8 @@ export default function WorkPackageDetailClient({ initial, initialLinks = [], in
           router.push(`/forge/work?${back.toString()}`);
           return;
         }
-        if (checkResponse.ok) {
-          setDeleteError("Delete didn't go through — the package was not deleted. Check your connection and try again.");
+        if (statusResponse.ok && statusData?.message) {
+          setDeleteError(statusData.message);
           return;
         }
       } catch {

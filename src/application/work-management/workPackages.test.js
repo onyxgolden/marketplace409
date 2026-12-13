@@ -3,7 +3,7 @@ import { SCOPE_KINDS } from "./projectScope.js";
 import {
   createWorkPackage, updateWorkPackage, transitionWorkPackage,
   getWorkPackageDetail, listWorkPackages, listPackagePropertyOptions,
-  getWorkPackageDeletionEligibility, deleteWorkPackage,
+  getWorkPackageDeletionEligibility, deleteWorkPackage, getWorkPackageDeletionStatus,
   recordGateAttestation,
   freezeScopeBaseline, proposeScopeChange, decideScopeChange,
   createAsset, createAssetComponent, createLocation, recordInspectionObservation,
@@ -1630,22 +1630,90 @@ describe("deleteWorkPackage (D7)", () => {
     }
   });
 
-  it("reconciles an unknown RPC failure: package still present proves not-deleted (safe retry)", async () => {
+  it("reconciles an unknown RPC failure: package still present is unconfirmed, never proven not-deleted (FR3)", async () => {
     const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
-    // Chains: initial getPackage, then reconcile's getPackage.
+    // Chains: initial getPackage, reconcile's unscoped getPackage,
+    // reconcile's tombstone read (absent). Presence at a point in
+    // time does not prove an in-flight delete rolled back, so the
+    // wording stays unconfirmed (ChatGPT FR2 P2).
     const db = mockDb(
-      [chain({ data: PKG, error: null }), chain({ data: PKG, error: null })],
+      [
+        chain({ data: PKG, error: null }),
+        chain({ data: PKG, error: null }),
+        chain({ data: null, error: null }),
+      ],
       async () => ({ data: null, error: new Error("rpc down") }),
     );
     const result = await deleteWorkPackage(db, args);
     expect(result.ok).toBe(false);
     expect(result.httpStatus).toBe(500);
-    expect(result.unconfirmed).toBeUndefined();
-    expect(result.error).toContain("the package was not deleted");
+    expect(result.unconfirmed).toBe(true);
+    expect(result.deletionStatus).toBe("present");
+    expect(result.error).toContain("still here right now");
+    expect(result.error).not.toContain("the package was not deleted");
     expect(consoleError).toHaveBeenCalledWith(
       expect.stringContaining("unexpected RPC failure"),
       expect.any(Error),
     );
+    consoleError.mockRestore();
+  });
+
+  it("reconciles a scope move during the delete: moved is distinguished from deleted (FR3)", async () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    const scope = { kind: SCOPE_KINDS.PROJECT, projectId: "forge_proj_9" };
+    // Initial scoped read finds the package in proj_9; by reconcile
+    // time the unscoped read finds it under proj_2 (moved mid-
+    // flight). A scoped re-read would 404 exactly like a deletion.
+    const db = mockDb(
+      [
+        chain({ data: { ...PKG, forge_project_id: "forge_proj_9" }, error: null }),
+        chain({ data: { ...PKG, forge_project_id: "forge_proj_2" }, error: null }),
+        chain({ data: null, error: null }),
+      ],
+      async () => ({ data: null, error: new Error("socket hang up") }),
+    );
+    const result = await deleteWorkPackage(db, { ...args, scope });
+    expect(result.ok).toBe(false);
+    expect(result.unconfirmed).toBe(true);
+    expect(result.deletionStatus).toBe("moved");
+    expect(result.error).toContain("now under a different project");
+    expect(result.error).not.toContain("was not deleted");
+    consoleError.mockRestore();
+  });
+
+  it("reconciles an in-flight delete: present now, tombstone a moment later (FR3)", async () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    const tombstone = {
+      package_id: "forge_wp_1", code: "WP-0007", title: "Turnover",
+      prior_status: "draft", deleted_at: "2026-12-12T23:00:00Z",
+    };
+    // First reconcile: the delete transaction is still in flight --
+    // package present, no tombstone. The answer must not claim the
+    // delete failed.
+    const inFlight = mockDb(
+      [
+        chain({ data: PKG, error: null }),
+        chain({ data: PKG, error: null }),
+        chain({ data: null, error: null }),
+      ],
+      async () => ({ data: null, error: new Error("socket hang up") }),
+    );
+    const first = await deleteWorkPackage(inFlight, args);
+    expect(first.ok).toBe(false);
+    expect(first.deletionStatus).toBe("present");
+    expect(first.error).not.toContain("was not deleted");
+    // The in-flight transaction commits; a later status read sees
+    // the tombstone and confirms the deletion.
+    const committed = mockDb([
+      chain({ data: null, error: null }),
+      chain({ data: tombstone, error: null }),
+    ]);
+    const status = await getWorkPackageDeletionStatus(committed, {
+      ownerId: "owner_1", actor: "owner_1", packageId: "forge_wp_1",
+    });
+    expect(status.ok).toBe(true);
+    expect(status.status).toBe("deleted");
+    expect(status.deletion).toEqual(tombstone);
     consoleError.mockRestore();
   });
 
@@ -1690,16 +1758,22 @@ describe("deleteWorkPackage (D7)", () => {
     consoleError.mockRestore();
   });
 
-  it("reconciles an unknown RPC outcome string the same way (package present -> proven)", async () => {
+  it("reconciles an unknown RPC outcome string the same way (package present -> unconfirmed)", async () => {
     const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
     const db = mockDb(
-      [chain({ data: PKG, error: null }), chain({ data: PKG, error: null })],
+      [
+        chain({ data: PKG, error: null }),
+        chain({ data: PKG, error: null }),
+        chain({ data: null, error: null }),
+      ],
       rpcReturning({ ok: false, error: "mystery" }),
     );
     const result = await deleteWorkPackage(db, args);
     expect(result.httpStatus).toBe(500);
-    expect(result.unconfirmed).toBeUndefined();
-    expect(result.error).toContain("the package was not deleted");
+    expect(result.unconfirmed).toBe(true);
+    expect(result.deletionStatus).toBe("present");
+    expect(result.error).toContain("still here right now");
+    expect(result.error).not.toContain("the package was not deleted");
     expect(consoleError).toHaveBeenCalledWith(
       expect.stringContaining('unknown RPC outcome "mystery"'),
     );
@@ -1718,6 +1792,45 @@ describe("deleteWorkPackage (D7)", () => {
     expect(result.unconfirmed).toBe(true);
     expect(result.error).toContain("couldn't confirm whether the package was deleted");
     consoleError.mockRestore();
+  });
+
+  it("deletion status: tombstone confirms, presence and moves stay unconfirmed (FR3)", async () => {
+    const statusArgs = { ownerId: "owner_1", actor: "owner_1", packageId: "forge_wp_1" };
+    const tombstone = {
+      package_id: "forge_wp_1", code: "WP-0007", title: "Turnover",
+      prior_status: "draft", deleted_at: "2026-12-12T23:00:00Z",
+    };
+    const deleted = await getWorkPackageDeletionStatus(mockDb([
+      chain({ data: null, error: null }),
+      chain({ data: tombstone, error: null }),
+    ]), statusArgs);
+    expect(deleted).toMatchObject({ ok: true, status: "deleted", deletion: tombstone, message: null });
+
+    const present = await getWorkPackageDeletionStatus(mockDb([
+      chain({ data: { ...PKG, forge_project_id: "forge_proj_9" }, error: null }),
+      chain({ data: null, error: null }),
+    ]), { ...statusArgs, scope: { kind: SCOPE_KINDS.PROJECT, projectId: "forge_proj_9" } });
+    expect(present.status).toBe("present");
+    expect(present.message).toContain("still here right now");
+
+    const moved = await getWorkPackageDeletionStatus(mockDb([
+      chain({ data: { ...PKG, forge_project_id: "forge_proj_2" }, error: null }),
+      chain({ data: null, error: null }),
+    ]), { ...statusArgs, scope: { kind: SCOPE_KINDS.PROJECT, projectId: "forge_proj_9" } });
+    expect(moved.status).toBe("moved");
+    expect(moved.message).toContain("now under a different project");
+
+    const unconfirmed = await getWorkPackageDeletionStatus(mockDb([
+      chain({ data: null, error: null }),
+      chain({ data: null, error: null }),
+    ]), statusArgs);
+    expect(unconfirmed.status).toBe("unconfirmed");
+
+    // Non-owner actors learn nothing (non-disclosing 404, no reads).
+    const forbidden = await getWorkPackageDeletionStatus(mockDb([]), {
+      ...statusArgs, actor: "member_2",
+    });
+    expect(forbidden).toMatchObject({ ok: false, httpStatus: 404 });
   });
 
   it("logs the constraint name when the RPC's FK defense reports blocked", async () => {
