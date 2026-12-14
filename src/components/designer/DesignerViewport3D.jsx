@@ -35,6 +35,18 @@ import {
 } from "@/domains/roomDesigner/designer3DEditing";
 import Viewport3DSizePopup from "./Viewport3DSizePopup";
 import { createFurnitureModelCache, furniturePartGeometry } from "./furnitureModelCache";
+// Fix round 1 (PR #850, verdict P1): the "first frame rendered" signal is a
+// one-shot visibility generation, fired from the actual render path — see
+// firstFrameSignal.js.
+import { createFirstFrameSignal } from "./firstFrameSignal";
+// Fix round 3 (PR #850, live-check defect 2026-12-12): the rebuild yields
+// for a paint before its synchronous heavy work and between construction
+// categories — see paintYield.js.
+import { waitForNextPaint, yieldToMainThread } from "./paintYield";
+// Fix round 4 (PR #850, FR3 verdict P2): every unsuccessful build exit
+// disposes its partial allocations through one ownership record — see
+// buildOwnership.js.
+import { runOwnedBuild } from "./buildOwnership";
 import {
   acquireTextureCaches,
   plasterTexture,
@@ -82,10 +94,75 @@ const HIGHLIGHT_COLOR = 0x2dd4bf; // emerald/teal, distinct from the warm interi
 const HIGHLIGHT_INTENSITY = 0.85;
 
 /**
+ * Tallest scene content in inches: equipment heights and pipe tops
+ * (centerline elevation + radius — a run riding a tall rack or a riser
+ * can be the tallest thing in the scene even with no equipment).
+ */
+export function builtTallestIn(built) {
+  const pipeTopIn = (built?.pipes || []).reduce((top, pipe) => {
+    const r = pipe.radiusIn ?? (pipe.diameterIn ?? 0) / 2;
+    let pipeTop = top;
+    for (const seg of pipe.segments || []) pipeTop = Math.max(pipeTop, (seg.yIn ?? 0) + r);
+    for (const joint of pipe.joints || []) pipeTop = Math.max(pipeTop, (joint.yIn ?? 0) + r);
+    for (const riser of pipe.risers || []) pipeTop = Math.max(pipeTop, (riser.y1In ?? 0) + r);
+    return pipeTop;
+  }, 0);
+  return Math.max(0, pipeTopIn, ...(built?.equipment || []).map((e) => e.heightIn));
+}
+
+/**
+ * Distance at which a sphere of `radius` around the orbit target fits
+ * inside the frustum for the given vertical FOV and aspect: the sphere
+ * must fit the SMALLER of the vertical/horizontal half-angles, so a
+ * narrow (tall-canvas) aspect pushes the camera back instead of
+ * cropping the model's sides. 2% margin keeps geometry off the very
+ * edge. Pure, for tests.
+ */
+export function fitDistanceForRadius(radius, fovDeg, aspect) {
+  const vHalf = ((fovDeg > 0 ? fovDeg : 50) * Math.PI) / 360;
+  const a = Number.isFinite(aspect) && aspect > 0 ? aspect : 1;
+  const hHalf = Math.atan(Math.tan(vHalf) * a);
+  return (radius / Math.sin(Math.min(vHalf, hHalf))) * 1.02;
+}
+
+/**
+ * Radius of the model's bounding box around `target`: the farthest of
+ * the 8 floor-rectangle corners (ground and top-of-tallest). Fitting
+ * this sphere guarantees every corner projects inside the frustum —
+ * the previous frame-size heuristic (distance ≈ floor width) cropped
+ * the near corner of plot-scale designs clean off-screen (FCCU near
+ * corner projected to NDC y −1.63 in the FR7 diagnosis).
+ */
+export function boundsRadiusFromTarget(built, target) {
+  const f = built.floor;
+  const top = builtTallestIn(built);
+  let radius = 0;
+  for (const x of [f.minX, f.maxX]) {
+    for (const z of [f.minZ, f.maxZ]) {
+      for (const y of [0, top]) {
+        radius = Math.max(radius, Math.hypot(x - target.x, y - target.y, z - target.z));
+      }
+    }
+  }
+  // Floor at the old framing's minimum frame (240in across): a
+  // degenerate point-sized floor must still frame from a sane
+  // distance, never from the target itself.
+  return Math.max(radius, 120);
+}
+
+/**
  * TrueView-style camera framing, extracted so the reset-view button re-runs
  * exactly what the first build does. Pure w.r.t. the design: the same `built`
  * scene descriptor always lands the camera in the same spot. Returns false
  * when there is nothing to frame (so callers can retry on the next build).
+ *
+ * The camera distance fits the model's bounding sphere to the camera's
+ * CURRENT aspect — which the viewport keeps synced to the VISIBLE
+ * region of the canvas (see visibleRectFrom): on layouts where the
+ * canvas is taller than the window (process-mode palette height), the
+ * plant must land in the strip the user can actually see, not the
+ * center of a mostly off-screen canvas (FR7 live defect: sky-only
+ * entry frame on the FCCU plot plan).
  */
 export function frameCameraOnModel(camera, controls, built) {
   if (!camera || !controls || !built?.floor) return false;
@@ -96,26 +173,75 @@ export function frameCameraOnModel(camera, controls, built) {
   );
   const cx = (built.floor.minX + built.floor.maxX) / 2;
   const cz = (built.floor.minZ + built.floor.maxZ) / 2;
-  // Vertical framing considers pipe elevation too: a run riding a tall
-  // rack (or a riser) can be the tallest thing in the scene even with
-  // no equipment present. Pipe top = centerline elevation + radius.
-  const pipeTopIn = (built.pipes || []).reduce((top, pipe) => {
-    const r = pipe.radiusIn ?? (pipe.diameterIn ?? 0) / 2;
-    let pipeTop = top;
-    for (const seg of pipe.segments || []) pipeTop = Math.max(pipeTop, (seg.yIn ?? 0) + r);
-    for (const joint of pipe.joints || []) pipeTop = Math.max(pipeTop, (joint.yIn ?? 0) + r);
-    for (const riser of pipe.risers || []) pipeTop = Math.max(pipeTop, (riser.y1In ?? 0) + r);
-    return pipeTop;
-  }, 0);
-  const tallest = Math.max(0, pipeTopIn, ...(built.equipment || []).map((e) => e.heightIn));
-  const frame = Math.max(floorSize, tallest * 1.8);
-  camera.position.set(cx + frame * 0.55, frame * 0.75, cz + frame * 0.55);
-  camera.far = frame * 20;
+  const tallest = builtTallestIn(built);
+  const target = { x: cx, y: Math.min(tallest, floorSize) * 0.3, z: cz };
+  const radius = boundsRadiusFromTarget(built, target);
+  const dist = fitDistanceForRadius(radius, camera.fov, camera.aspect);
+  const dirLen = Math.hypot(0.55, 0.75, 0.55);
+  camera.position.set(
+    target.x + (0.55 / dirLen) * dist,
+    target.y + (0.75 / dirLen) * dist,
+    target.z + (0.55 / dirLen) * dist,
+  );
+  camera.far = Math.max(24000, (dist + radius) * 4);
   camera.updateProjectionMatrix();
-  controls.target.set(cx, Math.min(tallest, floorSize) * 0.3, cz);
+  controls.target.set(target.x, target.y, target.z);
   controls.update();
   return true;
 }
+
+/**
+ * The sub-rectangle of a canvas that is actually inside the window,
+ * in canvas CSS pixels with `y` measured from the BOTTOM (three.js
+ * viewport/scissor convention), plus the canvas's full size. Returns
+ * null for a degenerate rect (no layout size — jsdom, or a canvas not
+ * yet laid out: callers fall back to the full canvas) and
+ * `{ offscreen: true }` for a laid-out canvas with no intersection
+ * (scrolled fully out of view: nothing to render). Pure, for tests.
+ */
+export function visibleRectFrom(rect, innerW, innerH) {
+  if (!rect || !(rect.width > 0) || !(rect.height > 0)) return null;
+  const left = Math.max(rect.left, 0);
+  const top = Math.max(rect.top, 0);
+  const right = Math.min(rect.right, innerW);
+  const bottom = Math.min(rect.bottom, innerH);
+  const w = right - left;
+  const h = bottom - top;
+  if (!(w > 0) || !(h > 0)) return { offscreen: true };
+  return {
+    x: left - rect.left,
+    y: rect.height - (top - rect.top) - h,
+    w,
+    h,
+    fullW: rect.width,
+    fullH: rect.height,
+  };
+}
+
+/**
+ * Whether OrbitControls may accept input: only in the orbit-driven
+ * modes (Orbit/Dollhouse) and only while the pane is visible. A
+ * disabled OrbitControls returns from its pointerdown handler before
+ * calling setPointerCapture — three.js calls it unguarded, and an
+ * inactive pointer id (a gesture interrupted by the pane hiding
+ * mid-switch) throws InvalidStateError. Keeping controls inert while
+ * hidden and in first-person modes makes the escape/cancel path
+ * error-clean at our layer. Pure, for tests.
+ */
+export function orbitControlsEnabledFor(mode, paneVisible) {
+  return paneVisible === true && (mode === "orbit" || mode === "dollhouse");
+}
+
+/**
+ * "Camera not framed yet" marker for framedForKeyRef. It must be a
+ * value no autoFitKey can equal: null cannot serve, because null is
+ * also the omitted-autoFitKey identity — with null as the initial
+ * state, the commit check `framedForKey !== buildAutoFitKey` is
+ * false for an omitted key (null !== null), so the first non-empty
+ * build would never frame and the documented once-per-mount
+ * fallback would silently never fire (FR5 verdict P2).
+ */
+const UNFRAMED = Symbol("unframed");
 
 // ---- Walk / Fly / Dollhouse camera modes ----
 //
@@ -133,21 +259,127 @@ export const WALK_EYE_HEIGHT_IN = 66;
 export const FLY_START_HEIGHT_IN = 96;
 
 /**
- * Starting camera pose for Walk/Fly mode: centered on the model's floor
- * footprint, at a fixed height, offset toward one edge and looking back
- * across the floor — so the user spawns looking INTO the model instead of
- * staring at the nearest wall. Pure (same `built` descriptor frameCameraOnModel
- * uses); returns null when there's no floor to stand on.
+ * Starting camera pose for Walk/Fly mode: at a fixed height, standing
+ * off from the design's content centroid (equipment first, then
+ * furniture, then the floor center) and looking straight at it — so
+ * the user spawns facing the unit instead of empty plot or the
+ * nearest wall (FR11). Pure (same `built` descriptor
+ * frameCameraOnModel uses); returns null when there's no floor to
+ * stand on.
  */
 export function walkStartPose(built, { heightIn = WALK_EYE_HEIGHT_IN } = {}) {
   if (!built?.floor) return null;
-  const cx = (built.floor.minX + built.floor.maxX) / 2;
-  const cz = (built.floor.minZ + built.floor.maxZ) / 2;
-  const fd = Math.max(built.floor.maxZ - built.floor.minZ, 24);
+  const f = built.floor;
+  // FR11: spawn facing the unit, not the plot rectangle. The floor
+  // rect spans walls + furniture + equipment + outdoor + pipe
+  // extremes, so its center can be empty plot thousands of inches
+  // from the equipment — Walk opened facing nothing (Jason's
+  // 2026-12-13 acceptance fail). The spawn target is the content
+  // centroid (equipment first, then furniture, then floor center);
+  // the spawn stands off far enough for the whole unit to fit a
+  // narrow (phone) frustum, clamped inside the floor.
+  const centroid = contentCentroid(built);
+  const tx = centroid ? centroid.x : (f.minX + f.maxX) / 2;
+  const tz = centroid ? centroid.z : (f.minZ + f.maxZ) / 2;
+  const radius = centroid
+    ? centroid.radius
+    : Math.max(f.maxX - f.minX, f.maxZ - f.minZ) / 4;
+  const margin = Math.min(12, Math.max(0, Math.min(f.maxX - f.minX, f.maxZ - f.minZ) / 2 - 1));
+  const want = Math.max(96, fitDistanceForRadius(radius, 50, 0.55));
+  const southRoom = f.maxZ - margin - tz;
+  const northRoom = tz - (f.minZ + margin);
+  // FR12 advisory: prefer the side that fits the desired stand-off
+  // (south on ties, the historic default); when neither fits, take
+  // the larger room. The FR11 rule took south whenever it had 96in
+  // even with several times that room to the north, spawning closer
+  // than the fit needs. The margin shrinks on floors narrower than
+  // twice the margin so the x clamp below can never invert and
+  // spawn outside the floor.
+  const southFits = southRoom >= want;
+  const northFits = northRoom >= want;
+  let pz;
+  if (southFits || (!northFits && southRoom >= northRoom)) {
+    pz = tz + Math.min(want, Math.max(southRoom, 0));
+  } else {
+    pz = tz - Math.min(want, Math.max(northRoom, 0));
+  }
+  if (Math.abs(pz - tz) < 24) {
+    // Degenerate: centroid hard against both edges (tiny floor).
+    // Keep a minimum stand-off toward whichever side has room so
+    // lookAt never coincides with the spawn point.
+    pz = southRoom >= northRoom
+      ? tz + Math.min(24, Math.max(southRoom, 1))
+      : tz - Math.min(24, Math.max(northRoom, 1));
+  }
+  const px = Math.min(Math.max(tx, f.minX + margin), f.maxX - margin);
   return {
-    position: { x: cx, y: heightIn, z: cz + fd * 0.3 },
-    lookAt: { x: cx, y: heightIn, z: cz - fd * 0.3 },
+    position: { x: px, y: heightIn, z: pz },
+    lookAt: { x: tx, y: heightIn, z: tz },
   };
+}
+
+/**
+ * Area-weighted centroid of the design's placed content in plan
+ * coordinates, with the content's plan radius around it: equipment
+ * first (the unit), then furniture. Null when neither exists (a
+ * bare room — the caller falls back to the floor center).
+ */
+export function contentCentroid(built) {
+  const groups = [built?.equipment, built?.furniture];
+  for (const group of groups) {
+    if (!Array.isArray(group) || group.length === 0) continue;
+    let weightSum = 0;
+    let xSum = 0;
+    let zSum = 0;
+    const items = [];
+    for (const item of group) {
+      if (!item || !Number.isFinite(item.x) || !Number.isFinite(item.z)) continue;
+      const w = Math.max((item.widthIn || 0) * (item.depthIn || 0), 1);
+      weightSum += w;
+      xSum += item.x * w;
+      zSum += item.z * w;
+      items.push(item);
+    }
+    if (items.length === 0 || weightSum <= 0) continue;
+    const cx = xSum / weightSum;
+    const cz = zSum / weightSum;
+    let radius = 0;
+    for (const item of items) {
+      const hw = (item.widthIn || 0) / 2;
+      const hd = (item.depthIn || 0) / 2;
+      for (const dx of [-hw, hw]) {
+        for (const dz of [-hd, hd]) {
+          radius = Math.max(radius, Math.hypot(item.x + dx - cx, item.z + dz - cz));
+        }
+      }
+    }
+    return { x: cx, z: cz, radius };
+  }
+  return null;
+}
+
+/**
+ * Snapshot of the bounds a framing was computed from (floor rect +
+ * tallest content), and the moved-since check the show transition
+ * uses to decide whether entry must reframe (FR11).
+ */
+export function boundsSnapshot(built) {
+  if (!built?.floor) return null;
+  const f = built.floor;
+  return { minX: f.minX, maxX: f.maxX, minZ: f.minZ, maxZ: f.maxZ, top: builtTallestIn(built) };
+}
+
+export function boundsMovedSince(snapshot, built) {
+  if (!snapshot || !built?.floor) return false;
+  const now = boundsSnapshot(built);
+  const moved = (a, b) => Math.abs(a - b) > 0.5;
+  return (
+    moved(now.minX, snapshot.minX) ||
+    moved(now.maxX, snapshot.maxX) ||
+    moved(now.minZ, snapshot.minZ) ||
+    moved(now.maxZ, snapshot.maxZ) ||
+    moved(now.top, snapshot.top)
+  );
 }
 
 /** Orbit polar-angle range Dollhouse mode is constrained to (radians from straight up). */
@@ -164,14 +396,14 @@ export const DOLLHOUSE_POLAR_RANGE = Object.freeze({ min: 0.35, max: 1.15 });
  */
 export function frameDollhouseOnModel(camera, controls, built) {
   if (!camera || !controls || !built?.floor) return false;
-  const floorSize = Math.max(
-    built.floor.maxX - built.floor.minX,
-    built.floor.maxZ - built.floor.minZ,
-    240,
-  );
   const cx = (built.floor.minX + built.floor.maxX) / 2;
   const cz = (built.floor.minZ + built.floor.maxZ) / 2;
-  const radius = floorSize * 1.3;
+  const target = { x: cx, y: 0, z: cz };
+  // Same bounding-sphere fit as Orbit framing (FR7): the old fixed
+  // 1.3x-floor-width radius cropped plot-scale models at narrow
+  // aspects and overshot small rooms at wide ones.
+  const boundsRadius = boundsRadiusFromTarget(built, target);
+  const radius = fitDistanceForRadius(boundsRadius, camera.fov, camera.aspect);
   const polar = (DOLLHOUSE_POLAR_RANGE.min + DOLLHOUSE_POLAR_RANGE.max) / 2;
   const azimuth = Math.PI / 4;
   camera.position.set(
@@ -179,7 +411,7 @@ export function frameDollhouseOnModel(camera, controls, built) {
     radius * Math.cos(polar),
     cz + radius * Math.sin(polar) * Math.cos(azimuth),
   );
-  camera.far = radius * 20;
+  camera.far = Math.max(24000, (radius + boundsRadius) * 4);
   camera.updateProjectionMatrix();
   controls.target.set(cx, 0, cz);
   controls.update();
@@ -453,8 +685,20 @@ function pillPath(ctx, x, y, w, h, r) {
  * files, no new dependencies. `makeLabel` is injected (canvas sprites need
  * DOM, so tests pass a stub or null).
  */
-export function buildEquipmentGroup(eq, { stdMaterial, shadowed, makeLabel = null }) {
+export function buildEquipmentGroup(eq, deps) {
+  // Fix round 4 (FR3 verdict P2): a throw after partial allocation must
+  // not leak the meshes already added — dispose the partial group, then
+  // let the error propagate to the build's error/Retry path.
   const group = new THREE.Group();
+  try {
+    return buildEquipmentGroupInto(group, eq, deps);
+  } catch (err) {
+    disposeContentGroup(group);
+    throw err;
+  }
+}
+
+function buildEquipmentGroupInto(group, eq, { stdMaterial, shadowed, makeLabel = null }) {
   const mat = stdMaterial({ color: eq.color, roughness: 0.55 });
   const darkMetal = stdMaterial({ color: "#64748b", roughness: 0.7 });
   const w = eq.widthIn;
@@ -629,8 +873,19 @@ export function buildEquipmentGroup(eq, { stdMaterial, shadowed, makeLabel = nul
  * riser, all at the descriptor's radius and color. The group is tagged
  * as its pipe run so picking and highlighting work like equipment.
  */
-export function buildPipeGroup(pipe, { stdMaterial, shadowed }) {
+export function buildPipeGroup(pipe, deps) {
+  // Fix round 4 (FR3 verdict P2): dispose the partial group on a
+  // mid-build throw, then rethrow (see buildEquipmentGroup).
   const group = new THREE.Group();
+  try {
+    return buildPipeGroupInto(group, pipe, deps);
+  } catch (err) {
+    disposeContentGroup(group);
+    throw err;
+  }
+}
+
+function buildPipeGroupInto(group, pipe, { stdMaterial, shadowed }) {
   const mat = stdMaterial({ color: pipe.color, roughness: 0.55 });
   const radius = pipe.radiusIn ?? (pipe.diameterIn ?? 2) / 2;
 
@@ -638,10 +893,13 @@ export function buildPipeGroup(pipe, { stdMaterial, shadowed }) {
     const dir = new THREE.Vector3(p2.x - p1.x, p2.y - p1.y, p2.z - p1.z);
     const len = dir.length();
     if (len < 0.01) return;
-    const mesh = shadowed(new THREE.Mesh(new THREE.CylinderGeometry(radius, radius, len, 16), mat));
+    // Fix round 4: attach before transforming, so a throw below still
+    // finds the geometry under the group the wrapper disposes.
+    const mesh = new THREE.Mesh(new THREE.CylinderGeometry(radius, radius, len, 16), mat);
+    group.add(mesh);
+    shadowed(mesh);
     mesh.position.set((p1.x + p2.x) / 2, (p1.y + p2.y) / 2, (p1.z + p2.z) / 2);
     mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.normalize());
-    group.add(mesh);
   };
 
   // Flat segments render at their yIn elevation (rack/grade/step
@@ -715,8 +973,19 @@ export function buildPipeGroup(pipe, { stdMaterial, shadowed }) {
  * tests can click through to the instance. Schematic scale, world
  * coordinates (plan x -> x, plan y -> z, height -> y).
  */
-export function buildFittingsGroup(design, { stdMaterial, shadowed }) {
+export function buildFittingsGroup(design, deps) {
+  // Fix round 4 (FR3 verdict P2): dispose the partial group on a
+  // mid-build throw, then rethrow (see buildEquipmentGroup).
   const group = new THREE.Group();
+  try {
+    return buildFittingsGroupInto(group, design, deps);
+  } catch (err) {
+    disposeContentGroup(group);
+    throw err;
+  }
+}
+
+function buildFittingsGroupInto(group, design, { stdMaterial, shadowed }) {
   const steel = stdMaterial({ color: "#c8ccd2", roughness: 0.35 });
   const hydrantRed = stdMaterial({ color: "#dc2626", roughness: 0.55 });
   const brass = stdMaterial({ color: "#b45309", roughness: 0.4 });
@@ -726,22 +995,23 @@ export function buildFittingsGroup(design, { stdMaterial, shadowed }) {
     return shadowed(mesh);
   };
   const addDisc = (fittingId, x, y, z, r, thickness, dir, mat) => {
-    const mesh = tag(
-      new THREE.Mesh(new THREE.CylinderGeometry(r, r, thickness, 20), mat),
-      fittingId,
-    );
+    // Fix round 4: attach before tagging/transforming (see
+    // buildPipeGroup's cylinderBetween).
+    const mesh = new THREE.Mesh(new THREE.CylinderGeometry(r, r, thickness, 20), mat);
+    group.add(mesh);
+    tag(mesh, fittingId);
     mesh.position.set(x, y, z);
     mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.clone().normalize());
-    group.add(mesh);
   };
   const addBarrel = (fittingId, p1, p2, r, mat) => {
     const dir = new THREE.Vector3(p2.x - p1.x, p2.y - p1.y, p2.z - p1.z);
     const len = dir.length();
     if (len < 0.01) return;
-    const mesh = tag(new THREE.Mesh(new THREE.CylinderGeometry(r, r, len, 16), mat), fittingId);
+    const mesh = new THREE.Mesh(new THREE.CylinderGeometry(r, r, len, 16), mat);
+    group.add(mesh);
+    tag(mesh, fittingId);
     mesh.position.set((p1.x + p2.x) / 2, (p1.y + p2.y) / 2, (p1.z + p2.z) / 2);
     mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.normalize());
-    group.add(mesh);
   };
   const flangePair = (fittingId, x, y, z, sizeIn, axisRad) => {
     const dims = flangeDims(sizeIn);
@@ -860,12 +1130,24 @@ export function buildFittingsGroup(design, { stdMaterial, shadowed }) {
  * height -> y), schematic scale — it reads the same domain models the
  * plan, print, and elevation views read.
  */
-export function buildEquipmentComponentsGroup(design, instanceId, { stdMaterial, shadowed }) {
+export function buildEquipmentComponentsGroup(design, instanceId, deps) {
+  // Fix round 4 (FR3 verdict P2): dispose the partial group on a
+  // mid-build throw, then rethrow (see buildEquipmentGroup). The
+  // null returns below happen before any allocation.
+  const group = new THREE.Group();
+  try {
+    return buildEquipmentComponentsGroupInto(group, design, instanceId, deps);
+  } catch (err) {
+    disposeContentGroup(group);
+    throw err;
+  }
+}
+
+function buildEquipmentComponentsGroupInto(group, design, instanceId, { stdMaterial, shadowed }) {
   const inst = (design?.symbols || []).find((s) => s.id === instanceId);
   if (!inst) return null;
   const symbol = findSymbol(inst.domain, inst.symbolId);
   if (!symbol) return null;
-  const group = new THREE.Group();
   const steel = stdMaterial({ color: "#c8ccd2", roughness: 0.35 });
   const grating = stdMaterial({ color: "#6b7280", roughness: 0.8 });
   const coverMat = stdMaterial({ color: "#9ca3af", roughness: 0.5 });
@@ -874,16 +1156,19 @@ export function buildEquipmentComponentsGroup(design, instanceId, { stdMaterial,
     const dir = new THREE.Vector3(p2.x - p1.x, p2.y - p1.y, p2.z - p1.z);
     const len = dir.length();
     if (len < 0.01) return;
-    const mesh = shadowed(new THREE.Mesh(new THREE.CylinderGeometry(r, r, len, 16), mat));
+    // Fix round 4: attach before transforming (see buildPipeGroup).
+    const mesh = new THREE.Mesh(new THREE.CylinderGeometry(r, r, len, 16), mat);
+    group.add(mesh);
+    shadowed(mesh);
     mesh.position.set((p1.x + p2.x) / 2, (p1.y + p2.y) / 2, (p1.z + p2.z) / 2);
     mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.normalize());
-    group.add(mesh);
   };
   const addDisc = (cx, cy, cz, r, thickness, dir3, mat) => {
-    const mesh = shadowed(new THREE.Mesh(new THREE.CylinderGeometry(r, r, thickness, 20), mat));
+    const mesh = new THREE.Mesh(new THREE.CylinderGeometry(r, r, thickness, 20), mat);
+    group.add(mesh);
+    shadowed(mesh);
     mesh.position.set(cx, cy, cz);
     mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir3.clone().normalize());
-    group.add(mesh);
   };
   const addAccessPackage = (pkg) => {
     if (!pkg) return;
@@ -1029,6 +1314,14 @@ export function buildEquipmentComponentsGroup(design, instanceId, { stdMaterial,
  */
 export default function DesignerViewport3D({
   design,
+  // Identity of the design being shown (project + level, the same key
+  // PlanCanvas auto-fits on). The one-time camera framing is keyed to
+  // this identity, not to the mount: a design REPLACED in a live
+  // viewport (project switch, level switch, recovery load) must frame
+  // on its own bounds, while edits within one design never move the
+  // camera. Null = no identity supplied; framing then happens once
+  // per mount, as before.
+  autoFitKey = null,
   selection = null,
   multiSelection = EMPTY_MULTI,
   dispatch = null,
@@ -1036,6 +1329,27 @@ export default function DesignerViewport3D({
   // (the floor spot the view is centered on) — whenever it moves. One-tap
   // shape placement in 3D drops the shape there.
   onFloorCenterChange = null,
+  // Loading-feedback fix (Jason's live report, 2026-11-21), fix round 1
+  // (verdict P1): called once after this pane's ResizeObserver reports a
+  // real (non-zero) size following a hidden (0x0) one AND the animation
+  // loop has then run a real renderer.render(threeScene, camera) — the
+  // signal that a first 3D frame actually reached the canvas, so the
+  // parent's overlay can clear. One-shot per visibility generation
+  // (firstFrameSignal.js): a hide before any render discards the pending
+  // generation, so a stale callback can never clear a later switch.
+  // Fix round 2 (re-review finding A): the signal is additionally gated
+  // on scene readiness — it fires only once the scene for the CURRENT
+  // design/modelEpoch has committed and rendered, never from an older or
+  // empty scene.
+  onFirstFrameRendered = null,
+  // Fix round 2 (verdict finding A): called when a scene build fails, with
+  // { message, retry } — and with null when a later build commits
+  // successfully, clearing a previously reported failure. The parent shows
+  // a visible error + Retry instead of letting the loading overlay spin
+  // forever on a design that can never build; the overlay must never claim
+  // success for a failed build. retry re-runs the build for the current
+  // design (the same debounced commit the rebuild effect runs).
+  onSceneBuildError = null,
 }) {
   const mountRef = useRef(null);
 
@@ -1056,9 +1370,94 @@ export default function DesignerViewport3D({
   const highlightedRef = useRef([]); // [{ mesh, originalMaterial }]
   const tierRef = useRef(TIERS.balanced);
   const tierNameRef = useRef("balanced");
-  const initialCameraSetRef = useRef(false);
+  // The autoFitKey identity the camera was last framed for (UNFRAMED =
+  // not framed yet; null is a real identity — the omitted-key
+  // once-per-mount fallback — so it cannot double as "not framed").
+  // Framing re-runs when a commit's identity differs — a replaced
+  // design frames on its own bounds instead of inheriting the
+  // previous design's camera (the sky-only default view on the FCCU
+  // plot plan: framed once for a prior design near the origin, never
+  // re-framed for the plot plan thousands of inches away).
+  const framedForKeyRef = useRef(UNFRAMED);
+  // Aspect the last framing fit was computed for. Framing can land
+  // while the pane is hidden (full-canvas aspect), but the user sees
+  // only the canvas's visible strip (visibleRectFrom) — on the
+  // hidden->visible transition, if the visible aspect differs
+  // materially, the camera DISTANCE (never target/direction) is
+  // refit so the framed model actually fits what is on screen (FR7).
+  const framedAspectRef = useRef(null);
+  // FR11 framing provenance. Framing normally lands while the 3D
+  // pane is hidden behind 2D (the rebuild commits before the user
+  // ever switches), fitted at the fallback 800x600 aspect; same-
+  // identity 2D edits can also move the bounds after framing. On
+  // the hidden->visible transition the entry reframes fully when
+  // the framing is stale (landed hidden, or bounds moved since)
+  // AND the user has not moved the camera since framing — a
+  // touched camera is never yanked, it keeps the FR7 distance-only
+  // refit. cameraTouched is set by OrbitControls' own 'start'
+  // event (user gesture only; programmatic update() never fires it).
+  const framedWhileHiddenRef = useRef(false);
+  const framedBoundsRef = useRef(null);
+  const cameraTouchedRef = useRef(false);
+  // FR12 framing provenance (FR11 verdict P2-1/P2-2). P2-1: the
+  // show transition can only judge the PREVIOUS committed build —
+  // a same-identity edit whose rebuild is still pending at show
+  // commits afterwards, and build-commit framing requires a changed
+  // identity, so the entry reframe never resolved against the
+  // current bounds and the first frame showed them unframed.
+  // pendingBuildRef tracks the latest UNRESOLVED build
+  // ({ generation, autoFitKey, state: "pending" | "failed" }); at
+  // show, an untouched entry with a same-identity build unresolved
+  // records an entry obligation
+  // ({ generation, autoFitKey, staleAtShow }) that the build commit
+  // resolves against the CURRENT bounds before the first-frame
+  // signal — generation-bound, so a superseded build never resolves
+  // it and the surviving build does; intervening user positioning
+  // (cameraTouched) or a hide cancels the yank, never the record.
+  // FR13 (FR12 verdict residual P2): a build that FAILS stays
+  // unresolved — onError retains its generation/identity as
+  // state "failed" instead of clearing the marker, and Retry
+  // (runBuild) mirrors it back to "pending". Without this, a
+  // failure before the show left no marker for the show to record
+  // an obligation against, and the same-identity recovery commit
+  // rendered current geometry with stale bounds. The marker clears
+  // only when its generation commits (or a newer request
+  // overwrites it).
+  // P2-2: cameraTouched is also set by explicit user camera
+  // positioning that never fires OrbitControls' 'start' —
+  // named-view recall, ViewCube snap/drag, and Walk/Fly look/move —
+  // so a deliberately positioned camera is never reframed away.
+  const pendingBuildRef = useRef(null);
+  const pendingEntryFramingRef = useRef(null);
+  // setCameraMode is defined below the setup effect; the effect's
+  // Escape handler reaches it through this ref (synced every render).
+  const setCameraModeRef = useRef(null);
+  // Safe pointer-lock request (installed by the setup effect): the
+  // overlay button outside the effect calls it through this ref.
+  const requestLockRef = useRef(null);
+  // True after a pointer-lock request failed (unsupported document,
+  // permissions): the Walk/Fly overlay says so instead of silently
+  // re-failing on every click, and mode buttons stay reachable above
+  // the overlay so Walk can always be left (FR7).
+  const [lockFailed, setLockFailed] = useState(false);
+  // Whether the pane currently has a real size (ResizeObserver). Drives
+  // OrbitControls enablement: controls must be inert while hidden so
+  // a late pointer event can never reach three.js's unguarded
+  // setPointerCapture during a view switch.
+  const paneVisibleRef = useRef(false);
   const rebuildTimerRef = useRef(null);
   const builtRef = useRef(null); // last buildThreeScene descriptor, for reset-view
+  // Records that the camera was just framed/posed on `built`:
+  // aspect fitted, bounds snapshot, whether the pane was hidden at
+  // the time, and a clean touched flag. Every framing site calls
+  // this so the show transition can tell a stale framing from a
+  // user-positioned camera (FR11).
+  const recordFraming = (built) => {
+    if (cameraRef.current) framedAspectRef.current = cameraRef.current.aspect;
+    framedBoundsRef.current = boundsSnapshot(built);
+    framedWhileHiddenRef.current = !paneVisibleRef.current;
+    cameraTouchedRef.current = false;
+  };
   // Camera mode: 'orbit' (default, existing behavior) | 'dollhouse' (OrbitControls,
   // constrained to an elevated overview) | 'walk' | 'fly' (PointerLockControls,
   // first-person). Only one controls object is ever active; see the setup
@@ -1088,6 +1487,12 @@ export default function DesignerViewport3D({
     camera.position.set(position.x, position.y, position.z);
     controls.target.set(target.x, target.y, target.z);
     controls.update();
+    // FR12 (FR11 verdict P2-2): recalling a saved view is explicit
+    // user camera positioning, but it moves the camera
+    // programmatically — OrbitControls' 'start' never fires, so
+    // without this the entry reframe could overwrite the recalled
+    // view on a later hide/show. Mark it touched like a gesture.
+    cameraTouchedRef.current = true;
   }, []);
   const deleteNamedView = useCallback(
     (id) => dispatch?.({ type: "SET_CAMERA_VIEWS", views: removeNamedView(design.cameraViews || [], id) }),
@@ -1097,6 +1502,57 @@ export default function DesignerViewport3D({
   const pointerLockControlsRef = useRef(null);
   const [pointerLocked, setPointerLocked] = useState(false);
   const pointerLockedRef = useRef(false);
+  // Pointer-lock acquisition fence (FR8) + request serialization
+  // (FR9, FR8 verdict P2): requestPointerLock resolves
+  // asynchronously, so a lock can land AFTER the user already
+  // left Walk/Fly (Escape, mode switch) or hid the pane —
+  // accepting it would trap the cursor in a mode the user
+  // exited. Every lock intent takes a generation token.
+  // wantedLockGenRef holds the generation of the standing intent
+  // to be locked (null once invalidated by a mode change, hide,
+  // or unmount, and once its request reconciles);
+  // acceptedLockGenRef the generation owning the lock currently
+  // held. FR8 let a newer intent issue a second native request
+  // while an older one was still outstanding, and the
+  // generation-less acquisition event then attributed whichever
+  // lock landed to whichever generation was pending — a stale
+  // settlement could release a newer valid lock. FR9 serializes
+  // native requests: lockSlotRef is the single native-request
+  // slot ({ state: "outstanding" | "releasing", gen, settlement }
+  // or null; settlement "promise" | "event" on outstanding slots).
+  // A new intent while the slot is busy only updates
+  // wantedLockGenRef; its native request issues when the slot
+  // reconciles (terminal settlement: acquisition judged, promise
+  // settled, pointerlockerror, or sync throw — legacy void
+  // returns settle on the change/error events). With at most
+  // one native request outstanding, any lock that lands is
+  // attributable to that request alone, so a stale callback can
+  // never release a newer lock. FR10 (FR9 verdict P2): the slot
+  // also records HOW its request settles — "promise" (modern
+  // requestPointerLock return value) or "event" (legacy void
+  // return). A promise-backed request emits TWO failure signals
+  // (rejection AND a generation-less pointerlockerror); settling
+  // it on the rejection pumps the next intent immediately, and
+  // the redundant error then arrived with the NEXT generation
+  // in the slot and settled that instead, leaving its native
+  // request outstanding without ownership. So a promise-backed
+  // request settles on its promise alone and its redundant
+  // error settles nothing; only an event-settled (void) request
+  // outstanding at the error's arrival — and not already
+  // settled by a change event — is settled by it. Mode exit and hide never wait
+  // on the slot: they clear the intent and release a held lock
+  // immediately; the outstanding request reconciles whenever it
+  // settles. Component-level refs (not effect closures) so
+  // setCameraMode, defined outside the setup effect, can
+  // invalidate too.
+  const lockGenRef = useRef(0);
+  const wantedLockGenRef = useRef(null);
+  const lockSlotRef = useRef(null);
+  const acceptedLockGenRef = useRef(null);
+  // False after the setup effect's cleanup: settlement callbacks
+  // that outlive the effect must write no state, only release a
+  // lock the browser granted to the detached canvas.
+  const lockEffectAliveRef = useRef(false);
   const moveStateRef = useRef({ forward: false, backward: false, left: false, right: false, up: false, down: false });
   const flyVelocityRef = useRef({ forward: 0, right: 0, up: 0 });
   const sprintHeldSinceMsRef = useRef(null); // performance.now() timestamp Space was last pressed, or null while released
@@ -1129,6 +1585,29 @@ export default function DesignerViewport3D({
   const selectionRef = useRef(selection);
   const multiSelectionRef = useRef(multiSelection);
   const onFloorCenterChangeRef = useRef(onFloorCenterChange);
+  const onFirstFrameRenderedRef = useRef(onFirstFrameRendered);
+  const onSceneBuildErrorRef = useRef(onSceneBuildError);
+  // Fix round 2 (verdict finding A): the first-frame signal is shared by
+  // the setup effect (visibility + animation loop) and the rebuild effect
+  // (build generations), so it lives at component level — one signal per
+  // mount, reset by the mount itself. The rebuild effect calls
+  // noteBuildRequested() on every run and noteBuildCommitted() only when
+  // a build actually lands; the loop fires the signal only from a render
+  // of the committed current scene.
+  const firstFrameSignalRef = useRef(createFirstFrameSignal());
+  // Fix round 3: the latest requested build generation, mirrored here so
+  // an in-flight async build can tell it has been superseded (a newer
+  // design/modelEpoch arrived, or the viewport unmounted — the setup
+  // cleanup bumps it) and abort instead of committing a stale scene.
+  const latestBuildGenerationRef = useRef(0);
+  // Fix round 2: re-runs the latest scheduled build (the error-retry
+  // handle handed to the parent with a build failure). The rebuild effect
+  // assigns it on every run, so it always builds the current design.
+  const retryBuildRef = useRef(null);
+  // Fix round 2: the latest failed build ({ generation, message }) or null.
+  // A successful commit clears it and notifies the parent with null, so
+  // the parent's error state is never stale.
+  const lastBuildErrorRef = useRef(null);
   const designRef = useRef(design);
   const dispatchRef = useRef(dispatch);
   const popupRef = useRef(null);
@@ -1137,10 +1616,12 @@ export default function DesignerViewport3D({
     selectionRef.current = selection;
     multiSelectionRef.current = multiSelection;
     onFloorCenterChangeRef.current = onFloorCenterChange;
+    onFirstFrameRenderedRef.current = onFirstFrameRendered;
+    onSceneBuildErrorRef.current = onSceneBuildError;
     designRef.current = design;
     dispatchRef.current = dispatch;
     popupAnchorRef.current = popupAnchorForSelection(selection, design);
-  }, [selection, multiSelection, design, dispatch, onFloorCenterChange]);
+  }, [selection, multiSelection, design, dispatch, onFloorCenterChange, onFirstFrameRendered, onSceneBuildError]);
   // ---- setup: once per mount ----
   useEffect(() => {
     const mount = mountRef.current;
@@ -1186,25 +1667,269 @@ export default function DesignerViewport3D({
 
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.maxPolarAngle = Math.PI / 2 - 0.02;
+    // Inert until the ResizeObserver reports a real size (applySize
+    // enables it for orbit-driven modes on show): the pane may start
+    // hidden, and a hidden pane's controls must never capture a
+    // pointer (orbitControlsEnabledFor).
+    controls.enabled = false;
     controls.update();
     controlsRef.current = controls;
+    // FR11: any user camera gesture marks the camera touched, so
+    // the hidden->visible transition never yanks a camera the user
+    // positioned. OrbitControls fires 'start' only from its pointer
+    // handlers — programmatic update()/framing never fires it.
+    const markCameraTouched = () => {
+      cameraTouchedRef.current = true;
+    };
+    controls.addEventListener("start", markCameraTouched);
 
     // Walk/Fly's mouse-look + keyboard movement. Lives alongside OrbitControls
     // for the whole mount; only one of the two is ever driven per frame (see
     // animate() below), selected by cameraModeRef.
     const pointerLockControls = new PointerLockControls(camera, renderer.domElement);
     pointerLockControlsRef.current = pointerLockControls;
+    lockEffectAliveRef.current = true;
+
+    // Release the canvas lock without ever throwing out of the
+    // lock path. exitPointerLock is document-wide, but this is
+    // only called when our canvas holds the lock (or is believed
+    // to by the authoritative pointerLockElement read), so it
+    // can only release our own lock.
+    const releaseLock = () => {
+      try {
+        pointerLockControls.unlock();
+      } catch {
+        // exitPointerLock unavailable — the browser's own Esc
+        // exit still settles the slot via the unlock observation.
+      }
+    };
+
+    // Judge a lock the browser actually granted. Serialization
+    // (FR9) makes attribution sound: with at most one native
+    // request outstanding, a lock landing while `gen` is the
+    // outstanding request can only be that request's
+    // acquisition. Accept only if the standing intent is still
+    // this generation AND the current state still wants it
+    // (Walk/Fly, pane visible). A delayed success landing after
+    // Escape, a mode switch, or a hide finds its intent
+    // invalidated or superseded — release it and hold the slot
+    // in "releasing" until the unlock is observed, so a queued
+    // intent never issues a native request into a half-released
+    // lock (acquisition-release reconciliation). The unlock
+    // observation that follows resets first-person input state.
+    const judgeAcquisition = (gen) => {
+      const mode = cameraModeRef.current;
+      const eligible =
+        wantedLockGenRef.current === gen && (mode === "walk" || mode === "fly") && paneVisibleRef.current;
+      if (wantedLockGenRef.current === gen) wantedLockGenRef.current = null;
+      if (eligible) {
+        lockSlotRef.current = null;
+        acceptedLockGenRef.current = gen;
+        pointerLockedRef.current = true;
+        setPointerLocked(true);
+        setLockFailed(false);
+        return;
+      }
+      lockSlotRef.current = { state: "releasing", gen };
+      releaseLock();
+    };
+
+    // Issue the standing intent's native request when the slot
+    // is free. Called after every reconciliation; a no-op while
+    // a request is outstanding/releasing, while a lock is held,
+    // or when the current state would reject the acquisition.
+    const pumpLockQueue = () => {
+      if (lockSlotRef.current !== null) return;
+      if (acceptedLockGenRef.current !== null) return;
+      const gen = wantedLockGenRef.current;
+      if (gen === null) return;
+      const mode = cameraModeRef.current;
+      if ((mode !== "walk" && mode !== "fly") || !paneVisibleRef.current) return;
+      issueNativeRequest(gen);
+    };
+
+    // Terminal failure settlement (promise rejection,
+    // pointerlockerror on an event-settled request, sync throw):
+    // free the slot, report failure only if this generation is
+    // still the standing intent (a stale rejection must not
+    // brand the next Walk entry "unavailable"), then issue any
+    // queued intent. A pumped request can fail for lack of
+    // transient user activation (the click that queued it is
+    // spent by the time it issues): it lands here exactly like
+    // a direct rejection — standing intent branded unavailable,
+    // prompt left clickable for a user retry, and no automatic
+    // retry loop (the pump only issues while an intent stands,
+    // and failure clears it).
+    const settleRequestFailure = (gen) => {
+      const slot = lockSlotRef.current;
+      if (slot?.state !== "outstanding" || slot.gen !== gen) return;
+      lockSlotRef.current = null;
+      if (wantedLockGenRef.current === gen) {
+        wantedLockGenRef.current = null;
+        setLockFailed(true);
+      }
+      pumpLockQueue();
+    };
+
+    // Promise resolution: the acquisition is judged here if the
+    // change event has not judged it yet (the browser sets
+    // pointerLockElement before either signal is delivered, so
+    // a held lock at resolve time is this request's). A resolve
+    // with no lock held reconciles as no-acquisition (already
+    // exited — not a failure). A resolve for an
+    // already-reconciled generation is a no-op, so a stale
+    // success can never release a newer lock.
+    const onRequestResolved = (gen) => {
+      if (!lockEffectAliveRef.current) {
+        // Post-unmount settlement: write no state; release a
+        // lock the browser granted to the detached canvas.
+        if (renderer.domElement.ownerDocument.pointerLockElement === renderer.domElement) releaseLock();
+        return;
+      }
+      const slot = lockSlotRef.current;
+      if (slot?.state !== "outstanding" || slot.gen !== gen) return;
+      if (renderer.domElement.ownerDocument.pointerLockElement === renderer.domElement) {
+        judgeAcquisition(gen);
+        return;
+      }
+      lockSlotRef.current = null;
+      if (wantedLockGenRef.current === gen) wantedLockGenRef.current = null;
+      pumpLockQueue();
+    };
+
+    // Pointer-lock request that can never trap the user or throw:
+    // requestPointerLock returns a promise in modern Chrome, and
+    // PointerLockControls.lock() discards it — a rejection (wrong
+    // document, permissions, automation) surfaced as an uncaught
+    // WrongDocumentError and, with the prompt overlay covering the
+    // mode buttons, left Walk un-leavable (FR7 live defect). Request
+    // directly on the same element PointerLockControls watches, catch
+    // the rejection, and record the failure so the overlay can say
+    // lock is unavailable while mode switching stays reachable.
+    // Legacy browsers return undefined and signal failure via
+    // pointerlockerror instead — the error listener below settles
+    // the slot on that path too, so serialization never wedges.
+    // FR10: the slot records the settlement kind. It starts as
+    // "event" and is upgraded to "promise" synchronously when
+    // the call returns a promise — no event can interleave
+    // synchronous JS, so the kind is always settled before any
+    // pointerlockerror could be delivered. A promise-backed
+    // request then settles on its promise alone; the redundant
+    // pointerlockerror the browser also fires for it must not
+    // settle it early, nor the next generation pumped by its
+    // rejection.
+    const issueNativeRequest = (gen) => {
+      lockSlotRef.current = { state: "outstanding", gen, settlement: "event" };
+      try {
+        const pending = renderer.domElement.requestPointerLock();
+        if (pending && typeof pending.then === "function") {
+          const slot = lockSlotRef.current;
+          if (slot?.state === "outstanding" && slot.gen === gen) slot.settlement = "promise";
+          pending.then(
+            () => onRequestResolved(gen),
+            () => settleRequestFailure(gen),
+          );
+        }
+      } catch {
+        settleRequestFailure(gen);
+      }
+    };
+
     const onPointerLockChange = () => {
-      const locked = pointerLockControls.isLocked;
-      pointerLockedRef.current = locked;
-      setPointerLocked(locked);
+      // Authoritative acquisition state is the document's lock
+      // element, not event ordering (FR8): PointerLockControls
+      // dispatches lock/unlock BEFORE assigning isLocked, so
+      // reading isLocked inside this handler observes the
+      // pre-transition value — the fence below must judge the
+      // element the browser actually locked.
+      const locked = renderer.domElement.ownerDocument.pointerLockElement === renderer.domElement;
+      if (locked) {
+        const slot = lockSlotRef.current;
+        if (slot?.state === "outstanding") {
+          judgeAcquisition(slot.gen);
+        } else if (slot?.state === "releasing") {
+          // Notification for an acquisition already judged and
+          // being released; the unlock observation frees the slot.
+        } else if (acceptedLockGenRef.current !== null) {
+          // Duplicate or stale notification for the lock already
+          // owned (e.g. a delayed release notification delivered
+          // after a newer lock was accepted): the held lock
+          // stands — never reset or release it here.
+        } else if (wantedLockGenRef.current !== null) {
+          // Defensive: a lock with no outstanding request (a
+          // late acquisition whose request reconciled early).
+          // Attribute it to the standing intent and judge it;
+          // serialization makes this unreachable in spec order.
+          judgeAcquisition(wantedLockGenRef.current);
+        } else {
+          // A lock nobody here asked for: release it rather than
+          // trap the cursor, reconciling through the unlock
+          // observation like any judged release.
+          lockSlotRef.current = { state: "releasing", gen: null };
+          releaseLock();
+        }
+        return;
+      }
+      acceptedLockGenRef.current = null;
+      pointerLockedRef.current = false;
+      setPointerLocked(false);
       // See resetFirstPersonInputState's own doc comment: losing lock while
       // still in Walk/Fly can't rely on a matching keyup ever arriving for
       // whatever was held.
-      if (!locked) resetFirstPersonInputState(moveStateRef, flyVelocityRef, sprintHeldSinceMsRef);
+      resetFirstPersonInputState(moveStateRef, flyVelocityRef, sprintHeldSinceMsRef);
+      // An unlock observation reconciles a judged release. An
+      // outstanding request is NOT reconciled here: a delayed
+      // release notification for an older lock can arrive while
+      // a newer request is in flight, and that request's own
+      // settlement decides its outcome.
+      if (lockSlotRef.current?.state === "releasing") lockSlotRef.current = null;
+      pumpLockQueue();
     };
     pointerLockControls.addEventListener("lock", onPointerLockChange);
     pointerLockControls.addEventListener("unlock", onPointerLockChange);
+
+    // Legacy failure signal. Attribution rule (FR10): the
+    // generation-less error settles ONLY a currently-outstanding
+    // request that is awaiting event settlement (legacy void
+    // return) and has not already been settled by a change
+    // event — a change-settled request is no longer outstanding,
+    // so its slot state already fences it. A promise-backed
+    // request is never settled here: its error is the redundant
+    // second signal of a request whose promise is the sole
+    // settlement authority, and attributing it to whatever
+    // generation occupies the slot at arrival is exactly the
+    // FR9 P2 (rejection settles A, pumps B, A's error settles
+    // B). For void requests the attribution is sound by
+    // serialization: at most one native request is outstanding,
+    // a void request emits exactly one failure signal, and
+    // signals arrive in request order — an error arriving while
+    // void request B is outstanding is B's own, never a leftover
+    // from A (A's single signal was consumed settling A).
+    const onPointerLockError = () => {
+      const slot = lockSlotRef.current;
+      if (slot?.state === "outstanding" && slot.settlement === "event") settleRequestFailure(slot.gen);
+    };
+    renderer.domElement.ownerDocument.addEventListener("pointerlockerror", onPointerLockError);
+
+    const requestLock = () => {
+      if (pointerLockControls.isLocked || acceptedLockGenRef.current !== null) return;
+      // Never even ask from a state that would reject the
+      // acquisition: first-person mode + visible pane only.
+      const mode = cameraModeRef.current;
+      if ((mode !== "walk" && mode !== "fly") || !paneVisibleRef.current) return;
+      // Coalesce a duplicate intent: if the outstanding native
+      // request already answers the standing intent, there is
+      // nothing new to ask for (FR9 serialization).
+      const slot = lockSlotRef.current;
+      if (slot?.state === "outstanding" && wantedLockGenRef.current === slot.gen) return;
+      // New intent generation. If the slot is busy (an older
+      // request still outstanding or releasing), the intent
+      // queues and pumpLockQueue issues it at reconciliation —
+      // never a second overlapping native request.
+      wantedLockGenRef.current = ++lockGenRef.current;
+      pumpLockQueue();
+    };
+    requestLockRef.current = requestLock;
 
     // WASD + arrows drive Walk/Fly movement; Space/Shift move up/down in Fly.
     // Window-level (not mount-level) so releasing a key never gets "stuck" if
@@ -1237,6 +1962,15 @@ export default function DesignerViewport3D({
     };
     const onKeyDown = (e) => {
       const mode = cameraModeRef.current;
+      // Escape always leaves Walk/Fly for Orbit (FR7): while locked,
+      // the browser consumes the first Escape to exit pointer lock;
+      // the next Escape reaches here and switches modes, so Walk can
+      // never be a dead end even when lock is unavailable. Mode
+      // switching must never depend on lock success/exit events.
+      if (e.key === "Escape" && (mode === "walk" || mode === "fly")) {
+        setCameraModeRef.current?.("orbit");
+        return;
+      }
       if ((mode !== "walk" && mode !== "fly") || !pointerLockedRef.current) return;
       if (isTypingTarget(document.activeElement)) return;
       if (setMoveKey(e.code, true)) {
@@ -1353,13 +2087,35 @@ export default function DesignerViewport3D({
     // one number for "how big is this canvas" to go stale.
     const rendererSizeVec = new THREE.Vector2();
 
-    /** Screen-space (canvas-relative CSS px) box the gizmo currently renders into, or null before the first resize. */
-    const gizmoScreenRect = () => {
+    /**
+     * The canvas sub-rectangle currently on screen (FR7), in canvas
+     * CSS px with y from the BOTTOM (three convention), or the full
+     * canvas when the rect is degenerate/offscreen — picking and the
+     * gizmo must agree with the strip the animate loop renders into.
+     */
+    const currentVisibleRect = () => {
+      const vis = visibleRectFrom(
+        renderer.domElement.getBoundingClientRect(),
+        window.innerWidth,
+        window.innerHeight,
+      );
+      if (vis && !vis.offscreen) return vis;
       renderer.getSize(rendererSizeVec);
       const w = rendererSizeVec.x;
       const h = rendererSizeVec.y;
-      if (!(w > 0) || !(h > 0)) return null;
-      return { left: w - VIEWCUBE_SIZE_PX - VIEWCUBE_MARGIN_PX, top: VIEWCUBE_MARGIN_PX, size: VIEWCUBE_SIZE_PX };
+      return { x: 0, y: 0, w, h, fullW: w, fullH: h };
+    };
+
+    /** Screen-space (canvas-relative CSS px) box the gizmo currently renders into, or null before the first resize. */
+    const gizmoScreenRect = () => {
+      const vis = currentVisibleRect();
+      if (!(vis.w > 0) || !(vis.h > 0)) return null;
+      const topFromCanvasTop = vis.fullH - vis.y - vis.h;
+      return {
+        left: vis.x + vis.w - VIEWCUBE_SIZE_PX - VIEWCUBE_MARGIN_PX,
+        top: topFromCanvasTop + VIEWCUBE_MARGIN_PX,
+        size: VIEWCUBE_SIZE_PX,
+      };
     };
 
     /**
@@ -1396,8 +2152,19 @@ export default function DesignerViewport3D({
     const applyGizmoAction = (action) => {
       if (!action) return;
       const target = controls.target;
-      if (action.type === "compass") snapToCompassDirection(camera, controls, target, action.direction);
-      else if (action.type === "face") snapToFaceNormal(camera, controls, target, action.normal);
+      // FR12 (FR11 verdict P2-2): a ViewCube snap is explicit user
+      // camera positioning that never fires OrbitControls' 'start'
+      // — mark it touched so the entry reframe cannot overwrite
+      // the snapped pose on a later hide/show.
+      if (action.type === "compass") {
+        if (snapToCompassDirection(camera, controls, target, action.direction)) {
+          cameraTouchedRef.current = true;
+        }
+      } else if (action.type === "face") {
+        if (snapToFaceNormal(camera, controls, target, action.normal)) {
+          cameraTouchedRef.current = true;
+        }
+      }
     };
 
     // Pin the size popup above the selection: project its world anchor to
@@ -1417,10 +2184,28 @@ export default function DesignerViewport3D({
       anchorVec.set(anchor.x, anchor.y, anchor.z).project(camera);
       const onScreen = anchorVec.z < 1 && Math.abs(anchorVec.x) <= 1 && Math.abs(anchorVec.y) <= 1;
       el.style.visibility = onScreen ? "visible" : "hidden";
-      const px = ((anchorVec.x + 1) / 2) * w;
-      const py = ((1 - anchorVec.y) / 2) * h;
+      // NDC maps to the VISIBLE strip (FR7): the camera aspect and
+      // viewport track the on-screen sub-rectangle, so pane pixels
+      // are strip-relative, offset by the strip's canvas position.
+      const vis = currentVisibleRect();
+      const px = vis.x + ((anchorVec.x + 1) / 2) * vis.w;
+      const py = vis.fullH - vis.y - vis.h + ((1 - anchorVec.y) / 2) * vis.h;
       el.style.transform = `translate(${px}px, ${py}px) translate(-50%, -100%)`;
     };
+
+    // Fix round 1 (PR #850, verdict P1), extended in fix round 2 with
+    // scene-ready gating (re-review finding A): one-shot visibility
+    // generation for the "first frame rendered" signal. Armed by the
+    // ResizeObserver below when the pane becomes visible; fired from the
+    // animate loop right after a real renderer.render() — never on a
+    // timer, and a stale generation (hidden again before any frame
+    // rendered) can never clear a later switch's overlay. Fix round 2:
+    // the signal additionally waits for the scene for the CURRENT
+    // design/modelEpoch to have committed (noteBuildRequested /
+    // noteBuildCommitted in the rebuild effect below), so a render of an
+    // older/empty scene stays silent. Shared with the rebuild effect via
+    // firstFrameSignalRef (one signal per mount).
+    const firstFrameSignal = firstFrameSignalRef.current;
 
     const lastTarget = { x: NaN, z: NaN };
     lastFrameTimeRef.current = performance.now();
@@ -1449,6 +2234,53 @@ export default function DesignerViewport3D({
       // reopenable "if actual post-D2 trace warrants it" — this trace does.
       if (mount.clientWidth === 0 || mount.clientHeight === 0) return;
 
+      // Fix round 7 (FR6 live recheck defect 1): the canvas can be
+      // TALLER than the window — on current main the designer layout
+      // row takes the tallest child's height (~2950px in process
+      // mode), so only the top strip of the canvas is on screen and a
+      // plant framed at canvas center sits below the fold (sky-only
+      // entry frame on the FCCU plot plan; Maplewood's shorter
+      // home-mode palette fit the window, so it framed fine). Render
+      // into the canvas's VISIBLE sub-rectangle and keep the camera
+      // aspect synced to it, so framing, picking, and the gizmo all
+      // agree with what the user can actually see. A degenerate rect
+      // (no layout size yet) falls back to the full canvas; a canvas
+      // scrolled fully off-screen skips the render like a hidden pane
+      // (before the paint gate, so the skip is never consumed).
+      const visRect = visibleRectFrom(
+        renderer.domElement.getBoundingClientRect(),
+        window.innerWidth,
+        window.innerHeight,
+      );
+      if (visRect?.offscreen) return;
+      const vis = visRect || {
+        x: 0,
+        y: 0,
+        w: mount.clientWidth,
+        h: mount.clientHeight,
+        fullW: mount.clientWidth,
+        fullH: mount.clientHeight,
+      };
+      const visAspect = vis.w / vis.h;
+      if (Math.abs(camera.aspect - visAspect) > 1e-6) {
+        camera.aspect = visAspect;
+        camera.updateProjectionMatrix();
+      }
+
+      // Fix round 3 (PR #850, live-check defect 2026-12-12): paint gate.
+      // The first animation frame after the pane becomes visible must
+      // not render: animation callbacks run BEFORE the frame's paint, so
+      // rendering here (first full-size render = seconds of shader
+      // compiles/uploads) blocked the very paint that would have shown
+      // the loading overlay, and the first-frame signal then removed it
+      // unseen. Skipping this one frame lets it reach its paint step
+      // with the overlay in the DOM — a paint opportunity, not proof a
+      // paint reached the screen (see paintYield.js); rendering resumes
+      // next frame. The gate sits AFTER the hidden-pane
+      // return above, so frames skipped while hidden never consume the
+      // paint skip (#851 composition: keep this ordering).
+      if (!firstFrameSignal.noteAnimationFrame()) return;
+
       const mode = cameraModeRef.current;
       if (mode === "walk" || mode === "fly") {
         if (pointerLockedRef.current) {
@@ -1470,11 +2302,39 @@ export default function DesignerViewport3D({
           pointerLockControls.moveRight(step.rightDistance);
           if (mode === "walk") camera.position.y = WALK_EYE_HEIGHT_IN;
           else camera.position.y += step.upDistance;
+          // FR12 (FR11 verdict P2-2): first-person movement is user
+          // camera positioning — a pending entry obligation must
+          // not re-pose a camera the user has walked somewhere.
+          if (step.forwardDistance !== 0 || step.rightDistance !== 0 || step.upDistance !== 0) {
+            cameraTouchedRef.current = true;
+          }
         }
       } else {
         controls.update();
       }
+      // Render into the visible strip only (FR7): viewport + scissor
+      // confine the frame to the on-screen sub-rectangle, so the
+      // framed model lands where the user is looking even when the
+      // canvas extends past the window. Full-canvas when the whole
+      // canvas is visible (vis == full), which keeps the common case
+      // byte-identical to the pre-FR7 render.
+      const stripActive = vis.w < vis.fullW || vis.h < vis.fullH;
+      if (stripActive) {
+        renderer.setScissorTest(true);
+        renderer.setScissor(vis.x, vis.y, vis.w, vis.h);
+        renderer.setViewport(vis.x, vis.y, vis.w, vis.h);
+      }
       renderer.render(threeScene, camera);
+      // Fix round 1 (PR #850, verdict P1), gated on scene readiness in
+      // fix round 2 (re-review finding A): the overlay clears from THIS
+      // render — a real frame reached the canvas after the pane became
+      // visible — not from elapsed frame opportunities, and only when the
+      // rendered frame shows the scene for the CURRENT design/modelEpoch:
+      // the signal stays silent while a rebuild is pending or has failed,
+      // so an older/empty scene can never clear a later switch. The
+      // one-shot generation makes the signal fire at most once per
+      // visibility.
+      firstFrameSignal.noteFrameRendered(() => onFirstFrameRenderedRef.current?.());
       // ViewCube gizmo, Orbit/Dollhouse only — Walk/Fly have no on-screen
       // widget to click while the pointer is locked. Scissored into a corner
       // of the SAME renderer/canvas rather than a second WebGL context; the
@@ -1491,15 +2351,23 @@ export default function DesignerViewport3D({
           gizmoCamera.position.copy(dir.multiplyScalar(VIEWCUBE_CAMERA_DISTANCE));
           gizmoCamera.up.copy(camera.up);
           gizmoCamera.lookAt(0, 0, 0);
-          const vx = mw - VIEWCUBE_SIZE_PX - VIEWCUBE_MARGIN_PX;
-          const vy = mh - VIEWCUBE_SIZE_PX - VIEWCUBE_MARGIN_PX; // Three.js viewport/scissor Y is measured from the BOTTOM
+          // Gizmo sits in the VISIBLE strip's top-right (FR7), which
+          // is the canvas top-right when the whole canvas is visible.
+          const vx = vis.x + vis.w - VIEWCUBE_SIZE_PX - VIEWCUBE_MARGIN_PX;
+          const vy = vis.y + vis.h - VIEWCUBE_SIZE_PX - VIEWCUBE_MARGIN_PX; // Three.js viewport/scissor Y is measured from the BOTTOM
           renderer.setScissorTest(true);
           renderer.setScissor(vx, vy, VIEWCUBE_SIZE_PX, VIEWCUBE_SIZE_PX);
           renderer.setViewport(vx, vy, VIEWCUBE_SIZE_PX, VIEWCUBE_SIZE_PX);
           renderer.render(gizmoScene, gizmoCamera); // autoClear wipes color+depth within the scissor rect only
           renderer.setScissorTest(false);
           renderer.setViewport(0, 0, mw, mh);
+        } else if (stripActive) {
+          renderer.setScissorTest(false);
+          renderer.setViewport(0, 0, mw, mh);
         }
+      } else if (stripActive) {
+        renderer.setScissorTest(false);
+        renderer.setViewport(0, 0, mw, mh);
       }
       placePopup();
       // Report the orbit target only when it actually moves (not every frame).
@@ -1519,7 +2387,13 @@ export default function DesignerViewport3D({
     const castFrom = (e) => {
       const r = renderer.domElement.getBoundingClientRect();
       if (!(r.width > 0) || !(r.height > 0)) return false;
-      ndc.set(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
+      // Strip-relative NDC (FR7): the render viewport is the canvas's
+      // visible sub-rectangle, so pointer pixels map through it, not
+      // the full canvas — otherwise picks land offset by the strip.
+      const vis = currentVisibleRect();
+      const px = e.clientX - r.left - vis.x;
+      const py = e.clientY - r.top - (vis.fullH - vis.y - vis.h);
+      ndc.set((px / vis.w) * 2 - 1, -(py / vis.h) * 2 + 1);
       camera.updateMatrixWorld(); // see pickAt: never trust last frame's matrices
       raycaster.setFromCamera(ndc, camera);
       return true;
@@ -1547,13 +2421,23 @@ export default function DesignerViewport3D({
     // listener on the canvas, so an entity drag can claim the gesture
     // (stopPropagation) before the camera starts orbiting.
     const onPointerDown = (e) => {
+      // Hidden pane: the ResizeObserver is asynchronous, so a late
+      // event can arrive after a hide was processed. In-flight drags
+      // were already ended by endActiveDragsOnHide, so returning
+      // loses no cleanup — and no gesture (or pointer-lock request)
+      // may start on a hidden pane.
+      if (!paneVisibleRef.current) return;
       // Walk/Fly are navigation-only: no entity picking or dragging while
       // first-person controls are active. A click either requests pointer
       // lock (mouse-look starts) or, if already locked, does nothing — the
       // pointer is hidden and pinned to the pane center, so a "click" no
       // longer corresponds to a screen position a raycast should trust.
       if (cameraModeRef.current === "walk" || cameraModeRef.current === "fly") {
-        if (!pointerLockedRef.current && e.button === 0) pointerLockControls.lock();
+        if (!pointerLockedRef.current && e.button === 0) requestLock();
+        // Never let a first-person press reach OrbitControls: it is
+        // disabled in these modes, and claiming the event here keeps
+        // its pointer-capture path out of the gesture entirely.
+        e.stopPropagation();
         return;
       }
       // ViewCube gizmo claims any press inside its on-screen box before
@@ -1594,6 +2478,7 @@ export default function DesignerViewport3D({
       e.stopPropagation();
     };
     const onPointerMove = (e) => {
+      if (!paneVisibleRef.current) return;
       if (cameraModeRef.current === "walk" || cameraModeRef.current === "fly") return;
       if (gizmoDragRef.current) {
         const gd = gizmoDragRef.current;
@@ -1604,6 +2489,9 @@ export default function DesignerViewport3D({
         if (!gd.moved && Math.hypot(dx, dy) > 3) gd.moved = true;
         if (gd.moved) {
           orbitCameraByDrag(camera, controls, controls.target, dx, dy);
+          // FR12 (FR11 verdict P2-2): orbiting via the ViewCube is
+          // user camera positioning with no OrbitControls 'start'.
+          cameraTouchedRef.current = true;
           gd.x = e.clientX;
           gd.y = e.clientY;
         }
@@ -1631,11 +2519,15 @@ export default function DesignerViewport3D({
         // already released (or never captured); nothing to undo
       }
       dragRef.current = null;
-      controls.enabled = true;
+      // Restore through the helper, never a bare true: a drag ending
+      // after a hide or mode change must not re-enable controls the
+      // helper says stay inert (FR5 verdict advisory).
+      controls.enabled = orbitControlsEnabledFor(cameraModeRef.current, paneVisibleRef.current);
       e.stopPropagation();
       return true;
     };
     const onPointerUp = (e) => {
+      if (!paneVisibleRef.current) return;
       if (cameraModeRef.current === "walk" || cameraModeRef.current === "fly") return;
       if (gizmoDragRef.current) {
         const gd = gizmoDragRef.current;
@@ -1645,7 +2537,7 @@ export default function DesignerViewport3D({
         } catch {
           // already released (or never captured); nothing to undo
         }
-        controls.enabled = true;
+        controls.enabled = orbitControlsEnabledFor(cameraModeRef.current, paneVisibleRef.current);
         if (!gd.moved) applyGizmoAction(gd.action);
         e.stopPropagation();
         return;
@@ -1663,10 +2555,11 @@ export default function DesignerViewport3D({
       }
     };
     const onPointerCancel = (e) => {
+      if (!paneVisibleRef.current) return;
       pressAt = null;
       if (gizmoDragRef.current) {
         gizmoDragRef.current = null;
-        controls.enabled = true;
+        controls.enabled = orbitControlsEnabledFor(cameraModeRef.current, paneVisibleRef.current);
       }
       endEntityDrag(e);
     };
@@ -1674,16 +2567,187 @@ export default function DesignerViewport3D({
     mount.addEventListener("pointermove", onPointerMove);
     mount.addEventListener("pointerup", onPointerUp, true);
     mount.addEventListener("pointercancel", onPointerCancel, true);
+    // FR12 (FR11 verdict P2-2): pointer-lock mouse-look rotates the
+    // camera inside PointerLockControls, invisible to the
+    // OrbitControls 'start' provenance. Any mouse movement while
+    // locked is the user aiming the camera — mark it touched so a
+    // pending entry obligation never re-poses over their aim.
+    const onLockedMouseMove = () => {
+      if (pointerLockedRef.current) cameraTouchedRef.current = true;
+    };
+    renderer.domElement.ownerDocument.addEventListener("mousemove", onLockedMouseMove);
 
     // A ResizeObserver, not a window resize listener: toggling this pane's
     // CSS visibility (2D-only <-> split <-> 3D-only) and dragging the split
     // divider both change this element's size without the window itself
     // resizing, and a window-only listener would miss both.
+    let wasHidden = true; // the pane may start hidden (2D-only on mount)
+    // End any in-flight entity/gizmo drag without throwing: a hide
+    // mid-gesture (escape to 2D during a build) must not leave a drag
+    // armed or a pointer captured on a display:none element.
+    const endActiveDragsOnHide = () => {
+      pressAt = null;
+      if (dragRef.current) {
+        try {
+          mount.releasePointerCapture(dragRef.current.pointerId);
+        } catch {
+          // already released (or never captured); nothing to undo
+        }
+        dragRef.current = null;
+      }
+      gizmoDragRef.current = null;
+    };
     const applySize = (w, h) => {
-      if (!(w > 0) || !(h > 0)) return; // a hidden (display:none) pane reports 0x0 — skip, don't corrupt the camera
-      camera.aspect = w / h;
-      camera.updateProjectionMatrix();
+      if (!(w > 0) || !(h > 0)) {
+        wasHidden = true; // a hidden (display:none) pane reports 0x0 — skip, don't corrupt the camera
+        paneVisibleRef.current = false;
+        // Inert while hidden: a late pointer event must never reach
+        // OrbitControls' unguarded setPointerCapture with a pointer
+        // the hide already cancelled (the escape-mid-build
+        // InvalidStateErrors). Drags end here, not on some later
+        // pointerup that may never arrive.
+        endActiveDragsOnHide();
+        // A hide ends any pointer-lock session (FR8 fence): the
+        // standing intent is invalidated so an acquisition still
+        // in flight is released when it lands, not accepted into
+        // a hidden pane (FR9: the outstanding native request
+        // itself is not cancelled — it reconciles on settlement,
+        // and hiding never waits on it); a lock already held is
+        // released now rather than left to whatever the browser
+        // does with a display:none element. The unlock event
+        // resets input state.
+        wantedLockGenRef.current = null;
+        // Release by document ownership, not isLocked: a
+        // resolve-judged acquisition (FR9) sets accepted before
+        // the change event that flips isLocked, so isLocked can
+        // read false while the canvas genuinely holds the lock.
+        if (renderer.domElement.ownerDocument.pointerLockElement === renderer.domElement) releaseLock();
+        controls.enabled = false;
+        // Fix round 1 (PR #850, verdict P1): a hide discards any pending
+        // first-frame generation, so a stale callback can never clear a
+        // later switch's overlay.
+        firstFrameSignal.noteBecameHidden();
+        return;
+      }
+      paneVisibleRef.current = true;
+      // FR11: setSize BEFORE measuring. Real three writes the
+      // canvas CSS size synchronously, so the rect measured after
+      // setSize is the pane the user actually sees. Measuring first
+      // read the stale pre-show canvas (the 800x600 fallback the
+      // hidden pane was created at), fitted distance at that wrong
+      // aspect, then consumed wasHidden — the animate loop synced
+      // aspect afterwards but never refit distance, leaving the
+      // unit cropped out on first entry (Jason's 2026-12-13 fail).
       renderer.setSize(w, h);
+      // Aspect tracks the VISIBLE strip (FR7), matching the animate
+      // loop's per-frame sync: framing fits what the user can see.
+      const vis = visibleRectFrom(
+        renderer.domElement.getBoundingClientRect(),
+        window.innerWidth,
+        window.innerHeight,
+      );
+      camera.aspect = vis && !vis.offscreen ? vis.w / vis.h : w / h;
+      camera.updateProjectionMatrix();
+      if (wasHidden) {
+        controls.enabled = orbitControlsEnabledFor(cameraModeRef.current, true);
+        const entryMode = cameraModeRef.current;
+        const entryBuilt = builtRef.current;
+        if (entryBuilt?.floor && framedForKeyRef.current !== UNFRAMED) {
+          const staleFraming =
+            framedWhileHiddenRef.current || boundsMovedSince(framedBoundsRef.current, entryBuilt);
+          if (entryMode === "orbit" || entryMode === "dollhouse") {
+            if (staleFraming && !cameraTouchedRef.current) {
+              // Entry reframe (FR11): the framing landed hidden at
+              // the fallback aspect, or same-identity edits moved
+              // the bounds since framing, and the user has not
+              // moved the camera since. Frame the CURRENT bounds
+              // at the true visible aspect so the whole design is
+              // in the frustum on first paint. A touched camera
+              // falls through to the FR7 distance-only refit.
+              const framedEntry =
+                entryMode === "dollhouse"
+                  ? frameDollhouseOnModel(camera, controls, entryBuilt)
+                  : frameCameraOnModel(camera, controls, entryBuilt);
+              if (framedEntry) recordFraming(entryBuilt);
+            }
+          } else if (framedWhileHiddenRef.current) {
+            // Walk/Fly pose was applied while hidden — the user
+            // never saw or moved in it (controls are inert hidden,
+            // pointer lock releases on hide). Re-pose on current
+            // bounds so Walk starts facing the unit (FR11).
+            const pose = walkStartPose(entryBuilt, {
+              heightIn: entryMode === "fly" ? FLY_START_HEIGHT_IN : WALK_EYE_HEIGHT_IN,
+            });
+            if (pose) {
+              camera.position.set(pose.position.x, pose.position.y, pose.position.z);
+              camera.lookAt(pose.lookAt.x, pose.lookAt.y, pose.lookAt.z);
+              recordFraming(entryBuilt);
+            }
+          }
+          // FR12 (FR11 verdict P2-1): everything above judged the
+          // PREVIOUS committed build. If a same-identity rebuild is
+          // still unresolved (the user edited in 2D and switched
+          // before it committed), the entry obligation is not
+          // discharged by framing stale bounds — carry it to the
+          // build commit, which resolves it against the current
+          // bounds before the first-frame signal. Generation-bound:
+          // a superseded build never resolves it, the surviving
+          // build does. A touched camera records no obligation.
+          // FR13: "unresolved" includes a build that already FAILED
+          // (state "failed") — its recovery commit is still owed
+          // the entry framing, so the show records the obligation
+          // against the failed generation and the Retry (or a
+          // superseding build) discharges it.
+          const unresolvedBuild = pendingBuildRef.current;
+          if (
+            unresolvedBuild &&
+            unresolvedBuild.autoFitKey === framedForKeyRef.current &&
+            !cameraTouchedRef.current
+          ) {
+            pendingEntryFramingRef.current = {
+              generation: unresolvedBuild.generation,
+              autoFitKey: unresolvedBuild.autoFitKey,
+              staleAtShow: staleFraming,
+            };
+          }
+        }
+        // Framing may have landed while hidden, fitted to the
+        // full-canvas aspect. If the visible aspect differs
+        // materially, refit the camera DISTANCE along its current
+        // view direction (target and direction untouched) so the
+        // framed model fits the strip now on screen (FR7). Orbit
+        // modes only — Walk/Fly poses are eye-height spawns, not
+        // fits. Runs only on the hidden->visible transition, never
+        // on plain resizes, so it cannot fight a user's zoom.
+        const mode = cameraModeRef.current;
+        if (
+          (mode === "orbit" || mode === "dollhouse") &&
+          framedForKeyRef.current !== UNFRAMED &&
+          framedAspectRef.current != null &&
+          builtRef.current?.floor &&
+          Math.abs(camera.aspect - framedAspectRef.current) / framedAspectRef.current > 0.05
+        ) {
+          const built = builtRef.current;
+          const target = controls.target;
+          const radius = boundsRadiusFromTarget(built, target);
+          const dist = fitDistanceForRadius(radius, camera.fov, camera.aspect);
+          const dir = camera.position.clone().sub(target).normalize();
+          camera.position.copy(target).addScaledVector(dir, dist);
+          camera.far = Math.max(24000, (dist + radius) * 4);
+          camera.updateProjectionMatrix();
+          controls.update();
+          framedAspectRef.current = camera.aspect;
+        }
+        framedWhileHiddenRef.current = false;
+        // This pane just became visible (2D -> 3D or 2D -> Split). Arm a
+        // new one-shot generation; the animate loop fires it from the
+        // first renderer.render() after this point. (The previous
+        // implementation inferred "rendered" from two bare
+        // requestAnimationFrame callbacks, which prove only that frame
+        // opportunities elapsed — not that the scene reached the canvas.)
+        wasHidden = false;
+        firstFrameSignal.noteBecameVisible();
+      }
     };
     const resizeObserver = new ResizeObserver((entries) => {
       const entry = entries[0];
@@ -1700,11 +2764,28 @@ export default function DesignerViewport3D({
       mount.removeEventListener("pointermove", onPointerMove);
       mount.removeEventListener("pointerup", onPointerUp, true);
       mount.removeEventListener("pointercancel", onPointerCancel, true);
+      renderer.domElement.ownerDocument.removeEventListener("mousemove", onLockedMouseMove);
       window.removeEventListener("keydown", onKeyDown, true);
       window.removeEventListener("keyup", onKeyUp, true);
       pointerLockControls.removeEventListener("lock", onPointerLockChange);
       pointerLockControls.removeEventListener("unlock", onPointerLockChange);
-      if (pointerLockControls.isLocked) pointerLockControls.unlock();
+      renderer.domElement.ownerDocument.removeEventListener("pointerlockerror", onPointerLockError);
+      // Fence any request still in flight and release by actual
+      // document ownership (FR9 advisory): isLocked can lag the
+      // browser's state (a resolve-judged acquisition precedes
+      // the change event that sets it), so judge
+      // pointerLockElement directly. Clear every lock ref so no
+      // stale accepted state survives the effect lifetime; a
+      // late settlement finds the effect dead and touches no
+      // state (onRequestResolved still releases a lock granted
+      // to the detached canvas).
+      lockEffectAliveRef.current = false;
+      wantedLockGenRef.current = null;
+      lockSlotRef.current = null;
+      acceptedLockGenRef.current = null;
+      pointerLockedRef.current = false;
+      setPointerLocked(false);
+      if (renderer.domElement.ownerDocument.pointerLockElement === renderer.domElement) releaseLock();
       pointerLockControls.dispose();
       pointerLockControlsRef.current = null;
       // recorder.stop() (below) triggers the same onstop handler that stops
@@ -1719,6 +2800,10 @@ export default function DesignerViewport3D({
         recordingStreamRef.current = null;
       }
       if (rebuildTimerRef.current) clearTimeout(rebuildTimerRef.current);
+      // Fix round 3: invalidate any in-flight async build — its next
+      // staleness check aborts it instead of committing into a torn-down
+      // scene.
+      latestBuildGenerationRef.current += 1;
       controls.dispose();
       // ViewCube gizmo: dispose the cube's geometry/material, its edge lines,
       // and every compass sprite's canvas texture + material — nothing here
@@ -1752,12 +2837,21 @@ export default function DesignerViewport3D({
       }
       highlightedRef.current = [];
       registryRef.current = new Map();
-      initialCameraSetRef.current = false;
+      controls.removeEventListener("start", markCameraTouched);
+      framedForKeyRef.current = UNFRAMED;
+      framedAspectRef.current = null;
+      framedWhileHiddenRef.current = false;
+      framedBoundsRef.current = null;
+      cameraTouchedRef.current = false;
+      pendingBuildRef.current = null;
+      pendingEntryFramingRef.current = null;
+      requestLockRef.current = null;
       envRT?.dispose();
       pmrem?.dispose();
       releaseTextureCaches();
       renderer.dispose();
-      if (renderer.domElement.parentNode === mount) mount.removeChild(renderer.domElement);
+      const canvasEl = renderer.domElement;
+      if (canvasEl?.parentNode === mount) mount.removeChild(canvasEl);
       rendererRef.current = null;
       sceneRef.current = null;
       cameraRef.current = null;
@@ -1770,22 +2864,83 @@ export default function DesignerViewport3D({
   // ---- rebuild: on design change, debounced ----
   useEffect(() => {
     if (rebuildTimerRef.current) clearTimeout(rebuildTimerRef.current);
-    rebuildTimerRef.current = setTimeout(() => {
-      rebuildTimerRef.current = null;
-      const scene = sceneRef.current;
-      const materialCache = materialCacheRef.current;
-      if (!scene || !materialCache) return; // setup effect has not run yet (or has torn down)
-
-      let built;
-      try {
-        built = buildThreeScene(design);
-      } catch {
-        // A transiently invalid design (mid-edit) must not blank the 3D
-        // view or throw out of an effect; keep showing the last good build.
-        return;
+    // Fix round 2 (verdict finding A): a build for this design/modelEpoch
+    // is now pending — the first-frame signal must wait for it to commit
+    // and render, never fire from the older/empty scene still on screen.
+    // Requested on every effect run, even when the build is deferred
+    // (#851): the gate tracks the request, not the commit.
+    const requestedBuildGeneration = firstFrameSignalRef.current.noteBuildRequested();
+    // The design identity THIS build is for, captured with the design
+    // itself: the commit below frames only if the camera was not yet
+    // framed for this identity (see framedForKeyRef).
+    const buildAutoFitKey = autoFitKey;
+    // FR12 (FR11 verdict P2-1): mirror the unresolved build so the
+    // show transition can tell a same-identity rebuild is still
+    // owed a commit and carry the entry obligation to it. FR13:
+    // the marker carries a lifecycle state — "pending" here, and
+    // "failed" after onError retains it (see below). Cleared only
+    // when this generation commits; a newer request overwrites it
+    // (the superseded build never commits).
+    pendingBuildRef.current = {
+      generation: requestedBuildGeneration,
+      autoFitKey: buildAutoFitKey,
+      state: "pending",
+    };
+    // Fix round 3: mirror the generation so the async build below can
+    // detect that a newer request (or unmount) has superseded it.
+    latestBuildGenerationRef.current = requestedBuildGeneration;
+    // Named (not an anonymous timer callback) so the build-failure retry
+    // can re-run it: retryBuildRef always holds the latest scheduled
+    // build, i.e. the current design. Calling it directly clears any
+    // pending debounce timer first, so a retry never double-builds.
+    //
+    // Fix round 3 (live-check defect 2026-12-12): the build is ASYNC. It
+    // first yields for a browser paint opportunity — so the loading
+    // overlay / busy button committed by the view switch can reach a
+    // paint step before any synchronous heavy work starts — then yields
+    // between construction categories so the overlay's spinner and
+    // elapsed timer get chances to update during the build. The scene
+    // group is built off-scene and swapped in only at the end, exactly
+    // as before, so chunking changes nothing about the final render. A
+    // build superseded mid-flight (newer design, or unmount) aborts at
+    // its next yield; the commit below is guarded by the same staleness
+    // check with no await between check and swap, so a stale build can
+    // never overwrite a newer scene. Honesty bound: buildThreeScene and
+    // each category loop below are still synchronous and unbounded —
+    // chunking bounds the gaps BETWEEN categories, not the work inside
+    // one, so live responsiveness is a measurement (Finding B), not
+    // something the yields prove.
+    //
+    // Fix round 4 (FR3 verdict P2): disposal is owned by runOwnedBuild
+    // (buildOwnership.js), not by the staleness exits. Every
+    // unsuccessful exit — construction throw, stale abort, superseded
+    // rejection, early return — disposes the partial group in a
+    // finally; ownership transfers to the scene at the swap below, and
+    // only then. Subgroups attach to the root BEFORE they are
+    // populated, and the subgroup builders dispose their own partial
+    // group on a throw, so no allocation escapes the record.
+    const runBuildAsync = async (ownership, { scene, materialCache, isStale }) => {
+      if (rebuildTimerRef.current) {
+        clearTimeout(rebuildTimerRef.current);
+        rebuildTimerRef.current = null;
       }
 
-      const group = new THREE.Group();
+      // Paint opportunity before heavy work: buildThreeScene + mesh
+      // construction can block the main thread for seconds on a big
+      // design; the loading feedback committed by the click gets its
+      // chance to paint first (a double rAF is an opportunity, not
+      // proof a paint reached the screen — see paintYield.js).
+      await waitForNextPaint();
+      if (isStale()) return;
+
+      // A buildThreeScene failure throws into runOwnedBuild's onError,
+      // which applies the fix-round-2 contract: noteBuildFailed (the
+      // first-frame gate stays closed, the overlay never claims
+      // success) plus a visible error + Retry; the last good build
+      // stays on screen.
+      const built = buildThreeScene(design);
+
+      const group = ownership.root;
       const registry = new Map();
       const register = (key, mesh) => {
         const list = registry.get(key);
@@ -1818,6 +2973,17 @@ export default function DesignerViewport3D({
       const tier = tierRef.current;
       const tierName = tierNameRef.current;
 
+      // Fix round 3: yield between construction categories so the
+      // loading overlay stays alive during the build; abort if a newer
+      // build superseded this one while it was yielded. Returns false
+      // when the build aborted. Disposal is NOT done here — fix round 4
+      // moved it to runOwnedBuild's finally, which covers this abort
+      // and every other unsuccessful exit exactly once.
+      const continueUnlessStale = async () => {
+        await yieldToMainThread();
+        return !isStale();
+      };
+
       // floor
       if (built.floor) {
         const fw = built.floor.maxX - built.floor.minX;
@@ -1839,18 +3005,22 @@ export default function DesignerViewport3D({
         const floorShape = new THREE.Shape(toShapePath(built.floor).getPoints());
         for (const hole of built.floor.deckHoles || []) floorShape.holes.push(toShapePath(hole));
         const floorGeometry = new THREE.ShapeGeometry(floorShape);
+        const floorMesh = new THREE.Mesh(floorGeometry, floorMat);
+        // Fix round 4: attach before the UV fixup loop — a throw there
+        // must still find the geometry under the owned root.
+        group.add(floorMesh);
         const uv = floorGeometry.attributes.uv;
         const pos = floorGeometry.attributes.position;
         for (let i = 0; i < pos.count; i += 1) {
           uv.setXY(i, (pos.getX(i) - built.floor.minX) / fw, (-pos.getY(i) - built.floor.minZ) / fd);
         }
         uv.needsUpdate = true;
-        const floorMesh = new THREE.Mesh(floorGeometry, floorMat);
         floorMesh.rotation.x = -Math.PI / 2;
         floorMesh.position.set(0, -0.5, 0);
         floorMesh.receiveShadow = true;
-        group.add(floorMesh);
       }
+
+      if (!(await continueUnlessStale())) return;
 
       // decks: wood boards over joists or a concrete pad, top at the drop below the threshold
       for (const deck of built.decks || []) {
@@ -1867,6 +3037,8 @@ export default function DesignerViewport3D({
         );
         group.add(mesh);
       }
+
+      if (!(await continueUnlessStale())) return;
 
       // walls (+ window sills/headers)
       const wallMaterial = tier.textured
@@ -1899,6 +3071,8 @@ export default function DesignerViewport3D({
         if (seg.openingId) register(highlightRegistryKey("opening", seg.openingId), mesh);
       }
 
+      if (!(await continueUnlessStale())) return;
+
       // window glass
       for (const pane of built.glass || []) {
         const length = Math.hypot(pane.b.x - pane.a.x, pane.b.y - pane.a.y);
@@ -1915,10 +3089,16 @@ export default function DesignerViewport3D({
         if (pane.openingId) register(highlightRegistryKey("opening", pane.openingId), mesh);
       }
 
+      if (!(await continueUnlessStale())) return;
+
       // furniture: a vendored CC0 model when one fits the piece's footprint
       // and has loaded, otherwise composed groups from pure part descriptors
       for (const item of built.furniture) {
         const fGroup = new THREE.Group();
+        // Fix round 4: attach before populating — a throw while
+        // resolving/instantiating this piece must find its partial
+        // allocations under the owned root.
+        group.add(fGroup);
         const rep = resolveFurnitureRepresentation(item.catalogId, item);
         const model = rep.kind === "model" ? modelCacheRef.current?.instantiate(rep.asset, rep.fit, item.color) : null;
         if (model) {
@@ -1938,29 +3118,34 @@ export default function DesignerViewport3D({
         }
         fGroup.position.set(item.x, item.elevationIn || 0, item.z);
         fGroup.rotation.y = item.rotY;
-        group.add(fGroup);
         fGroup.userData.entityKind = "furniture";
         fGroup.userData.entityId = item.id;
         register(highlightRegistryKey("furniture", item.id), fGroup);
       }
 
+      if (!(await continueUnlessStale())) return;
+
       // process equipment: composed assemblies (heads, skirts, saddles,
       // skids, tag labels) — selectable like furniture.
       for (const eq of built.equipment || []) {
         const eGroup = buildEquipmentGroup(eq, { stdMaterial, shadowed, makeLabel: makeTagSprite });
+        // Fix round 4: attach the moment the builder returns (the
+        // builder disposes its own partial group if it throws).
+        group.add(eGroup);
         // The body sits on its modeled base elevation (R4) — the
         // same datum its components and faces are computed in.
         eGroup.position.set(eq.x, eq.baseElevationIn ?? 0, eq.z);
         eGroup.rotation.y = eq.rotY;
         eGroup.userData.entityKind = "symbol";
         eGroup.userData.entityId = eq.id;
-        group.add(eGroup);
         register(highlightRegistryKey("symbol", eq.id), eGroup);
         // Derived components (nozzle flanges, manway, catwalks,
         // downcomer platforms) ride along in world coordinates.
         const components = buildEquipmentComponentsGroup(design, eq.id, { stdMaterial, shadowed });
         if (components) group.add(components);
       }
+
+      if (!(await continueUnlessStale())) return;
 
       // site/outdoor symbols (deck, patio, driveway, walkway, fence, shed,
       // garden bed, pool): flat slabs at grade or low boxes — selectable
@@ -1979,14 +3164,17 @@ export default function DesignerViewport3D({
         group.add(mesh);
         register(highlightRegistryKey("symbol", so.id), mesh);
       }
+      if (!(await continueUnlessStale())) return;
+
       // pipe runs: cylinders, joint spheres and risers from the pure
       // descriptors (world plan coordinates, elevation as y) — selectable
       // like equipment.
       for (const pipe of built.pipes || []) {
         const pGroup = buildPipeGroup(pipe, { stdMaterial, shadowed });
+        // Fix round 4: attach the moment the builder returns.
+        group.add(pGroup);
         pGroup.userData.entityKind = "pipe";
         pGroup.userData.entityId = pipe.id;
-        group.add(pGroup);
         register(highlightRegistryKey("pipe", pipe.id), pGroup);
       }
       // Piping-domain fittings: standalone instances + modeled tee
@@ -1999,6 +3187,8 @@ export default function DesignerViewport3D({
       // Labels are hidden by default; re-apply the toggle state after every
       // rebuild (new sprites are born hidden).
       group.traverse((o) => { if (o.isSprite && o.userData.isTagLabel) o.visible = showLabelsRef.current; });
+
+      if (!(await continueUnlessStale())) return;
 
       // stairs: composed runs + landings from pure descriptors, with railings.
       const stairWood = stdMaterial({ color: "#8f6f4b", roughness: 0.75 });
@@ -2040,6 +3230,9 @@ export default function DesignerViewport3D({
       };
       for (const stair of built.stairs || []) {
         const sGroup = new THREE.Group();
+        // Fix round 4: attach before populating — the per-stair loops
+        // below are the heaviest allocation site in the build.
+        group.add(sGroup);
         const yBase = stair.baseElevationIn || 0;
         const runRects = (stair.parts || []).filter((p) => p.kind === "run").map((p) => runRect(runFrame(p)));
         for (const part of stair.parts || []) {
@@ -2110,10 +3303,21 @@ export default function DesignerViewport3D({
         }
         sGroup.position.set(stair.x, yBase, stair.z);
         sGroup.rotation.y = stair.rotY;
-        group.add(sGroup);
+        // Stairs are the heaviest per-item loop (steps + balusters);
+        // yield per stair so the overlay stays alive through them.
+        if (!(await continueUnlessStale())) return;
       }
 
+      // Fix round 3: final staleness guard with no await between check
+      // and swap — a build superseded during its last yield must never
+      // overwrite the newer scene. (Fix round 4: the abort's disposal
+      // is runOwnedBuild's finally, not this guard.)
+      if (isStale()) return;
       contentGroupRef.current = swapContentGroup(scene, contentGroupRef.current, group);
+      // Fix round 4: ownership transfers to the scene at the swap —
+      // from here the build's finally must not dispose; the group is
+      // live and swapContentGroup owns its eventual disposal.
+      ownership.transfer();
       registryRef.current = registry;
 
       // Fog and shadow frustum track the model's footprint; the camera does
@@ -2142,21 +3346,32 @@ export default function DesignerViewport3D({
 
       const camera = cameraRef.current;
       const controls = controlsRef.current;
-      // "First build" means the first one with something in it: a design
-      // that starts empty (the placeholder shown before "Recover unsaved
-      // work", or a fresh design before its first wall) must not use up the
-      // one-time framing on nothing and leave the real house off-screen.
-      // The camera is centered automatically ONLY on the first non-empty
-      // build; edits after that never move it out from under the user. The
-      // reset-view button re-runs this same framing on demand.
+      // Framing is once per DESIGN IDENTITY (autoFitKey: project +
+      // level), not once per mount. "First build" still means the
+      // first one with something in it: a design that starts empty
+      // (the placeholder shown before "Recover unsaved work", or a
+      // fresh design before its first wall) must not use up the
+      // framing on nothing and leave the real house off-screen — a
+      // build with no floor frames nothing and records nothing, so
+      // the first non-empty build for the identity still frames.
+      // Edits within one identity never move the camera out from
+      // under the user. But a REPLACED design (project switch, level
+      // switch, recovery load — LOAD_DESIGN into this live viewport)
+      // carries a new identity, so its first commit re-frames on its
+      // own bounds; the mount-scoped flag this replaces left the
+      // camera framed on the previous design, which read as a
+      // sky-only default view on any design whose bounds sit far
+      // from the previous one's. The reset-view button re-runs this
+      // same framing on demand.
       //
-      // Which framing depends on whatever camera mode is CURRENT at the
-      // moment the first build lands — not always Orbit's. A user can pick
-      // Walk before the model finishes its first build (a fresh/empty design,
-      // or a slow initial load); without this branch, this one-time framing
-      // would always call frameCameraOnModel and silently teleport them back
-      // to the elevated Orbit view the instant real geometry arrives.
-      if (!initialCameraSetRef.current) {
+      // Which framing depends on whatever camera mode is CURRENT at
+      // the moment the build lands — not always Orbit's. A user can
+      // pick Walk before the model finishes its first build (a
+      // fresh/empty design, or a slow initial load); without this
+      // branch, the framing would always call frameCameraOnModel and
+      // silently teleport them back to the elevated Orbit view the
+      // instant real geometry arrives.
+      if (framedForKeyRef.current !== buildAutoFitKey) {
         const mode = cameraModeRef.current;
         let framed = false;
         if (mode === "dollhouse") {
@@ -2171,14 +3386,150 @@ export default function DesignerViewport3D({
         } else {
           framed = frameCameraOnModel(camera, controls, built);
         }
-        if (framed) initialCameraSetRef.current = true;
+        if (framed) {
+          framedForKeyRef.current = buildAutoFitKey;
+          recordFraming(built);
+          // Identity framing just framed the current bounds — any
+          // carried entry obligation predates it and is discharged.
+          pendingEntryFramingRef.current = null;
+        }
+      } else {
+        // FR12 (FR11 verdict P2-1): same-identity commit — identity
+        // framing above does not run, so resolve any entry
+        // obligation the show transition carried through this
+        // unresolved build (FR13: pending, or failed-then-retried).
+        // Resolve only for the surviving build of
+        // the obligation's identity (generation at or past the
+        // obligation's: a superseded build never reaches here, its
+        // replacement does), only while the pane is visible and
+        // the camera untouched since entry, and only when the
+        // framing is actually stale for the CURRENT bounds —
+        // framing was stale at show, or this build moved the
+        // bounds past the framed snapshot. Runs before
+        // noteBuildCommitted below so the first frame of the new
+        // scene is already framed. A hide in between leaves the
+        // snapshot stale, so the next show reframes instead; an
+        // identity change takes the framing branch above and the
+        // obligation is dropped with it.
+        const obligation = pendingEntryFramingRef.current;
+        if (
+          obligation &&
+          obligation.autoFitKey === buildAutoFitKey &&
+          requestedBuildGeneration >= obligation.generation
+        ) {
+          pendingEntryFramingRef.current = null;
+          if (
+            !cameraTouchedRef.current &&
+            paneVisibleRef.current &&
+            (obligation.staleAtShow || boundsMovedSince(framedBoundsRef.current, built))
+          ) {
+            const mode = cameraModeRef.current;
+            let resolved = false;
+            if (mode === "dollhouse") {
+              resolved = frameDollhouseOnModel(camera, controls, built);
+            } else if (mode === "walk" || mode === "fly") {
+              const pose = walkStartPose(built, {
+                heightIn: mode === "fly" ? FLY_START_HEIGHT_IN : WALK_EYE_HEIGHT_IN,
+              });
+              if (pose) {
+                camera.position.set(pose.position.x, pose.position.y, pose.position.z);
+                camera.lookAt(pose.lookAt.x, pose.lookAt.y, pose.lookAt.z);
+                resolved = true;
+              }
+            } else {
+              resolved = frameCameraOnModel(camera, controls, built);
+            }
+            if (resolved) recordFraming(built);
+          }
+        }
+      }
+      if (pendingBuildRef.current?.generation === requestedBuildGeneration) {
+        pendingBuildRef.current = null;
       }
       builtRef.current = built;
 
       // A rebuild replaces every mesh, so a live highlight would otherwise
       // vanish on the next keystroke; re-apply it against the new registry.
       applyHighlight(selectionRef.current, design, registryRef, highlightedRef, multiSelectionRef.current);
-    }, REBUILD_DEBOUNCE_MS);
+
+      // Fix round 2 (verdict finding A): this build committed — the scene
+      // on screen is now the current design, so the first-frame signal may
+      // fire from the next render after a show. A successful commit also
+      // clears a previously reported build failure.
+      firstFrameSignalRef.current.noteBuildCommitted(requestedBuildGeneration);
+      if (lastBuildErrorRef.current !== null) {
+        lastBuildErrorRef.current = null;
+        onSceneBuildErrorRef.current?.(null);
+      }
+    };
+    // Fix round 3: one in-flight build per generation — a double Retry
+    // click must not run two concurrent builds of the same design (the
+    // synchronous build could never overlap itself). A construction-time
+    // throw gets the same visible error + Retry contract as a build
+    // failure, never a silent forever-spin.
+    //
+    // Fix round 4 (FR3 verdict P2): the run goes through runOwnedBuild,
+    // whose finally disposes the partial group on EVERY unsuccessful
+    // exit — construction throw, stale abort, and the superseded
+    // rejection this catch used to return early from without disposing.
+    // onError below is the old rejection handler verbatim: a stale
+    // build stays silent (the newer build owns the error surface), a
+    // current one reports noteBuildFailed + visible error/Retry.
+    let buildInFlight = false;
+    const runBuild = () => {
+      if (buildInFlight) return;
+      const scene = sceneRef.current;
+      const materialCache = materialCacheRef.current;
+      if (!scene || !materialCache) return; // setup effect has not run yet (or has torn down)
+      buildInFlight = true;
+      // FR13: running the build mirrors it as pending again. On
+      // the Retry path this restores the marker onError retained
+      // as "failed", so a show during recovery records the entry
+      // obligation against this generation (the initial scheduled
+      // run already holds "pending" — this is a no-op there).
+      if (pendingBuildRef.current?.generation === requestedBuildGeneration) {
+        pendingBuildRef.current = { ...pendingBuildRef.current, state: "pending" };
+      }
+      const isStale = () =>
+        latestBuildGenerationRef.current !== requestedBuildGeneration || sceneRef.current !== scene;
+      runOwnedBuild({
+        createRoot: () => new THREE.Group(),
+        disposeGroup: disposeContentGroup,
+        isStale,
+        onError: (err) => {
+          firstFrameSignalRef.current.noteBuildFailed(requestedBuildGeneration, err);
+          // FR13: this generation failed but stays UNRESOLVED —
+          // retain its marker as "failed" instead of clearing it.
+          // The entry obligation (if any) survives, and a show
+          // after this failure still records one against this
+          // generation: a Retry re-runs it (mirroring "pending"
+          // in runBuild) and its commit resolves the obligation;
+          // a superseding edit overwrites the marker and resolves
+          // at its own commit. runOwnedBuild calls onError only
+          // for the current generation, and the generation guard
+          // keeps a late error from touching a newer marker.
+          if (pendingBuildRef.current?.generation === requestedBuildGeneration) {
+            pendingBuildRef.current = {
+              generation: requestedBuildGeneration,
+              autoFitKey: buildAutoFitKey,
+              state: "failed",
+            };
+          }
+          const message = err instanceof Error ? err.message : String(err);
+          lastBuildErrorRef.current = { generation: requestedBuildGeneration, message };
+          onSceneBuildErrorRef.current?.({
+            message,
+            retry: () => retryBuildRef.current?.(),
+          });
+        },
+        build: (ownership) => runBuildAsync(ownership, { scene, materialCache, isStale }),
+      }).finally(() => {
+        buildInFlight = false;
+      });
+    };
+    // The retry handle always runs the latest scheduled build.
+    retryBuildRef.current = runBuild;
+    rebuildTimerRef.current = setTimeout(runBuild, REBUILD_DEBOUNCE_MS);
 
     return () => {
       if (rebuildTimerRef.current) {
@@ -2186,7 +3537,7 @@ export default function DesignerViewport3D({
         rebuildTimerRef.current = null;
       }
     };
-  }, [design, modelEpoch]);
+  }, [design, modelEpoch, autoFitKey]);
 
   // ---- highlight: on selection change, cheap ----
   useEffect(() => {
@@ -2198,6 +3549,9 @@ export default function DesignerViewport3D({
     if (mode === "dollhouse") frameDollhouseOnModel(cameraRef.current, controlsRef.current, builtRef.current);
     else if (mode === "walk" || mode === "fly") applyWalkStartPose(mode);
     else frameCameraOnModel(cameraRef.current, controlsRef.current, builtRef.current);
+    // The reset fit used the current (visible-strip) aspect; record
+    // the framing so the show-transition refit doesn't redo it.
+    recordFraming(builtRef.current);
   };
 
   /** Places the camera at the model's center at the mode's start height, facing into the room. */
@@ -2236,9 +3590,14 @@ export default function DesignerViewport3D({
       dragRef.current = null;
     }
     gizmoDragRef.current = null;
-    // Idempotent either way (a no-op if nothing was dragging): always restore
-    // it, rather than only when one of the two drag refs was actually set.
-    if (controlsRef.current) controlsRef.current.enabled = true;
+    // Idempotent either way (a no-op if nothing was dragging): always
+    // restore enablement for the CURRENT mode + visibility, rather
+    // than only when one of the two drag refs was actually set.
+    // (setCameraMode assigns cameraModeRef before calling this, so
+    // the helper sees the incoming mode.)
+    if (controlsRef.current) {
+      controlsRef.current.enabled = orbitControlsEnabledFor(cameraModeRef.current, paneVisibleRef.current);
+    }
   };
 
   // Switches which controls object drives the camera. Orbit and Dollhouse
@@ -2248,15 +3607,39 @@ export default function DesignerViewport3D({
   // re-entering later (or switching to Orbit) never inherits stale motion.
   const setCameraMode = (mode) => {
     if (mode === cameraModeRef.current) return;
-    forceEndActiveDrag();
+    // Any mode change invalidates the standing pointer-lock
+    // intent (FR8 fence): a delayed success must not land in
+    // the incoming mode — Escape to Orbit, a Walk<->Fly switch,
+    // and button switches all pass through here. FR9: the
+    // outstanding native request is not cancelled and mode exit
+    // never waits on it; it reconciles on settlement and its
+    // late success is released. A lock already held is
+    // released below when leaving first person.
+    wantedLockGenRef.current = null;
     const wasFirstPerson = cameraModeRef.current === "walk" || cameraModeRef.current === "fly";
     if (wasFirstPerson) {
       resetFirstPersonInputState(moveStateRef, flyVelocityRef, sprintHeldSinceMsRef);
+      // Release by document ownership, not isLocked (FR9): a
+      // resolve-judged acquisition sets accepted before the
+      // change event that flips isLocked, so an Escape in that
+      // window must still release the lock the canvas holds.
+      // The unlock observation clears accepted/input state.
       const plc = pointerLockControlsRef.current;
-      if (plc?.isLocked) plc.unlock();
+      const canvasEl = rendererRef.current?.domElement;
+      if (plc && canvasEl && canvasEl.ownerDocument.pointerLockElement === canvasEl) {
+        try {
+          plc.unlock();
+        } catch {
+          // never throw out of the lock path
+        }
+      }
     }
     cameraModeRef.current = mode;
     setCameraModeState(mode);
+    // After the mode assignment, so the enablement restore inside
+    // forceEndActiveDrag keys off the incoming mode: OrbitControls
+    // is inert in Walk/Fly and while hidden (orbitControlsEnabledFor).
+    forceEndActiveDrag();
 
     const controls = controlsRef.current;
     if (mode === "dollhouse") {
@@ -2265,16 +3648,27 @@ export default function DesignerViewport3D({
         controls.maxPolarAngle = DOLLHOUSE_POLAR_RANGE.max;
       }
       frameDollhouseOnModel(cameraRef.current, controls, builtRef.current);
+      recordFraming(builtRef.current);
     } else if (mode === "orbit") {
       if (controls) {
         controls.minPolarAngle = 0;
         controls.maxPolarAngle = Math.PI / 2 - 0.02;
       }
-      if (wasFirstPerson) frameCameraOnModel(cameraRef.current, controls, builtRef.current);
+      if (wasFirstPerson) {
+        frameCameraOnModel(cameraRef.current, controls, builtRef.current);
+        recordFraming(builtRef.current);
+      }
     } else if (mode === "walk" || mode === "fly") {
       applyWalkStartPose(mode);
+      recordFraming(builtRef.current);
     }
   };
+
+  // Keep the setup effect's Escape handler pointed at the current
+  // setCameraMode (defined here, below the effect that uses it).
+  useEffect(() => {
+    setCameraModeRef.current = setCameraMode;
+  });
 
   // Equipment tag labels: hidden by default, toggled from the button cluster.
   // Flips sprite visibility in place -- no scene rebuild.
@@ -2403,7 +3797,11 @@ export default function DesignerViewport3D({
       {/* Camera-mode switcher (TrueView-style: Orbit / Walk / Fly / Dollhouse).
           Same pill-group pattern as the 2D/Split/3D toggle elsewhere in the
           designer toolbar. */}
-      <div className="pointer-events-none absolute left-3 top-3 z-10">
+      {/* z-30: the mode switcher must stay ABOVE the pointer-lock
+          prompt overlay (z-20) — when lock is unavailable the overlay
+          covers the pane, and covering these buttons trapped the
+          user in Walk with no way out (FR7 live defect). */}
+      <div className="pointer-events-none absolute left-3 top-3 z-30">
         <div className="pointer-events-auto flex overflow-hidden rounded-lg border border-slate-700 shadow-lg">
           {[
             { mode: "orbit", label: "Orbit" },
@@ -2431,7 +3829,7 @@ export default function DesignerViewport3D({
           Bottom-left, away from the mode switcher and the navigation cluster.
           Hidden in Walk and Fly, where there is no orbit target to return to. */}
       {canUseNamedViews && (
-        <div className="pointer-events-none absolute bottom-3 left-3 z-10 flex max-w-[60%] flex-col gap-1">
+        <div className="pointer-events-none absolute bottom-3 left-3 z-30 flex max-w-[60%] flex-col gap-1">
           <div className="pointer-events-auto flex flex-wrap items-center gap-1 rounded-lg border border-slate-700 bg-slate-900/80 p-1.5 shadow-lg">
             <button
               type="button"
@@ -2470,7 +3868,7 @@ export default function DesignerViewport3D({
           the ViewCube gizmo (rendered into the canvas itself, top-right
           corner) so the two never overlap. pointer-events-none on the
           wrapper so drags pass through everywhere except the buttons. */}
-      <div className="pointer-events-none absolute right-3 top-[112px] z-10 flex flex-col gap-2">
+      <div className="pointer-events-none absolute right-3 top-[112px] z-30 flex flex-col gap-2">
         <button
           type="button"
           onClick={toggleLabels}
@@ -2535,12 +3933,16 @@ export default function DesignerViewport3D({
       {showPointerLockPrompt && (
         <button
           type="button"
-          onClick={() => pointerLockControlsRef.current?.lock()}
+          onClick={() => requestLockRef.current?.()}
           className="pointer-events-auto absolute inset-0 z-20 flex flex-col items-center justify-center gap-1 bg-slate-950/60 text-center text-slate-100"
         >
-          <span className="text-sm font-semibold">Click to look around</span>
+          <span className="text-sm font-semibold">
+            {lockFailed ? "Pointer lock unavailable here" : "Click to look around"}
+          </span>
           <span className="text-xs text-slate-300">
-            WASD or arrow keys to move{cameraMode === "fly" ? " · Space / Shift for up / down" : ""} · Esc to release the pointer
+            {lockFailed
+              ? "Click to retry · Esc or the Orbit button above leaves Walk"
+              : `WASD or arrow keys to move${cameraMode === "fly" ? " · Space / Shift for up / down" : ""} · Esc to release the pointer`}
           </span>
         </button>
       )}

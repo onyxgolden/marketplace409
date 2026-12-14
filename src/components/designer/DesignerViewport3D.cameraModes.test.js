@@ -7,8 +7,10 @@
 import * as THREE from "three";
 import { describe, expect, it } from "vitest";
 import {
+  boundsRadiusFromTarget,
   computeFlyStep,
   DOLLHOUSE_POLAR_RANGE,
+  fitDistanceForRadius,
   frameDollhouseOnModel,
   resetFirstPersonInputState,
   SPRINT_MAX_MULTIPLIER,
@@ -21,10 +23,42 @@ import {
 describe("walkStartPose", () => {
   const built = { floor: { minX: 0, minZ: 0, maxX: 1000, maxZ: 800 } };
 
-  it("starts at the floor's center, at the given eye height, offset toward one edge", () => {
+  it("bare floor: spawns inside the floor at eye height, looking at the floor center", () => {
     const pose = walkStartPose(built, { heightIn: 66 });
-    expect(pose.position).toEqual({ x: 500, y: 66, z: 400 + 800 * 0.3 });
-    expect(pose.lookAt).toEqual({ x: 500, y: 66, z: 400 - 800 * 0.3 });
+    expect(pose.position.y).toBe(66);
+    expect(pose.position.x).toBe(500);
+    expect(pose.position.z).toBeGreaterThan(400);
+    expect(pose.position.z).toBeLessThanOrEqual(800 - 12);
+    expect(pose.lookAt).toEqual({ x: 500, y: 66, z: 400 });
+  });
+
+  it("FR11: equipment offset in a large plot — spawn looks at the equipment centroid, not the plot center", () => {
+    const withUnit = {
+      floor: { minX: 0, minZ: 0, maxX: 4000, maxZ: 4000 },
+      equipment: [
+        { x: 800, z: 600, widthIn: 36, depthIn: 18 },
+        { x: 1000, z: 600, widthIn: 36, depthIn: 18 },
+        { x: 800, z: 800, widthIn: 36, depthIn: 18 },
+      ],
+    };
+    const pose = walkStartPose(withUnit, { heightIn: 66 });
+    // Equal-area centroid: (866.7, 666.7); spawn stands south of it.
+    expect(pose.lookAt.x).toBeCloseTo(866.67, 1);
+    expect(pose.lookAt.z).toBeCloseTo(666.67, 1);
+    expect(pose.position.x).toBeCloseTo(866.67, 1);
+    expect(pose.position.z).toBeGreaterThan(666.67);
+    expect(pose.position.z).toBeLessThanOrEqual(4000 - 12);
+  });
+
+  it("FR11: unit hard against the south edge — spawn flips north and looks back south", () => {
+    const southUnit = {
+      floor: { minX: 0, minZ: 0, maxX: 1000, maxZ: 1000 },
+      equipment: [{ x: 500, z: 60, widthIn: 100, depthIn: 60 }],
+    };
+    const pose = walkStartPose(southUnit, { heightIn: 66 });
+    expect(pose.lookAt).toEqual({ x: 500, y: 66, z: 60 });
+    expect(pose.position.z).toBeGreaterThan(60);
+    expect(pose.position.z).toBeLessThanOrEqual(1000 - 12);
   });
 
   it("defaults to WALK_EYE_HEIGHT_IN when no height is given", () => {
@@ -40,6 +74,33 @@ describe("walkStartPose", () => {
   it("returns null when there is no floor to stand on", () => {
     expect(walkStartPose({ floor: null })).toBeNull();
     expect(walkStartPose(null)).toBeNull();
+  });
+
+  it("FR12 advisory: short south room, ample north room — spawn takes the side that fits the stand-off", () => {
+    // Unit near the maxZ edge: 138in of south room vs 838in north.
+    // FR11 took south on its 96in rule and spawned 138in out; the
+    // fit wants ~450in, which only the north side can give.
+    const northAmple = {
+      floor: { minX: 0, minZ: 0, maxX: 1000, maxZ: 1000 },
+      equipment: [{ x: 500, z: 850, widthIn: 200, depthIn: 100 }],
+    };
+    const pose = walkStartPose(northAmple, { heightIn: 66 });
+    expect(pose.lookAt).toEqual({ x: 500, y: 66, z: 850 });
+    expect(pose.position.z).toBeLessThan(850);
+    expect(850 - pose.position.z).toBeGreaterThan(300);
+  });
+
+  it("FR12 advisory: floor narrower than twice the margin — spawn stays inside the floor", () => {
+    const tiny = {
+      floor: { minX: 0, minZ: 0, maxX: 10, maxZ: 10 },
+      equipment: [{ x: 9, z: 5, widthIn: 2, depthIn: 2 }],
+    };
+    const pose = walkStartPose(tiny, { heightIn: 66 });
+    expect(pose.position.x).toBeGreaterThanOrEqual(0);
+    expect(pose.position.x).toBeLessThanOrEqual(10);
+    expect(pose.position.z).toBeGreaterThanOrEqual(0);
+    expect(pose.position.z).toBeLessThanOrEqual(10);
+    expect(pose.position.z).not.toBe(pose.lookAt.z);
   });
 });
 
@@ -67,9 +128,12 @@ describe("frameDollhouseOnModel", () => {
     const { camera, controls } = rig();
     frameDollhouseOnModel(camera, controls, built);
     expect(camera.position.y).toBeGreaterThan(0);
+    // FR7: the overview radius fits the bounds sphere inside the frustum
+    // (the old floorSize * 1.3 heuristic cropped corners at some aspects).
     const dist = camera.position.distanceTo(controls.target);
-    const floorSize = 1000; // max(1000, 800, 240)
-    expect(dist).toBeCloseTo(floorSize * 1.3, 0);
+    expect(dist).toBeCloseTo(
+      fitDistanceForRadius(boundsRadiusFromTarget(built, controls.target), camera.fov, camera.aspect),
+    );
   });
 
   it("starts within the polar-angle range the caller is expected to clamp the controls to", () => {
