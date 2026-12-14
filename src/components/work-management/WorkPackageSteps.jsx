@@ -31,8 +31,24 @@ import { craftGroupKey, summarizeWorkPlanByCraft } from "@/application/work-mana
 // for the fields the grid does not carry (source note, reason,
 // historical correction). Days/hours show as plain numbers — the old
 // "Planned N days" card text is gone with the cards.
-const STEPS_GRID_COLS = "grid-cols-[3rem_minmax(10rem,2fr)_minmax(10rem,2fr)_8rem_5.5rem_6rem_11rem]";
+//
+// Phone layout (Jason's S26+ report Dec 13, 2026): the 7-column grid
+// needs ~976px of viewport (856px of column minimums + gaps +
+// padding), so below lg each step stacks instead — number + full
+// title on one wrapping line, the full description below it, craft /
+// days / hours as labeled compact lines, then the actions. Nothing
+// truncates and nothing sits off-screen; at lg and up the desktop
+// grid is unchanged. The geometry guard's work-steps case proves
+// both bands (its before-run measured scrollWidth 953 at 768px).
+const STEPS_GRID_COLS = "lg:grid-cols-[3rem_minmax(10rem,2fr)_minmax(10rem,2fr)_8rem_5.5rem_6rem_11rem]";
 const BLANK_ROWS = 10;
+
+// Phone-only field label for the stacked meta lines (the desktop
+// column-header row is hidden below lg, so each meta cell names
+// itself). Hidden at lg and up, where the header row carries it.
+function MetaLabel({ children }) {
+  return <span className="mr-1 font-medium text-slate-500 lg:hidden">{children}</span>;
+}
 
 const input = "w-full rounded-lg border border-slate-300 px-3 py-2 text-sm";
 const label = "block text-xs font-medium text-slate-600 mb-1";
@@ -832,14 +848,15 @@ export default function WorkPackageSteps({ packageId, onChanged = null, onViewVe
       <Fragment key={step.id}>
         <div role="row" data-step-id={step.id}
           onClick={() => setSelectedId(step.id)}
-          className={`grid ${STEPS_GRID_COLS} items-center gap-x-2 border-b border-slate-200 px-3 py-2 text-sm ${selectedId === step.id ? "bg-blue-50" : "hover:bg-slate-50"} ${retired ? "opacity-70" : ""}`}>
-          <div role="cell" className="min-w-0 truncate font-medium text-slate-900"
+          className={`flex flex-wrap items-start gap-x-2 gap-y-1 border-b border-slate-200 px-3 py-2 text-sm lg:grid lg:items-center lg:gap-y-0 ${STEPS_GRID_COLS} ${selectedId === step.id ? "bg-blue-50" : "hover:bg-slate-50"} ${retired ? "opacity-70" : ""}`}>
+          <div role="cell" className="min-w-0 shrink-0 font-medium text-slate-900"
             title={`Step #${step.sequenceNo}, version ${step.version}`}>
             #{step.sequenceNo}
             {retired && <span className="ml-1 rounded bg-slate-100 px-1 text-xs text-slate-600">Retired</span>}
           </div>
           <EditableGridCell
             value={step.title}
+            wrap
             display={(
               <span>
                 {step.title}
@@ -857,46 +874,50 @@ export default function WorkPackageSteps({ packageId, onChanged = null, onViewVe
             validate={(next) => (next.trim() === "" ? "Title is required." : null)}
             onCommit={(next) => onCommitCell(step, "title", next)}
             onError={cellError}
-            className="font-medium text-slate-900"
+            className="font-medium text-slate-900 max-lg:flex-1"
           />
           <EditableGridCell
             value={step.description || ""}
+            wrap
             display={step.description || "—"}
             ariaLabel={`Description for step ${step.sequenceNo}`}
             readOnly={retired}
             onCommit={(next) => onCommitCell(step, "description", next)}
             onError={cellError}
-            className="text-slate-700"
+            className="text-slate-700 max-lg:basis-full"
           />
           <EditableGridCell
             value={step.craftLabel || ""}
-            display={step.craftLabel || "—"}
+            wrap
+            display={(<><MetaLabel>Craft:</MetaLabel>{step.craftLabel || "—"}</>)}
             editor="select" options={craftOptionsFor(step.craftLabel)}
             ariaLabel={`Craft for step ${step.sequenceNo}`}
             readOnly={retired}
             onCommit={(next) => onCommitCell(step, "craftLabel", next)}
             onError={cellError}
-            className="text-slate-700"
+            className="text-slate-700 max-lg:mr-3"
           />
           <EditableGridCell
             value={step.plannedDurationDays == null ? "" : String(step.plannedDurationDays)}
-            display={step.plannedDurationDays == null ? "—" : String(step.plannedDurationDays)}
+            wrap
+            display={(<><MetaLabel>Planned days:</MetaLabel>{step.plannedDurationDays == null ? "—" : String(step.plannedDurationDays)}</>)}
             editor="number" ariaLabel={`Planned days for step ${step.sequenceNo}`}
             readOnly={retired} validate={validateDays}
             onCommit={(next) => onCommitCell(step, "plannedDurationDays", next)}
             onError={cellError}
-            className="text-slate-700"
+            className="text-slate-700 max-lg:mr-3"
           />
           <EditableGridCell
             value={step.plannedPersonHours == null ? "" : String(step.plannedPersonHours)}
-            display={step.plannedPersonHours == null ? "—" : String(step.plannedPersonHours)}
+            wrap
+            display={(<><MetaLabel>Planned hours:</MetaLabel>{step.plannedPersonHours == null ? "—" : String(step.plannedPersonHours)}</>)}
             editor="number" ariaLabel={`Planned hours for step ${step.sequenceNo}`}
             readOnly={retired} validate={validateHours}
             onCommit={(next) => onCommitCell(step, "plannedPersonHours", next)}
             onError={cellError}
             className="text-slate-700"
           />
-          <div role="cell" className="flex min-w-0 flex-wrap gap-1">
+          <div role="cell" className="flex min-w-0 flex-wrap gap-1 max-lg:basis-full">
             {!retired && !isTerminal && (
               <>
                 <button className={btnGhost} disabled={busy || isFirstActive || !!effectiveCraftFilter}
@@ -939,8 +960,8 @@ export default function WorkPackageSteps({ packageId, onChanged = null, onViewVe
           </div>
         </div>
         {editingId === step.id && (
-          <div role="row" className={`grid ${STEPS_GRID_COLS} border-b border-slate-200 bg-slate-50 px-3 py-3`}>
-            <div role="cell" className="col-span-7">
+          <div role="row" className={`border-b border-slate-200 bg-slate-50 px-3 py-3 lg:grid ${STEPS_GRID_COLS}`}>
+            <div role="cell" className="lg:col-span-7">
               <form onSubmit={(e) => onSaveEdit(e, step)} className="space-y-2">
                 <div className="flex flex-col gap-2 sm:flex-row">
                   <input className={`${input} min-w-[14rem] flex-1`} aria-label="Step title" value={editForm.title}
@@ -990,8 +1011,8 @@ export default function WorkPackageSteps({ packageId, onChanged = null, onViewVe
           </div>
         )}
         {retiringId === step.id && (
-          <div role="row" className={`grid ${STEPS_GRID_COLS} border-b border-slate-200 bg-slate-50 px-3 py-3`}>
-            <div role="cell" className="col-span-7 space-y-2">
+          <div role="row" className={`border-b border-slate-200 bg-slate-50 px-3 py-3 lg:grid ${STEPS_GRID_COLS}`}>
+            <div role="cell" className="space-y-2 lg:col-span-7">
               <input className={input} aria-label="Reason for retiring" placeholder="Reason for retiring (required)"
                 value={retireReason} onChange={(e) => setRetireReason(e.target.value)} maxLength={1000} required />
               <label className="flex items-center gap-2 text-xs text-slate-700">
@@ -1014,16 +1035,16 @@ export default function WorkPackageSteps({ packageId, onChanged = null, onViewVe
           </div>
         )}
         {drawingsId === step.id && (
-          <div role="row" className={`grid ${STEPS_GRID_COLS} border-b border-slate-200 bg-slate-50 px-3 py-3`}>
-            <div role="cell" className="col-span-7">
+          <div role="row" className={`border-b border-slate-200 bg-slate-50 px-3 py-3 lg:grid ${STEPS_GRID_COLS}`}>
+            <div role="cell" className="lg:col-span-7">
               <StepDrawings packageId={packageId} step={step} drawings={drawings} busy={busy}
                 onChanged={() => reload()} />
             </div>
           </div>
         )}
         {historyId === step.id && (
-          <div role="row" className={`grid ${STEPS_GRID_COLS} border-b border-slate-200 bg-slate-50 px-3 py-3`}>
-            <div role="cell" className="col-span-7">
+          <div role="row" className={`border-b border-slate-200 bg-slate-50 px-3 py-3 lg:grid ${STEPS_GRID_COLS}`}>
+            <div role="cell" className="lg:col-span-7">
               <StepHistory packageId={packageId} stepId={step.id} />
             </div>
           </div>
@@ -1163,7 +1184,7 @@ export default function WorkPackageSteps({ packageId, onChanged = null, onViewVe
         // A closed package gets no blank rows and no add pointer — the
         // dead "add the first one above" text is gone.
         <div role="table" aria-label="Work steps" className="mt-4 border-t border-slate-300">
-          <div role="row" className={`grid ${STEPS_GRID_COLS} items-center gap-x-2 border-b-2 border-slate-300 bg-white px-3 py-2 text-xs font-semibold uppercase tracking-wide text-slate-500`}>
+          <div role="row" className={`hidden border-b-2 border-slate-300 bg-white px-3 py-2 text-xs font-semibold uppercase tracking-wide text-slate-500 lg:grid lg:items-center lg:gap-x-2 ${STEPS_GRID_COLS}`}>
             <div role="columnheader">#</div>
             <div role="columnheader">Title</div>
             <div role="columnheader">Description</div>
@@ -1178,47 +1199,55 @@ export default function WorkPackageSteps({ packageId, onChanged = null, onViewVe
           {displayedActiveSteps.map((step, index) => renderStepRow(step, index))}
           {!isTerminal && !effectiveCraftFilter && drafts.map((draft, index) => (
             <div key={`blank-${index}`} role="row" data-blank-row={index}
-              className={`grid ${STEPS_GRID_COLS} items-center gap-x-2 border-b border-dashed border-slate-200 bg-slate-50/60 px-3 py-2 text-sm`}>
-              <div role="cell" className="min-w-0 truncate text-slate-300">—</div>
+              className={`flex flex-wrap items-start gap-x-2 gap-y-1 border-b border-dashed border-slate-200 bg-slate-50/60 px-3 py-2 text-sm lg:grid lg:items-center lg:gap-y-0 ${STEPS_GRID_COLS}`}>
+              <div role="cell" className="min-w-0 shrink-0 text-slate-300">—</div>
               <EditableGridCell
                 value={draft.title} display={draft.title || "New step title…"}
+                wrap
                 ariaLabel={`Title for new step row ${index + 1}`} placeholder="New step title"
                 onCommit={(next) => commitBlank(index, "title", next)}
                 onError={(text) => setError(text)}
-                className="font-medium text-slate-400"
+                className="font-medium text-slate-400 max-lg:flex-1"
               />
               <EditableGridCell
                 value={draft.description} display={draft.description || "—"}
+                wrap
                 ariaLabel={`Description for new step row ${index + 1}`} placeholder="Description"
                 onCommit={(next) => commitBlank(index, "description", next)}
                 onError={(text) => setError(text)}
-                className="text-slate-700"
+                className="text-slate-700 max-lg:basis-full"
               />
               <EditableGridCell
-                value={draft.craftLabel} display={draft.craftLabel || "—"}
+                value={draft.craftLabel}
+                wrap
+                display={(<><MetaLabel>Craft:</MetaLabel>{draft.craftLabel || "—"}</>)}
                 editor="select" options={craftOptionsFor(draft.craftLabel)}
                 ariaLabel={`Craft for new step row ${index + 1}`}
                 onCommit={(next) => commitBlank(index, "craftLabel", next)}
                 onError={(text) => setError(text)}
-                className="text-slate-700"
+                className="text-slate-700 max-lg:mr-3"
               />
               <EditableGridCell
-                value={draft.plannedDurationDays} display={draft.plannedDurationDays || "—"}
+                value={draft.plannedDurationDays}
+                wrap
+                display={(<><MetaLabel>Planned days:</MetaLabel>{draft.plannedDurationDays || "—"}</>)}
                 editor="number" ariaLabel={`Planned days for new step row ${index + 1}`}
                 validate={validateDays}
                 onCommit={(next) => commitBlank(index, "plannedDurationDays", next)}
                 onError={(text) => setError(text)}
-                className="text-slate-700"
+                className="text-slate-700 max-lg:mr-3"
               />
               <EditableGridCell
-                value={draft.plannedPersonHours} display={draft.plannedPersonHours || "—"}
+                value={draft.plannedPersonHours}
+                wrap
+                display={(<><MetaLabel>Planned hours:</MetaLabel>{draft.plannedPersonHours || "—"}</>)}
                 editor="number" ariaLabel={`Planned hours for new step row ${index + 1}`}
                 validate={validateHours}
                 onCommit={(next) => commitBlank(index, "plannedPersonHours", next)}
                 onError={(text) => setError(text)}
                 className="text-slate-700"
               />
-              <div role="cell" className="min-w-0 truncate text-slate-300">—</div>
+              <div role="cell" className="min-w-0 text-slate-300 max-lg:hidden">—</div>
             </div>
           ))}
           {showRetired && retiredSteps.map((step) => renderStepRow(step))}

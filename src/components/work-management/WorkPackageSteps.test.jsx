@@ -312,6 +312,25 @@ describe("WorkPackageSteps", () => {
     expect(container.textContent).toContain("40% installed across 2 takeoff lines");
   });
 
+  it("names each meta field in the row so the stacked phone layout stays readable", async () => {
+    // Below lg the column-header row hides and each step stacks;
+    // the craft/days/hours cells carry their own labels so the
+    // stacked lines never read as bare numbers. The geometry guard
+    // (work-steps case) proves the labels show at phone widths and
+    // hide at desktop widths; this pins that they render at all.
+    setupFetch();
+    const { container } = await renderPanel();
+    const rows = stepRows(container);
+    expect(stepCells(rows[0])[3].textContent).toContain("Craft:");
+    expect(stepCells(rows[0])[3].textContent).toContain("Pipefitter");
+    expect(stepCells(rows[0])[4].textContent).toContain("Planned days:");
+    expect(stepCells(rows[0])[5].textContent).toContain("Planned hours:");
+    const blank = container.querySelector("[data-blank-row]");
+    expect(blank.textContent).toContain("Craft:");
+    expect(blank.textContent).toContain("Planned days:");
+    expect(blank.textContent).toContain("Planned hours:");
+  });
+
   it("shows the field-verification badge and deep-links a step row to its verifications", async () => {
     setupFetch();
     const onViewVerifications = vi.fn();

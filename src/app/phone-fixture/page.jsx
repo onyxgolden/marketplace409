@@ -90,6 +90,16 @@
  *                 responses (canned snapshot + canned save, no
  *                 production writes). The guard exercises the
  *                 add-line + save flow at phone width.
+ *   work-steps  — the real WorkPackageSteps grid (Jason's S26+ report
+ *                 Dec 13: step titles truncated, DESCRIPTION column
+ *                 off-screen, panning shifted the page instead of
+ *                 scrolling the table), fed by the guard's intercepted
+ *                 /api/work-packages/... responses with synthetic steps
+ *                 carrying long titles/descriptions in Jason's shape.
+ *                 Below lg (1024px) each step must stack (number + full
+ *                 title, full description, labeled meta lines, actions)
+ *                 with nothing truncated or off-screen; at 1024px and
+ *                 up the desktop 7-column grid must show unchanged.
  *
  * The case comes from window.location.search after mount (no
  * useSearchParams, so no Suspense boundary is needed). The page sets
@@ -117,6 +127,7 @@ import ProjectsScreen from "@/components/forge/scheduling/ProjectsScreen";
 import PlannerDashboardShell from "@/components/work-management/PlannerDashboardShell.jsx";
 import WorkPackageBudgetAllocation from "@/components/work-management/WorkPackageBudgetAllocation.jsx";
 import WorkPackageListGrid from "@/components/work-management/WorkPackageListGrid.jsx";
+import WorkPackageSteps from "@/components/work-management/WorkPackageSteps.jsx";
 import { summarizeCostSplit } from "@/domains/work-management/budgetAllocations";
 import RentalOverviewPanel from "@/components/forge/rental/RentalOverviewPanel";
 import RentalPropertyPerformancePanel from "@/components/forge/rental/RentalPropertyPerformancePanel";
@@ -712,6 +723,22 @@ function WorkGridCase() {
   );
 }
 
+// Work-steps case — the REAL WorkPackageSteps grid (Jason's S26+
+// report Dec 13, 2026: step titles truncated to "Isolate line and
+// drain se…", the DESCRIPTION column off-screen, and panning shifted
+// the page instead of scrolling the table). The component's GETs are
+// intercepted by the guard with synthetic steps in Jason's shape —
+// long titles and descriptions that cannot fit a 360px row without
+// wrapping. The wrapper mirrors the detail page's <main> container,
+// the same containment WorkPackageDetailClient renders in.
+function WorkStepsCase() {
+  return (
+    <main className="mx-auto w-full max-w-7xl px-4 py-8" data-testid="work-steps-fixture">
+      <WorkPackageSteps packageId="forge_wp_synth_steps_01" />
+    </main>
+  );
+}
+
 const CASES = {
   designer: DesignerCase,
   fccu: FccuCase,
@@ -727,6 +754,7 @@ const CASES = {
   "work-dashboard": WorkDashboardCase,
   "work-budget-editor": WorkBudgetEditorCase,
   "work-grid": WorkGridCase,
+  "work-steps": WorkStepsCase,
   health: HealthCase,
   "health-dashboard": HealthDashboardCase,
 };
