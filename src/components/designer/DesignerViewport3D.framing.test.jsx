@@ -667,98 +667,164 @@ describe("FR7 Walk mode can always be left", () => {
 // case fails against FR7 source (no exitPointerLock, lock
 // retained).
 
-describe("FR8 delayed pointer-lock acquisition fence", () => {
-  const modeButton = (container, label) =>
-    [...container.querySelectorAll("button")].find((b) => b.textContent === label);
-  const lockPrompt = (container) =>
-    [...container.querySelectorAll("button")].find(
-      (b) => b.textContent.includes("Click to look around") || b.textContent.includes("Pointer lock unavailable"),
-    );
+const modeButton = (container, label) =>
+  [...container.querySelectorAll("button")].find((b) => b.textContent === label);
+const lockPrompt = (container) =>
+  [...container.querySelectorAll("button")].find(
+    (b) => b.textContent.includes("Click to look around") || b.textContent.includes("Pointer lock unavailable"),
+  );
 
-  // Controllable pointer-lock environment: requestPointerLock
-  // returns deferred promises the test settles by hand;
-  // acquire() performs the browser's half of a successful lock
-  // (pointerLockElement set + pointerlockchange, which drives
-  // PointerLockControls' real listener); exitPointerLock records
-  // releases and performs the browser's unlock half.
-  function installLockHarness(canvas) {
-    let lockEl = null;
-    let exitCalls = 0;
-    const deferreds = [];
-    Object.defineProperty(document, "pointerLockElement", {
-      configurable: true,
-      get: () => lockEl,
-    });
-    document.exitPointerLock = () => {
-      exitCalls += 1;
-      if (lockEl) {
-        lockEl = null;
-        // Browsers queue pointerlockchange asynchronously;
-        // dispatching it synchronously here would nest inside
-        // PointerLockControls' lock dispatch, which sets
-        // isLocked=true only AFTER dispatching — the nested
-        // unlock would be overwritten and isLocked would stick
-        // true. A microtask models the real ordering.
-        queueMicrotask(() => document.dispatchEvent(new window.Event("pointerlockchange")));
-      }
-    };
-    canvas.requestPointerLock = () => {
-      let resolve;
-      let reject;
-      const promise = new Promise((res, rej) => {
-        resolve = res;
-        reject = rej;
-      });
-      deferreds.push({ resolve, reject });
-      return promise;
-    };
-    return {
-      deferreds,
-      get exitCalls() {
-        return exitCalls;
-      },
-      async acquireAndSettle() {
-        await act(async () => {
-          lockEl = canvas;
-          document.dispatchEvent(new window.Event("pointerlockchange"));
-          deferreds[deferreds.length - 1].resolve();
-          await new Promise((r) => setTimeout(r, 20));
-        });
-      },
-      async rejectLatest() {
-        await act(async () => {
-          deferreds[deferreds.length - 1].reject(new Error("WrongDocumentError"));
-          await new Promise((r) => setTimeout(r, 20));
-        });
-      },
-      restore() {
-        delete document.pointerLockElement;
-        // jsdom has no native exitPointerLock; leave a harmless
-        // stub so the viewport's unmount cleanup (which unlocks
-        // a still-held lock) cannot throw after restore.
-        document.exitPointerLock = () => {};
-      },
-    };
-  }
-
-  function stubCapture(canvas, mount) {
-    for (const el of [canvas, mount]) {
-      el.setPointerCapture = () => {};
-      el.releasePointerCapture = () => {};
-      el.hasPointerCapture = () => false;
+// Controllable pointer-lock environment: requestPointerLock
+// returns deferred promises the test settles by hand (by index —
+// FR9 settles individual requests, not only the latest);
+// acquire() performs the browser's half of a successful lock
+// (pointerLockElement set + pointerlockchange, which drives
+// PointerLockControls' real listener); exitPointerLock records
+// releases and performs the browser's unlock half. With
+// { legacy: true }, requestPointerLock returns undefined and
+// failure arrives via pointerlockerror, as in older browsers.
+function installLockHarness(canvas, { legacy = false } = {}) {
+  let lockEl = null;
+  let exitCalls = 0;
+  let requestCalls = 0;
+  const deferreds = [];
+  Object.defineProperty(document, "pointerLockElement", {
+    configurable: true,
+    get: () => lockEl,
+  });
+  document.exitPointerLock = () => {
+    exitCalls += 1;
+    if (lockEl) {
+      lockEl = null;
+      // Browsers queue pointerlockchange asynchronously;
+      // dispatching it synchronously here would nest inside
+      // PointerLockControls' lock dispatch, which sets
+      // isLocked=true only AFTER dispatching — the nested
+      // unlock would be overwritten and isLocked would stick
+      // true. A microtask models the real ordering.
+      queueMicrotask(() => document.dispatchEvent(new window.Event("pointerlockchange")));
     }
-    Object.defineProperty(canvas, "clientWidth", { value: 1024, configurable: true });
-    Object.defineProperty(canvas, "clientHeight", { value: 640, configurable: true });
-  }
-
-  const pointer = (type, init) => new window.PointerEvent(type, { bubbles: true, ...init });
-  const panDrag = (canvas, pointerId) => {
-    canvas.dispatchEvent(pointer("pointerdown", { pointerId, button: 2, buttons: 2, clientX: 512, clientY: 320 }));
-    canvas.dispatchEvent(pointer("pointermove", { pointerId, button: 2, buttons: 2, clientX: 612, clientY: 320 }));
-    canvas.dispatchEvent(pointer("pointerup", { pointerId, button: 2, buttons: 0, clientX: 612, clientY: 320 }));
   };
-  const pannedFrom120 = (onCenter) =>
-    onCenter.mock.calls.some((c) => Math.abs(c[0].x - 120) > 5 || Math.abs(c[0].y - 120) > 5);
+  canvas.requestPointerLock = () => {
+    requestCalls += 1;
+    if (legacy) return undefined;
+    let resolve;
+    let reject;
+    const promise = new Promise((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    deferreds.push({ resolve, reject });
+    return promise;
+  };
+  const tick = () => new Promise((r) => setTimeout(r, 20));
+  return {
+    deferreds,
+    get exitCalls() {
+      return exitCalls;
+    },
+    get requestCalls() {
+      return requestCalls;
+    },
+    // Browser grants the lock: element set + change event, no
+    // promise settlement (the test settles separately).
+    async acquire() {
+      await act(async () => {
+        lockEl = canvas;
+        document.dispatchEvent(new window.Event("pointerlockchange"));
+        await tick();
+      });
+    },
+    // Browser sets the lock element but the change event has
+    // not been delivered yet (promise resolution can be
+    // observed first).
+    async grantSilently() {
+      await act(async () => {
+        lockEl = canvas;
+        await tick();
+      });
+    },
+    async settleResolve(i) {
+      await act(async () => {
+        deferreds[i].resolve();
+        await tick();
+      });
+    },
+    async settleReject(i) {
+      await act(async () => {
+        deferreds[i].reject(new Error("WrongDocumentError"));
+        await tick();
+      });
+    },
+    async acquireAndSettle(i = deferreds.length - 1) {
+      await act(async () => {
+        lockEl = canvas;
+        document.dispatchEvent(new window.Event("pointerlockchange"));
+        deferreds[i].resolve();
+        await tick();
+      });
+    },
+    async rejectLatest() {
+      await act(async () => {
+        deferreds[deferreds.length - 1].reject(new Error("WrongDocumentError"));
+        await tick();
+      });
+    },
+    // Browser-initiated exit (the Esc the browser consumes):
+    // element cleared + change event, mode untouched.
+    async browserExit() {
+      await act(async () => {
+        lockEl = null;
+        document.dispatchEvent(new window.Event("pointerlockchange"));
+        await tick();
+      });
+    },
+    // Duplicate/stale change notification delivered with the
+    // current lock element (a delayed release notification
+    // arriving after a newer lock was accepted presents this
+    // way through PointerLockControls).
+    async redispatchChange() {
+      await act(async () => {
+        document.dispatchEvent(new window.Event("pointerlockchange"));
+        await tick();
+      });
+    },
+    async failWithErrorEvent() {
+      await act(async () => {
+        document.dispatchEvent(new window.Event("pointerlockerror"));
+        await tick();
+      });
+    },
+    restore() {
+      delete document.pointerLockElement;
+      // jsdom has no native exitPointerLock; leave a harmless
+      // stub so the viewport's unmount cleanup (which unlocks
+      // a still-held lock) cannot throw after restore.
+      document.exitPointerLock = () => {};
+    },
+  };
+}
+
+function stubCapture(canvas, mount) {
+  for (const el of [canvas, mount]) {
+    el.setPointerCapture = () => {};
+    el.releasePointerCapture = () => {};
+    el.hasPointerCapture = () => false;
+  }
+  Object.defineProperty(canvas, "clientWidth", { value: 1024, configurable: true });
+  Object.defineProperty(canvas, "clientHeight", { value: 640, configurable: true });
+}
+
+const pointer = (type, init) => new window.PointerEvent(type, { bubbles: true, ...init });
+const panDrag = (canvas, pointerId) => {
+  canvas.dispatchEvent(pointer("pointerdown", { pointerId, button: 2, buttons: 2, clientX: 512, clientY: 320 }));
+  canvas.dispatchEvent(pointer("pointermove", { pointerId, button: 2, buttons: 2, clientX: 612, clientY: 320 }));
+  canvas.dispatchEvent(pointer("pointerup", { pointerId, button: 2, buttons: 0, clientX: 612, clientY: 320 }));
+};
+const pannedFrom120 = (onCenter) =>
+  onCenter.mock.calls.some((c) => Math.abs(c[0].x - 120) > 5 || Math.abs(c[0].y - 120) > 5);
+
+describe("FR8 delayed pointer-lock acquisition fence", () => {
 
   it("Escape to Orbit before a delayed acquisition resolves: lock released, Orbit controls live, no trap", async () => {
     const onCenter = vi.fn();
@@ -921,6 +987,351 @@ describe("FR8 delayed pointer-lock acquisition fence", () => {
       expect(errors).toEqual([]);
     } finally {
       harness?.restore();
+      window.removeEventListener("error", onError);
+    }
+  }, 30000);
+});
+
+// ---- Fix round 9 (FR8 verdict P2, overlapping request ownership) ----
+//
+// FR8 fenced a single outstanding request, but requestLock let a
+// newer intent issue a second native request while an older one
+// was still outstanding. The acquisition event carries no
+// generation, so FR8 attributed whichever lock landed to
+// whichever generation was pending — and the older request's
+// resolve-side belt could unlock a newer valid lock. FR9
+// serializes native requests through terminal settlement /
+// acquisition-release reconciliation: at most one native request
+// is outstanding, a newer intent queues and issues only when the
+// slot reconciles, and stale settlements are no-ops. These tests
+// settle individual deferreds by index (the FR8 harness settled
+// latest only); each overlap case fails against FR8 source.
+
+describe("FR9 pointer-lock request serialization", () => {
+  it("duplicate request while one is outstanding is coalesced into it", async () => {
+    const onCenter = vi.fn();
+    const errors = [];
+    const onError = (e) => errors.push(e.message || String(e.error || e));
+    window.addEventListener("error", onError);
+    let harness;
+    try {
+      const { container, canvas, mount } = mountViewport(roomDesign(), "fr9a:level_1", onCenter);
+      stubCapture(canvas, mount);
+      harness = installLockHarness(canvas);
+      fireResize(1024, 640);
+      expect(await waitFor(() => centeredOn(onCenter, 120, 120))).toBe(true);
+
+      act(() => modeButton(container, "Walk").click());
+      act(() => lockPrompt(container).click());
+      expect(harness.deferreds.length).toBe(1);
+
+      // Second click while the request is still outstanding:
+      // no second native request (FR8 issued one here).
+      act(() => lockPrompt(container).click());
+      expect(harness.requestCalls).toBe(1);
+      expect(harness.deferreds.length).toBe(1);
+
+      // The single outstanding request acquires and is retained.
+      await harness.acquireAndSettle(0);
+      expect(harness.exitCalls).toBe(0);
+      expect(document.pointerLockElement).toBe(canvas);
+      expect(lockPrompt(container)).toBeFalsy();
+
+      expect(errors).toEqual([]);
+    } finally {
+      harness?.restore();
+      window.removeEventListener("error", onError);
+    }
+  }, 30000);
+
+  it("exit and reentry before the old request settles: new intent queues, stale rejection reconciles without branding", async () => {
+    const onCenter = vi.fn();
+    const errors = [];
+    const onError = (e) => errors.push(e.message || String(e.error || e));
+    window.addEventListener("error", onError);
+    let harness;
+    try {
+      const { container, canvas, mount } = mountViewport(roomDesign(), "fr9b:level_1", onCenter);
+      stubCapture(canvas, mount);
+      harness = installLockHarness(canvas);
+      fireResize(1024, 640);
+      expect(await waitFor(() => centeredOn(onCenter, 120, 120))).toBe(true);
+
+      // Request A in Walk; Escape before it settles; re-enter
+      // Walk and request again. The new intent must QUEUE — no
+      // overlapping native request while A is outstanding.
+      act(() => modeButton(container, "Walk").click());
+      act(() => lockPrompt(container).click());
+      expect(harness.deferreds.length).toBe(1);
+      act(() => {
+        window.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      });
+      expect(modeButton(container, "Orbit").getAttribute("aria-pressed")).toBe("true");
+      act(() => modeButton(container, "Walk").click());
+      act(() => lockPrompt(container).click());
+      expect(harness.requestCalls).toBe(1);
+      expect(harness.deferreds.length).toBe(1);
+
+      // A's stale rejection reconciles the slot and issues the
+      // queued intent — without branding it unavailable.
+      await harness.settleReject(0);
+      expect(harness.deferreds.length).toBe(2);
+      expect(container.textContent).not.toContain("Pointer lock unavailable");
+
+      // B acquires and is retained.
+      await harness.acquireAndSettle(1);
+      expect(harness.exitCalls).toBe(0);
+      expect(document.pointerLockElement).toBe(canvas);
+      expect(lockPrompt(container)).toBeFalsy();
+
+      expect(errors).toEqual([]);
+    } finally {
+      harness?.restore();
+      window.removeEventListener("error", onError);
+    }
+  }, 30000);
+
+  it("stale success after newer acceptance: the older resolve cannot release the newer lock", async () => {
+    const onCenter = vi.fn();
+    const errors = [];
+    const onError = (e) => errors.push(e.message || String(e.error || e));
+    window.addEventListener("error", onError);
+    let harness;
+    try {
+      const { container, canvas, mount } = mountViewport(roomDesign(), "fr9c:level_1", onCenter);
+      stubCapture(canvas, mount);
+      harness = installLockHarness(canvas);
+      fireResize(1024, 640);
+      expect(await waitFor(() => centeredOn(onCenter, 120, 120))).toBe(true);
+
+      // A requested, invalidated by Escape, B queued on reentry.
+      act(() => modeButton(container, "Walk").click());
+      act(() => lockPrompt(container).click());
+      act(() => {
+        window.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      });
+      act(() => modeButton(container, "Walk").click());
+      act(() => lockPrompt(container).click());
+      expect(harness.deferreds.length).toBe(1);
+
+      // A's delayed acquisition lands: judged against A's own
+      // (invalidated) generation and released; the unlock
+      // observation reconciles the slot and issues B.
+      await harness.acquire();
+      expect(harness.exitCalls).toBe(1);
+      expect(document.pointerLockElement).toBeNull();
+      expect(harness.deferreds.length).toBe(2);
+
+      // B acquires and is accepted.
+      await harness.acquire();
+      expect(document.pointerLockElement).toBe(canvas);
+      expect(lockPrompt(container)).toBeFalsy();
+
+      // NOW A's promise resolves — the FR8 belt unlocked the
+      // canvas here (neither pending nor accepted was A). B's
+      // valid lock must survive untouched.
+      await harness.settleResolve(0);
+      expect(harness.exitCalls).toBe(1);
+      expect(document.pointerLockElement).toBe(canvas);
+      expect(lockPrompt(container)).toBeFalsy();
+
+      await harness.settleResolve(1);
+      expect(harness.exitCalls).toBe(1);
+      expect(document.pointerLockElement).toBe(canvas);
+
+      expect(errors).toEqual([]);
+    } finally {
+      harness?.restore();
+      window.removeEventListener("error", onError);
+    }
+  }, 30000);
+
+  it("delayed release notification after a newer lock is accepted does not reset it", async () => {
+    const onCenter = vi.fn();
+    const errors = [];
+    const onError = (e) => errors.push(e.message || String(e.error || e));
+    window.addEventListener("error", onError);
+    let harness;
+    try {
+      const { container, canvas, mount } = mountViewport(roomDesign(), "fr9d:level_1", onCenter);
+      stubCapture(canvas, mount);
+      harness = installLockHarness(canvas);
+      fireResize(1024, 640);
+      expect(await waitFor(() => centeredOn(onCenter, 120, 120))).toBe(true);
+
+      // Lock 1 acquired, then the browser exits it (its own Esc
+      // consumption): prompt returns, still in Walk.
+      act(() => modeButton(container, "Walk").click());
+      act(() => lockPrompt(container).click());
+      await harness.acquireAndSettle(0);
+      expect(document.pointerLockElement).toBe(canvas);
+      await harness.browserExit();
+      expect(document.pointerLockElement).toBeNull();
+      expect(lockPrompt(container)?.textContent).toContain("Click to look around");
+
+      // Lock 2 acquired and accepted.
+      act(() => lockPrompt(container).click());
+      await harness.acquire();
+      expect(document.pointerLockElement).toBe(canvas);
+      expect(lockPrompt(container)).toBeFalsy();
+
+      // Lock 1's release notification delivered late (a change
+      // event with the canvas still locked): FR8 read pending
+      // null and released the held lock; FR9 recognizes the
+      // lock it already owns and leaves it standing.
+      await harness.redispatchChange();
+      expect(harness.exitCalls).toBe(0);
+      expect(document.pointerLockElement).toBe(canvas);
+      expect(lockPrompt(container)).toBeFalsy();
+
+      await harness.settleResolve(1);
+      expect(harness.exitCalls).toBe(0);
+      expect(document.pointerLockElement).toBe(canvas);
+
+      // A genuine exit still resets state.
+      await harness.browserExit();
+      expect(document.pointerLockElement).toBeNull();
+      expect(lockPrompt(container)?.textContent).toContain("Click to look around");
+
+      expect(errors).toEqual([]);
+    } finally {
+      harness?.restore();
+      window.removeEventListener("error", onError);
+    }
+  }, 30000);
+
+  it("legacy void return: pointerlockerror settles the slot and the next request proceeds", async () => {
+    const onCenter = vi.fn();
+    const errors = [];
+    const onError = (e) => errors.push(e.message || String(e.error || e));
+    window.addEventListener("error", onError);
+    const consoleErrors = [];
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation((...args) => {
+      consoleErrors.push(args.map(String).join(" "));
+    });
+    let harness;
+    try {
+      const { container, canvas, mount } = mountViewport(roomDesign(), "fr9e:level_1", onCenter);
+      stubCapture(canvas, mount);
+      harness = installLockHarness(canvas, { legacy: true });
+      fireResize(1024, 640);
+      expect(await waitFor(() => centeredOn(onCenter, 120, 120))).toBe(true);
+
+      // Void-return request outstanding; a duplicate click
+      // coalesces (no second native request).
+      act(() => modeButton(container, "Walk").click());
+      act(() => lockPrompt(container).click());
+      expect(harness.requestCalls).toBe(1);
+      act(() => lockPrompt(container).click());
+      expect(harness.requestCalls).toBe(1);
+
+      // pointerlockerror is the legacy failure signal: it must
+      // settle the slot (failure branded, serialization freed).
+      await harness.failWithErrorEvent();
+      expect(lockPrompt(container)?.textContent).toContain("Pointer lock unavailable");
+
+      // The next request proceeds and its change-event
+      // acquisition is accepted on the legacy path.
+      act(() => lockPrompt(container).click());
+      expect(harness.requestCalls).toBe(2);
+      await harness.acquire();
+      expect(document.pointerLockElement).toBe(canvas);
+      expect(lockPrompt(container)).toBeFalsy();
+      expect(container.textContent).not.toContain("Pointer lock unavailable");
+
+      // PointerLockControls logs its own pointerlockerror line;
+      // nothing else may error (no unmounted/state warnings).
+      expect(consoleErrors.some((m) => m.includes("Pointer Lock"))).toBe(true);
+      expect(consoleErrors.some((m) => m.includes("unmounted"))).toBe(false);
+      expect(errors).toEqual([]);
+    } finally {
+      harness?.restore();
+      consoleSpy.mockRestore();
+      window.removeEventListener("error", onError);
+    }
+  }, 30000);
+
+  it("unmount releases a resolve-judged lock by document ownership (isLocked still lagging)", async () => {
+    const onCenter = vi.fn();
+    const errors = [];
+    const onError = (e) => errors.push(e.message || String(e.error || e));
+    window.addEventListener("error", onError);
+    let harness;
+    try {
+      const { root, container, canvas, mount } = mountViewport(roomDesign(), "fr9f:level_1", onCenter);
+      stubCapture(canvas, mount);
+      harness = installLockHarness(canvas);
+      fireResize(1024, 640);
+      expect(await waitFor(() => centeredOn(onCenter, 120, 120))).toBe(true);
+
+      act(() => modeButton(container, "Walk").click());
+      act(() => lockPrompt(container).click());
+      // Browser sets the lock element; the promise resolves
+      // before the change event is delivered. FR9 judges the
+      // acquisition at resolve (accepted; prompt gone) while
+      // PointerLockControls.isLocked is still false.
+      await harness.grantSilently();
+      await harness.settleResolve(0);
+      expect(lockPrompt(container)).toBeFalsy();
+      expect(document.pointerLockElement).toBe(canvas);
+
+      // Unmount must release by document ownership — FR8's
+      // isLocked-gated cleanup leaked this lock.
+      roots = roots.filter((r) => r.root !== root);
+      act(() => root.unmount());
+      expect(harness.exitCalls).toBe(1);
+      expect(document.pointerLockElement).toBeNull();
+
+      expect(errors).toEqual([]);
+    } finally {
+      harness?.restore();
+      window.removeEventListener("error", onError);
+    }
+  }, 30000);
+
+  it("unmount with a request outstanding: late settlement writes no state and leaks no lock", async () => {
+    const onCenter = vi.fn();
+    const errors = [];
+    const onError = (e) => errors.push(e.message || String(e.error || e));
+    window.addEventListener("error", onError);
+    const consoleErrors = [];
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation((...args) => {
+      consoleErrors.push(args.map(String).join(" "));
+    });
+    let harness;
+    try {
+      const { root, container, canvas, mount } = mountViewport(roomDesign(), "fr9g:level_1", onCenter);
+      stubCapture(canvas, mount);
+      harness = installLockHarness(canvas);
+      fireResize(1024, 640);
+      expect(await waitFor(() => centeredOn(onCenter, 120, 120))).toBe(true);
+
+      act(() => modeButton(container, "Walk").click());
+      act(() => lockPrompt(container).click());
+      expect(harness.deferreds.length).toBe(1);
+
+      roots = roots.filter((r) => r.root !== root);
+      act(() => root.unmount());
+
+      // The browser grants the lock to the detached canvas and
+      // the promise resolves after unmount: the settlement must
+      // release the lock and write no state.
+      await harness.acquire();
+      await harness.settleResolve(0);
+      expect(harness.exitCalls).toBe(1);
+      expect(document.pointerLockElement).toBeNull();
+
+      // Late notifications reach no listener (cleanup removed
+      // them): nothing further happens.
+      await harness.redispatchChange();
+      await harness.failWithErrorEvent();
+      expect(harness.exitCalls).toBe(1);
+
+      expect(consoleErrors.some((m) => m.includes("unmounted"))).toBe(false);
+      expect(errors).toEqual([]);
+    } finally {
+      harness?.restore();
+      consoleSpy.mockRestore();
       window.removeEventListener("error", onError);
     }
   }, 30000);
