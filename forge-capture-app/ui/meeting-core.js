@@ -262,6 +262,163 @@ export function preflightLevelCheck(lastTestAudio) {
   return { block: false, text: null };
 }
 
+// --- preflight device binding (PR #884 fix round 1) -------------------------
+//
+// preflightLevelCheck alone answers "was the last test loud enough" — it
+// cannot answer "was that test run on the microphone about to record".
+// The P1 this closes: test microphone A (good), select silent microphone
+// B (or let the system default move to B), click Record, and A's good
+// result silently authorized B. A test result is therefore BOUND to the
+// device identity it was measured on, and Record re-proves that identity
+// against the current selection before the level verdict is consulted:
+//
+//   - An explicit selection is a concrete deviceId. The test ran with an
+//     exact-device constraint, and the saved result carries the actual
+//     device the test stream's track reported (getSettings), so identity
+//     is proven by concrete-device equality (falling back to the exact
+//     selection string only when track settings were unavailable).
+//   - A "system default" selection ("" in the picker, or the enumerated
+//     "default" entry) names no physical device — the OS can move it
+//     underneath the app without the selection string changing. Default
+//     identity is therefore proven physically: the test track's actual
+//     device (id, else groupId) must equal the device the CURRENT
+//     enumeration resolves the default to. Anything unprovable fails
+//     closed: Record blocks and demands a fresh test of the selected
+//     microphone, instead of recording on a stale authorization.
+//
+// A session that never ran a test keeps the pre-existing behavior
+// (record, with live metering as the backstop). Once a result exists
+// and is invalidated (device change, a new test beginning/failing/
+// being cancelled, a devicechange proof failure), the fail-closed
+// state persists until a fresh test saves for the selected device —
+// switching back to the original device does not resurrect it.
+
+/// Picker selections that mean "whatever the system default is right
+/// now" rather than one physical microphone: the picker's own "" entry
+/// and the enumerated "default" deviceId entry.
+export function isDefaultDeviceSelection(selection) {
+  return selection === "" || selection === "default";
+}
+
+/// Resolve the enumerated device list to the physical microphone the
+/// system default currently points at. Browsers list the default input
+/// twice: once with deviceId "default" and once under its concrete
+/// deviceId, both sharing one groupId — the concrete entry is the
+/// physical identity. Returns { deviceId, groupId, label } (deviceId
+/// null when only the group could be resolved) or null when the list
+/// carries no default entry at all.
+export function resolveDefaultInputDevice(devices) {
+  const list = devices || [];
+  const def = list.find((d) => d && d.deviceId === "default");
+  if (!def) return null;
+  const concrete = def.groupId
+    ? list.find(
+        (d) => d && d.deviceId && d.deviceId !== "default" && d.groupId === def.groupId
+      )
+    : null;
+  return {
+    deviceId: concrete ? concrete.deviceId : null,
+    groupId: def.groupId || null,
+    label: def.label || (concrete && concrete.label) || "",
+  };
+}
+
+/// Bind a saved Test-audio result to the device identity it was
+/// measured on. `selection` is the picker value captured when the test
+/// started; the result's own requested/actual device fields (recorded
+/// by TestAudioSession from the test stream's track) are authoritative
+/// for the physical identity. Returns null for a missing result.
+export function bindTestAudioResult(result, selection) {
+  if (!result) return null;
+  return {
+    result,
+    selection:
+      typeof result.requestedDeviceId === "string"
+        ? result.requestedDeviceId
+        : selection || "",
+    actualDeviceId: result.actualDeviceId || null,
+    actualGroupId: result.actualGroupId || null,
+  };
+}
+
+const REQUIRE_FRESH_TEST_TEXT =
+  "The selected microphone has not been tested since it changed — run Test audio for the selected microphone before recording a real meeting.";
+
+/// Prove the bound result was measured on the device `selection` names
+/// NOW. `devices` is the current input enumeration, or null when
+/// enumeration itself failed (presence then goes unchecked for an
+/// explicit selection whose identity already matches — the recording
+/// attempt fails honestly if the device is really gone — while a
+/// default selection, whose identity only enumeration can resolve,
+/// fails closed). Returns { proven, reason }.
+function proveBoundDevice(bound, selection, devices) {
+  const boundDefaultClass = isDefaultDeviceSelection(bound.selection);
+  // The physical device the test measured: the track-reported id when
+  // available; for an explicit test without track settings, the exact
+  // selection itself (a saved exact-constraint test ran on that id).
+  const boundPhysicalId =
+    bound.actualDeviceId || (boundDefaultClass ? null : bound.selection);
+  const boundGroupId = bound.actualGroupId || null;
+
+  let currentPhysicalId = null;
+  let currentGroupId = null;
+  if (isDefaultDeviceSelection(selection)) {
+    const resolved = resolveDefaultInputDevice(devices);
+    if (!resolved) return { proven: false, reason: "default-unproven" };
+    currentPhysicalId = resolved.deviceId;
+    currentGroupId = resolved.groupId;
+  } else {
+    currentPhysicalId = selection;
+    if (devices && devices.length > 0) {
+      const entry = devices.find((d) => d && d.deviceId === selection);
+      if (!entry) return { proven: false, reason: "device-missing" };
+      currentGroupId = entry.groupId || null;
+    }
+  }
+
+  if (boundPhysicalId && currentPhysicalId) {
+    return boundPhysicalId === currentPhysicalId
+      ? { proven: true, reason: "device-match" }
+      : { proven: false, reason: "device-mismatch" };
+  }
+  // No concrete id on one side: the groupId still identifies one
+  // physical device across its enumerated entries.
+  if (boundGroupId && currentGroupId) {
+    return boundGroupId === currentGroupId
+      ? { proven: true, reason: "device-match" }
+      : { proven: false, reason: "device-mismatch" };
+  }
+  return { proven: false, reason: "device-unproven" };
+}
+
+/// The Record-time preflight decision: device-identity proof first,
+/// level verdict second. `bound` is a bindTestAudioResult() value or
+/// null; `invalidated` records that a prior result was invalidated
+/// (device change / test begin / test failure / test cancel) and no
+/// fresh test has saved since. Returns { block, text, reason } —
+/// reason distinguishes a proof failure (the binding is stale) from a
+/// level block (the binding holds; the bound test was silent).
+export function evaluateBoundPreflight(bound, { selection = "", devices = null, invalidated = false } = {}) {
+  if (!bound || !bound.result) {
+    if (invalidated) return { block: true, reason: "invalidated", text: REQUIRE_FRESH_TEST_TEXT };
+    return { block: false, reason: "no-test", text: null };
+  }
+  // A bound result without measured levels proves nothing about the
+  // input — never let a malformed result classify as "good" by
+  // falling through the RMS comparisons.
+  if (!Number.isFinite(bound.result.rms) || !Number.isFinite(bound.result.peak)) {
+    return { block: true, reason: "result-unproven", text: REQUIRE_FRESH_TEST_TEXT };
+  }
+  const proof = proveBoundDevice(bound, selection, devices);
+  if (!proof.proven) return { block: true, reason: proof.reason, text: REQUIRE_FRESH_TEST_TEXT };
+  const level = preflightLevelCheck(bound.result);
+  return {
+    block: level.block,
+    reason: level.block ? "silent" : level.text ? "quiet" : "good",
+    text: level.text,
+  };
+}
+
 export const MEETING_STATES = Object.freeze([
   "idle",
   "starting",
@@ -521,7 +678,10 @@ export class MeetingSession {
     const all = await this.mediaDevices.enumerateDevices();
     this.devices = (all || [])
       .filter((d) => d && d.kind === "audioinput")
-      .map((d) => ({ deviceId: d.deviceId || "", label: d.label || "" }));
+      // groupId rides along: it is what ties the enumerated "default"
+      // entry to its concrete device entry when the preflight proof
+      // resolves which physical microphone the default names now.
+      .map((d) => ({ deviceId: d.deviceId || "", label: d.label || "", groupId: d.groupId || "" }));
     return this.devices;
   }
 

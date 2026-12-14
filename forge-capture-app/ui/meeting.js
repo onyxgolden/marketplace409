@@ -16,7 +16,8 @@ import {
   formatTimestamp,
   transcriptText,
   searchSegments,
-  preflightLevelCheck,
+  bindTestAudioResult,
+  evaluateBoundPreflight,
 } from "./meeting-core.js";
 import { TestAudioSession } from "./test-audio-core.js";
 
@@ -103,9 +104,71 @@ export function renderMeetingControls(container, deps = {}) {
   let liveSession = null;
   let timerId = null;
   let currentTranscriptKey = null;
-  // Most recent "Test audio" verdict this session, consulted by the
-  // pre-flight check before a real meeting recording starts.
-  let lastTestAudioResult = null;
+  // Preflight binding (PR #884 fix round 1): the most recent saved
+  // "Test audio" verdict, BOUND to the device identity it was measured
+  // on (bindTestAudioResult). Record re-proves that identity against
+  // the current selection before trusting the verdict — a result for
+  // microphone A must never authorize recording on microphone B, and
+  // a "system default" result must not survive the default moving.
+  // `testResultInvalidated` is the fail-closed latch: once a bound
+  // result is invalidated (device change, a new test beginning /
+  // failing / being cancelled, a devicechange proof failure), Record
+  // blocks demanding a fresh test until one saves for the selected
+  // device. A session that never tested keeps the original behavior
+  // (record; live metering is the backstop).
+  let boundTestResult = null;
+  let testResultInvalidated = false;
+  // Picker value captured when the in-flight test started, so the
+  // saved result binds to the tested device even if the picker moves
+  // mid-test.
+  let pendingTestSelection = null;
+
+  function invalidateTestResult(reason) {
+    const hadBound = boundTestResult !== null;
+    boundTestResult = null;
+    // A device change on a never-tested session invalidates nothing
+    // (there is no result to protect); a test beginning/failing/
+    // being cancelled always latches fail-closed, because the user
+    // has entered the test-then-record flow and the latest evidence
+    // about the selected input is "no completed test".
+    if (
+      hadBound ||
+      reason === "test-begin" ||
+      reason === "test-failed" ||
+      reason === "test-cancelled"
+    ) {
+      testResultInvalidated = true;
+    }
+  }
+
+  function bindTestResult(result) {
+    boundTestResult = bindTestAudioResult(result, pendingTestSelection);
+    testResultInvalidated = false;
+    pendingTestSelection = null;
+  }
+
+  async function listCurrentDevices() {
+    try {
+      const probe = newSession();
+      const devices = await probe.listInputDevices();
+      probe.dispose();
+      return devices;
+    } catch {
+      return null; // enumeration failed: default identity is unprovable
+    }
+  }
+
+  async function evaluatePreflight() {
+    // The enumeration is the Record-time re-resolution that catches a
+    // system default which moved without any picker change or
+    // devicechange event reaching us first.
+    const devices = boundTestResult ? await listCurrentDevices() : null;
+    return evaluateBoundPreflight(boundTestResult, {
+      selection: deviceSel.value,
+      devices,
+      invalidated: testResultInvalidated,
+    });
+  }
 
   function setStatus(text, kind) {
     statusEl.textContent = text || "";
@@ -172,7 +235,9 @@ export function renderMeetingControls(container, deps = {}) {
     }
     deviceSel.disabled = recording || busy;
     languageSel.disabled = recording || busy;
-    testAudioBtn.disabled = recording || busy || testAudioSession.active;
+    // Not disabled while a test runs: the button is the test's Cancel
+    // affordance then (see the click handler).
+    testAudioBtn.disabled = recording || busy;
   }
 
   function startTimer() {
@@ -323,13 +388,20 @@ export function renderMeetingControls(container, deps = {}) {
       }
       return;
     }
-    // Pre-flight: a prior Test audio run that found no sound at all blocks
-    // a real meeting recording outright (fix the mic first); a quiet-but-
-    // present prior test only warns, since recording boosts it
-    // automatically now.
-    const preflight = preflightLevelCheck(lastTestAudioResult);
+    // Pre-flight: the bound Test-audio verdict is consulted only after
+    // its device identity is re-proven against the current selection
+    // (evaluatePreflight). A proven silent test blocks outright (fix
+    // the mic first); a proven quiet test warns, since recording
+    // boosts it automatically now; an unproven or invalidated binding
+    // blocks demanding a fresh test of the selected microphone, so a
+    // stale result can never silently authorize a different input.
+    // The proof enumerates devices (async), so the button is held
+    // disabled across it — a double-click must not start two sessions.
+    recordBtn.disabled = true;
+    const preflight = await evaluatePreflight();
     if (preflight.block) {
       setStatus(preflight.text, "error");
+      recordBtn.disabled = testAudioSession.active || !!(liveSession && liveSession.active);
       return;
     }
     liveSession = newSession();
@@ -387,6 +459,11 @@ export function renderMeetingControls(container, deps = {}) {
   function onTestAudioEvent(evt) {
     recordBtn.disabled = testAudioSession.active || (liveSession && liveSession.active);
     if (evt.state === "starting") {
+      // A new test beginning invalidates any prior bound result: from
+      // here until a fresh save, the selected input has no completed
+      // test, and Record must not ride the older verdict.
+      invalidateTestResult("test-begin");
+      testAudioBtn.textContent = "Cancel test";
       testAudioCanvas.hidden = false;
       testAudioResultEl.textContent = "";
       setTestAudioStatus("Starting the microphone…", "");
@@ -397,24 +474,43 @@ export function renderMeetingControls(container, deps = {}) {
       setTestAudioStatus("Measuring the clip…", "");
     } else if (evt.state === "saved") {
       const r = evt.result;
-      lastTestAudioResult = r;
+      bindTestResult(r);
+      testAudioBtn.textContent = "Test audio";
       setTestAudioStatus(r.text, r.captured ? "ok" : "error");
       testAudioResultEl.textContent = r.path ? `Saved to: ${r.path}` : "";
     } else if (evt.state === "failed") {
+      // A failed test leaves no authorization behind: the prior bound
+      // result was already invalidated when this test began, and the
+      // fail-closed latch stays set until a test saves.
+      invalidateTestResult("test-failed");
+      pendingTestSelection = null;
+      testAudioBtn.textContent = "Test audio";
       setTestAudioStatus(`Test audio failed: ${evt.reason || "unknown error"}`, "error");
       testAudioCanvas.hidden = true;
     } else if (evt.state === "cancelled") {
+      invalidateTestResult("test-cancelled");
+      pendingTestSelection = null;
+      testAudioBtn.textContent = "Test audio";
       setTestAudioStatus("Test audio cancelled.", "");
       testAudioCanvas.hidden = true;
     }
   }
 
   testAudioBtn.addEventListener("click", async () => {
-    if (testAudioSession.active) return;
+    if (testAudioSession.active) {
+      // The button is the running test's Cancel affordance; cancelling
+      // invalidates the binding via the cancelled event above.
+      testAudioSession.cancel();
+      return;
+    }
+    // Capture the selection NOW: the saved result binds to this
+    // device even if the picker moves while the test runs.
+    pendingTestSelection = deviceSel.value;
+    invalidateTestResult("test-begin");
     const dev = deviceSel.options[deviceSel.selectedIndex];
     try {
       await testAudioSession.start({
-        deviceId: deviceSel.value,
+        deviceId: pendingTestSelection,
         deviceLabel: dev ? dev.textContent : "",
       });
     } catch {
@@ -447,6 +543,13 @@ export function renderMeetingControls(container, deps = {}) {
       if ([...deviceSel.options].some((o) => o.value === prev)) {
         deviceSel.value = prev;
       }
+      // A programmatic selection drift (the previously selected device
+      // vanished from the enumeration, so the picker fell back) is a
+      // device change like any other: the bound result no longer names
+      // the selected input.
+      if (boundTestResult && boundTestResult.selection !== deviceSel.value) {
+        invalidateTestResult("device-change");
+      }
       if (announce && devices.length === 0) {
         setStatus("No microphones listed — the browser will ask for permission when you record.", "");
       }
@@ -456,8 +559,74 @@ export function renderMeetingControls(container, deps = {}) {
   }
 
   deviceSel.addEventListener("change", () => {
-    // Applied on the next recording.
+    // Applied on the next recording. A bound test result survives the
+    // change only if the identity proof still holds for the new
+    // selection — picking the same physical microphone by name after
+    // testing it as the system default is not a device change, while
+    // A -> B is, and switching back does not resurrect an invalidated
+    // result. The proof here is eager UX; Record re-proves regardless,
+    // so a Record click that lands before this enumeration resolves
+    // still cannot ride a stale binding.
+    void revalidateBindingAfterSelectionChange(deviceSel.value);
   });
+
+  async function revalidateBindingAfterSelectionChange(selectionAtChange) {
+    const snapshot = boundTestResult;
+    if (!snapshot) {
+      invalidateTestResult("device-change");
+      return;
+    }
+    const devices = await listCurrentDevices();
+    if (boundTestResult !== snapshot) return; // a fresher bind/invalidate won the race
+    // Judge the selection captured AT the change, not whatever the
+    // picker shows now: a rapid A -> B -> A must still latch the
+    // invalidation the B step earned, instead of collapsing into
+    // "still A" by the time the enumeration resolves.
+    const verdict = evaluateBoundPreflight(snapshot, {
+      selection: selectionAtChange,
+      devices,
+      invalidated: testResultInvalidated,
+    });
+    if (verdict.block && verdict.reason !== "silent") {
+      invalidateTestResult("device-change");
+      if (deviceSel.value === selectionAtChange) {
+        setStatus(
+          "Microphone changed — run Test audio for the selected microphone before recording.",
+          "warning"
+        );
+      }
+    }
+  }
+
+  // The system default can move without the picker changing (headset
+  // plugged/unplugged, OS default switched). A devicechange re-proves
+  // the binding eagerly so the user hears about it before Record; the
+  // Record-time proof remains the backstop for changes no event
+  // announced. Only proof failures invalidate here — a bound result
+  // that is merely silent is still bound (Record blocks on level).
+  const mediaDevicesRef =
+    typeof navigator !== "undefined" ? navigator.mediaDevices : null;
+  async function onDeviceChange() {
+    const snapshot = boundTestResult;
+    if (!snapshot) return;
+    const devices = await listCurrentDevices();
+    if (boundTestResult !== snapshot) return; // a fresher bind/invalidate won the race
+    const verdict = evaluateBoundPreflight(snapshot, {
+      selection: deviceSel.value,
+      devices,
+      invalidated: testResultInvalidated,
+    });
+    if (verdict.block && verdict.reason !== "silent") {
+      invalidateTestResult("devicechange");
+      setStatus(
+        "Audio devices changed — run Test audio for the selected microphone before recording.",
+        "warning"
+      );
+    }
+  }
+  if (mediaDevicesRef && typeof mediaDevicesRef.addEventListener === "function") {
+    mediaDevicesRef.addEventListener("devicechange", onDeviceChange);
+  }
 
   // --- crash recovery ----------------------------------------------------------
   // Runs once at startup: any `.meeting.part` file left by a crash is
@@ -499,6 +668,9 @@ export function renderMeetingControls(container, deps = {}) {
     },
     dispose() {
       stopTimer();
+      if (mediaDevicesRef && typeof mediaDevicesRef.removeEventListener === "function") {
+        mediaDevicesRef.removeEventListener("devicechange", onDeviceChange);
+      }
       for (const rec of records.values()) {
         try {
           rec.session.dispose();

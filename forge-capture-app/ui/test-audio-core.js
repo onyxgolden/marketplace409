@@ -152,8 +152,20 @@ export class TestAudioSession {
     this.tickLevels = [];
     this.lastWaveform = null;
     this.deviceLabel = "";
+    // Device identity of the current attempt (PR #884 fix round 1):
+    // `deviceId` is the selection the caller asked for ("" = system
+    // default); `actualDeviceId`/`actualGroupId` are read back from
+    // the acquired stream's track, so a saved result can be bound to
+    // the physical microphone it measured even when the selection was
+    // the movable system default. Null when the track reports no
+    // settings — the preflight proof treats that as unprovable for a
+    // default selection and fails closed.
+    this.deviceId = "";
+    this.actualDeviceId = null;
+    this.actualGroupId = null;
+    this.actualDeviceLabel = "";
     this.startedAt = 0;
-    this.result = null; // { path, fileName, peak, rms, captured, text }
+    this.result = null; // { path, fileName, peak, rms, captured, text, requestedDeviceId, actualDeviceId, actualGroupId, deviceLabel }
   }
 
   get active() {
@@ -184,6 +196,7 @@ export class TestAudioSession {
     this.reset();
     const gen = this.generation;
     this.state = "starting";
+    this.deviceId = deviceId;
     this.deviceLabel = deviceLabel || (deviceId ? "Selected microphone" : "System default");
     this.emit();
     try {
@@ -214,6 +227,27 @@ export class TestAudioSession {
         return;
       }
       this.stream = stream;
+      // Bind this attempt to the physical device the stream actually
+      // came from. For an exact-device constraint this confirms the
+      // selection; for "system default" it is the ONLY record of which
+      // microphone the default named at test time — the preflight
+      // proof compares it against what the default names at Record
+      // time, so a default that moved underneath the app cannot ride
+      // this test's verdict.
+      const track =
+        (typeof stream.getAudioTracks === "function" ? stream.getAudioTracks()[0] : null) ||
+        stream.getTracks()[0] ||
+        null;
+      let settings = {};
+      try {
+        settings =
+          (track && typeof track.getSettings === "function" && track.getSettings()) || {};
+      } catch {
+        settings = {};
+      }
+      this.actualDeviceId = settings.deviceId || null;
+      this.actualGroupId = settings.groupId || null;
+      this.actualDeviceLabel = (track && track.label) || "";
       this.audioCtx = new this.AudioContextImpl();
       const source = this.audioCtx.createMediaStreamSource(this.stream);
       this.analyser = this.audioCtx.createAnalyser();
@@ -482,6 +516,14 @@ export class TestAudioSession {
         rms: aggregate.rms,
         captured: verdict.captured,
         text: verdict.text,
+        // Device identity this verdict was measured on (see start()):
+        // the requested selection plus the track-reported physical
+        // device. The meeting preflight binds on these and refuses to
+        // let the verdict authorize any other input.
+        requestedDeviceId: this.deviceId,
+        actualDeviceId: this.actualDeviceId,
+        actualGroupId: this.actualGroupId,
+        deviceLabel: this.deviceLabel,
       };
       this.state = "saved";
       this.emit();

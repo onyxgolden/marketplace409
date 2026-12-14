@@ -16,6 +16,10 @@ import {
   computeTargetGain,
   smoothGain,
   preflightLevelCheck,
+  isDefaultDeviceSelection,
+  resolveDefaultInputDevice,
+  bindTestAudioResult,
+  evaluateBoundPreflight,
   AGC_MIN_GAIN,
   AGC_MAX_GAIN,
   AGC_TARGET_RMS_AMPLITUDE,
@@ -281,7 +285,10 @@ describe("MeetingSession recording", () => {
   it("lists only audio inputs and names the chosen microphone", async () => {
     const { session } = makeSession({});
     const devices = await session.listInputDevices();
-    expect(devices).toEqual([{ deviceId: "mic1", label: "Fake Mic" }]);
+    // groupId rides along ("" when the platform reports none): the
+    // preflight proof uses it to tie the "default" entry to its
+    // concrete device.
+    expect(devices).toEqual([{ deviceId: "mic1", label: "Fake Mic", groupId: "" }]);
     const invoke = vi.fn(async (cmd) => (cmd === "meeting_upload_begin" ? "mu-9" : null));
     session.invoke = invoke;
     await session.startRecording({ deviceId: "mic1" });
@@ -419,6 +426,184 @@ describe("preflightLevelCheck", () => {
   });
   it("neither blocks nor warns on a good prior test", () => {
     expect(preflightLevelCheck({ peak: 0.3, rms: 0.15 })).toEqual({ block: false, text: null });
+  });
+});
+
+// --- preflight device binding (PR #884 fix round 1) ---------------------------
+// Pure proof matrix for evaluateBoundPreflight. The wiring that feeds
+// it (picker changes, test lifecycle, Record) is covered by the
+// jsdom fixtures in meeting-preflight-binding.test.js; these pin the
+// identity rules themselves.
+
+describe("isDefaultDeviceSelection / resolveDefaultInputDevice", () => {
+  it("treats the picker default and the enumerated default entry as default-class", () => {
+    expect(isDefaultDeviceSelection("")).toBe(true);
+    expect(isDefaultDeviceSelection("default")).toBe(true);
+    expect(isDefaultDeviceSelection("mic-a")).toBe(false);
+  });
+
+  it("resolves the default to its concrete device through the shared groupId", () => {
+    const devices = [
+      { deviceId: "default", groupId: "grp-b", label: "Default - Mic B" },
+      { deviceId: "mic-a", groupId: "grp-a", label: "Mic A" },
+      { deviceId: "mic-b", groupId: "grp-b", label: "Mic B" },
+    ];
+    expect(resolveDefaultInputDevice(devices)).toEqual({
+      deviceId: "mic-b",
+      groupId: "grp-b",
+      label: "Default - Mic B",
+    });
+  });
+
+  it("returns null when the enumeration carries no default entry", () => {
+    expect(resolveDefaultInputDevice([{ deviceId: "mic-a", groupId: "grp-a" }])).toBeNull();
+    expect(resolveDefaultInputDevice([])).toBeNull();
+    expect(resolveDefaultInputDevice(null)).toBeNull();
+  });
+
+  it("keeps the groupId when no concrete entry shares it", () => {
+    const resolved = resolveDefaultInputDevice([
+      { deviceId: "default", groupId: "grp-b", label: "Default" },
+    ]);
+    expect(resolved).toEqual({ deviceId: null, groupId: "grp-b", label: "Default" });
+  });
+});
+
+describe("evaluateBoundPreflight (device-identity proof before level)", () => {
+  const DEVICES_A_DEFAULT = [
+    { deviceId: "default", groupId: "grp-a", label: "Default - Mic A" },
+    { deviceId: "mic-a", groupId: "grp-a", label: "Mic A" },
+    { deviceId: "mic-b", groupId: "grp-b", label: "Mic B" },
+  ];
+  const DEVICES_B_DEFAULT = [
+    { deviceId: "default", groupId: "grp-b", label: "Default - Mic B" },
+    { deviceId: "mic-a", groupId: "grp-a", label: "Mic A" },
+    { deviceId: "mic-b", groupId: "grp-b", label: "Mic B" },
+  ];
+  const GOOD = { peak: 0.3, rms: 0.15, captured: true };
+  const QUIET = { peak: 0.1, rms: 0.01, captured: true };
+  const SILENT = { peak: 0.22, rms: 0.0012, captured: true };
+
+  function boundOn(result, { requested, actual, group } = {}) {
+    return bindTestAudioResult(
+      { ...result, requestedDeviceId: requested, actualDeviceId: actual ?? null, actualGroupId: group ?? null },
+      requested
+    );
+  }
+
+  it("allows recording with no test ever run (pristine path)", () => {
+    expect(evaluateBoundPreflight(null, { selection: "mic-b", devices: DEVICES_A_DEFAULT })).toEqual({
+      block: false,
+      reason: "no-test",
+      text: null,
+    });
+  });
+
+  it("fails closed on a bound result without measured levels", () => {
+    const bound = bindTestAudioResult(
+      { requestedDeviceId: "mic-a", actualDeviceId: "mic-a" },
+      "mic-a"
+    );
+    const res = evaluateBoundPreflight(bound, { selection: "mic-a", devices: DEVICES_A_DEFAULT });
+    expect(res.block).toBe(true);
+    expect(res.reason).toBe("result-unproven");
+  });
+
+  it("fails closed once a result was invalidated and no fresh test saved", () => {
+    const res = evaluateBoundPreflight(null, { selection: "mic-a", devices: DEVICES_A_DEFAULT, invalidated: true });
+    expect(res.block).toBe(true);
+    expect(res.reason).toBe("invalidated");
+    expect(res.text).toMatch(/run Test audio/i);
+  });
+
+  it("applies the level verdict when the explicit device matches", () => {
+    const bound = boundOn(GOOD, { requested: "mic-a", actual: "mic-a", group: "grp-a" });
+    expect(evaluateBoundPreflight(bound, { selection: "mic-a", devices: DEVICES_A_DEFAULT })).toEqual({
+      block: false,
+      reason: "good",
+      text: null,
+    });
+    const quiet = evaluateBoundPreflight(boundOn(QUIET, { requested: "mic-a", actual: "mic-a" }), {
+      selection: "mic-a",
+      devices: DEVICES_A_DEFAULT,
+    });
+    expect(quiet.block).toBe(false);
+    expect(quiet.reason).toBe("quiet");
+    const silent = evaluateBoundPreflight(boundOn(SILENT, { requested: "mic-a", actual: "mic-a" }), {
+      selection: "mic-a",
+      devices: DEVICES_A_DEFAULT,
+    });
+    expect(silent.block).toBe(true);
+    expect(silent.reason).toBe("silent");
+    expect(silent.text).toMatch(/no audio at all/i);
+  });
+
+  it("blocks a good-A result from authorizing explicit B", () => {
+    const bound = boundOn(GOOD, { requested: "mic-a", actual: "mic-a", group: "grp-a" });
+    const res = evaluateBoundPreflight(bound, { selection: "mic-b", devices: DEVICES_A_DEFAULT });
+    expect(res.block).toBe(true);
+    expect(res.reason).toBe("device-mismatch");
+    expect(res.text).toMatch(/run Test audio/i);
+  });
+
+  it("proves an explicit test from its exact selection when track settings were unavailable", () => {
+    const bound = boundOn(GOOD, { requested: "mic-a", actual: null });
+    expect(evaluateBoundPreflight(bound, { selection: "mic-a", devices: DEVICES_A_DEFAULT }).block).toBe(false);
+    expect(evaluateBoundPreflight(bound, { selection: "mic-b", devices: DEVICES_A_DEFAULT }).block).toBe(true);
+  });
+
+  it("blocks when the tested explicit device has vanished from the enumeration", () => {
+    const bound = boundOn(GOOD, { requested: "mic-a", actual: "mic-a" });
+    const res = evaluateBoundPreflight(bound, {
+      selection: "mic-a",
+      devices: [{ deviceId: "mic-b", groupId: "grp-b", label: "Mic B" }],
+    });
+    expect(res.block).toBe(true);
+    expect(res.reason).toBe("device-missing");
+  });
+
+  it("proves a system-default test while the default still resolves to the tested device", () => {
+    const bound = boundOn(GOOD, { requested: "", actual: "mic-a", group: "grp-a" });
+    expect(evaluateBoundPreflight(bound, { selection: "", devices: DEVICES_A_DEFAULT }).block).toBe(false);
+    expect(evaluateBoundPreflight(bound, { selection: "default", devices: DEVICES_A_DEFAULT }).block).toBe(false);
+  });
+
+  it("blocks a system-default test after the default moves to another device", () => {
+    const bound = boundOn(GOOD, { requested: "", actual: "mic-a", group: "grp-a" });
+    const res = evaluateBoundPreflight(bound, { selection: "", devices: DEVICES_B_DEFAULT });
+    expect(res.block).toBe(true);
+    expect(res.reason).toBe("device-mismatch");
+  });
+
+  it("fails closed for a default selection when enumeration cannot resolve it", () => {
+    const bound = boundOn(GOOD, { requested: "", actual: "mic-a", group: "grp-a" });
+    expect(evaluateBoundPreflight(bound, { selection: "", devices: null }).block).toBe(true);
+    expect(evaluateBoundPreflight(bound, { selection: "", devices: [] }).block).toBe(true);
+  });
+
+  it("fails closed for a default test that captured no track identity", () => {
+    const bound = boundOn(GOOD, { requested: "", actual: null, group: null });
+    const res = evaluateBoundPreflight(bound, { selection: "", devices: DEVICES_A_DEFAULT });
+    expect(res.block).toBe(true);
+    expect(res.reason).toBe("device-unproven");
+  });
+
+  it("proves identity across default/explicit spellings of the same physical device", () => {
+    // Tested via system default (actual mic-a); mic-a then picked explicitly.
+    const viaDefault = boundOn(GOOD, { requested: "", actual: "mic-a", group: "grp-a" });
+    expect(evaluateBoundPreflight(viaDefault, { selection: "mic-a", devices: DEVICES_A_DEFAULT }).block).toBe(false);
+    // Tested explicitly on mic-a; system default still resolves to mic-a.
+    const viaExplicit = boundOn(GOOD, { requested: "mic-a", actual: "mic-a", group: "grp-a" });
+    expect(evaluateBoundPreflight(viaExplicit, { selection: "", devices: DEVICES_A_DEFAULT }).block).toBe(false);
+    expect(evaluateBoundPreflight(viaExplicit, { selection: "", devices: DEVICES_B_DEFAULT }).block).toBe(true);
+  });
+
+  it("falls back to groupId identity when no concrete id is available", () => {
+    const bound = boundOn(GOOD, { requested: "", actual: null, group: "grp-a" });
+    const groupOnlyDevices = [{ deviceId: "default", groupId: "grp-a", label: "Default" }];
+    expect(evaluateBoundPreflight(bound, { selection: "", devices: groupOnlyDevices }).block).toBe(false);
+    const movedDevices = [{ deviceId: "default", groupId: "grp-b", label: "Default" }];
+    expect(evaluateBoundPreflight(bound, { selection: "", devices: movedDevices }).block).toBe(true);
   });
 });
 
