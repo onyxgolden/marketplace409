@@ -16,6 +16,7 @@ import {
   formatTimestamp,
   transcriptText,
   searchSegments,
+  preflightLevelCheck,
 } from "./meeting-core.js";
 import { TestAudioSession } from "./test-audio-core.js";
 
@@ -49,6 +50,7 @@ export function renderMeetingControls(container, deps = {}) {
         <button id="test-audio-btn" class="ghost-btn" type="button">Test audio</button>
       </div>
       <div id="meeting-timer" class="meeting-timer" hidden>0:00</div>
+      <div id="meeting-level" class="status" role="status" hidden></div>
       <div id="meeting-status" class="status" role="status"></div>
       <div id="meeting-recovered" class="meeting-recovered"></div>
       <div class="test-audio">
@@ -81,6 +83,7 @@ export function renderMeetingControls(container, deps = {}) {
   const languageSel = $("meeting-language");
   const recordBtn = $("meeting-record-btn");
   const timerEl = $("meeting-timer");
+  const levelEl = $("meeting-level");
   const statusEl = $("meeting-status");
   const recoveredEl = $("meeting-recovered");
   const listEl = $("meeting-list");
@@ -100,6 +103,9 @@ export function renderMeetingControls(container, deps = {}) {
   let liveSession = null;
   let timerId = null;
   let currentTranscriptKey = null;
+  // Most recent "Test audio" verdict this session, consulted by the
+  // pre-flight check before a real meeting recording starts.
+  let lastTestAudioResult = null;
 
   function setStatus(text, kind) {
     statusEl.textContent = text || "";
@@ -145,6 +151,16 @@ export function renderMeetingControls(container, deps = {}) {
     timerEl.hidden = !(recording || evt.state === "stopping");
     if (recording) startTimer();
     else stopTimer();
+    if (recording && evt.levelText) {
+      levelEl.hidden = false;
+      levelEl.textContent = evt.levelText;
+      levelEl.className =
+        "status" +
+        (evt.levelQuality === "good" ? " ok" : evt.levelQuality === "silent" ? " error" : evt.levelQuality === "quiet" ? " warning" : "");
+    } else if (!recording) {
+      levelEl.hidden = true;
+      levelEl.textContent = "";
+    }
     if (evt.state === "failed" || evt.state === "cancelled") {
       setStatus(evt.text, evt.state === "failed" ? "error" : "");
     } else if (["queued", "processing", "importing"].includes(evt.state)) {
@@ -307,6 +323,15 @@ export function renderMeetingControls(container, deps = {}) {
       }
       return;
     }
+    // Pre-flight: a prior Test audio run that found no sound at all blocks
+    // a real meeting recording outright (fix the mic first); a quiet-but-
+    // present prior test only warns, since recording boosts it
+    // automatically now.
+    const preflight = preflightLevelCheck(lastTestAudioResult);
+    if (preflight.block) {
+      setStatus(preflight.text, "error");
+      return;
+    }
     liveSession = newSession();
     // Register the record early so a fast stop still has somewhere to land.
     const key = addRecord({ jobId: null, fileName: "Recording…", session: liveSession });
@@ -317,6 +342,7 @@ export function renderMeetingControls(container, deps = {}) {
         languageHint: languageSel.value,
       });
       await refreshDevices(false);
+      if (preflight.text) setStatus(preflight.text, "warning");
     } catch {
       // startRecording already moved the session to failed and emitted;
       // the record row shows the error.
@@ -371,6 +397,7 @@ export function renderMeetingControls(container, deps = {}) {
       setTestAudioStatus("Measuring the clip…", "");
     } else if (evt.state === "saved") {
       const r = evt.result;
+      lastTestAudioResult = r;
       setTestAudioStatus(r.text, r.captured ? "ok" : "error");
       testAudioResultEl.textContent = r.path ? `Saved to: ${r.path}` : "";
     } else if (evt.state === "failed") {

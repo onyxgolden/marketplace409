@@ -9,6 +9,20 @@ import {
   validateLanguageHint,
   pickAudioMime,
   describeRecordingError,
+  computeLevels,
+  aggregateLevels,
+  classifyLevel,
+  liveLevelText,
+  computeTargetGain,
+  smoothGain,
+  preflightLevelCheck,
+  AGC_MIN_GAIN,
+  AGC_MAX_GAIN,
+  AGC_TARGET_RMS_AMPLITUDE,
+  AGC_RISE_SMOOTHING,
+  AGC_FALL_SMOOTHING,
+  SILENCE_RMS_AMPLITUDE,
+  QUIET_RMS_AMPLITUDE,
   MEETING_STREAM_CAP_BYTES,
   MEETING_STATES,
 } from "../meeting-core.js";
@@ -155,12 +169,65 @@ function makeMediaDevices(overrides = {}) {
   };
 }
 
-function makeSession({ invokeImpl, mediaDevices, MediaRecorderImpl } = {}) {
+// --- fake Web Audio graph ---------------------------------------------------
+// Mirrors the real API shape MeetingSession.startRecording() builds
+// (source -> analyser, source -> gain -> compressor -> destination) so the
+// AGC wiring is exercised for real, not bypassed. Default samples are
+// silence - existing tests that don't care about levels see no behavior
+// change; tests that DO care pass their own samplesFn.
+
+class FakeAnalyser {
+  constructor(samplesFn) {
+    this.fftSize = 1024;
+    this._samplesFn = samplesFn;
+  }
+  getFloatTimeDomainData(buf) {
+    const samples = this._samplesFn();
+    for (let i = 0; i < buf.length; i += 1) buf[i] = samples[i % samples.length];
+  }
+}
+
+class FakeGainNode {
+  constructor() {
+    this.gain = { value: 1 };
+  }
+  connect() {}
+}
+
+class FakeAudioContext {
+  constructor(samplesFn) {
+    this._samplesFn = samplesFn || (() => new Float32Array(1024));
+    this.closed = false;
+  }
+  createMediaStreamSource() {
+    return { connect: () => {} };
+  }
+  createAnalyser() {
+    return new FakeAnalyser(this._samplesFn);
+  }
+  createGain() {
+    return new FakeGainNode();
+  }
+  createDynamicsCompressor() {
+    return { connect: () => {} };
+  }
+  createMediaStreamDestination() {
+    return { stream: { kind: "fake-dest-stream" } };
+  }
+  close() {
+    this.closed = true;
+    return Promise.resolve();
+  }
+}
+
+function makeSession({ invokeImpl, mediaDevices, MediaRecorderImpl, AudioContextImpl, samplesFn } = {}) {
   const events = [];
+  const fn = samplesFn || (() => new Float32Array(1024));
   const session = new MeetingSession({
     invoke: invokeImpl || vi.fn(),
     mediaDevices: mediaDevices || makeMediaDevices(),
     MediaRecorderImpl: MediaRecorderImpl || FakeRecorder,
+    AudioContextImpl: AudioContextImpl || function (...args) { return new FakeAudioContext(fn, ...args); },
     onEvent: (e) => events.push(e),
   });
   FakeRecorder.instances = [];
@@ -261,6 +328,182 @@ describe("MeetingSession recording", () => {
       "meeting_upload_finish",
       expect.anything()
     );
+  });
+});
+
+// --- level quality + AGC pure functions -------------------------------------
+
+describe("classifyLevel (RMS-only, per the 2026-11-06 defect)", () => {
+  it("is silent under the silence RMS threshold even with a loud transient peak", () => {
+    // Mirrors the actual defect recording: peak 0.22 (a transient), RMS
+    // 0.0012 (real sustained level) - RMS alone must call this silent/
+    // unusable, the way peak-or-rms logic (audioVerdict) would not.
+    expect(classifyLevel({ peak: 0.22, rms: 0.0012 })).toBe("silent");
+  });
+  it("is quiet between the silence and quiet RMS thresholds", () => {
+    expect(classifyLevel({ peak: 0.1, rms: (SILENCE_RMS_AMPLITUDE + QUIET_RMS_AMPLITUDE) / 2 })).toBe("quiet");
+  });
+  it("is good at or above the quiet RMS threshold", () => {
+    expect(classifyLevel({ peak: 0.3, rms: 0.15 })).toBe("good");
+  });
+});
+
+describe("liveLevelText", () => {
+  it("has plain words for every tier", () => {
+    expect(liveLevelText({ peak: 0, rms: 0 })).toMatch(/no audio detected/i);
+    expect(liveLevelText({ peak: 0.01, rms: 0.01 })).toMatch(/too quiet/i);
+    expect(liveLevelText({ peak: 0.3, rms: 0.15 })).toMatch(/looks good/i);
+  });
+});
+
+describe("computeTargetGain / smoothGain", () => {
+  it("never attenuates - clamps at AGC_MIN_GAIN for an already-loud signal", () => {
+    expect(computeTargetGain(0.5, 0.9)).toBe(AGC_MIN_GAIN);
+  });
+  it("boosts a quiet signal toward the target RMS, clamped at the ceiling", () => {
+    // The real defect's RMS (0.0012) with a plausible small peak for that
+    // tick: target gain is clamped at the ceiling, not the (absurd) ~125x
+    // that would land exactly on the RMS target.
+    expect(computeTargetGain(0.0012, 0.002)).toBe(AGC_MAX_GAIN);
+    // A moderately quiet signal within the ceiling's reach, with enough
+    // peak headroom that the RMS target is the binding constraint, lands
+    // near that target.
+    const rms = 0.03;
+    const gain = computeTargetGain(rms, 0.08);
+    expect(gain * rms).toBeCloseTo(AGC_TARGET_RMS_AMPLITUDE, 5);
+  });
+  it("never targets a gain that would push THIS tick's peak past the peak ceiling", () => {
+    // Real 130s recording measured on this machine: peak 1.02, rms 0.04.
+    // RMS-only targeting would want ~3.75x (0.15 / 0.04) and clip this
+    // already-hot signal hard. The peak gate must win.
+    // Gain never exceeds AGC_MIN_GAIN here (no additional boost on top of
+    // an already-hot source - AGC_MIN_GAIN never attenuates, by design, so
+    // a source already over 0 dBFS before the gain stage is a pre-existing
+    // condition this fix doesn't touch, only one it must not make worse).
+    expect(computeTargetGain(0.04, 1.02)).toBe(AGC_MIN_GAIN);
+  });
+  it("clamps true digital silence to the ceiling, ready for the instant real signal appears", () => {
+    expect(computeTargetGain(0, 0)).toBe(AGC_MAX_GAIN);
+  });
+  it("smoothGain rises slowly toward a higher target, not all the way", () => {
+    const next = smoothGain(1, AGC_MAX_GAIN);
+    expect(next).toBeGreaterThan(1);
+    expect(next).toBeLessThan(AGC_MAX_GAIN);
+    expect(next).toBeCloseTo(1 + (AGC_MAX_GAIN - 1) * AGC_RISE_SMOOTHING, 6);
+  });
+  it("smoothGain falls fast toward a lower target - most of the way in one tick", () => {
+    const next = smoothGain(AGC_MAX_GAIN, AGC_MIN_GAIN);
+    expect(next).toBeLessThan(AGC_MAX_GAIN);
+    expect(next).toBeGreaterThan(AGC_MIN_GAIN);
+    expect(next).toBeCloseTo(AGC_MAX_GAIN + (AGC_MIN_GAIN - AGC_MAX_GAIN) * AGC_FALL_SMOOTHING, 6);
+    // The whole point: falling covers far more ground per tick than rising.
+    const rise = smoothGain(1, AGC_MAX_GAIN) - 1;
+    const fall = AGC_MAX_GAIN - next;
+    expect(fall).toBeGreaterThan(rise);
+  });
+});
+
+describe("preflightLevelCheck", () => {
+  it("does not block or warn with no prior test", () => {
+    expect(preflightLevelCheck(null)).toEqual({ block: false, text: null });
+  });
+  it("blocks on a silent prior test (mirrors the real defect's RMS)", () => {
+    const res = preflightLevelCheck({ peak: 0.22, rms: 0.0012 });
+    expect(res.block).toBe(true);
+    expect(res.text).toMatch(/no audio at all/i);
+  });
+  it("warns but does not block on a quiet prior test", () => {
+    const res = preflightLevelCheck({ peak: 0.1, rms: 0.01 });
+    expect(res.block).toBe(false);
+    expect(res.text).toMatch(/quiet/i);
+  });
+  it("neither blocks nor warns on a good prior test", () => {
+    expect(preflightLevelCheck({ peak: 0.3, rms: 0.15 })).toEqual({ block: false, text: null });
+  });
+});
+
+// --- MeetingSession AGC integration -----------------------------------------
+
+describe("MeetingSession — automatic gain during recording", () => {
+  function quietSamples(n = 1024) {
+    // Flat RMS ~0.0012, matching the real 2026-11-06 defect recording's
+    // measured sustained level (see classifyLevel's test above for the
+    // transient-spike case - a one-off click in ~5700 ticks of a real
+    // 121s clip barely moves the power-averaged aggregate, unlike cramming
+    // it into every single tick here would).
+    return new Float32Array(n).fill(0.0012);
+  }
+  function loudSamples(n = 1024) {
+    // A real speech-level tone, RMS well inside the "good" tier.
+    const out = new Float32Array(n);
+    for (let i = 0; i < n; i += 1) out[i] = 0.3 * Math.sin((2 * Math.PI * 20 * i) / n);
+    return out;
+  }
+
+  it("records from the processed (post-gain) stream, not the raw mic stream", async () => {
+    const invoke = vi.fn(async (cmd) => (cmd === "meeting_upload_begin" ? "mu-agc-1" : null));
+    const { session } = makeSession({ invokeImpl: invoke, samplesFn: quietSamples });
+    await session.startRecording({});
+    const rec = FakeRecorder.instances[0];
+    expect(rec.stream).toEqual({ kind: "fake-dest-stream" });
+  });
+
+  it("boosts gain over time for a quiet (defect-like) input and reports it as quiet/silent", async () => {
+    const invoke = vi.fn(async (cmd) => (cmd === "meeting_upload_begin" ? "mu-agc-2" : null));
+    const { session, events } = makeSession({ invokeImpl: invoke, samplesFn: quietSamples });
+    await session.startRecording({});
+    expect(session.currentGain).toBe(AGC_MIN_GAIN);
+
+    await vi.advanceTimersByTimeAsync(2000); // 10 meter ticks at 200ms
+
+    expect(session.currentGain).toBeGreaterThan(AGC_MIN_GAIN);
+    expect(session.levelQuality).toBe("silent"); // RMS 0.0012 is below SILENCE_RMS_AMPLITUDE
+    const levelEvents = events.filter((e) => e.levelText);
+    expect(levelEvents.length).toBeGreaterThan(0);
+    expect(levelEvents[levelEvents.length - 1].levelText).toMatch(/no audio detected/i);
+  });
+
+  it("leaves gain near 1x for an already-good input - no boost, no distortion risk", async () => {
+    const invoke = vi.fn(async (cmd) => (cmd === "meeting_upload_begin" ? "mu-agc-3" : null));
+    const { session, events } = makeSession({ invokeImpl: invoke, samplesFn: loudSamples });
+    await session.startRecording({});
+
+    await vi.advanceTimersByTimeAsync(2000);
+
+    expect(session.currentGain).toBeCloseTo(AGC_MIN_GAIN, 1);
+    expect(session.levelQuality).toBe("good");
+    const levelEvents = events.filter((e) => e.levelText);
+    expect(levelEvents[levelEvents.length - 1].levelText).toMatch(/looks good/i);
+  });
+
+  it("computes a final lastLevelSummary from the raw ticks when recording stops", async () => {
+    const invoke = vi.fn(async (cmd) => {
+      if (cmd === "meeting_upload_begin") return "mu-agc-4";
+      if (cmd === "meeting_upload_finish") return { audioPath: "/lib/m.webm", fileName: "m.webm", jobId: "tr-agc-4" };
+      return null;
+    });
+    const { session } = makeSession({ invokeImpl: invoke, samplesFn: quietSamples });
+    await session.startRecording({});
+    await vi.advanceTimersByTimeAsync(1000);
+    FakeRecorder.instances[0].emitChunk(32);
+    await session.stopRecording();
+    await flushMicrotasks();
+
+    expect(session.lastLevelSummary).not.toBeNull();
+    expect(session.lastLevelSummary.quality).toBe("silent");
+    expect(session.lastLevelSummary.rms).toBeCloseTo(0.0012, 2);
+  });
+
+  it("stops retuning gain once the meter stops (cancel mid-recording)", async () => {
+    const invoke = vi.fn(async (cmd) => (cmd === "meeting_upload_begin" ? "mu-agc-5" : null));
+    const { session, events } = makeSession({ invokeImpl: invoke, samplesFn: quietSamples });
+    await session.startRecording({});
+    await vi.advanceTimersByTimeAsync(600);
+    session.cancel();
+    const countAtCancel = events.length;
+
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(events.length).toBe(countAtCancel); // no further meter ticks after cancel
   });
 });
 

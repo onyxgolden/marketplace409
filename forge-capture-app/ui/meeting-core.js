@@ -35,6 +35,233 @@ export const MEETING_STREAM_CAP_BYTES = 512 * 1024 * 1024;
 // Never hang the UI waiting for a misbehaving MediaRecorder.
 export const MEETING_STOP_TIMEOUT_MS = 5000;
 
+// --- level measurement ------------------------------------------------------
+//
+// Moved here from test-audio-core.js (which re-exports these) because the
+// 2026-12-13 hardening defect lives in the recording path these same
+// primitives now also drive: a quiet desk meeting recorded fine, streamed
+// fine, and STILL came back with an empty transcript (2026-11-06) because
+// nothing ever measured what actually reached the encoder. Linear
+// amplitude thresholds (samples are in [-1, 1]); chosen so normal room
+// noise / mic self-noise reads as silence while speech at a normal
+// distance from the mic reads as captured.
+
+export const SILENCE_PEAK_AMPLITUDE = 0.02; // ~ -34 dBFS
+export const SILENCE_RMS_AMPLITUDE = 0.006; // ~ -44 dBFS
+
+/// Floor used when clamping dB for display/transport — true silence is
+/// -Infinity dBFS, which neither JSON nor a human needs to see.
+const DB_FLOOR = -120;
+
+/// Peak (max absolute sample) and RMS (root-mean-square) of one sample
+/// window. The only inputs this function trusts are the samples themselves.
+export function computeLevels(samples) {
+  let peak = 0;
+  let sumSquares = 0;
+  const n = samples.length;
+  for (let i = 0; i < n; i += 1) {
+    const v = samples[i];
+    const abs = Math.abs(v);
+    if (abs > peak) peak = abs;
+    sumSquares += v * v;
+  }
+  const rms = n > 0 ? Math.sqrt(sumSquares / n) : 0;
+  return { peak, rms };
+}
+
+/// Combine every tick's { peak, rms } into one clip-level verdict: the max
+/// peak seen (catches a short burst of speech) and the power-average RMS
+/// across ticks (a fair "how loud overall" figure that isn't skewed by one
+/// tick's window size).
+export function aggregateLevels(ticks) {
+  if (!ticks || ticks.length === 0) return { peak: 0, rms: 0 };
+  let peak = 0;
+  let sumSquares = 0;
+  for (const t of ticks) {
+    if (t.peak > peak) peak = t.peak;
+    sumSquares += t.rms * t.rms;
+  }
+  return { peak, rms: Math.sqrt(sumSquares / ticks.length) };
+}
+
+/// Linear amplitude -> dBFS. 0 amplitude is -Infinity, not clamped here —
+/// callers that need a finite number for display or transport clamp it
+/// themselves (see `formatDbfs` / `finiteDbfs`), so the raw math stays
+/// honest about true silence.
+export function amplitudeToDbfs(amplitude) {
+  const a = Math.abs(amplitude);
+  if (a <= 0) return -Infinity;
+  return 20 * Math.log10(a);
+}
+
+/// Clamp to a finite floor for JSON transport (JSON has no Infinity/NaN).
+export function finiteDbfs(amplitude) {
+  const db = amplitudeToDbfs(amplitude);
+  return Number.isFinite(db) ? Math.max(db, DB_FLOOR) : DB_FLOOR;
+}
+
+function formatDbfs(amplitude) {
+  const db = finiteDbfs(amplitude);
+  return `${db.toFixed(1)} dBFS`;
+}
+
+/// Plain-words verdict from measured levels. A silent clip (both peak and
+/// RMS under their thresholds) FAILS — this is the one function that
+/// decides pass/fail, and it never special-cases "well it was probably
+/// fine": the levels are what they measured, nothing more.
+export function audioVerdict({ peak, rms }) {
+  const captured = peak >= SILENCE_PEAK_AMPLITUDE || rms >= SILENCE_RMS_AMPLITUDE;
+  const peakText = formatDbfs(peak);
+  const rmsText = formatDbfs(rms);
+  if (captured) {
+    return {
+      captured: true,
+      text: `Audio captured — peak ${peakText}, average ${rmsText}.`,
+    };
+  }
+  return {
+    captured: false,
+    text: `No audio detected — this looks like silence (peak ${peakText}, average ${rmsText}). Check the selected microphone and try again.`,
+  };
+}
+
+// --- live level quality + automatic gain (speech-level normalization) ------
+//
+// The 2026-11-06 defect recording (`meeting-2026-11-06t20-48-51z.webm`,
+// 121.38s) measured peak 0.22 but RMS only 0.0012 — a single transient
+// spike (a click/bump) made `audioVerdict`'s OR-based peak-or-rms check
+// above call it "captured," while the actual sustained speech energy was
+// far too quiet for Whisper to recognize as speech at all (confirmed:
+// empty transcript). That is exactly why `classifyLevel` below is RMS-only
+// for the "is this going to transcribe" question — peak alone is fooled by
+// one loud moment in an otherwise inaudible recording. `audioVerdict`
+// itself is left untouched (same thresholds, same text) since it answers a
+// different, narrower question for the ~5s test-audio clip: "did anything
+// at all reach the recorder."
+
+/// Upper boundary of the "quiet" tier - above the silence floor but still
+/// below where Whisper reliably hears speech. RMS-only, see above.
+export const QUIET_RMS_AMPLITUDE = 0.02; // ~ -34 dBFS
+
+export function classifyLevel({ rms }) {
+  if (rms < SILENCE_RMS_AMPLITUDE) return "silent";
+  if (rms < QUIET_RMS_AMPLITUDE) return "quiet";
+  return "good";
+}
+
+/// Plain-words, always-has-something-to-say live verdict shown while a
+/// meeting is recording. Unlike `audioVerdict` there is no pass/fail here,
+/// only an honest description of what the raw (pre-gain) mic is giving the
+/// gain stage to work with.
+export function liveLevelText(levels) {
+  const quality = classifyLevel(levels);
+  if (quality === "silent") {
+    return "No audio detected — check the selected microphone.";
+  }
+  if (quality === "quiet") {
+    return "Too quiet — move closer to the mic or raise its input volume. Boosting automatically, but louder at the source transcribes better.";
+  }
+  return "Level looks good.";
+}
+
+/// Target RMS amplitude after gain - inside Whisper's usable range for
+/// speech (~-16.5 dBFS), comfortably above the quiet tier, short of 0 dBFS
+/// so normal pitch/volume variation during speech doesn't push the
+/// compressor hard.
+export const AGC_TARGET_RMS_AMPLITUDE = 0.15;
+/// Never attenuate — a desk mic that's already loud enough doesn't need
+/// "fixing," and the DynamicsCompressor in the signal path (see
+/// `MeetingSession.startRecording`) is the safety net against clipping,
+/// not a lower gain bound.
+export const AGC_MIN_GAIN = 1;
+/// +26 dB ceiling. The 2026-11-06 defect's RMS (0.0012, ~ -58.4 dBFS) is
+/// extreme; the per-tick window during actual speech moments reads
+/// louder than that whole-clip average (long silent stretches pull the
+/// average down), but rescuing even the worst real case seen on this
+/// machine needs a wide ceiling. Higher would start amplifying mic
+/// self-noise/room hiss into something louder than the speech it's meant
+/// to rescue.
+export const AGC_MAX_GAIN = 20;
+/// How far gain moves toward a HIGHER target each tick (the signal got
+/// quieter). Deliberately slow: proven against a real 130-second loud
+/// recording on this machine with natural pauses between sentences - a
+/// symmetric 0.25 let gain climb far enough during a pause that the next
+/// spoken word clipped (1.76% of samples in that file). Climbing slowly
+/// means a brief pause barely moves gain before real speech resumes.
+export const AGC_RISE_SMOOTHING = 0.05;
+/// How far gain moves toward a LOWER target each tick (the signal got
+/// louder). Fast, on purpose - the moment real speech returns after a
+/// quiet stretch, gain must come back down before encoding that word, not
+/// several ticks later. Asymmetric attack/release is standard AGC/limiter
+/// design; here it's phrased in terms of gain (inverse of signal level),
+/// so "signal got louder" is "gain falls fast."
+export const AGC_FALL_SMOOTHING = 0.9;
+/// How often the gain is retuned and the live level verdict recalculated.
+export const MEETING_METER_TICK_MS = 200;
+/// AnalyserNode window size - same reasoning as test-audio-core.js.
+export const MEETING_METER_FFT_SIZE = 1024;
+/// Never target a gain that would push this tick's own peak past this
+/// ceiling - real speech carries far more peak than RMS (RMS is always
+/// well under peak for anything with pauses/consonants), so chasing the
+/// RMS target alone would keep "fixing" an already-loud recording whose
+/// peak has no headroom left. Proven against a real 130s loud recording on
+/// this machine (peak 1.02, rms 0.04): RMS-only targeting wanted ~3.75x
+/// gain, which would have driven that already-hot signal straight into
+/// hard clipping. Leaves 10% headroom for the DynamicsCompressor
+/// downstream to shape transients without hard-clipping them.
+export const AGC_PEAK_CEILING = 0.9;
+
+/// The gain that would land the given RAW (pre-gain) rms exactly on
+/// target, clamped to [AGC_MIN_GAIN, AGC_MAX_GAIN] and never past
+/// `AGC_PEAK_CEILING` for THIS tick's own peak (see AGC_PEAK_CEILING).
+/// True digital silence (rms === 0) has no signal to distort, so it's
+/// clamped to the ceiling — ready the instant real but quiet signal
+/// appears, rather than leaving the mic unboosted through an entire
+/// silent stretch.
+export function computeTargetGain(rms, peak) {
+  if (!(rms > 0)) return AGC_MAX_GAIN;
+  const rmsGain = AGC_TARGET_RMS_AMPLITUDE / rms;
+  const peakSafeGain = peak > 0 ? AGC_PEAK_CEILING / peak : AGC_MAX_GAIN;
+  const ideal = Math.min(rmsGain, peakSafeGain);
+  return Math.min(AGC_MAX_GAIN, Math.max(AGC_MIN_GAIN, ideal));
+}
+
+/// Move partway from the currently-applied gain toward the target gain -
+/// slowly if the target is higher (see AGC_RISE_SMOOTHING), fast if it's
+/// lower (see AGC_FALL_SMOOTHING).
+export function smoothGain(currentGain, targetGain) {
+  const smoothing = targetGain < currentGain ? AGC_FALL_SMOOTHING : AGC_RISE_SMOOTHING;
+  return currentGain + (targetGain - currentGain) * smoothing;
+}
+
+/// Decide whether a PRIOR test-audio result should block or warn before a
+/// real meeting recording starts. `lastTestAudio` is the TestAudioSession
+/// result shape (`{ peak, rms, captured, text }`) or null/undefined when
+/// no test has been run yet this session. Deliberately stricter than
+/// `audioVerdict.captured`: a test clip can pass the "did anything reach
+/// the recorder" bar (peak-or-rms) and still be too quiet, by sustained
+/// RMS, for a real meeting to transcribe reliably — see the defect note
+/// above `classifyLevel`.
+export function preflightLevelCheck(lastTestAudio) {
+  if (!lastTestAudio) {
+    return { block: false, text: null };
+  }
+  const quality = classifyLevel(lastTestAudio);
+  if (quality === "silent") {
+    return {
+      block: true,
+      text: "Your last audio test detected no audio at all — the selected microphone looks silent. Fix the input (check device/volume) and run Test audio again before recording a real meeting.",
+    };
+  }
+  if (quality === "quiet") {
+    return {
+      block: false,
+      text: "Your last audio test was quiet — recording will boost it automatically, but speaking closer to the mic or raising its input volume transcribes more reliably.",
+    };
+  }
+  return { block: false, text: null };
+}
+
 export const MEETING_STATES = Object.freeze([
   "idle",
   "starting",
@@ -131,9 +358,10 @@ export class MeetingSession {
    * @param {(cmd: string, args: object) => Promise<any>} deps.invoke - Tauri invoke bridge
    * @param {object} [deps.mediaDevices] - navigator.mediaDevices (injectable for tests)
    * @param {Function} [deps.MediaRecorderImpl] - MediaRecorder constructor (injectable for tests)
+   * @param {Function} [deps.AudioContextImpl] - AudioContext constructor (injectable for tests)
    * @param {(evt: object) => void} [deps.onEvent] - state-change sink
    */
-  constructor({ invoke, mediaDevices, MediaRecorderImpl, onEvent }) {
+  constructor({ invoke, mediaDevices, MediaRecorderImpl, AudioContextImpl, onEvent }) {
     if (typeof invoke !== "function") throw new Error("invoke is required");
     this.invoke = invoke;
     this.mediaDevices =
@@ -144,12 +372,17 @@ export class MeetingSession {
       MediaRecorderImpl ||
       (typeof MediaRecorder !== "undefined" ? MediaRecorder : null) ||
       null;
+    this.AudioContextImpl =
+      AudioContextImpl ||
+      (typeof AudioContext !== "undefined" ? AudioContext : null) ||
+      null;
     this.onEvent = onEvent || (() => {});
     this.reset();
   }
 
   reset() {
     this.stopPolling();
+    this.stopMeter();
     this.state = "idle";
     this.jobId = null;
     this.fileName = null;
@@ -169,6 +402,16 @@ export class MeetingSession {
     this.appendChain = Promise.resolve();
     this.submittedAt = 0;
     this.runnerHint = false;
+    this.audioCtx = null;
+    this.analyser = null;
+    this.gainNode = null;
+    this.compressor = null;
+    this.destNode = null;
+    this.currentGain = AGC_MIN_GAIN;
+    this.tickLevels = [];
+    this.levelQuality = null;
+    this.levelText = "";
+    this.lastLevelSummary = null;
   }
 
   get active() {
@@ -206,7 +449,7 @@ export class MeetingSession {
     }
   }
 
-  emit() {
+  emit(extra = {}) {
     this.onEvent({
       state: this.state,
       text: this.statusText(),
@@ -216,7 +459,57 @@ export class MeetingSession {
       elapsedMs: this.startedAt ? Date.now() - this.startedAt : 0,
       receivedBytes: this.receivedBytes,
       runnerHint: this.runnerHint,
+      ...extra,
     });
+  }
+
+  /** One AnalyserNode read from the RAW (pre-gain) signal: retunes the
+   * gain stage toward the AGC target and reports the live plain-words
+   * verdict. The recorder itself never sees this tap - it records
+   * `destNode.stream`, downstream of the gain/compressor this retunes. */
+  meterTick() {
+    if (!this.analyser || !this.gainNode) return;
+    const buf = new Float32Array(this.analyser.fftSize);
+    this.analyser.getFloatTimeDomainData(buf);
+    const levels = computeLevels(buf);
+    this.tickLevels.push(levels);
+    const target = computeTargetGain(levels.rms, levels.peak);
+    this.currentGain = smoothGain(this.currentGain, target);
+    this.gainNode.gain.value = this.currentGain;
+    this.levelQuality = classifyLevel(levels);
+    this.levelText = liveLevelText(levels);
+    this.emit({ levelQuality: this.levelQuality, levelText: this.levelText, appliedGain: this.currentGain });
+  }
+
+  startMeter() {
+    this.stopMeter();
+    this.meterTimer = setInterval(() => this.meterTick(), MEETING_METER_TICK_MS);
+  }
+
+  stopMeter() {
+    if (this.meterTimer !== null && this.meterTimer !== undefined) {
+      clearInterval(this.meterTimer);
+      this.meterTimer = null;
+    }
+  }
+
+  /** Tear down the Web Audio graph (analyser/gain/compressor/destination)
+   * built by `startRecording()`. Never touches `this.stream` - the raw mic
+   * tracks are `stopTracks()`'s job, same as before this graph existed. */
+  closeAudioCtx() {
+    const ctx = this.audioCtx;
+    this.audioCtx = null;
+    this.analyser = null;
+    this.gainNode = null;
+    this.compressor = null;
+    this.destNode = null;
+    if (ctx && typeof ctx.close === "function") {
+      try {
+        ctx.close();
+      } catch {
+        /* best effort */
+      }
+    }
   }
 
   /** Refresh the microphone list. Labels are empty until the user has granted permission. */
@@ -242,6 +535,7 @@ export class MeetingSession {
     if (!this.mediaDevices || typeof this.mediaDevices.getUserMedia !== "function") {
       throw new Error("microphone access is not available");
     }
+    if (!this.AudioContextImpl) throw new Error("live level metering is not supported here");
     this.reset();
     this.state = "starting";
     this.emit();
@@ -269,7 +563,28 @@ export class MeetingSession {
       if (!this.uploadId || typeof this.uploadId !== "string") {
         throw new Error("backend returned no upload id");
       }
-      this.recorder = new this.MediaRecorderImpl(this.stream, { mimeType: this.mime });
+      // Normalize the SAME samples that get recorded, not just the ones a
+      // meter shows: `source` feeds both the raw-signal analyser tap (for
+      // metering/AGC targeting) and the gain/compressor chain the recorder
+      // actually encodes, so a quiet desk meeting is boosted before it is
+      // ever written to disk - not just flagged after the fact.
+      this.audioCtx = new this.AudioContextImpl();
+      const source = this.audioCtx.createMediaStreamSource(this.stream);
+      this.analyser = this.audioCtx.createAnalyser();
+      this.analyser.fftSize = MEETING_METER_FFT_SIZE;
+      source.connect(this.analyser);
+      this.gainNode = this.audioCtx.createGain();
+      this.currentGain = AGC_MIN_GAIN;
+      this.gainNode.gain.value = this.currentGain;
+      source.connect(this.gainNode);
+      // Safety net against clipping from the gain boost above - a loud
+      // source that was already fine stays untouched (gain stays near 1),
+      // a rescued quiet one gets its peaks tamed instead of hard-clipped.
+      this.compressor = this.audioCtx.createDynamicsCompressor();
+      this.gainNode.connect(this.compressor);
+      this.destNode = this.audioCtx.createMediaStreamDestination();
+      this.compressor.connect(this.destNode);
+      this.recorder = new this.MediaRecorderImpl(this.destNode.stream, { mimeType: this.mime });
       this.recorder.ondataavailable = (e) => this.onChunk(e && e.data);
       this.recorder.onerror = (e) => this.onRecorderError(e);
       this.receivedBytes = 0;
@@ -278,6 +593,7 @@ export class MeetingSession {
       this.startedAt = Date.now();
       this.state = "recording";
       this.emit();
+      this.startMeter();
     } catch (err) {
       await this.cleanupAfterFailedStart();
       this.state = "failed";
@@ -319,6 +635,7 @@ export class MeetingSession {
   }
 
   async fail(err) {
+    this.stopMeter();
     try {
       this.stopRecorder();
     } catch {
@@ -333,12 +650,14 @@ export class MeetingSession {
       this.uploadId = null;
     }
     this.stopTracks();
+    this.closeAudioCtx();
     this.state = "failed";
     this.reason = describeRecordingError(err);
     this.emit();
   }
 
   async cleanupAfterFailedStart() {
+    this.stopMeter();
     try {
       this.stopRecorder();
     } catch {
@@ -353,6 +672,7 @@ export class MeetingSession {
       this.uploadId = null;
     }
     this.stopTracks();
+    this.closeAudioCtx();
   }
 
   stopRecorder() {
@@ -414,6 +734,13 @@ export class MeetingSession {
     if (this.state !== "recording") throw new Error(`cannot stop from state ${this.state}`);
     this.state = "stopping";
     this.emit();
+    this.stopMeter();
+    // Computed from the RAW (pre-gain) samples captured across the whole
+    // recording, before tickLevels is cleared by the next reset() - the
+    // honest "what did the mic actually give us" verdict, independent of
+    // whatever the AGC boosted it to.
+    const aggregate = aggregateLevels(this.tickLevels);
+    this.lastLevelSummary = { ...aggregate, quality: classifyLevel(aggregate) };
     const uploadId = this.uploadId;
     await this.stopRecorderAndFlush();
     if (this.state === "failed") {
@@ -436,6 +763,7 @@ export class MeetingSession {
       this.fileName = res.fileName;
       this.jobId = res.jobId;
       this.stopTracks();
+      this.closeAudioCtx();
       this.submittedAt = Date.now();
       this.state = "queued";
       this.emit();
@@ -443,6 +771,7 @@ export class MeetingSession {
       return res;
     } catch (err) {
       this.stopTracks();
+      this.closeAudioCtx();
       this.state = "failed";
       this.reason = String((err && err.message) || err);
       this.emit();
@@ -543,12 +872,14 @@ export class MeetingSession {
       // the upload directly (fail() would land on "failed", not
       // "cancelled").
       const uploadId = this.uploadId;
+      this.stopMeter();
       try {
         this.stopRecorder();
       } catch {
         /* best effort */
       }
       this.stopTracks();
+      this.closeAudioCtx();
       if (uploadId) {
         this.invoke("meeting_upload_cancel", { id: uploadId }).catch(() => {});
         this.uploadId = null;
@@ -562,11 +893,13 @@ export class MeetingSession {
 
   dispose() {
     this.stopPolling();
+    this.stopMeter();
     try {
       this.stopRecorder();
     } catch {
       /* best effort */
     }
     this.stopTracks();
+    this.closeAudioCtx();
   }
 }
