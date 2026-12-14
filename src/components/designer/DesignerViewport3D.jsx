@@ -94,10 +94,75 @@ const HIGHLIGHT_COLOR = 0x2dd4bf; // emerald/teal, distinct from the warm interi
 const HIGHLIGHT_INTENSITY = 0.85;
 
 /**
+ * Tallest scene content in inches: equipment heights and pipe tops
+ * (centerline elevation + radius — a run riding a tall rack or a riser
+ * can be the tallest thing in the scene even with no equipment).
+ */
+export function builtTallestIn(built) {
+  const pipeTopIn = (built?.pipes || []).reduce((top, pipe) => {
+    const r = pipe.radiusIn ?? (pipe.diameterIn ?? 0) / 2;
+    let pipeTop = top;
+    for (const seg of pipe.segments || []) pipeTop = Math.max(pipeTop, (seg.yIn ?? 0) + r);
+    for (const joint of pipe.joints || []) pipeTop = Math.max(pipeTop, (joint.yIn ?? 0) + r);
+    for (const riser of pipe.risers || []) pipeTop = Math.max(pipeTop, (riser.y1In ?? 0) + r);
+    return pipeTop;
+  }, 0);
+  return Math.max(0, pipeTopIn, ...(built?.equipment || []).map((e) => e.heightIn));
+}
+
+/**
+ * Distance at which a sphere of `radius` around the orbit target fits
+ * inside the frustum for the given vertical FOV and aspect: the sphere
+ * must fit the SMALLER of the vertical/horizontal half-angles, so a
+ * narrow (tall-canvas) aspect pushes the camera back instead of
+ * cropping the model's sides. 2% margin keeps geometry off the very
+ * edge. Pure, for tests.
+ */
+export function fitDistanceForRadius(radius, fovDeg, aspect) {
+  const vHalf = ((fovDeg > 0 ? fovDeg : 50) * Math.PI) / 360;
+  const a = Number.isFinite(aspect) && aspect > 0 ? aspect : 1;
+  const hHalf = Math.atan(Math.tan(vHalf) * a);
+  return (radius / Math.sin(Math.min(vHalf, hHalf))) * 1.02;
+}
+
+/**
+ * Radius of the model's bounding box around `target`: the farthest of
+ * the 8 floor-rectangle corners (ground and top-of-tallest). Fitting
+ * this sphere guarantees every corner projects inside the frustum —
+ * the previous frame-size heuristic (distance ≈ floor width) cropped
+ * the near corner of plot-scale designs clean off-screen (FCCU near
+ * corner projected to NDC y −1.63 in the FR7 diagnosis).
+ */
+export function boundsRadiusFromTarget(built, target) {
+  const f = built.floor;
+  const top = builtTallestIn(built);
+  let radius = 0;
+  for (const x of [f.minX, f.maxX]) {
+    for (const z of [f.minZ, f.maxZ]) {
+      for (const y of [0, top]) {
+        radius = Math.max(radius, Math.hypot(x - target.x, y - target.y, z - target.z));
+      }
+    }
+  }
+  // Floor at the old framing's minimum frame (240in across): a
+  // degenerate point-sized floor must still frame from a sane
+  // distance, never from the target itself.
+  return Math.max(radius, 120);
+}
+
+/**
  * TrueView-style camera framing, extracted so the reset-view button re-runs
  * exactly what the first build does. Pure w.r.t. the design: the same `built`
  * scene descriptor always lands the camera in the same spot. Returns false
  * when there is nothing to frame (so callers can retry on the next build).
+ *
+ * The camera distance fits the model's bounding sphere to the camera's
+ * CURRENT aspect — which the viewport keeps synced to the VISIBLE
+ * region of the canvas (see visibleRectFrom): on layouts where the
+ * canvas is taller than the window (process-mode palette height), the
+ * plant must land in the strip the user can actually see, not the
+ * center of a mostly off-screen canvas (FR7 live defect: sky-only
+ * entry frame on the FCCU plot plan).
  */
 export function frameCameraOnModel(camera, controls, built) {
   if (!camera || !controls || !built?.floor) return false;
@@ -108,25 +173,49 @@ export function frameCameraOnModel(camera, controls, built) {
   );
   const cx = (built.floor.minX + built.floor.maxX) / 2;
   const cz = (built.floor.minZ + built.floor.maxZ) / 2;
-  // Vertical framing considers pipe elevation too: a run riding a tall
-  // rack (or a riser) can be the tallest thing in the scene even with
-  // no equipment present. Pipe top = centerline elevation + radius.
-  const pipeTopIn = (built.pipes || []).reduce((top, pipe) => {
-    const r = pipe.radiusIn ?? (pipe.diameterIn ?? 0) / 2;
-    let pipeTop = top;
-    for (const seg of pipe.segments || []) pipeTop = Math.max(pipeTop, (seg.yIn ?? 0) + r);
-    for (const joint of pipe.joints || []) pipeTop = Math.max(pipeTop, (joint.yIn ?? 0) + r);
-    for (const riser of pipe.risers || []) pipeTop = Math.max(pipeTop, (riser.y1In ?? 0) + r);
-    return pipeTop;
-  }, 0);
-  const tallest = Math.max(0, pipeTopIn, ...(built.equipment || []).map((e) => e.heightIn));
-  const frame = Math.max(floorSize, tallest * 1.8);
-  camera.position.set(cx + frame * 0.55, frame * 0.75, cz + frame * 0.55);
-  camera.far = frame * 20;
+  const tallest = builtTallestIn(built);
+  const target = { x: cx, y: Math.min(tallest, floorSize) * 0.3, z: cz };
+  const radius = boundsRadiusFromTarget(built, target);
+  const dist = fitDistanceForRadius(radius, camera.fov, camera.aspect);
+  const dirLen = Math.hypot(0.55, 0.75, 0.55);
+  camera.position.set(
+    target.x + (0.55 / dirLen) * dist,
+    target.y + (0.75 / dirLen) * dist,
+    target.z + (0.55 / dirLen) * dist,
+  );
+  camera.far = Math.max(24000, (dist + radius) * 4);
   camera.updateProjectionMatrix();
-  controls.target.set(cx, Math.min(tallest, floorSize) * 0.3, cz);
+  controls.target.set(target.x, target.y, target.z);
   controls.update();
   return true;
+}
+
+/**
+ * The sub-rectangle of a canvas that is actually inside the window,
+ * in canvas CSS pixels with `y` measured from the BOTTOM (three.js
+ * viewport/scissor convention), plus the canvas's full size. Returns
+ * null for a degenerate rect (no layout size — jsdom, or a canvas not
+ * yet laid out: callers fall back to the full canvas) and
+ * `{ offscreen: true }` for a laid-out canvas with no intersection
+ * (scrolled fully out of view: nothing to render). Pure, for tests.
+ */
+export function visibleRectFrom(rect, innerW, innerH) {
+  if (!rect || !(rect.width > 0) || !(rect.height > 0)) return null;
+  const left = Math.max(rect.left, 0);
+  const top = Math.max(rect.top, 0);
+  const right = Math.min(rect.right, innerW);
+  const bottom = Math.min(rect.bottom, innerH);
+  const w = right - left;
+  const h = bottom - top;
+  if (!(w > 0) || !(h > 0)) return { offscreen: true };
+  return {
+    x: left - rect.left,
+    y: rect.height - (top - rect.top) - h,
+    w,
+    h,
+    fullW: rect.width,
+    fullH: rect.height,
+  };
 }
 
 /**
@@ -201,14 +290,14 @@ export const DOLLHOUSE_POLAR_RANGE = Object.freeze({ min: 0.35, max: 1.15 });
  */
 export function frameDollhouseOnModel(camera, controls, built) {
   if (!camera || !controls || !built?.floor) return false;
-  const floorSize = Math.max(
-    built.floor.maxX - built.floor.minX,
-    built.floor.maxZ - built.floor.minZ,
-    240,
-  );
   const cx = (built.floor.minX + built.floor.maxX) / 2;
   const cz = (built.floor.minZ + built.floor.maxZ) / 2;
-  const radius = floorSize * 1.3;
+  const target = { x: cx, y: 0, z: cz };
+  // Same bounding-sphere fit as Orbit framing (FR7): the old fixed
+  // 1.3x-floor-width radius cropped plot-scale models at narrow
+  // aspects and overshot small rooms at wide ones.
+  const boundsRadius = boundsRadiusFromTarget(built, target);
+  const radius = fitDistanceForRadius(boundsRadius, camera.fov, camera.aspect);
   const polar = (DOLLHOUSE_POLAR_RANGE.min + DOLLHOUSE_POLAR_RANGE.max) / 2;
   const azimuth = Math.PI / 4;
   camera.position.set(
@@ -216,7 +305,7 @@ export function frameDollhouseOnModel(camera, controls, built) {
     radius * Math.cos(polar),
     cz + radius * Math.sin(polar) * Math.cos(azimuth),
   );
-  camera.far = radius * 20;
+  camera.far = Math.max(24000, (radius + boundsRadius) * 4);
   camera.updateProjectionMatrix();
   controls.target.set(cx, 0, cz);
   controls.update();
@@ -1184,6 +1273,24 @@ export default function DesignerViewport3D({
   // plot plan: framed once for a prior design near the origin, never
   // re-framed for the plot plan thousands of inches away).
   const framedForKeyRef = useRef(UNFRAMED);
+  // Aspect the last framing fit was computed for. Framing can land
+  // while the pane is hidden (full-canvas aspect), but the user sees
+  // only the canvas's visible strip (visibleRectFrom) — on the
+  // hidden->visible transition, if the visible aspect differs
+  // materially, the camera DISTANCE (never target/direction) is
+  // refit so the framed model actually fits what is on screen (FR7).
+  const framedAspectRef = useRef(null);
+  // setCameraMode is defined below the setup effect; the effect's
+  // Escape handler reaches it through this ref (synced every render).
+  const setCameraModeRef = useRef(null);
+  // Safe pointer-lock request (installed by the setup effect): the
+  // overlay button outside the effect calls it through this ref.
+  const requestLockRef = useRef(null);
+  // True after a pointer-lock request failed (unsupported document,
+  // permissions): the Walk/Fly overlay says so instead of silently
+  // re-failing on every click, and mode buttons stay reachable above
+  // the overlay so Walk can always be left (FR7).
+  const [lockFailed, setLockFailed] = useState(false);
   // Whether the pane currently has a real size (ResizeObserver). Drives
   // OrbitControls enablement: controls must be inert while hidden so
   // a late pointer event can never reach three.js's unguarded
@@ -1360,6 +1467,7 @@ export default function DesignerViewport3D({
       const locked = pointerLockControls.isLocked;
       pointerLockedRef.current = locked;
       setPointerLocked(locked);
+      if (locked) setLockFailed(false);
       // See resetFirstPersonInputState's own doc comment: losing lock while
       // still in Walk/Fly can't rely on a matching keyup ever arriving for
       // whatever was held.
@@ -1367,6 +1475,28 @@ export default function DesignerViewport3D({
     };
     pointerLockControls.addEventListener("lock", onPointerLockChange);
     pointerLockControls.addEventListener("unlock", onPointerLockChange);
+
+    // Pointer-lock request that can never trap the user or throw:
+    // requestPointerLock returns a promise in modern Chrome, and
+    // PointerLockControls.lock() discards it — a rejection (wrong
+    // document, permissions, automation) surfaced as an uncaught
+    // WrongDocumentError and, with the prompt overlay covering the
+    // mode buttons, left Walk un-leavable (FR7 live defect). Request
+    // directly on the same element PointerLockControls watches, catch
+    // the rejection, and record the failure so the overlay can say
+    // lock is unavailable while mode switching stays reachable.
+    const requestLock = () => {
+      if (pointerLockControls.isLocked) return;
+      try {
+        const pending = renderer.domElement.requestPointerLock();
+        if (pending && typeof pending.catch === "function") {
+          pending.catch(() => setLockFailed(true));
+        }
+      } catch {
+        setLockFailed(true);
+      }
+    };
+    requestLockRef.current = requestLock;
 
     // WASD + arrows drive Walk/Fly movement; Space/Shift move up/down in Fly.
     // Window-level (not mount-level) so releasing a key never gets "stuck" if
@@ -1399,6 +1529,15 @@ export default function DesignerViewport3D({
     };
     const onKeyDown = (e) => {
       const mode = cameraModeRef.current;
+      // Escape always leaves Walk/Fly for Orbit (FR7): while locked,
+      // the browser consumes the first Escape to exit pointer lock;
+      // the next Escape reaches here and switches modes, so Walk can
+      // never be a dead end even when lock is unavailable. Mode
+      // switching must never depend on lock success/exit events.
+      if (e.key === "Escape" && (mode === "walk" || mode === "fly")) {
+        setCameraModeRef.current?.("orbit");
+        return;
+      }
       if ((mode !== "walk" && mode !== "fly") || !pointerLockedRef.current) return;
       if (isTypingTarget(document.activeElement)) return;
       if (setMoveKey(e.code, true)) {
@@ -1515,13 +1654,35 @@ export default function DesignerViewport3D({
     // one number for "how big is this canvas" to go stale.
     const rendererSizeVec = new THREE.Vector2();
 
-    /** Screen-space (canvas-relative CSS px) box the gizmo currently renders into, or null before the first resize. */
-    const gizmoScreenRect = () => {
+    /**
+     * The canvas sub-rectangle currently on screen (FR7), in canvas
+     * CSS px with y from the BOTTOM (three convention), or the full
+     * canvas when the rect is degenerate/offscreen — picking and the
+     * gizmo must agree with the strip the animate loop renders into.
+     */
+    const currentVisibleRect = () => {
+      const vis = visibleRectFrom(
+        renderer.domElement.getBoundingClientRect(),
+        window.innerWidth,
+        window.innerHeight,
+      );
+      if (vis && !vis.offscreen) return vis;
       renderer.getSize(rendererSizeVec);
       const w = rendererSizeVec.x;
       const h = rendererSizeVec.y;
-      if (!(w > 0) || !(h > 0)) return null;
-      return { left: w - VIEWCUBE_SIZE_PX - VIEWCUBE_MARGIN_PX, top: VIEWCUBE_MARGIN_PX, size: VIEWCUBE_SIZE_PX };
+      return { x: 0, y: 0, w, h, fullW: w, fullH: h };
+    };
+
+    /** Screen-space (canvas-relative CSS px) box the gizmo currently renders into, or null before the first resize. */
+    const gizmoScreenRect = () => {
+      const vis = currentVisibleRect();
+      if (!(vis.w > 0) || !(vis.h > 0)) return null;
+      const topFromCanvasTop = vis.fullH - vis.y - vis.h;
+      return {
+        left: vis.x + vis.w - VIEWCUBE_SIZE_PX - VIEWCUBE_MARGIN_PX,
+        top: topFromCanvasTop + VIEWCUBE_MARGIN_PX,
+        size: VIEWCUBE_SIZE_PX,
+      };
     };
 
     /**
@@ -1579,8 +1740,12 @@ export default function DesignerViewport3D({
       anchorVec.set(anchor.x, anchor.y, anchor.z).project(camera);
       const onScreen = anchorVec.z < 1 && Math.abs(anchorVec.x) <= 1 && Math.abs(anchorVec.y) <= 1;
       el.style.visibility = onScreen ? "visible" : "hidden";
-      const px = ((anchorVec.x + 1) / 2) * w;
-      const py = ((1 - anchorVec.y) / 2) * h;
+      // NDC maps to the VISIBLE strip (FR7): the camera aspect and
+      // viewport track the on-screen sub-rectangle, so pane pixels
+      // are strip-relative, offset by the strip's canvas position.
+      const vis = currentVisibleRect();
+      const px = vis.x + ((anchorVec.x + 1) / 2) * vis.w;
+      const py = vis.fullH - vis.y - vis.h + ((1 - anchorVec.y) / 2) * vis.h;
       el.style.transform = `translate(${px}px, ${py}px) translate(-50%, -100%)`;
     };
 
@@ -1625,6 +1790,39 @@ export default function DesignerViewport3D({
       // reopenable "if actual post-D2 trace warrants it" — this trace does.
       if (mount.clientWidth === 0 || mount.clientHeight === 0) return;
 
+      // Fix round 7 (FR6 live recheck defect 1): the canvas can be
+      // TALLER than the window — on current main the designer layout
+      // row takes the tallest child's height (~2950px in process
+      // mode), so only the top strip of the canvas is on screen and a
+      // plant framed at canvas center sits below the fold (sky-only
+      // entry frame on the FCCU plot plan; Maplewood's shorter
+      // home-mode palette fit the window, so it framed fine). Render
+      // into the canvas's VISIBLE sub-rectangle and keep the camera
+      // aspect synced to it, so framing, picking, and the gizmo all
+      // agree with what the user can actually see. A degenerate rect
+      // (no layout size yet) falls back to the full canvas; a canvas
+      // scrolled fully off-screen skips the render like a hidden pane
+      // (before the paint gate, so the skip is never consumed).
+      const visRect = visibleRectFrom(
+        renderer.domElement.getBoundingClientRect(),
+        window.innerWidth,
+        window.innerHeight,
+      );
+      if (visRect?.offscreen) return;
+      const vis = visRect || {
+        x: 0,
+        y: 0,
+        w: mount.clientWidth,
+        h: mount.clientHeight,
+        fullW: mount.clientWidth,
+        fullH: mount.clientHeight,
+      };
+      const visAspect = vis.w / vis.h;
+      if (Math.abs(camera.aspect - visAspect) > 1e-6) {
+        camera.aspect = visAspect;
+        camera.updateProjectionMatrix();
+      }
+
       // Fix round 3 (PR #850, live-check defect 2026-12-12): paint gate.
       // The first animation frame after the pane becomes visible must
       // not render: animation callbacks run BEFORE the frame's paint, so
@@ -1664,6 +1862,18 @@ export default function DesignerViewport3D({
       } else {
         controls.update();
       }
+      // Render into the visible strip only (FR7): viewport + scissor
+      // confine the frame to the on-screen sub-rectangle, so the
+      // framed model lands where the user is looking even when the
+      // canvas extends past the window. Full-canvas when the whole
+      // canvas is visible (vis == full), which keeps the common case
+      // byte-identical to the pre-FR7 render.
+      const stripActive = vis.w < vis.fullW || vis.h < vis.fullH;
+      if (stripActive) {
+        renderer.setScissorTest(true);
+        renderer.setScissor(vis.x, vis.y, vis.w, vis.h);
+        renderer.setViewport(vis.x, vis.y, vis.w, vis.h);
+      }
       renderer.render(threeScene, camera);
       // Fix round 1 (PR #850, verdict P1), gated on scene readiness in
       // fix round 2 (re-review finding A): the overlay clears from THIS
@@ -1691,15 +1901,23 @@ export default function DesignerViewport3D({
           gizmoCamera.position.copy(dir.multiplyScalar(VIEWCUBE_CAMERA_DISTANCE));
           gizmoCamera.up.copy(camera.up);
           gizmoCamera.lookAt(0, 0, 0);
-          const vx = mw - VIEWCUBE_SIZE_PX - VIEWCUBE_MARGIN_PX;
-          const vy = mh - VIEWCUBE_SIZE_PX - VIEWCUBE_MARGIN_PX; // Three.js viewport/scissor Y is measured from the BOTTOM
+          // Gizmo sits in the VISIBLE strip's top-right (FR7), which
+          // is the canvas top-right when the whole canvas is visible.
+          const vx = vis.x + vis.w - VIEWCUBE_SIZE_PX - VIEWCUBE_MARGIN_PX;
+          const vy = vis.y + vis.h - VIEWCUBE_SIZE_PX - VIEWCUBE_MARGIN_PX; // Three.js viewport/scissor Y is measured from the BOTTOM
           renderer.setScissorTest(true);
           renderer.setScissor(vx, vy, VIEWCUBE_SIZE_PX, VIEWCUBE_SIZE_PX);
           renderer.setViewport(vx, vy, VIEWCUBE_SIZE_PX, VIEWCUBE_SIZE_PX);
           renderer.render(gizmoScene, gizmoCamera); // autoClear wipes color+depth within the scissor rect only
           renderer.setScissorTest(false);
           renderer.setViewport(0, 0, mw, mh);
+        } else if (stripActive) {
+          renderer.setScissorTest(false);
+          renderer.setViewport(0, 0, mw, mh);
         }
+      } else if (stripActive) {
+        renderer.setScissorTest(false);
+        renderer.setViewport(0, 0, mw, mh);
       }
       placePopup();
       // Report the orbit target only when it actually moves (not every frame).
@@ -1719,7 +1937,13 @@ export default function DesignerViewport3D({
     const castFrom = (e) => {
       const r = renderer.domElement.getBoundingClientRect();
       if (!(r.width > 0) || !(r.height > 0)) return false;
-      ndc.set(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
+      // Strip-relative NDC (FR7): the render viewport is the canvas's
+      // visible sub-rectangle, so pointer pixels map through it, not
+      // the full canvas — otherwise picks land offset by the strip.
+      const vis = currentVisibleRect();
+      const px = e.clientX - r.left - vis.x;
+      const py = e.clientY - r.top - (vis.fullH - vis.y - vis.h);
+      ndc.set((px / vis.w) * 2 - 1, -(py / vis.h) * 2 + 1);
       camera.updateMatrixWorld(); // see pickAt: never trust last frame's matrices
       raycaster.setFromCamera(ndc, camera);
       return true;
@@ -1759,7 +1983,7 @@ export default function DesignerViewport3D({
       // pointer is hidden and pinned to the pane center, so a "click" no
       // longer corresponds to a screen position a raycast should trust.
       if (cameraModeRef.current === "walk" || cameraModeRef.current === "fly") {
-        if (!pointerLockedRef.current && e.button === 0) pointerLockControls.lock();
+        if (!pointerLockedRef.current && e.button === 0) requestLock();
         // Never let a first-person press reach OrbitControls: it is
         // disabled in these modes, and claiming the event here keeps
         // its pointer-capture path out of the gesture entirely.
@@ -1929,11 +2153,45 @@ export default function DesignerViewport3D({
         return;
       }
       paneVisibleRef.current = true;
-      camera.aspect = w / h;
+      // Aspect tracks the VISIBLE strip (FR7), matching the animate
+      // loop's per-frame sync: framing fits what the user can see.
+      const vis = visibleRectFrom(
+        renderer.domElement.getBoundingClientRect(),
+        window.innerWidth,
+        window.innerHeight,
+      );
+      camera.aspect = vis && !vis.offscreen ? vis.w / vis.h : w / h;
       camera.updateProjectionMatrix();
       renderer.setSize(w, h);
       if (wasHidden) {
         controls.enabled = orbitControlsEnabledFor(cameraModeRef.current, true);
+        // Framing may have landed while hidden, fitted to the
+        // full-canvas aspect. If the visible aspect differs
+        // materially, refit the camera DISTANCE along its current
+        // view direction (target and direction untouched) so the
+        // framed model fits the strip now on screen (FR7). Orbit
+        // modes only — Walk/Fly poses are eye-height spawns, not
+        // fits. Runs only on the hidden->visible transition, never
+        // on plain resizes, so it cannot fight a user's zoom.
+        const mode = cameraModeRef.current;
+        if (
+          (mode === "orbit" || mode === "dollhouse") &&
+          framedForKeyRef.current !== UNFRAMED &&
+          framedAspectRef.current != null &&
+          builtRef.current?.floor &&
+          Math.abs(camera.aspect - framedAspectRef.current) / framedAspectRef.current > 0.05
+        ) {
+          const built = builtRef.current;
+          const target = controls.target;
+          const radius = boundsRadiusFromTarget(built, target);
+          const dist = fitDistanceForRadius(radius, camera.fov, camera.aspect);
+          const dir = camera.position.clone().sub(target).normalize();
+          camera.position.copy(target).addScaledVector(dir, dist);
+          camera.far = Math.max(24000, (dist + radius) * 4);
+          camera.updateProjectionMatrix();
+          controls.update();
+          framedAspectRef.current = camera.aspect;
+        }
         // This pane just became visible (2D -> 3D or 2D -> Split). Arm a
         // new one-shot generation; the animate loop fires it from the
         // first renderer.render() after this point. (The previous
@@ -2016,6 +2274,8 @@ export default function DesignerViewport3D({
       highlightedRef.current = [];
       registryRef.current = new Map();
       framedForKeyRef.current = UNFRAMED;
+      framedAspectRef.current = null;
+      requestLockRef.current = null;
       envRT?.dispose();
       pmrem?.dispose();
       releaseTextureCaches();
@@ -2544,7 +2804,10 @@ export default function DesignerViewport3D({
         } else {
           framed = frameCameraOnModel(camera, controls, built);
         }
-        if (framed) framedForKeyRef.current = buildAutoFitKey;
+        if (framed) {
+          framedForKeyRef.current = buildAutoFitKey;
+          framedAspectRef.current = camera.aspect;
+        }
       }
       builtRef.current = built;
 
@@ -2624,6 +2887,9 @@ export default function DesignerViewport3D({
     if (mode === "dollhouse") frameDollhouseOnModel(cameraRef.current, controlsRef.current, builtRef.current);
     else if (mode === "walk" || mode === "fly") applyWalkStartPose(mode);
     else frameCameraOnModel(cameraRef.current, controlsRef.current, builtRef.current);
+    // The reset fit used the current (visible-strip) aspect; record
+    // it so the show-transition refit doesn't immediately redo it.
+    if (cameraRef.current) framedAspectRef.current = cameraRef.current.aspect;
   };
 
   /** Places the camera at the model's center at the mode's start height, facing into the room. */
@@ -2699,16 +2965,26 @@ export default function DesignerViewport3D({
         controls.maxPolarAngle = DOLLHOUSE_POLAR_RANGE.max;
       }
       frameDollhouseOnModel(cameraRef.current, controls, builtRef.current);
+      if (cameraRef.current) framedAspectRef.current = cameraRef.current.aspect;
     } else if (mode === "orbit") {
       if (controls) {
         controls.minPolarAngle = 0;
         controls.maxPolarAngle = Math.PI / 2 - 0.02;
       }
-      if (wasFirstPerson) frameCameraOnModel(cameraRef.current, controls, builtRef.current);
+      if (wasFirstPerson) {
+        frameCameraOnModel(cameraRef.current, controls, builtRef.current);
+        if (cameraRef.current) framedAspectRef.current = cameraRef.current.aspect;
+      }
     } else if (mode === "walk" || mode === "fly") {
       applyWalkStartPose(mode);
     }
   };
+
+  // Keep the setup effect's Escape handler pointed at the current
+  // setCameraMode (defined here, below the effect that uses it).
+  useEffect(() => {
+    setCameraModeRef.current = setCameraMode;
+  });
 
   // Equipment tag labels: hidden by default, toggled from the button cluster.
   // Flips sprite visibility in place -- no scene rebuild.
@@ -2837,7 +3113,11 @@ export default function DesignerViewport3D({
       {/* Camera-mode switcher (TrueView-style: Orbit / Walk / Fly / Dollhouse).
           Same pill-group pattern as the 2D/Split/3D toggle elsewhere in the
           designer toolbar. */}
-      <div className="pointer-events-none absolute left-3 top-3 z-10">
+      {/* z-30: the mode switcher must stay ABOVE the pointer-lock
+          prompt overlay (z-20) — when lock is unavailable the overlay
+          covers the pane, and covering these buttons trapped the
+          user in Walk with no way out (FR7 live defect). */}
+      <div className="pointer-events-none absolute left-3 top-3 z-30">
         <div className="pointer-events-auto flex overflow-hidden rounded-lg border border-slate-700 shadow-lg">
           {[
             { mode: "orbit", label: "Orbit" },
@@ -2865,7 +3145,7 @@ export default function DesignerViewport3D({
           Bottom-left, away from the mode switcher and the navigation cluster.
           Hidden in Walk and Fly, where there is no orbit target to return to. */}
       {canUseNamedViews && (
-        <div className="pointer-events-none absolute bottom-3 left-3 z-10 flex max-w-[60%] flex-col gap-1">
+        <div className="pointer-events-none absolute bottom-3 left-3 z-30 flex max-w-[60%] flex-col gap-1">
           <div className="pointer-events-auto flex flex-wrap items-center gap-1 rounded-lg border border-slate-700 bg-slate-900/80 p-1.5 shadow-lg">
             <button
               type="button"
@@ -2904,7 +3184,7 @@ export default function DesignerViewport3D({
           the ViewCube gizmo (rendered into the canvas itself, top-right
           corner) so the two never overlap. pointer-events-none on the
           wrapper so drags pass through everywhere except the buttons. */}
-      <div className="pointer-events-none absolute right-3 top-[112px] z-10 flex flex-col gap-2">
+      <div className="pointer-events-none absolute right-3 top-[112px] z-30 flex flex-col gap-2">
         <button
           type="button"
           onClick={toggleLabels}
@@ -2969,12 +3249,16 @@ export default function DesignerViewport3D({
       {showPointerLockPrompt && (
         <button
           type="button"
-          onClick={() => pointerLockControlsRef.current?.lock()}
+          onClick={() => requestLockRef.current?.()}
           className="pointer-events-auto absolute inset-0 z-20 flex flex-col items-center justify-center gap-1 bg-slate-950/60 text-center text-slate-100"
         >
-          <span className="text-sm font-semibold">Click to look around</span>
+          <span className="text-sm font-semibold">
+            {lockFailed ? "Pointer lock unavailable here" : "Click to look around"}
+          </span>
           <span className="text-xs text-slate-300">
-            WASD or arrow keys to move{cameraMode === "fly" ? " · Space / Shift for up / down" : ""} · Esc to release the pointer
+            {lockFailed
+              ? "Click to retry · Esc or the Orbit button above leaves Walk"
+              : `WASD or arrow keys to move${cameraMode === "fly" ? " · Space / Shift for up / down" : ""} · Esc to release the pointer`}
           </span>
         </button>
       )}

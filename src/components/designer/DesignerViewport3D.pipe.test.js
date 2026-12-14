@@ -5,7 +5,14 @@
 
 import * as THREE from "three";
 import { describe, expect, it } from "vitest";
-import { applyHighlight, buildPipeGroup, frameCameraOnModel } from "./DesignerViewport3D";
+import {
+  applyHighlight,
+  boundsRadiusFromTarget,
+  buildPipeGroup,
+  builtTallestIn,
+  fitDistanceForRadius,
+  frameCameraOnModel,
+} from "./DesignerViewport3D";
 import { buildThreeScene, highlightRegistryKey } from "@/domains/roomDesigner/designerThreeModel";
 import { addPipeRun, createEmptyDesign, placeSymbol } from "@/domains/roomDesigner/designerDocument";
 
@@ -140,12 +147,17 @@ describe("frameCameraOnModel — pipes (P661-001)", () => {
     const built = buildThreeScene(d);
     const { camera, controls } = rig();
     expect(frameCameraOnModel(camera, controls, built)).toBe(true);
-    // Floor center is the pipe's center; floor size 1052 dominates framing.
+    // Floor center is the pipe's center; FR7 fits the bounds sphere inside
+    // the frustum instead of the old floor-size heuristic.
     expect(controls.target.x).toBeCloseTo(10500);
     expect(controls.target.z).toBeCloseTo(10000);
-    expect(camera.position.x).toBeCloseTo(10500 + 1052 * 0.55);
-    expect(camera.position.y).toBeCloseTo(1052 * 0.75);
-    expect(camera.position.z).toBeCloseTo(10000 + 1052 * 0.55);
+    const dist = camera.position.distanceTo(controls.target);
+    expect(dist).toBeCloseTo(
+      fitDistanceForRadius(boundsRadiusFromTarget(built, controls.target), camera.fov, camera.aspect),
+    );
+    const off = camera.position.clone().sub(controls.target);
+    expect(off.x / off.y).toBeCloseTo(0.55 / 0.75);
+    expect(off.z / off.y).toBeCloseTo(0.55 / 0.75);
   });
 
   it("returns false for an empty design through the real helper", () => {
@@ -172,8 +184,21 @@ describe("frameCameraOnModel — pipes (P661-001)", () => {
     };
     const { camera, controls } = rig();
     expect(frameCameraOnModel(camera, controls, built)).toBe(true);
-    // Pipe top 602; frame = max(200, 602 * 1.8) = 1083.6
-    expect(camera.position.y).toBeCloseTo(1083.6 * 0.75);
+    // Pipe top 602 (600 elevation + 2 radius) is the tallest content, so it
+    // sets the bounds sphere's top and pulls the fit farther back than the
+    // same run at grade.
+    expect(builtTallestIn(built)).toBe(602);
+    const dist = camera.position.distanceTo(controls.target);
+    expect(dist).toBeCloseTo(
+      fitDistanceForRadius(boundsRadiusFromTarget(built, controls.target), camera.fov, camera.aspect),
+    );
+    const atGrade = {
+      ...built,
+      pipes: [{ ...built.pipes[0], segments: [{ ...built.pipes[0].segments[0], yIn: 0 }] }],
+    };
+    const gradeRig = rig();
+    frameCameraOnModel(gradeRig.camera, gradeRig.controls, atGrade);
+    expect(dist).toBeGreaterThan(gradeRig.camera.position.distanceTo(gradeRig.controls.target));
     expect(controls.target.y).toBeCloseTo(Math.min(602, 240) * 0.3); // floorSize floors at 240
   });
 });

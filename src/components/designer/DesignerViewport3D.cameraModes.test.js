@@ -7,8 +7,10 @@
 import * as THREE from "three";
 import { describe, expect, it } from "vitest";
 import {
+  boundsRadiusFromTarget,
   computeFlyStep,
   DOLLHOUSE_POLAR_RANGE,
+  fitDistanceForRadius,
   frameDollhouseOnModel,
   resetFirstPersonInputState,
   SPRINT_MAX_MULTIPLIER,
@@ -67,9 +69,12 @@ describe("frameDollhouseOnModel", () => {
     const { camera, controls } = rig();
     frameDollhouseOnModel(camera, controls, built);
     expect(camera.position.y).toBeGreaterThan(0);
+    // FR7: the overview radius fits the bounds sphere inside the frustum
+    // (the old floorSize * 1.3 heuristic cropped corners at some aspects).
     const dist = camera.position.distanceTo(controls.target);
-    const floorSize = 1000; // max(1000, 800, 240)
-    expect(dist).toBeCloseTo(floorSize * 1.3, 0);
+    expect(dist).toBeCloseTo(
+      fitDistanceForRadius(boundsRadiusFromTarget(built, controls.target), camera.fov, camera.aspect),
+    );
   });
 
   it("starts within the polar-angle range the caller is expected to clamp the controls to", () => {

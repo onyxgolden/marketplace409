@@ -6,7 +6,9 @@
 import * as THREE from "three";
 import { describe, expect, it } from "vitest";
 import {
+  boundsRadiusFromTarget,
   buildEquipmentGroup,
+  fitDistanceForRadius,
   frameCameraOnModel,
 } from "./DesignerViewport3D";
 
@@ -141,21 +143,49 @@ describe("frameCameraOnModel", () => {
   it("frames the floor from an elevated 3/4 view and returns true", () => {
     const { camera, controls } = rig();
     expect(frameCameraOnModel(camera, controls, built)).toBe(true);
-    // frame = max(1000, 360*1.8=648) = 1000; center (500, 400)
-    expect(camera.position.x).toBeCloseTo(500 + 1000 * 0.55);
-    expect(camera.position.y).toBeCloseTo(1000 * 0.75);
-    expect(camera.position.z).toBeCloseTo(400 + 1000 * 0.55);
+    // FR7: the distance fits the bounds sphere inside the frustum — the old
+    // max(floorSize, tallest*1.8) heuristic cropped the near corner at
+    // FCCU scale. Center (500, 400) and the 3/4 direction are unchanged.
     expect(controls.target.x).toBeCloseTo(500);
     expect(controls.target.y).toBeCloseTo(Math.min(360, 1000) * 0.3);
     expect(controls.target.z).toBeCloseTo(400);
+    const dist = camera.position.distanceTo(controls.target);
+    expect(dist).toBeCloseTo(
+      fitDistanceForRadius(boundsRadiusFromTarget(built, controls.target), camera.fov, camera.aspect),
+    );
+    const off = camera.position.clone().sub(controls.target);
+    expect(off.x / off.y).toBeCloseTo(0.55 / 0.75);
+    expect(off.z / off.y).toBeCloseTo(0.55 / 0.75);
+    // Every bounds corner (floor box at ground and at tallest height)
+    // projects inside the frustum. (lookAt stands in for OrbitControls'
+    // update, which the stub controls skip.)
+    camera.lookAt(controls.target);
+    camera.updateMatrixWorld();
+    for (const x of [0, 1000]) {
+      for (const z of [0, 800]) {
+        for (const y of [0, 360]) {
+          const ndc = new THREE.Vector3(x, y, z).project(camera);
+          expect(Math.abs(ndc.x)).toBeLessThanOrEqual(1);
+          expect(Math.abs(ndc.y)).toBeLessThanOrEqual(1);
+          expect(ndc.z).toBeLessThan(1);
+        }
+      }
+    }
   });
 
   it("frames on the tallest equipment when it dwarfs the floor", () => {
     const { camera, controls } = rig();
     const tall = { ...built, equipment: [{ heightIn: 1200 }] };
     frameCameraOnModel(camera, controls, tall);
-    // frame = max(1000, 2160) = 2160
-    expect(camera.position.y).toBeCloseTo(2160 * 0.75);
+    // The 1200in equipment drives the bounds sphere, so the fit pulls
+    // farther back than the 360in floor framing.
+    const dist = camera.position.distanceTo(controls.target);
+    expect(dist).toBeCloseTo(
+      fitDistanceForRadius(boundsRadiusFromTarget(tall, controls.target), camera.fov, camera.aspect),
+    );
+    const floorRig = rig();
+    frameCameraOnModel(floorRig.camera, floorRig.controls, built);
+    expect(dist).toBeGreaterThan(floorRig.camera.position.distanceTo(floorRig.controls.target));
     expect(controls.target.y).toBeCloseTo(Math.min(1200, 1000) * 0.3);
   });
 

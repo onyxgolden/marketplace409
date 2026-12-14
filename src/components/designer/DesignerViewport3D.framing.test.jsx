@@ -40,6 +40,8 @@ import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { describe, it, expect, vi, beforeAll, afterEach } from "vitest";
 
+const capturedCameras = [];
+const stubRenderLog = { viewports: [] };
 vi.mock("three", async (importOriginal) => {
   const actual = await importOriginal();
   class StubRenderer {
@@ -49,17 +51,27 @@ vi.mock("three", async (importOriginal) => {
       this.toneMapping = 0;
       this.toneMappingExposure = 1;
       this.outputColorSpace = "";
+      this._w = 1024;
+      this._h = 640;
+      this._viewport = null;
     }
     setPixelRatio() {}
-    setSize() {}
+    setSize(w, h) {
+      this._w = w;
+      this._h = h;
+    }
     getSize(v) {
-      v.set(1024, 640);
+      v.set(this._w, this._h);
       return v;
     }
     setScissorTest() {}
     setScissor() {}
-    setViewport() {}
-    render() {}
+    setViewport(x, y, w, h) {
+      this._viewport = { x, y, w, h };
+    }
+    render() {
+      stubRenderLog.viewports.push(this._viewport ? { ...this._viewport } : null);
+    }
     dispose() {}
   }
   class StubPMREM {
@@ -68,7 +80,13 @@ vi.mock("three", async (importOriginal) => {
     }
     dispose() {}
   }
-  return { ...actual, WebGLRenderer: StubRenderer, PMREMGenerator: StubPMREM };
+  class ProbingCamera extends actual.PerspectiveCamera {
+    constructor(...args) {
+      super(...args);
+      capturedCameras.push(this);
+    }
+  }
+  return { ...actual, WebGLRenderer: StubRenderer, PMREMGenerator: StubPMREM, PerspectiveCamera: ProbingCamera };
 });
 
 import * as THREE from "three";
@@ -76,9 +94,12 @@ import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import DesignerViewport3D, {
   frameCameraOnModel,
   orbitControlsEnabledFor,
+  visibleRectFrom,
+  builtTallestIn,
 } from "./DesignerViewport3D.jsx";
 import { buildThreeScene } from "@/domains/roomDesigner/designerThreeModel";
 import { createEmptyDesign, addWall } from "@/domains/roomDesigner/designerDocument";
+import { buildFccuPlotPlan } from "@/domains/roomDesigner/fccuPlotPlanSample";
 
 let roCallback = null;
 let roots = [];
@@ -113,6 +134,10 @@ afterEach(() => {
   for (const r of roots) act(() => r.root.unmount());
   roots = [];
   document.body.innerHTML = "";
+  capturedCameras.length = 0;
+  stubRenderLog.viewports.length = 0;
+  Object.defineProperty(window, "innerHeight", { value: 768, configurable: true });
+  Object.defineProperty(window, "innerWidth", { value: 1024, configurable: true });
 });
 
 /** A 20ft x 20ft room at the origin: floor center (120, 120). */
@@ -404,6 +429,209 @@ describe("identity-keyed framing (mounted viewport)", () => {
       onCenter.mockClear();
       act(() => panDrag(6));
       expect(await waitFor(panned)).toBe(true);
+
+      expect(errors).toEqual([]);
+    } finally {
+      window.removeEventListener("error", onError);
+    }
+  }, 30000);
+});
+
+// ---- Fix round 7 (FR6 GPU recheck failures, 2026-12-13) ----
+//
+// Defect 1: entry/reset framing showed only sky on the FCCU plot plan
+// (3/3 copies; Maplewood control fine). Root cause: on current main
+// the designer layout row is ~2950px tall in process mode, so the 3D
+// canvas extends far below the window — framing centered the plant
+// in the full canvas, below the fold, and the visible top strip
+// showed sky. The old distance heuristic also cropped the near
+// corner (NDC y -1.63) even when the whole canvas was visible. Fix:
+// bounding-sphere fit at the VISIBLE strip's aspect + strip-confined
+// rendering. These tests derive bounds the production way
+// (buildThreeScene on the real FCCU seed design) — hand-picked floor
+// bounds are how the crop slipped through FR5.
+//
+// Defect 2: once Walk was entered, mode buttons stopped responding —
+// the pointer-lock prompt overlay (z-20, full pane) covered the mode
+// switcher (z-10), so every Orbit click re-attempted the failing
+// lock. Fix: chrome above the overlay, caught lock failures, and
+// Escape leaves Walk for Orbit.
+
+function boundsCornersNdc(camera, built) {
+  camera.updateMatrixWorld();
+  const f = built.floor;
+  const top = builtTallestIn(built);
+  const out = [];
+  for (const x of [f.minX, f.maxX]) {
+    for (const z of [f.minZ, f.maxZ]) {
+      for (const y of [0, top]) {
+        out.push(new THREE.Vector3(x, y, z).project(camera));
+      }
+    }
+  }
+  return out;
+}
+
+describe("FR7 framing fit contains the whole model", () => {
+  it("real FCCU design: all bounds corners project inside the frustum at wide, tall, and strip aspects", { timeout: 30000 }, () => {
+    const built = buildThreeScene(buildFccuPlotPlan().levels[0].design);
+    for (const aspect of [16 / 9, 0.5, 2.5, 1400 / 790]) {
+      const camera = new THREE.PerspectiveCamera(50, aspect, 1, 24000);
+      camera.position.set(360, 360, 360);
+      const dom = document.createElement("canvas");
+      document.body.appendChild(dom);
+      const controls = new OrbitControls(camera, dom);
+      controls.maxPolarAngle = Math.PI / 2 - 0.02;
+      controls.update();
+      expect(frameCameraOnModel(camera, controls, built)).toBe(true);
+      for (const ndc of boundsCornersNdc(camera, built)) {
+        expect(Math.abs(ndc.x)).toBeLessThanOrEqual(1.001);
+        expect(Math.abs(ndc.y)).toBeLessThanOrEqual(1.001);
+        expect(ndc.z).toBeLessThan(1);
+      }
+      controls.dispose();
+      dom.remove();
+    }
+  });
+
+  it("room-scale design: corners contained (Maplewood-scale framing stays correct)", () => {
+    const built = buildThreeScene(roomDesign());
+    const camera = new THREE.PerspectiveCamera(50, 16 / 9, 1, 24000);
+    camera.position.set(360, 360, 360);
+    const dom = document.createElement("canvas");
+    document.body.appendChild(dom);
+    const controls = new OrbitControls(camera, dom);
+    controls.maxPolarAngle = Math.PI / 2 - 0.02;
+    controls.update();
+    expect(frameCameraOnModel(camera, controls, built)).toBe(true);
+    for (const ndc of boundsCornersNdc(camera, built)) {
+      expect(Math.abs(ndc.x)).toBeLessThanOrEqual(1.001);
+      expect(Math.abs(ndc.y)).toBeLessThanOrEqual(1.001);
+    }
+    controls.dispose();
+    dom.remove();
+  });
+});
+
+describe("visibleRectFrom", () => {
+  it("tall canvas: visible strip is the window intersection, y from bottom", () => {
+    const vis = visibleRectFrom({ left: 0, top: 0, right: 1400, bottom: 2950, width: 1400, height: 2950 }, 1400, 790);
+    expect(vis).toEqual({ x: 0, y: 2160, w: 1400, h: 790, fullW: 1400, fullH: 2950 });
+  });
+
+  it("scrolled canvas: strip follows the window", () => {
+    const vis = visibleRectFrom({ left: 0, top: -1000, right: 1400, bottom: 1950, width: 1400, height: 2950 }, 1400, 790);
+    expect(vis).toEqual({ x: 0, y: 1160, w: 1400, h: 790, fullW: 1400, fullH: 2950 });
+  });
+
+  it("fully visible canvas: strip is the whole canvas", () => {
+    const vis = visibleRectFrom({ left: 10, top: 20, right: 810, bottom: 620, width: 800, height: 600 }, 1024, 768);
+    expect(vis).toEqual({ x: 0, y: 0, w: 800, h: 600, fullW: 800, fullH: 600 });
+  });
+
+  it("offscreen and degenerate rects are distinguished", () => {
+    expect(visibleRectFrom({ left: 0, top: 900, right: 800, bottom: 1500, width: 800, height: 600 }, 1024, 768)).toEqual({ offscreen: true });
+    expect(visibleRectFrom({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }, 1024, 768)).toBeNull();
+    expect(visibleRectFrom(null, 1024, 768)).toBeNull();
+  });
+});
+
+describe("FR7 mounted viewport on a taller-than-window canvas", () => {
+  it("frames the FCCU plant inside the visible strip and renders into it", { timeout: 30000 }, async () => {
+    const design = buildFccuPlotPlan().levels[0].design;
+    const built = buildThreeScene(design);
+    const onCenter = vi.fn();
+    const { container, canvas, mount } = mountViewport(design, "fccu:level_1", onCenter);
+    Object.defineProperty(mount, "clientWidth", { value: 1400, configurable: true });
+    Object.defineProperty(mount, "clientHeight", { value: 2950, configurable: true });
+    Object.defineProperty(window, "innerWidth", { value: 1400, configurable: true });
+    Object.defineProperty(window, "innerHeight", { value: 790, configurable: true });
+    canvas.getBoundingClientRect = () => ({
+      left: 0, top: 0, right: 1400, bottom: 2950, width: 1400, height: 2950, x: 0, y: 0,
+    });
+    fireResize(1400, 2950);
+    expect(await waitFor(() => centeredOn(onCenter, 3918, 2710.5))).toBe(true);
+    // Let animate frames run so the strip viewport is exercised.
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 600));
+    });
+    const camera = capturedCameras[capturedCameras.length - 1];
+    expect(camera.aspect).toBeCloseTo(1400 / 790, 3);
+    for (const ndc of boundsCornersNdc(camera, built)) {
+      expect(Math.abs(ndc.x)).toBeLessThanOrEqual(1.001);
+      expect(Math.abs(ndc.y)).toBeLessThanOrEqual(1.001);
+    }
+    // The main render ran inside the visible strip (height 790), not
+    // the full 2950px canvas.
+    expect(stubRenderLog.viewports.some((v) => v && v.h === 790 && v.w === 1400)).toBe(true);
+    void container;
+  }, 30000);
+});
+
+describe("FR7 Walk mode can always be left", () => {
+  const modeButton = (container, label) =>
+    [...container.querySelectorAll("button")].find((b) => b.textContent === label);
+
+  it("mode buttons switch out of Walk even when pointer lock fails; Escape leaves Walk too", async () => {
+    const onCenter = vi.fn();
+    const errors = [];
+    const onError = (e) => errors.push(e.message || String(e.error || e));
+    window.addEventListener("error", onError);
+    try {
+      const { container, canvas } = mountViewport(roomDesign(), "walk:level_1", onCenter);
+      fireResize(1024, 640);
+      expect(await waitFor(() => centeredOn(onCenter, 120, 120))).toBe(true);
+
+      // Enter Walk: the lock prompt overlay appears.
+      act(() => {
+        modeButton(container, "Walk").click();
+      });
+      expect(modeButton(container, "Walk").getAttribute("aria-pressed")).toBe("true");
+      const overlay = [...container.querySelectorAll("button")].find((b) => b.textContent.includes("Click to look around"));
+      expect(overlay).toBeTruthy();
+      // Stacking: mode chrome must paint ABOVE the overlay, or real
+      // pointer hit-testing routes Orbit clicks into the overlay
+      // (jsdom clicks bypass hit-testing, so assert the classes).
+      expect(overlay.className).toContain("z-20");
+      expect(modeButton(container, "Orbit").closest("div.z-30")).toBeTruthy();
+
+      // Pointer lock unavailable (the live WrongDocumentError path):
+      // clicking the overlay records the failure, throws nothing,
+      // and Walk remains leavable.
+      canvas.requestPointerLock = () => Promise.reject(new Error("WrongDocumentError"));
+      await act(async () => {
+        overlay.click();
+        await new Promise((r) => setTimeout(r, 50));
+      });
+      expect(container.textContent).toContain("Pointer lock unavailable");
+      expect(modeButton(container, "Walk").getAttribute("aria-pressed")).toBe("true");
+
+      // The Orbit button (above the overlay) switches modes.
+      act(() => {
+        modeButton(container, "Orbit").click();
+      });
+      expect(modeButton(container, "Orbit").getAttribute("aria-pressed")).toBe("true");
+      expect(container.textContent).not.toContain("Pointer lock unavailable");
+
+      // Re-enter Walk, leave via Escape.
+      act(() => {
+        modeButton(container, "Walk").click();
+      });
+      expect(modeButton(container, "Walk").getAttribute("aria-pressed")).toBe("true");
+      act(() => {
+        window.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      });
+      expect(modeButton(container, "Orbit").getAttribute("aria-pressed")).toBe("true");
+
+      // Fly -> Escape -> Orbit as well.
+      act(() => {
+        modeButton(container, "Fly").click();
+      });
+      expect(modeButton(container, "Fly").getAttribute("aria-pressed")).toBe("true");
+      act(() => {
+        window.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      });
+      expect(modeButton(container, "Orbit").getAttribute("aria-pressed")).toBe("true");
 
       expect(errors).toEqual([]);
     } finally {
