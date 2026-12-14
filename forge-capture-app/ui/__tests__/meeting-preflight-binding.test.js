@@ -13,6 +13,32 @@
 // result for microphone A silently authorizes recording on B). The
 // "unchanged-device" block pins behavior that was already correct and
 // must pass before and after the fix.
+//
+// PR #884 fix round 2 (2026-12-13/14, FR1 head 2b27c8f1): the "acquisition
+// race + control freeze" describe block below closes the FR1 residual —
+// FR1 bound/re-proved identity from the enumeration SNAPSHOT, but never
+// verified what getUserMedia actually handed back, and never froze the
+// picker/Test-audio controls across a Record attempt's own async window.
+//
+// Negative control (head 2b27c8f1), verified by running this exact file
+// against that head before filing (see
+// results/claude/capture-meeting-audio-hardening-fixround2-2026-12-13.md):
+// the first two fixtures in that block — "default switches during
+// acquisition" and "shared-group ambiguity discovered at Record time" —
+// FAIL on FR1 code, because FR1 has no acquired-track verification and no
+// ambiguous-groupId rejection at all. The last two — "freezes the picker…"
+// and "a selection change landing during an in-flight attempt…" — PASS on
+// FR1 code too: FR1 already disables deviceSel while MeetingSession.state
+// is "starting" (a different, state-driven mechanism, not the
+// recordAttemptPending/snapshot one FR2 adds), and FR1's single
+// synchronous deviceId read already closed that particular narrow gap.
+// They are kept as direct regression pins for the FR2 mechanism, not as
+// negative controls, and are labeled as such here rather than overclaimed.
+// The pre-existing "pending A -> B -> A" race (picker flicks before a
+// Record click lands) is already covered by "good-A -> switch to B ->
+// switch back to A" above and by "test starts/cancels during proof" via
+// the cancel/fail fixtures in the same block; both still pass unmodified
+// on FR2 code and are not duplicated here.
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { renderMeetingControls } from "../meeting.js";
@@ -52,26 +78,48 @@ function makeWorld() {
     invokeCalls: [],
     currentSamples: SILENCE,
     deviceChangeListeners: new Set(),
+    // PR #884 FR2 acquisition-race fixtures only (null/false by default,
+    // so every pre-existing fixture above is unaffected):
+    gumGate: null, // when set, getUserMedia awaits this before resolving
+    // forces the ACQUIRED track's reported identity regardless of what
+    // was requested — models a hardware/driver remap defeating even an
+    // exact deviceId pin in the acquisition gap.
+    acquiredDeviceOverride: null,
+    ambiguousGroupExtra: false, // injects a second concrete entry sharing the default's groupId
+    lastTrack: null,
   };
 
   world.mediaDevices = {
-    enumerateDevices: async () => [
-      {
-        kind: "audioinput",
-        deviceId: "default",
-        groupId: DEVICE_META[world.defaultDeviceId].groupId,
-        label: `Default - ${DEVICE_META[world.defaultDeviceId].label}`,
-      },
-      { kind: "audioinput", deviceId: "mic-a", groupId: "grp-a", label: "Mic A" },
-      { kind: "audioinput", deviceId: "mic-b", groupId: "grp-b", label: "Mic B" },
-      { kind: "videoinput", deviceId: "cam-1", groupId: "grp-cam", label: "Fake Cam" },
-    ],
+    enumerateDevices: async () => {
+      const list = [
+        {
+          kind: "audioinput",
+          deviceId: "default",
+          groupId: DEVICE_META[world.defaultDeviceId].groupId,
+          label: `Default - ${DEVICE_META[world.defaultDeviceId].label}`,
+        },
+        { kind: "audioinput", deviceId: "mic-a", groupId: "grp-a", label: "Mic A" },
+        { kind: "audioinput", deviceId: "mic-b", groupId: "grp-b", label: "Mic B" },
+        { kind: "videoinput", deviceId: "cam-1", groupId: "grp-cam", label: "Fake Cam" },
+      ];
+      if (world.ambiguousGroupExtra) {
+        list.push({
+          kind: "audioinput",
+          deviceId: "mic-a-dup",
+          groupId: DEVICE_META[world.defaultDeviceId].groupId,
+          label: "Mic A (duplicate endpoint)",
+        });
+      }
+      return list;
+    },
     getUserMedia: async (constraints) => {
       const exact =
         constraints && constraints.audio && constraints.audio.deviceId
           ? constraints.audio.deviceId.exact
           : null;
-      const resolved = !exact || exact === "default" ? world.defaultDeviceId : exact;
+      if (world.gumGate) await world.gumGate;
+      const resolved =
+        world.acquiredDeviceOverride || (!exact || exact === "default" ? world.defaultDeviceId : exact);
       world.gumCalls.push({ requested: exact, resolved });
       if (exact && world.failDevices.has(exact)) {
         const err = new Error("device not found");
@@ -84,6 +132,7 @@ function makeWorld() {
         stop: vi.fn(),
         getSettings: () => ({ deviceId: resolved, groupId: DEVICE_META[resolved].groupId }),
       };
+      world.lastTrack = track;
       return { getTracks: () => [track], getAudioTracks: () => [track] };
     },
     addEventListener: (type, fn) => {
@@ -523,5 +572,118 @@ describe("test-audio cancel affordance", () => {
     await flush();
     expect(el("test-audio-btn").textContent).toMatch(/test audio/i);
     expect(el("test-audio-status").textContent).toMatch(/cancelled/i);
+  });
+});
+
+// --- acquisition race + control freeze (PR #884 FR2) --------------------------
+// FR1 proved identity from an ENUMERATION snapshot and stopped there.
+// getUserMedia is a second, separate, unsynchronized async step — the OS
+// default can move in the gap between the proof and the actual grant, and
+// nothing before FR2 verified what was actually acquired, or froze the
+// picker/Test-audio controls across that gap. These fixtures mount the
+// real wiring and drive it through that gap via world.gumGate (a promise
+// the fake getUserMedia awaits before resolving).
+
+describe("acquisition race + control freeze — the FR2 P1 residual", () => {
+  it("default switches during acquisition: Record fails closed, releases the track, never uploads", async () => {
+    await mount();
+    // Selection stays "System default"; proof resolves it to mic-a (good tone).
+    await runTestAudioToCompletion();
+    expect(el("test-audio-status").textContent).toMatch(/audio captured/i);
+
+    const recordersBefore = FakeRecorder.instances.length; // Test audio's own session already used one
+
+    let release;
+    world.gumGate = new Promise((r) => { release = r; });
+    el("meeting-record-btn").click();
+    await flush(3); // past the preflight proof + exact-pin getUserMedia call, into the gate
+
+    // The OS default moves AND the acquired track reports the new
+    // device's identity — a remap landing in the acquisition gap, the
+    // exact scenario the P1 review named: "B records under A authorization."
+    world.defaultDeviceId = "mic-b";
+    world.acquiredDeviceOverride = "mic-b";
+    release();
+    await flush(10);
+
+    expect(uploadBegun()).toBe(false);
+    expect(FakeRecorder.instances.length).toBe(recordersBefore); // no MEETING recorder started
+    expect(world.lastTrack.stop).toHaveBeenCalled(); // acquired track released, not left open
+    expectRecordBlocked();
+    expect(el("meeting-status").textContent).toMatch(/did not match/i);
+
+    // The mismatch latches fail-closed: riding the same (now-unreliable)
+    // binding again must not be possible without a fresh test.
+    world.acquiredDeviceOverride = null;
+    await clickRecord();
+    expectRecordBlocked();
+    expect(el("meeting-status").textContent).toMatch(/test audio/i);
+  });
+
+  it("shared-group ambiguity discovered at Record time: blocked, told to pick a named microphone", async () => {
+    await mount();
+    await runTestAudioToCompletion(); // default (mic-a) proven good
+    expect(el("test-audio-status").textContent).toMatch(/audio captured/i);
+
+    // A second concrete endpoint now shares the default's groupId —
+    // groupId alone no longer names one physical microphone.
+    world.ambiguousGroupExtra = true;
+
+    const gumBefore = world.gumCalls.length;
+    await clickRecord();
+    expect(world.gumCalls.length).toBe(gumBefore); // never even attempted acquisition
+    expectRecordBlocked();
+    expect(el("meeting-status").textContent).toMatch(/select your microphone by name/i);
+  });
+
+  it("freezes the picker, Test audio, and Record for the duration of an in-flight attempt", async () => {
+    await mount();
+    selectDevice("mic-a");
+    await runTestAudioToCompletion();
+
+    let release;
+    world.gumGate = new Promise((r) => { release = r; });
+    el("meeting-record-btn").click();
+    await flush(3); // mid-preflight/acquisition, gate not yet released
+
+    expect(el("meeting-device").disabled).toBe(true);
+    expect(el("test-audio-btn").disabled).toBe(true);
+    expect(el("meeting-record-btn").disabled).toBe(true);
+
+    release();
+    await flush(10);
+    // The attempt succeeded and is now recording: the picker/Test-audio
+    // freeze correctly continues (you cannot switch mics mid-recording)
+    // until the recording itself stops.
+    expect(uploadBegun()).toBe(true);
+    await stopIfRecording();
+    expect(el("meeting-device").disabled).toBe(false);
+    expect(el("test-audio-btn").disabled).toBe(false);
+  });
+
+  it("a selection change landing during an in-flight attempt does not retarget its acquisition", async () => {
+    await mount();
+    selectDevice("mic-a");
+    await runTestAudioToCompletion();
+
+    let release;
+    world.gumGate = new Promise((r) => { release = r; });
+    el("meeting-record-btn").click();
+    await flush(3);
+
+    // Forced programmatically — the control is disabled, so no real user
+    // interaction can do this; this proves the in-flight attempt is
+    // immune to it even if something else manages to.
+    const sel = el("meeting-device");
+    sel.value = "mic-b";
+    sel.dispatchEvent(new Event("change", { bubbles: true }));
+
+    release();
+    await flush(10);
+
+    expect(uploadBegun()).toBe(true);
+    const lastGum = world.gumCalls[world.gumCalls.length - 1];
+    expect(lastGum.requested).toBe("mic-a"); // the attempt's own snapshot, unaffected by the late flick
+    await stopIfRecording();
   });
 });

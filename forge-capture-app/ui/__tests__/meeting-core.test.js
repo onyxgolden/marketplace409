@@ -20,6 +20,7 @@ import {
   resolveDefaultInputDevice,
   bindTestAudioResult,
   evaluateBoundPreflight,
+  verifyAcquiredTrackIdentity,
   AGC_MIN_GAIN,
   AGC_MAX_GAIN,
   AGC_TARGET_RMS_AMPLITUDE,
@@ -336,6 +337,83 @@ describe("MeetingSession recording", () => {
       expect.anything()
     );
   });
+
+  // --- acquired-track identity verification (PR #884 FR2) -------------------
+  // meeting.js pins the request to the preflight's resolved concrete
+  // device and passes its identity as `expectedIdentity`; these pin
+  // what startRecording itself does with that - the actual P1 residual
+  // closure, independent of whether the pin alone would have been
+  // enough (acquisition is its own unsynchronized async step; a device
+  // can still move/get remapped in that exact gap).
+
+  function makeIdentityTrack(settings) {
+    const stop = vi.fn();
+    const track = { stop, getSettings: () => settings };
+    const stream = { getTracks: () => [track], getAudioTracks: () => [track] };
+    return { stream, stop };
+  }
+
+  it("proceeds (uploads/records) when the acquired track matches expectedIdentity", async () => {
+    const { stream } = makeIdentityTrack({ deviceId: "mic-a", groupId: "grp-a" });
+    const getUserMedia = vi.fn(async () => stream);
+    const invoke = vi.fn(async (cmd) => (cmd === "meeting_upload_begin" ? "mu-5" : null));
+    const { session } = makeSession({ invokeImpl: invoke, mediaDevices: makeMediaDevices({ getUserMedia }) });
+    await session.startRecording({
+      deviceId: "mic-a",
+      expectedIdentity: { deviceId: "mic-a", groupId: "grp-a" },
+    });
+    expect(session.state).toBe("recording");
+    expect(invoke).toHaveBeenCalledWith("meeting_upload_begin", expect.anything());
+  });
+
+  it("proceeds unconditionally when expectedIdentity is absent (the never-tested path, unchanged)", async () => {
+    const { stream } = makeIdentityTrack({ deviceId: "mic-z", groupId: "grp-z" });
+    const getUserMedia = vi.fn(async () => stream);
+    const invoke = vi.fn(async (cmd) => (cmd === "meeting_upload_begin" ? "mu-7" : null));
+    const { session } = makeSession({ invokeImpl: invoke, mediaDevices: makeMediaDevices({ getUserMedia }) });
+    await session.startRecording({ deviceId: "" }); // no expectedIdentity passed at all
+    expect(session.state).toBe("recording");
+    expect(invoke).toHaveBeenCalledWith("meeting_upload_begin", expect.anything());
+  });
+
+  it("fails closed, releases the acquired tracks, and never uploads when the acquired track doesn't match the bound proof — the race this round closes", async () => {
+    // Models the default-switched-during-acquisition residual: the
+    // preflight pinned/authorized "mic-a", but what getUserMedia
+    // actually handed back (a remap, a shared-group quirk, or the
+    // unpinnable groupId-only path) reports "mic-b".
+    const { stream, stop } = makeIdentityTrack({ deviceId: "mic-b", groupId: "grp-b" });
+    const getUserMedia = vi.fn(async () => stream);
+    const invoke = vi.fn(async (cmd) => (cmd === "meeting_upload_begin" ? "mu-6" : null));
+    const { session, events } = makeSession({ invokeImpl: invoke, mediaDevices: makeMediaDevices({ getUserMedia }) });
+    await expect(
+      session.startRecording({
+        deviceId: "mic-a",
+        expectedIdentity: { deviceId: "mic-a", groupId: "grp-a" },
+      })
+    ).rejects.toThrow();
+    expect(session.state).toBe("failed");
+    expect(session.reason).toMatch(/did not match/i);
+    expect(stop).toHaveBeenCalled(); // the acquired track was released, not left open
+    expect(invoke).not.toHaveBeenCalledWith("meeting_upload_begin", expect.anything());
+    expect(FakeRecorder.instances.length).toBe(0); // the recorder never started
+    expect(events[events.length - 1].state).toBe("failed");
+  });
+
+  it("fails closed when the acquired track reports no identity at all against a bound proof", async () => {
+    const { stream, stop } = makeIdentityTrack({ deviceId: null, groupId: null });
+    const getUserMedia = vi.fn(async () => stream);
+    const invoke = vi.fn(async (cmd) => (cmd === "meeting_upload_begin" ? "mu-8" : null));
+    const { session } = makeSession({ invokeImpl: invoke, mediaDevices: makeMediaDevices({ getUserMedia }) });
+    await expect(
+      session.startRecording({
+        deviceId: "",
+        expectedIdentity: { deviceId: null, groupId: "grp-a" },
+      })
+    ).rejects.toThrow();
+    expect(session.state).toBe("failed");
+    expect(stop).toHaveBeenCalled();
+    expect(invoke).not.toHaveBeenCalledWith("meeting_upload_begin", expect.anything());
+  });
 });
 
 // --- level quality + AGC pure functions -------------------------------------
@@ -467,6 +545,19 @@ describe("isDefaultDeviceSelection / resolveDefaultInputDevice", () => {
     ]);
     expect(resolved).toEqual({ deviceId: null, groupId: "grp-b", label: "Default" });
   });
+
+  // PR #884 FR2: a groupId shared by MORE than one concrete entry names
+  // a physical group, not one microphone — the pre-FR2 code picked the
+  // first `find` match and silently called it "the default," which is
+  // exactly the alias-as-concrete guess the P1 residual forbids.
+  it("marks the default ambiguous when the groupId carries more than one concrete entry", () => {
+    const resolved = resolveDefaultInputDevice([
+      { deviceId: "default", groupId: "grp-shared", label: "Default" },
+      { deviceId: "mic-x", groupId: "grp-shared", label: "Mic X" },
+      { deviceId: "mic-y", groupId: "grp-shared", label: "Mic Y" },
+    ]);
+    expect(resolved).toEqual({ deviceId: null, groupId: "grp-shared", label: "Default", ambiguous: true });
+  });
 });
 
 describe("evaluateBoundPreflight (device-identity proof before level)", () => {
@@ -522,6 +613,8 @@ describe("evaluateBoundPreflight (device-identity proof before level)", () => {
       block: false,
       reason: "good",
       text: null,
+      resolvedDeviceId: "mic-a",
+      resolvedGroupId: "grp-a",
     });
     const quiet = evaluateBoundPreflight(boundOn(QUIET, { requested: "mic-a", actual: "mic-a" }), {
       selection: "mic-a",
@@ -604,6 +697,119 @@ describe("evaluateBoundPreflight (device-identity proof before level)", () => {
     expect(evaluateBoundPreflight(bound, { selection: "", devices: groupOnlyDevices }).block).toBe(false);
     const movedDevices = [{ deviceId: "default", groupId: "grp-b", label: "Default" }];
     expect(evaluateBoundPreflight(bound, { selection: "", devices: movedDevices }).block).toBe(true);
+  });
+
+  // PR #884 FR2, closure points 3 + 5: an ambiguous default (more than
+  // one concrete endpoint sharing the groupId) is rejected outright —
+  // never guessed via groupId alone — and told to pick a named mic
+  // instead of being sent back into an endless "run Test audio again"
+  // loop that can never resolve the SAME ambiguous alias.
+  it("rejects an ambiguous default and tells the user to pick a named microphone", () => {
+    const bound = boundOn(GOOD, { requested: "", actual: "mic-x", group: "grp-shared" });
+    const ambiguousDevices = [
+      { deviceId: "default", groupId: "grp-shared", label: "Default" },
+      { deviceId: "mic-x", groupId: "grp-shared", label: "Mic X" },
+      { deviceId: "mic-y", groupId: "grp-shared", label: "Mic Y" },
+    ];
+    const res = evaluateBoundPreflight(bound, { selection: "", devices: ambiguousDevices });
+    expect(res.block).toBe(true);
+    expect(res.reason).toBe("default-ambiguous");
+    expect(res.text).toMatch(/select your microphone by name/i);
+  });
+
+  it("tells the user to pick a named microphone when the default can't be resolved at all", () => {
+    const bound = boundOn(GOOD, { requested: "", actual: "mic-a", group: "grp-a" });
+    const res = evaluateBoundPreflight(bound, { selection: "", devices: [] });
+    expect(res.block).toBe(true);
+    expect(res.reason).toBe("default-unproven");
+    expect(res.text).toMatch(/select your microphone by name/i);
+  });
+
+  it("hands back the resolved concrete identity only when the proof actually succeeds", () => {
+    const bound = boundOn(GOOD, { requested: "", actual: "mic-a", group: "grp-a" });
+    const proven = evaluateBoundPreflight(bound, { selection: "", devices: DEVICES_A_DEFAULT });
+    expect(proven.resolvedDeviceId).toBe("mic-a");
+    expect(proven.resolvedGroupId).toBe("grp-a");
+    const blocked = evaluateBoundPreflight(bound, { selection: "", devices: DEVICES_B_DEFAULT });
+    expect(blocked.resolvedDeviceId).toBeUndefined();
+    expect(blocked.resolvedGroupId).toBeUndefined();
+  });
+});
+
+// --- acquired-track identity verification (PR #884 FR2) ----------------------
+// The proof above resolves identity from an ENUMERATION snapshot;
+// getUserMedia is a second, separate, unsynchronized async step. These
+// pin the backstop that runs after acquisition, before any upload
+// begins or the recorder starts — see MeetingSession.startRecording.
+
+describe("verifyAcquiredTrackIdentity", () => {
+  it("is unenforced for the pristine never-tested path (no expected identity)", () => {
+    expect(verifyAcquiredTrackIdentity(null, { deviceId: "mic-b", groupId: "grp-b" })).toEqual({
+      proven: true,
+      reason: "unenforced",
+    });
+    expect(
+      verifyAcquiredTrackIdentity({ deviceId: null, groupId: null }, { deviceId: "mic-b", groupId: "grp-b" })
+    ).toEqual({ proven: true, reason: "unenforced" });
+  });
+
+  it("proves a matching concrete device", () => {
+    expect(
+      verifyAcquiredTrackIdentity({ deviceId: "mic-a", groupId: "grp-a" }, { deviceId: "mic-a", groupId: "grp-a" })
+    ).toEqual({ proven: true, reason: "device-match" });
+  });
+
+  it("fails closed when the acquired track is a different concrete device — the race this round closes", () => {
+    // A default switch A -> B landing in the acquisition gap: the
+    // preflight proof pinned "mic-a", but what actually got acquired
+    // reports "mic-b".
+    expect(
+      verifyAcquiredTrackIdentity({ deviceId: "mic-a", groupId: "grp-a" }, { deviceId: "mic-b", groupId: "grp-b" })
+    ).toEqual({ proven: false, reason: "device-mismatch" });
+  });
+
+  it("falls back to groupId when the acquired track reports no concrete deviceId", () => {
+    expect(
+      verifyAcquiredTrackIdentity({ deviceId: null, groupId: "grp-a" }, { deviceId: null, groupId: "grp-a" })
+    ).toEqual({ proven: true, reason: "device-match" });
+    expect(
+      verifyAcquiredTrackIdentity({ deviceId: null, groupId: "grp-a" }, { deviceId: null, groupId: "grp-b" })
+    ).toEqual({ proven: false, reason: "device-mismatch" });
+  });
+
+  // Real WebView2 hardware proof (PR #884 FR2, 2026-12-14): an unpinned
+  // getUserMedia({audio:true}) grant's own getSettings() reported the
+  // literal alias string "default" as its deviceId on real hardware —
+  // not a resolved concrete id, even though nothing about the physical
+  // device had changed (groupId matched). Before this fix, that alias
+  // was compared as if it were concrete and always "mismatched."
+  it("treats an acquired deviceId of the literal alias \"default\"/\"communications\" as unresolved, falling back to groupId", () => {
+    expect(
+      verifyAcquiredTrackIdentity({ deviceId: "mic-a", groupId: "grp-a" }, { deviceId: "default", groupId: "grp-a" })
+    ).toEqual({ proven: true, reason: "device-match" });
+    expect(
+      verifyAcquiredTrackIdentity(
+        { deviceId: "mic-a", groupId: "grp-a" },
+        { deviceId: "communications", groupId: "grp-a" }
+      )
+    ).toEqual({ proven: true, reason: "device-match" });
+    // The alias is unenforceable as a concrete id even when groupId
+    // itself actually mismatches too — still fails closed, just via the
+    // groupId comparison rather than a false "concrete match" on the
+    // literal alias string.
+    expect(
+      verifyAcquiredTrackIdentity({ deviceId: "mic-a", groupId: "grp-a" }, { deviceId: "default", groupId: "grp-b" })
+    ).toEqual({ proven: false, reason: "device-mismatch" });
+  });
+
+  it("fails closed when the acquired track reports no identity at all", () => {
+    expect(
+      verifyAcquiredTrackIdentity({ deviceId: "mic-a", groupId: "grp-a" }, { deviceId: null, groupId: null })
+    ).toEqual({ proven: false, reason: "device-unproven" });
+    expect(verifyAcquiredTrackIdentity({ deviceId: "mic-a", groupId: "grp-a" }, null)).toEqual({
+      proven: false,
+      reason: "device-unproven",
+    });
   });
 });
 

@@ -307,15 +307,29 @@ export function isDefaultDeviceSelection(selection) {
 /// physical identity. Returns { deviceId, groupId, label } (deviceId
 /// null when only the group could be resolved) or null when the list
 /// carries no default entry at all.
+///
+/// PR #884 FR2: a groupId can carry MORE than one concrete entry (a
+/// device with multiple logical capture endpoints, or two physical
+/// mics a driver groups together) — picking the first match with
+/// `find`, as this used to, silently treats an arbitrary one of them as
+/// "the default," which is exactly the alias-as-concrete guess the P1
+/// residual forbids. `ambiguous: true` (deviceId left null) marks that
+/// case so callers reject it outright instead of guessing; omitted
+/// (not even `false`) when resolution was unambiguous, so existing
+/// shape-pinned callers/tests are unaffected.
 export function resolveDefaultInputDevice(devices) {
   const list = devices || [];
   const def = list.find((d) => d && d.deviceId === "default");
   if (!def) return null;
-  const concrete = def.groupId
-    ? list.find(
+  const concreteMatches = def.groupId
+    ? list.filter(
         (d) => d && d.deviceId && d.deviceId !== "default" && d.groupId === def.groupId
       )
-    : null;
+    : [];
+  if (concreteMatches.length > 1) {
+    return { deviceId: null, groupId: def.groupId || null, label: def.label || "", ambiguous: true };
+  }
+  const concrete = concreteMatches[0] || null;
   return {
     deviceId: concrete ? concrete.deviceId : null,
     groupId: def.groupId || null,
@@ -344,13 +358,28 @@ export function bindTestAudioResult(result, selection) {
 const REQUIRE_FRESH_TEST_TEXT =
   "The selected microphone has not been tested since it changed — run Test audio for the selected microphone before recording a real meeting.";
 
+/// PR #884 FR2, closure point 5: when the system default's identity
+/// cannot be resolved at all (no default entry, or — the ambiguous
+/// case below — more than one concrete endpoint sharing its group),
+/// no amount of retesting the SAME "System default" selection fixes
+/// that; it is the alias itself that is unprovable on this hardware.
+/// Telling the user to pick their microphone by name, not retest the
+/// alias again, is what actually ends the loop.
+const REQUIRE_EXPLICIT_DEVICE_TEXT =
+  "The system default microphone's identity can't be verified on this hardware — select your microphone by name from the list (not \"System default\") and run Test audio before recording a real meeting.";
+
 /// Prove the bound result was measured on the device `selection` names
 /// NOW. `devices` is the current input enumeration, or null when
 /// enumeration itself failed (presence then goes unchecked for an
 /// explicit selection whose identity already matches — the recording
 /// attempt fails honestly if the device is really gone — while a
 /// default selection, whose identity only enumeration can resolve,
-/// fails closed). Returns { proven, reason }.
+/// fails closed). Returns { proven, reason, physicalId, groupId } —
+/// `physicalId`/`groupId` (present only when proven) are the CURRENT
+/// resolved identity, handed back so the caller can pin the record
+/// attempt's own acquisition to it (PR #884 FR2) instead of re-asking
+/// for "default" a second time at getUserMedia and risking a second,
+/// unsynchronized resolution of a default that moved in between.
 function proveBoundDevice(bound, selection, devices) {
   const boundDefaultClass = isDefaultDeviceSelection(bound.selection);
   // The physical device the test measured: the track-reported id when
@@ -365,6 +394,12 @@ function proveBoundDevice(bound, selection, devices) {
   if (isDefaultDeviceSelection(selection)) {
     const resolved = resolveDefaultInputDevice(devices);
     if (!resolved) return { proven: false, reason: "default-unproven" };
+    // A groupId shared by more than one concrete endpoint names a
+    // physical group, not one microphone — picking one of them (the
+    // pre-FR2 bug: a bare `find`) could authorize recording on a
+    // DIFFERENT endpoint in that group than the one actually measured.
+    // Reject outright; never treat the alias as concrete by guessing.
+    if (resolved.ambiguous) return { proven: false, reason: "default-ambiguous" };
     currentPhysicalId = resolved.deviceId;
     currentGroupId = resolved.groupId;
   } else {
@@ -378,14 +413,17 @@ function proveBoundDevice(bound, selection, devices) {
 
   if (boundPhysicalId && currentPhysicalId) {
     return boundPhysicalId === currentPhysicalId
-      ? { proven: true, reason: "device-match" }
+      ? { proven: true, reason: "device-match", physicalId: currentPhysicalId, groupId: currentGroupId }
       : { proven: false, reason: "device-mismatch" };
   }
   // No concrete id on one side: the groupId still identifies one
-  // physical device across its enumerated entries.
+  // physical device across its enumerated entries — but only because
+  // the current side already resolved to something narrower than the
+  // bare alias (an unambiguous default, or an explicit selection);
+  // the ambiguous case above never reaches here.
   if (boundGroupId && currentGroupId) {
     return boundGroupId === currentGroupId
-      ? { proven: true, reason: "device-match" }
+      ? { proven: true, reason: "device-match", physicalId: currentPhysicalId, groupId: currentGroupId }
       : { proven: false, reason: "device-mismatch" };
   }
   return { proven: false, reason: "device-unproven" };
@@ -395,9 +433,14 @@ function proveBoundDevice(bound, selection, devices) {
 /// level verdict second. `bound` is a bindTestAudioResult() value or
 /// null; `invalidated` records that a prior result was invalidated
 /// (device change / test begin / test failure / test cancel) and no
-/// fresh test has saved since. Returns { block, text, reason } —
-/// reason distinguishes a proof failure (the binding is stale) from a
-/// level block (the binding holds; the bound test was silent).
+/// fresh test has saved since. Returns { block, text, reason,
+/// resolvedDeviceId, resolvedGroupId } — reason distinguishes a proof
+/// failure (the binding is stale) from a level block (the binding
+/// holds; the bound test was silent); the two resolved* fields carry
+/// the CURRENT concrete identity the proof actually matched (null when
+/// blocked, or when proven only via a bare groupId with no concrete
+/// entry at all) — the record attempt pins its own acquisition
+/// constraint to this, not to the selection string, per FR2.
 export function evaluateBoundPreflight(bound, { selection = "", devices = null, invalidated = false } = {}) {
   if (!bound || !bound.result) {
     if (invalidated) return { block: true, reason: "invalidated", text: REQUIRE_FRESH_TEST_TEXT };
@@ -410,13 +453,69 @@ export function evaluateBoundPreflight(bound, { selection = "", devices = null, 
     return { block: true, reason: "result-unproven", text: REQUIRE_FRESH_TEST_TEXT };
   }
   const proof = proveBoundDevice(bound, selection, devices);
-  if (!proof.proven) return { block: true, reason: proof.reason, text: REQUIRE_FRESH_TEST_TEXT };
+  if (!proof.proven) {
+    const text =
+      proof.reason === "default-unproven" || proof.reason === "default-ambiguous"
+        ? REQUIRE_EXPLICIT_DEVICE_TEXT
+        : REQUIRE_FRESH_TEST_TEXT;
+    return { block: true, reason: proof.reason, text };
+  }
   const level = preflightLevelCheck(bound.result);
   return {
     block: level.block,
     reason: level.block ? "silent" : level.text ? "quiet" : "good",
     text: level.text,
+    resolvedDeviceId: proof.physicalId || null,
+    resolvedGroupId: proof.groupId || null,
   };
+}
+
+/// PR #884 FR2: verify the stream an attempt actually ACQUIRED against
+/// the identity the preflight proof above authorized it against,
+/// before that stream is allowed anywhere near `meeting_upload_begin`
+/// or `recorder.start`. The proof resolves identity from an
+/// enumeration snapshot; acquisition (`getUserMedia`) is a second,
+/// separate, unsynchronized async step, and the OS default can move in
+/// the gap between them even when the request pinned a concrete
+/// deviceId (a device can vanish/get remapped at exactly the wrong
+/// moment) — this is the actual backstop, not just the pin. `expected`
+/// is `{ deviceId, groupId }` (both possibly null); when both are
+/// null/absent there is nothing to enforce — the pre-existing,
+/// never-tested path, unauthenticated by design and left that way
+/// here. `actual` is the acquired track's own `getSettings()`
+/// readback shape. Mirrors `proveBoundDevice`'s concrete-id-first,
+/// groupId-only-as-fallback rule; never passes on an alias or missing
+/// evidence.
+export function verifyAcquiredTrackIdentity(expected, actual) {
+  if (!expected || (!expected.deviceId && !expected.groupId)) {
+    return { proven: true, reason: "unenforced" };
+  }
+  // Real WebView2 hardware (PR #884 FR2 hardware proof, 2026-12-14): an
+  // unpinned `getUserMedia({audio:true})` grant's OWN getSettings() can
+  // report the literal alias string "default" (or "communications") as
+  // its deviceId — not a resolved concrete id, even though enumeration
+  // resolves "default" to a real device. Treating that alias as if it
+  // were a concrete id compared it against the preflight's real
+  // resolved id and always "mismatched," even on hardware where nothing
+  // actually changed (confirmed via this exact scenario: groupId
+  // matched, deviceId did not, purely because of the alias). Fall back
+  // to groupId exactly as resolveDefaultInputDevice/proveBoundDevice
+  // already do for the alias elsewhere in this file.
+  const rawActualDeviceId = (actual && actual.deviceId) || null;
+  const actualDeviceId =
+    rawActualDeviceId === "default" || rawActualDeviceId === "communications" ? null : rawActualDeviceId;
+  const actualGroupId = (actual && actual.groupId) || null;
+  if (expected.deviceId && actualDeviceId) {
+    return expected.deviceId === actualDeviceId
+      ? { proven: true, reason: "device-match" }
+      : { proven: false, reason: "device-mismatch" };
+  }
+  if (expected.groupId && actualGroupId) {
+    return expected.groupId === actualGroupId
+      ? { proven: true, reason: "device-match" }
+      : { proven: false, reason: "device-mismatch" };
+  }
+  return { proven: false, reason: "device-unproven" };
 }
 
 export const MEETING_STATES = Object.freeze([
@@ -505,6 +604,9 @@ export function describeRecordingError(err) {
   }
   if (name === "NotReadableError") {
     return "The microphone is busy in another app. Close the other app and try again.";
+  }
+  if (name === "MicrophoneIdentityMismatchError") {
+    return "The microphone that actually started recording did not match the one Test audio verified — stopped before anything was uploaded. Run Test audio again for the selected microphone and try again.";
   }
   return message || "Recording failed.";
 }
@@ -685,7 +787,7 @@ export class MeetingSession {
     return this.devices;
   }
 
-  async startRecording({ deviceId = "", languageHint = "auto" } = {}) {
+  async startRecording({ deviceId = "", languageHint = "auto", expectedIdentity = null } = {}) {
     if (this.state !== "idle" && this.state !== "cancelled" && this.state !== "failed") {
       throw new Error(`cannot record from state ${this.state}`);
     }
@@ -704,10 +806,49 @@ export class MeetingSession {
     try {
       this.mime = pickAudioMime((m) => this.MediaRecorderImpl.isTypeSupported(m));
       if (!this.mime) throw new Error("this browser cannot record audio in a supported format");
+      // `deviceId` here is already the caller's best concrete pin (the
+      // preflight proof's resolved physical device when one was bound
+      // and provable, not the bare "default" alias) — see meeting.js.
+      // Even so, this acquisition is its own unsynchronized async step:
+      // the OS default (or the device itself) can still move in the
+      // gap between the proof's enumeration snapshot and this call
+      // actually granting a stream. The constraint narrows the request;
+      // the verification right below is what actually closes the P1.
       const constraints = deviceId
         ? { audio: { deviceId: { exact: deviceId } } }
         : { audio: true };
       this.stream = await this.mediaDevices.getUserMedia(constraints);
+      // PR #884 FR2: verify the ACQUIRED track's identity against the
+      // preflight proof BEFORE any upload begins or the recorder
+      // starts — never trust the request alone. `expectedIdentity` is
+      // null/empty for the pre-existing never-tested path (nothing to
+      // enforce there); when it carries a device/group identity, a
+      // mismatch or an acquired track that reports no identity at all
+      // fails closed: stop the just-acquired tracks and require a
+      // fresh test, instead of uploading/recording on an unproven or
+      // wrong microphone.
+      const idTrack =
+        (typeof this.stream.getAudioTracks === "function" ? this.stream.getAudioTracks()[0] : null) ||
+        this.stream.getTracks()[0] ||
+        null;
+      let idSettings = {};
+      try {
+        idSettings =
+          (idTrack && typeof idTrack.getSettings === "function" && idTrack.getSettings()) || {};
+      } catch {
+        idSettings = {};
+      }
+      const identityProof = verifyAcquiredTrackIdentity(expectedIdentity, {
+        deviceId: idSettings.deviceId || null,
+        groupId: idSettings.groupId || null,
+      });
+      if (!identityProof.proven) {
+        const err = new Error(
+          `acquired track identity (${identityProof.reason}) did not match the bound preflight proof`
+        );
+        err.name = "MicrophoneIdentityMismatchError";
+        throw err;
+      }
       // Permission unlocks device labels: refresh so the picker and the
       // sidecar can name the real microphone.
       await this.listInputDevices();

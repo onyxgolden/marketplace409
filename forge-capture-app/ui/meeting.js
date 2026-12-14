@@ -18,6 +18,7 @@ import {
   searchSegments,
   bindTestAudioResult,
   evaluateBoundPreflight,
+  isDefaultDeviceSelection,
 } from "./meeting-core.js";
 import { TestAudioSession } from "./test-audio-core.js";
 
@@ -122,6 +123,37 @@ export function renderMeetingControls(container, deps = {}) {
   // saved result binds to the tested device even if the picker moves
   // mid-test.
   let pendingTestSelection = null;
+  // PR #884 FR2: a Record click's own preflight proof + acquisition is
+  // an async window (an enumeration await, then getUserMedia). Until
+  // it resolves, the picker/Test-audio/Record controls are frozen
+  // (below) and this flag is the single source of truth other event
+  // handlers (onTestAudioEvent) consult so they never re-enable Record
+  // out from under an attempt that hasn't finished proving itself yet
+  // — the FR1 residual was exactly this kind of mid-flight gap, just
+  // one step later (selection/default drift between the proof and the
+  // actual mic acquisition, not between clicks).
+  let recordAttemptPending = false;
+  // Bumped by dispose(): an in-flight Record attempt checks this after
+  // its only await and bails without touching torn-down state/DOM if
+  // the component was disposed while the attempt's preflight was in
+  // flight.
+  let meetingGeneration = 0;
+  // Chains selection-change / devicechange revalidations
+  // (revalidateBindingAfterSelectionChange / onDeviceChange below) so
+  // they settle in order rather than racing each other. PR #884 FR2:
+  // Record's click handler awaits whatever is already queued here
+  // before taking its own snapshot of boundTestResult/
+  // testResultInvalidated — without this, a rapid picker flick (A ->
+  // B -> A) whose own async re-proof hadn't landed YET at the instant
+  // Record was clicked could leave a stale, about-to-be-invalidated
+  // result sitting in that snapshot, reopening exactly the latch
+  // bypass this fix round closes.
+  let pendingDeviceProof = Promise.resolve();
+  function queueDeviceProof(fn) {
+    const next = pendingDeviceProof.then(fn, fn);
+    pendingDeviceProof = next.catch(() => {});
+    return next;
+  }
 
   function invalidateTestResult(reason) {
     const hadBound = boundTestResult !== null;
@@ -158,16 +190,17 @@ export function renderMeetingControls(container, deps = {}) {
     }
   }
 
-  async function evaluatePreflight() {
-    // The enumeration is the Record-time re-resolution that catches a
-    // system default which moved without any picker change or
-    // devicechange event reaching us first.
-    const devices = boundTestResult ? await listCurrentDevices() : null;
-    return evaluateBoundPreflight(boundTestResult, {
-      selection: deviceSel.value,
-      devices,
-      invalidated: testResultInvalidated,
-    });
+  // Recomputes deviceSel/testAudioBtn/recordBtn availability from
+  // current state. Called after a Record attempt ends (any exit path)
+  // and whenever a session/test event already calls renderLive /
+  // onTestAudioEvent's own busy calc — those still gate on
+  // recordAttemptPending too, so nothing re-enables Record mid-attempt.
+  function refreshControlAvailability() {
+    const recording = !!(liveSession && liveSession.active);
+    const busy = recordAttemptPending || testAudioSession.active || recording;
+    deviceSel.disabled = busy;
+    testAudioBtn.disabled = busy;
+    if (!recording) recordBtn.disabled = busy;
   }
 
   function setStatus(text, kind) {
@@ -388,36 +421,103 @@ export function renderMeetingControls(container, deps = {}) {
       }
       return;
     }
-    // Pre-flight: the bound Test-audio verdict is consulted only after
-    // its device identity is re-proven against the current selection
-    // (evaluatePreflight). A proven silent test blocks outright (fix
-    // the mic first); a proven quiet test warns, since recording
-    // boosts it automatically now; an unproven or invalidated binding
-    // blocks demanding a fresh test of the selected microphone, so a
-    // stale result can never silently authorize a different input.
-    // The proof enumerates devices (async), so the button is held
-    // disabled across it — a double-click must not start two sessions.
-    recordBtn.disabled = true;
-    const preflight = await evaluatePreflight();
+    // PR #884 FR2: this attempt's selection and bound-result proof are
+    // snapshotted ONCE, right here, and never re-read from the live
+    // module/DOM state again — the FR1 residual was exactly a gap
+    // where the picker (or a devicechange/new-test race) could drift
+    // the selection or the binding between the proof and the actual
+    // mic acquisition below. Freezing the picker/Test-audio/Record
+    // controls for the duration (recordAttemptPending below) closes
+    // the UI side of that gap; this snapshot closes the logic side —
+    // even a change that slips through some other path cannot alter
+    // what THIS attempt was proven against.
+    const gen = meetingGeneration;
+    recordAttemptPending = true;
+    refreshControlAvailability();
+    // Let any selection-change/devicechange re-proof already queued
+    // (but not yet settled — see pendingDeviceProof) finish BEFORE
+    // snapshotting below. Without this, a rapid A -> B -> A picker
+    // flick whose own invalidation hadn't landed yet at the instant
+    // Record was clicked could hand this attempt a stale,
+    // about-to-be-invalidated boundTestResult. The picker is already
+    // frozen above, so nothing NEW can queue from a user action after
+    // this point; a genuine devicechange landing during the wait
+    // legitimately extends the chain and is still awaited since this
+    // reads `pendingDeviceProof` fresh, not a snapshot taken earlier.
+    try {
+      await pendingDeviceProof;
+    } catch {
+      /* a settled proof's own failure is not this attempt's concern */
+    }
+    if (gen !== meetingGeneration) {
+      recordAttemptPending = false;
+      return;
+    }
+    const attemptSelection = deviceSel.value;
+    const attemptBound = boundTestResult;
+    const attemptInvalidated = testResultInvalidated;
+    // The enumeration is the Record-time re-resolution that catches a
+    // system default which moved without any picker change or
+    // devicechange event reaching us first — the only await before
+    // the mic is actually requested.
+    const devices = attemptBound ? await listCurrentDevices() : null;
+    if (gen !== meetingGeneration) {
+      // Disposed while this attempt's own enumeration was in flight —
+      // never mind touching torn-down state/DOM further.
+      recordAttemptPending = false;
+      return;
+    }
+    const preflight = evaluateBoundPreflight(attemptBound, {
+      selection: attemptSelection,
+      devices,
+      invalidated: attemptInvalidated,
+    });
     if (preflight.block) {
       setStatus(preflight.text, "error");
-      recordBtn.disabled = testAudioSession.active || !!(liveSession && liveSession.active);
+      recordAttemptPending = false;
+      refreshControlAvailability();
       return;
     }
     liveSession = newSession();
     // Register the record early so a fast stop still has somewhere to land.
     const key = addRecord({ jobId: null, fileName: "Recording…", session: liveSession });
     liveSession._recordKey = key;
+    // A proven "system default" binding pins acquisition to the
+    // CONCRETE physical device the proof just resolved, not to the
+    // bare alias again — asking for "default" a second time here would
+    // let the OS resolve it independently, reopening the exact race
+    // this fix round closes. No bound result (the pristine, never-
+    // tested path) keeps asking for whatever the system default is now
+    // — unauthenticated by design, unchanged from before this fix.
+    const acquireDeviceId =
+      isDefaultDeviceSelection(attemptSelection) && preflight.resolvedDeviceId
+        ? preflight.resolvedDeviceId
+        : attemptSelection;
+    const expectedIdentity = {
+      deviceId: preflight.resolvedDeviceId || null,
+      groupId: preflight.resolvedGroupId || null,
+    };
     try {
       await liveSession.startRecording({
-        deviceId: deviceSel.value,
+        deviceId: acquireDeviceId,
         languageHint: languageSel.value,
+        expectedIdentity,
       });
       await refreshDevices(false);
       if (preflight.text) setStatus(preflight.text, "warning");
-    } catch {
+    } catch (err) {
       // startRecording already moved the session to failed and emitted;
-      // the record row shows the error.
+      // the record row shows the error. A verified identity mismatch
+      // additionally latches the fail-closed state: the binding that
+      // authorized this attempt just proved unreliable, so riding it
+      // again must not be possible — only a fresh test of the selected
+      // microphone can clear it.
+      if (err && err.name === "MicrophoneIdentityMismatchError") {
+        invalidateTestResult("device-change");
+      }
+    } finally {
+      recordAttemptPending = false;
+      refreshControlAvailability();
     }
   });
 
@@ -457,7 +557,10 @@ export function renderMeetingControls(container, deps = {}) {
   }
 
   function onTestAudioEvent(evt) {
-    recordBtn.disabled = testAudioSession.active || (liveSession && liveSession.active);
+    // PR #884 FR2: never re-enable Record while one of its own attempts
+    // is mid-preflight — a test-audio event firing in that window must
+    // not relax the freeze the click handler just set.
+    recordBtn.disabled = recordAttemptPending || testAudioSession.active || !!(liveSession && liveSession.active);
     if (evt.state === "starting") {
       // A new test beginning invalidates any prior bound result: from
       // here until a fresh save, the selected input has no completed
@@ -567,7 +670,8 @@ export function renderMeetingControls(container, deps = {}) {
     // result. The proof here is eager UX; Record re-proves regardless,
     // so a Record click that lands before this enumeration resolves
     // still cannot ride a stale binding.
-    void revalidateBindingAfterSelectionChange(deviceSel.value);
+    const selectionAtChange = deviceSel.value;
+    queueDeviceProof(() => revalidateBindingAfterSelectionChange(selectionAtChange));
   });
 
   async function revalidateBindingAfterSelectionChange(selectionAtChange) {
@@ -624,8 +728,11 @@ export function renderMeetingControls(container, deps = {}) {
       );
     }
   }
+  function onDeviceChangeEvent() {
+    queueDeviceProof(onDeviceChange);
+  }
   if (mediaDevicesRef && typeof mediaDevicesRef.addEventListener === "function") {
-    mediaDevicesRef.addEventListener("devicechange", onDeviceChange);
+    mediaDevicesRef.addEventListener("devicechange", onDeviceChangeEvent);
   }
 
   // --- crash recovery ----------------------------------------------------------
@@ -667,9 +774,14 @@ export function renderMeetingControls(container, deps = {}) {
       return [...records.values()].map((r) => r.session);
     },
     dispose() {
+      // Fences any Record attempt whose own preflight await is still
+      // in flight (see the click handler's `gen` check) — it resumes
+      // into a disposed component and bails instead of creating a
+      // session or touching torn-down DOM.
+      meetingGeneration += 1;
       stopTimer();
       if (mediaDevicesRef && typeof mediaDevicesRef.removeEventListener === "function") {
-        mediaDevicesRef.removeEventListener("devicechange", onDeviceChange);
+        mediaDevicesRef.removeEventListener("devicechange", onDeviceChangeEvent);
       }
       for (const rec of records.values()) {
         try {
