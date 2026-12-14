@@ -54,6 +54,21 @@ import { describe, it, expect, vi, beforeAll, afterEach } from "vitest";
 
 const capturedCameras = [];
 const stubRenderLog = { viewports: [] };
+// FR13: controllable build-failure injection. buildThreeScene is the
+// real builder unless failBuilds is set, in which case it throws the
+// way a construction failure would — driving runOwnedBuild's onError
+// (noteBuildFailed + visible error/Retry) exactly as production does.
+const buildControl = vi.hoisted(() => ({ failBuilds: false }));
+vi.mock("@/domains/roomDesigner/designerThreeModel", async (importOriginal) => {
+  const actual = await importOriginal();
+  return {
+    ...actual,
+    buildThreeScene: (design) => {
+      if (buildControl.failBuilds) throw new Error("injected build failure (FR13 test)");
+      return actual.buildThreeScene(design);
+    },
+  };
+});
 vi.mock("three", async (importOriginal) => {
   const actual = await importOriginal();
   class StubRenderer {
@@ -182,6 +197,7 @@ beforeAll(() => {
 });
 
 afterEach(() => {
+  buildControl.failBuilds = false;
   for (const r of roots) act(() => r.root.unmount());
   roots = [];
   document.body.innerHTML = "";
@@ -2325,5 +2341,242 @@ describe("FR12 explicit positioning provenance (FR11 P2-2)", () => {
     await settle();
     expect(centeredOn(onCenter, 1120, 120)).toBe(false);
     expect(camera.position.distanceTo(cubePos)).toBeLessThan(2);
+  });
+});
+
+// FR13 (FR12 verdict residual P2, drop 4066ceeb8): FR12 preserved an
+// entry obligation across a build failure only when the obligation
+// already existed. A same-identity build that FAILED BEFORE the show
+// transition created no obligation: onError cleared pendingBuildRef,
+// the show saw no pending build, and the Retry handler never restored
+// the pending marker — so the successful same-identity recovery
+// commit had neither an identity change nor an obligation and the
+// updated geometry rendered with stale bounds. FR13 retains the
+// latest unresolved build (generation + identity + pending/failed
+// state) across failure, Retry mirrors pending status again, and the
+// show records the entry obligation for the unresolved current
+// build; the successful recovery commit discharges it before the
+// first-frame signal. Negative controls on 0838b539: scenarios 1, 2
+// and 4 fail (3 is a touched-camera guard).
+describe("FR13 failed-build/Retry entry obligation (FR12 residual P2)", () => {
+  function boundsMovingEdit(base) {
+    let edited = base;
+    edited = addWall(edited, { x: 2000, y: 0 }, { x: 2240, y: 0 });
+    edited = addWall(edited, { x: 2240, y: 0 }, { x: 2240, y: 240 });
+    edited = addWall(edited, { x: 2240, y: 240 }, { x: 2000, y: 240 });
+    return edited;
+  }
+
+  async function mountHiddenRoomFramed(key, onCenter, onError, onFirstFrameRendered = vi.fn()) {
+    Object.defineProperty(window, "innerWidth", { value: 1024, configurable: true });
+    Object.defineProperty(window, "innerHeight", { value: 768, configurable: true });
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push({ root });
+    const el = (design) => (
+      <DesignerViewport3D
+        design={design}
+        autoFitKey={key}
+        selection={null}
+        multiSelection={[]}
+        dispatch={vi.fn()}
+        onFloorCenterChange={onCenter}
+        onFirstFrameRendered={onFirstFrameRendered}
+        onSceneBuildError={onError}
+      />
+    );
+    act(() => {
+      root.render(el(roomDesign()));
+    });
+    const canvas = container.querySelector("canvas");
+    const mount = canvas.parentElement;
+    const layout = { hidden: true, left: 0, top: 0, mountW: 0, mountH: 0 };
+    installLayout(canvas, mount, layout);
+    fireResizeFor(mount, 0, 0);
+    const camera = capturedCameras[capturedCameras.length - 1];
+    const roomFit = expectedFit(buildThreeScene(roomDesign()), 800 / 600);
+    const creationPose = new THREE.Vector3(360, 360, 360);
+    expect(
+      await waitFor(
+        () =>
+          camera.position.distanceTo(creationPose) > 5 &&
+          Math.abs(camDistTo(camera, roomFit.target) - roomFit.dist) < roomFit.dist * 0.02,
+      ),
+    ).toBe(true);
+    return { root, el, canvas, mount, layout, camera };
+  }
+
+  // Render a bounds-moving edit while hidden with builds failing;
+  // resolves with the production Retry handle from the error surface.
+  async function failHiddenEdit(root, el, edited, onError) {
+    buildControl.failBuilds = true;
+    act(() => {
+      root.render(el(edited));
+    });
+    const failed = await waitFor(() =>
+      onError.mock.calls.some((c) => typeof c[0]?.retry === "function"),
+    );
+    expect(failed).toBe(true);
+    return [...onError.mock.calls].reverse().find((c) => typeof c[0]?.retry === "function")[0].retry;
+  }
+
+  function expectFramed(camera, built, fit) {
+    expect(Math.abs(camDistTo(camera, fit.target) - fit.dist)).toBeLessThan(fit.dist * 0.02);
+    for (const ndc of boundsCornersNdc(camera, built)) {
+      expect(Math.abs(ndc.x)).toBeLessThanOrEqual(1.001);
+      expect(Math.abs(ndc.y)).toBeLessThanOrEqual(1.001);
+    }
+  }
+
+  it("hidden edit -> build failure -> show -> Retry: current geometry framed at first frame", { timeout: 30000 }, async () => {
+    const onCenter = vi.fn();
+    const onError = vi.fn();
+    const firstFramePositions = [];
+    let cameraRef = null;
+    const onFirstFrameRendered = () => {
+      if (cameraRef) firstFramePositions.push(cameraRef.position.clone());
+    };
+    const { root, el, mount, layout, camera } = await mountHiddenRoomFramed(
+      "fr13-fail-show-retry:level_1",
+      onCenter,
+      onError,
+      onFirstFrameRendered,
+    );
+    cameraRef = camera;
+
+    // Edit in 2D (bounds 0..240 -> 0..2240); the rebuild FAILS
+    // before any switch to 3D. The last good build stays on screen.
+    const edited = boundsMovingEdit(roomDesign());
+    const editedBuilt = buildThreeScene(edited);
+    const fit = expectedFit(editedBuilt, 1024 / 640);
+    const retry = await failHiddenEdit(root, el, edited, onError);
+    expect(centeredOn(onCenter, 1120, 120)).toBe(false);
+
+    // Switch to 3D with the build failed: entry framing can only
+    // judge the previous committed build.
+    showPane(mount, layout, 1024, 640);
+    await settle(300);
+    expect(centeredOn(onCenter, 1120, 120)).toBe(false);
+
+    // Retry succeeds: the same-identity recovery commit must
+    // discharge the entry obligation against the CURRENT bounds
+    // before the first-frame signal.
+    buildControl.failBuilds = false;
+    act(() => {
+      retry();
+    });
+    expect(await waitFor(() => centeredOn(onCenter, 1120, 120))).toBe(true);
+    expectFramed(camera, editedBuilt, fit);
+    expect(firstFramePositions.length).toBeGreaterThan(0);
+    const firstDist = firstFramePositions[0].distanceTo(
+      new THREE.Vector3(fit.target.x, fit.target.y, fit.target.z),
+    );
+    expect(Math.abs(firstDist - fit.dist)).toBeLessThan(fit.dist * 0.02);
+  });
+
+  it("hidden Retry -> show -> successful commit: entry obligation resolved", { timeout: 30000 }, async () => {
+    const onCenter = vi.fn();
+    const onError = vi.fn();
+    const { root, el, mount, layout, camera } = await mountHiddenRoomFramed(
+      "fr13-retry-show:level_1",
+      onCenter,
+      onError,
+    );
+
+    const edited = boundsMovingEdit(roomDesign());
+    const editedBuilt = buildThreeScene(edited);
+    const fit = expectedFit(editedBuilt, 1024 / 640);
+    const retry = await failHiddenEdit(root, el, edited, onError);
+
+    // Retry while still hidden, then switch to 3D before the
+    // recovery build commits: the show must recognize the
+    // unresolved current build and carry the obligation to its
+    // commit.
+    buildControl.failBuilds = false;
+    act(() => {
+      retry();
+    });
+    showPane(mount, layout, 1024, 640);
+
+    expect(await waitFor(() => centeredOn(onCenter, 1120, 120))).toBe(true);
+    expectFramed(camera, editedBuilt, fit);
+  });
+
+  it("user positions the camera during recovery: positioning preserved", { timeout: 30000 }, async () => {
+    const onCenter = vi.fn();
+    const onError = vi.fn();
+    const { root, el, canvas, mount, layout, camera } = await mountHiddenRoomFramed(
+      "fr13-touched-recovery:level_1",
+      onCenter,
+      onError,
+    );
+    for (const el2 of [canvas, mount]) {
+      el2.setPointerCapture = () => {};
+      el2.releasePointerCapture = () => {};
+      el2.hasPointerCapture = () => false;
+    }
+    Object.defineProperty(canvas, "clientWidth", { value: 1024, configurable: true });
+    Object.defineProperty(canvas, "clientHeight", { value: 640, configurable: true });
+
+    const edited = boundsMovingEdit(roomDesign());
+    const retry = await failHiddenEdit(root, el, edited, onError);
+    showPane(mount, layout, 1024, 640);
+
+    // Pan while the build is still failed: the user's aim is
+    // deliberate positioning the recovery commit must not yank.
+    const pointer = (type, init) => new window.PointerEvent(type, { bubbles: true, ...init });
+    onCenter.mockClear();
+    act(() => {
+      canvas.dispatchEvent(pointer("pointerdown", { pointerId: 1, button: 2, buttons: 2, clientX: 512, clientY: 320 }));
+      canvas.dispatchEvent(pointer("pointermove", { pointerId: 1, button: 2, buttons: 2, clientX: 612, clientY: 320 }));
+      canvas.dispatchEvent(pointer("pointerup", { pointerId: 1, button: 2, buttons: 0, clientX: 612, clientY: 320 }));
+    });
+    const panned = () =>
+      onCenter.mock.calls.some((c) => Math.abs(c[0].x - 120) > 5 || Math.abs(c[0].y - 120) > 5);
+    expect(await waitFor(panned)).toBe(true);
+    const userPos = camera.position.clone();
+
+    buildControl.failBuilds = false;
+    act(() => {
+      retry();
+    });
+    await settle(2500); // recovery build commits under the user's camera
+    expect(centeredOn(onCenter, 1120, 120)).toBe(false);
+    expect(camera.position.distanceTo(userPos)).toBeLessThan(2);
+  });
+
+  it("failed generation superseded: only the surviving generation resolves the obligation", { timeout: 30000 }, async () => {
+    const onCenter = vi.fn();
+    const onError = vi.fn();
+    const { root, el, mount, layout, camera } = await mountHiddenRoomFramed(
+      "fr13-superseded-failure:level_1",
+      onCenter,
+      onError,
+    );
+
+    // Edit A (bounds to 2240, center 1120) fails while hidden.
+    const editA = boundsMovingEdit(roomDesign());
+    await failHiddenEdit(root, el, editA, onError);
+    showPane(mount, layout, 1024, 640);
+    await settle(300);
+
+    // Edit B supersedes the failed generation before any Retry,
+    // moving bounds to 4240 (center 2120); B builds successfully.
+    buildControl.failBuilds = false;
+    let editB = editA;
+    editB = addWall(editB, { x: 4000, y: 0 }, { x: 4240, y: 0 });
+    editB = addWall(editB, { x: 4240, y: 0 }, { x: 4240, y: 240 });
+    editB = addWall(editB, { x: 4240, y: 240 }, { x: 4000, y: 240 });
+    const builtB = buildThreeScene(editB);
+    const fit = expectedFit(builtB, 1024 / 640);
+    act(() => {
+      root.render(el(editB));
+    });
+
+    expect(await waitFor(() => centeredOn(onCenter, 2120, 120))).toBe(true);
+    // A's bounds were never framed: its generation never committed.
+    expect(centeredOn(onCenter, 1120, 120)).toBe(false);
+    expectFramed(camera, builtB, fit);
   });
 });

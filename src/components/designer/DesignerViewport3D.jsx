@@ -1405,14 +1405,24 @@ export default function DesignerViewport3D({
   // commits afterwards, and build-commit framing requires a changed
   // identity, so the entry reframe never resolved against the
   // current bounds and the first frame showed them unframed.
-  // pendingBuildRef tracks the latest requested build
-  // ({ generation, autoFitKey }); at show, an untouched entry with
-  // a same-identity build pending records an entry obligation
+  // pendingBuildRef tracks the latest UNRESOLVED build
+  // ({ generation, autoFitKey, state: "pending" | "failed" }); at
+  // show, an untouched entry with a same-identity build unresolved
+  // records an entry obligation
   // ({ generation, autoFitKey, staleAtShow }) that the build commit
   // resolves against the CURRENT bounds before the first-frame
   // signal — generation-bound, so a superseded build never resolves
   // it and the surviving build does; intervening user positioning
   // (cameraTouched) or a hide cancels the yank, never the record.
+  // FR13 (FR12 verdict residual P2): a build that FAILS stays
+  // unresolved — onError retains its generation/identity as
+  // state "failed" instead of clearing the marker, and Retry
+  // (runBuild) mirrors it back to "pending". Without this, a
+  // failure before the show left no marker for the show to record
+  // an obligation against, and the same-identity recovery commit
+  // rendered current geometry with stale bounds. The marker clears
+  // only when its generation commits (or a newer request
+  // overwrites it).
   // P2-2: cameraTouched is also set by explicit user camera
   // positioning that never fires OrbitControls' 'start' —
   // named-view recall, ViewCube snap/drag, and Walk/Fly look/move —
@@ -2676,22 +2686,27 @@ export default function DesignerViewport3D({
           }
           // FR12 (FR11 verdict P2-1): everything above judged the
           // PREVIOUS committed build. If a same-identity rebuild is
-          // still pending (the user edited in 2D and switched
+          // still unresolved (the user edited in 2D and switched
           // before it committed), the entry obligation is not
           // discharged by framing stale bounds — carry it to the
           // build commit, which resolves it against the current
           // bounds before the first-frame signal. Generation-bound:
           // a superseded build never resolves it, the surviving
           // build does. A touched camera records no obligation.
-          const pendingBuild = pendingBuildRef.current;
+          // FR13: "unresolved" includes a build that already FAILED
+          // (state "failed") — its recovery commit is still owed
+          // the entry framing, so the show records the obligation
+          // against the failed generation and the Retry (or a
+          // superseding build) discharges it.
+          const unresolvedBuild = pendingBuildRef.current;
           if (
-            pendingBuild &&
-            pendingBuild.autoFitKey === framedForKeyRef.current &&
+            unresolvedBuild &&
+            unresolvedBuild.autoFitKey === framedForKeyRef.current &&
             !cameraTouchedRef.current
           ) {
             pendingEntryFramingRef.current = {
-              generation: pendingBuild.generation,
-              autoFitKey: pendingBuild.autoFitKey,
+              generation: unresolvedBuild.generation,
+              autoFitKey: unresolvedBuild.autoFitKey,
               staleAtShow: staleFraming,
             };
           }
@@ -2859,12 +2874,18 @@ export default function DesignerViewport3D({
     // itself: the commit below frames only if the camera was not yet
     // framed for this identity (see framedForKeyRef).
     const buildAutoFitKey = autoFitKey;
-    // FR12 (FR11 verdict P2-1): mirror the pending build so the
-    // show transition can tell a same-identity rebuild is still in
-    // flight and carry the entry obligation to this commit. Cleared
-    // when this generation commits or fails; a newer request
-    // overwrites it (the superseded build never commits).
-    pendingBuildRef.current = { generation: requestedBuildGeneration, autoFitKey: buildAutoFitKey };
+    // FR12 (FR11 verdict P2-1): mirror the unresolved build so the
+    // show transition can tell a same-identity rebuild is still
+    // owed a commit and carry the entry obligation to it. FR13:
+    // the marker carries a lifecycle state — "pending" here, and
+    // "failed" after onError retains it (see below). Cleared only
+    // when this generation commits; a newer request overwrites it
+    // (the superseded build never commits).
+    pendingBuildRef.current = {
+      generation: requestedBuildGeneration,
+      autoFitKey: buildAutoFitKey,
+      state: "pending",
+    };
     // Fix round 3: mirror the generation so the async build below can
     // detect that a newer request (or unmount) has superseded it.
     latestBuildGenerationRef.current = requestedBuildGeneration;
@@ -3376,7 +3397,8 @@ export default function DesignerViewport3D({
         // FR12 (FR11 verdict P2-1): same-identity commit — identity
         // framing above does not run, so resolve any entry
         // obligation the show transition carried through this
-        // pending build. Resolve only for the surviving build of
+        // unresolved build (FR13: pending, or failed-then-retried).
+        // Resolve only for the surviving build of
         // the obligation's identity (generation at or past the
         // obligation's: a superseded build never reaches here, its
         // replacement does), only while the pane is visible and
@@ -3460,6 +3482,14 @@ export default function DesignerViewport3D({
       const materialCache = materialCacheRef.current;
       if (!scene || !materialCache) return; // setup effect has not run yet (or has torn down)
       buildInFlight = true;
+      // FR13: running the build mirrors it as pending again. On
+      // the Retry path this restores the marker onError retained
+      // as "failed", so a show during recovery records the entry
+      // obligation against this generation (the initial scheduled
+      // run already holds "pending" — this is a no-op there).
+      if (pendingBuildRef.current?.generation === requestedBuildGeneration) {
+        pendingBuildRef.current = { ...pendingBuildRef.current, state: "pending" };
+      }
       const isStale = () =>
         latestBuildGenerationRef.current !== requestedBuildGeneration || sceneRef.current !== scene;
       runOwnedBuild({
@@ -3468,12 +3498,22 @@ export default function DesignerViewport3D({
         isStale,
         onError: (err) => {
           firstFrameSignalRef.current.noteBuildFailed(requestedBuildGeneration, err);
-          // FR12: this generation is no longer pending. The entry
-          // obligation (if any) survives: a Retry re-runs this same
-          // generation and its commit resolves it; a superseding
-          // edit resolves it at its own commit.
+          // FR13: this generation failed but stays UNRESOLVED —
+          // retain its marker as "failed" instead of clearing it.
+          // The entry obligation (if any) survives, and a show
+          // after this failure still records one against this
+          // generation: a Retry re-runs it (mirroring "pending"
+          // in runBuild) and its commit resolves the obligation;
+          // a superseding edit overwrites the marker and resolves
+          // at its own commit. runOwnedBuild calls onError only
+          // for the current generation, and the generation guard
+          // keeps a late error from touching a newer marker.
           if (pendingBuildRef.current?.generation === requestedBuildGeneration) {
-            pendingBuildRef.current = null;
+            pendingBuildRef.current = {
+              generation: requestedBuildGeneration,
+              autoFitKey: buildAutoFitKey,
+              state: "failed",
+            };
           }
           const message = err instanceof Error ? err.message : String(err);
           lastBuildErrorRef.current = { generation: requestedBuildGeneration, message };
