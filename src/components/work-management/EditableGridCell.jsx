@@ -27,6 +27,11 @@ export default function EditableGridCell({
   options = [],
   placeholder = "",
   readOnly = false,
+  // wrap: long display text wraps in full instead of truncating
+  // with an ellipsis. The work-steps phone layout sets this so a
+  // step's title/description stay fully readable on a narrow
+  // screen; desktop grids keep the truncating default.
+  wrap = false,
   ariaLabel,
   onCommit,
   onError,
@@ -116,7 +121,7 @@ export default function EditableGridCell({
             startEdit();
           }
         }}
-        className={`min-w-0 truncate ${readOnly ? "" : "cursor-pointer"} ${className}`}
+        className={`min-w-0 ${wrap ? "whitespace-normal break-words" : "truncate"} ${readOnly ? "" : "cursor-pointer"} ${className}`}
       >
         {display}
       </div>

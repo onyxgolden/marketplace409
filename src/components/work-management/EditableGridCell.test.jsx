@@ -48,6 +48,17 @@ describe("EditableGridCell", () => {
     expect(container.querySelector("input")).toBe(null);
   });
 
+  it("truncates by default and wraps in full when wrap is set", async () => {
+    const plain = await renderCell();
+    expect(cell(plain.container).className).toContain("truncate");
+    const wrapped = await renderCell({ wrap: true });
+    expect(cell(wrapped.container).className).toContain("whitespace-normal");
+    expect(cell(wrapped.container).className).not.toContain("truncate");
+    // Wrapping is display-only: the editor still opens on double-click.
+    await doubleClick(wrapped.container);
+    expect(wrapped.container.querySelector("input")).not.toBe(null);
+  });
+
   it("double-click opens a text editor; Enter commits the new value", async () => {
     const onCommit = vi.fn(async () => {});
     const { container } = await renderCell({ onCommit });

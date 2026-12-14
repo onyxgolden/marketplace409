@@ -55,6 +55,16 @@
 //     viewport and the desktop table must be hidden; at 640px and up the
 //     table must show with all six columns and the cards must be hidden.
 //     September dates (longest month name) prove full-date rendering.
+//   - work-steps: the REAL WorkPackageSteps grid with synthetic steps
+//     (long titles/descriptions in Jason's Dec 13 S26+ shape) fed by
+//     intercepted /api/work-packages GETs. Below lg (1024px — the
+//     7-column grid needs ~976px of viewport) each step must stack —
+//     number + FULL title, FULL description below it, labeled
+//     craft/days/hours lines, actions — with no cell truncated
+//     (scrollWidth <= clientWidth) and every cell inside the
+//     viewport; the desktop column-header row must be hidden. At
+//     1024px and up the 7-column desktop grid must show with its
+//     header row and the phone meta labels hidden.
 //
 // Portability (fix round 1): the repository root is resolved from this
 // file's own location (import.meta.url) and validated against the
@@ -164,7 +174,7 @@ const keepServer = args.includes("--keep-server");
 const BASE = `http://localhost:${port}/phone-fixture`;
 
 const WIDTHS = widthsArg ? widthsArg.split(",").map(Number) : [360, 390, 400, 412, 430, 768, 1919];
-const CASES = casesArg ? casesArg.split(",") : ["designer", "fccu", "designer-immersive", "designer-screen", "room-designs", "work-header", "app-header", "forge-header", "rental-23", "projects-list"];
+const CASES = casesArg ? casesArg.split(",") : ["designer", "fccu", "designer-immersive", "designer-screen", "room-designs", "work-header", "app-header", "forge-header", "rental-23", "projects-list", "work-steps"];
 
 // Evidence goes under the repo by default (git-ignored), or wherever
 // --out points. Never a hardcoded builder path.
@@ -608,6 +618,73 @@ async function measureProjectsList(page) {
       tableVisible: table ? visible(table) : false,
       tableHeaders: headers,
       tableRows: rows,
+      pageOverflow: document.documentElement.scrollWidth > window.innerWidth + 1,
+      scrollWidth: document.documentElement.scrollWidth,
+      innerWidth: window.innerWidth,
+    };
+  });
+}
+
+// Work-steps case (Jason's S26+ report Dec 13, 2026): the REAL
+// WorkPackageSteps grid. Measures every step row's cells: rect,
+// full text, and clipped flags (scrollWidth beyond clientWidth means
+// text is cut off — the truncation defect). At phone widths the
+// stacked layout must show the FULL title and description with the
+// description below the title and labeled meta lines; at desktop
+// widths the 7-column grid must show with its header row.
+async function measureWorkSteps(page) {
+  return page.evaluate(() => {
+    const rect = (el) => {
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return { left: Math.round(r.left), top: Math.round(r.top), right: Math.round(r.right), bottom: Math.round(r.bottom), width: Math.round(r.width), height: Math.round(r.height) };
+    };
+    const visible = (el) => {
+      if (!el) return false;
+      if (window.getComputedStyle(el).display === "none") return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    };
+    const clipped = (el) => (el ? el.scrollWidth > el.clientWidth + 1 : null);
+    const table = document.querySelector('[role="table"][aria-label="Work steps"]');
+    const headerRow = table ? table.querySelector('[role="row"]') : null;
+    const headers = headerRow ? [...headerRow.querySelectorAll('[role="columnheader"]')].map((h) => h.textContent.trim()) : [];
+    const rows = [...document.querySelectorAll("[data-step-id]")].map((row) => {
+      const cells = [...row.querySelectorAll('[role="cell"], [role="gridcell"]')];
+      const labels = [...row.querySelectorAll("span")].filter((s) => ["Craft:", "Planned days:", "Planned hours:"].includes(s.textContent.trim()));
+      return {
+        stepId: row.getAttribute("data-step-id"),
+        cellCount: cells.length,
+        numText: cells[0] ? cells[0].textContent.trim() : null,
+        titleText: cells[1] ? cells[1].textContent.trim() : null,
+        titleRect: rect(cells[1]),
+        titleClipped: clipped(cells[1]),
+        descText: cells[2] ? cells[2].textContent.trim() : null,
+        descRect: rect(cells[2]),
+        descClipped: clipped(cells[2]),
+        craftRect: rect(cells[3]),
+        daysRect: rect(cells[4]),
+        hoursRect: rect(cells[5]),
+        actionsRect: rect(cells[6]),
+        metaLabels: labels.map((s) => ({ text: s.textContent.trim(), visible: visible(s) })),
+        rowRect: rect(row),
+      };
+    });
+    const blankRows = [...document.querySelectorAll("[data-blank-row]")].map((row) => {
+      const cells = [...row.querySelectorAll('[role="cell"], [role="gridcell"]')];
+      return {
+        cellCount: cells.length,
+        titleRect: rect(cells[1]),
+        descRect: rect(cells[2]),
+        rowRect: rect(row),
+      };
+    });
+    return {
+      tablePresent: !!table,
+      headerVisible: visible(headerRow),
+      headers,
+      rows,
+      blankRows,
       pageOverflow: document.documentElement.scrollWidth > window.innerWidth + 1,
       scrollWidth: document.documentElement.scrollWidth,
       innerWidth: window.innerWidth,
@@ -1686,6 +1763,71 @@ async function main() {
             });
           });
         }
+        // Work-steps renders the real WorkPackageSteps, which fetches
+        // the package's steps/drawings/context/badge maps on mount:
+        // intercept every GET under the synthetic package with canned
+        // synthetic data (long titles/descriptions in Jason's Dec 13
+        // S26+ shape); abort any write — the guard never edits, so no
+        // production write is ever attempted.
+        if (c === "work-steps") {
+          const synthStep = (over) => ({
+            id: "forge_wps_synth_01", workPackageId: "forge_wp_synth_steps_01",
+            title: "Isolate line and drain section",
+            description: "Isolate the line section, drain to the closed drain header, and verify zero energy at both blinds before breaking containment",
+            sequenceNo: 1, craftKey: "operations", craftLabel: "Operations",
+            plannedDurationDays: 1, plannedPersonHours: 12, sourceNote: null,
+            supersedesStepId: null, version: 1, retiredAt: null, retiredBy: null,
+            createdBy: "synth-user", updatedBy: "synth-user",
+            createdAt: "2026-12-01T12:00:00Z", updatedAt: "2026-12-01T12:00:00Z",
+            ...over,
+          });
+          const activeSteps = [
+            synthStep({}),
+            synthStep({
+              id: "forge_wps_synth_02", sequenceNo: 2,
+              title: "Unbolt and remove the exchanger channel cover",
+              description: "Unbolt and remove the channel cover, inspect the pass partition gasket face, and stage the replacement gasket set at the bundle pull area",
+              craftKey: "pipefitting", craftLabel: "Pipefitting",
+              plannedDurationDays: 2, plannedPersonHours: 36.5,
+            }),
+            synthStep({
+              id: "forge_wps_synth_03", sequenceNo: 3,
+              title: "Install the replacement valve",
+              description: "Install the replacement valve with new spiral-wound gaskets, torque the flange bolts in the cross pattern to the specified preload",
+              craftKey: "pipefitting", craftLabel: "Pipefitting",
+              plannedDurationDays: 1, plannedPersonHours: 16,
+            }),
+            synthStep({
+              id: "forge_wps_synth_04", sequenceNo: 4,
+              title: "Leak test the joints and restore the line",
+              description: "Leak test the joints at operating pressure, hold for thirty minutes, then restore the line to service and remove the blinds",
+              craftKey: "pipefitting", craftLabel: "Pipefitting",
+              plannedDurationDays: 1, plannedPersonHours: 8,
+            }),
+          ];
+          const retiredSteps = [synthStep({
+            id: "forge_wps_synth_05", sequenceNo: 5, title: "Old hydrotest plan",
+            description: null, craftKey: null, craftLabel: null,
+            plannedDurationDays: null, plannedPersonHours: null,
+            version: 2, retiredAt: "2026-12-02T12:00:00Z", retiredBy: "synth-user",
+          })];
+          await page.route("**/api/work-packages/forge_wp_synth_steps_01/**", (route) => {
+            const req = route.request();
+            if (req.method() !== "GET") return route.abort();
+            const url = new URL(req.url());
+            const json = (body) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
+            if (url.pathname.endsWith("/work-steps")) {
+              const steps = url.searchParams.get("retiredOnly") === "true" ? retiredSteps : activeSteps;
+              return json({ steps, generation: 3, packageStatus: "in_progress" });
+            }
+            if (url.pathname.endsWith("/drawings")) return json({ drawings: [] });
+            if (url.pathname.endsWith("/craft-assignments")) return json({ dayTotals: [{ workDate: "2026-12-14", plannedPersonHours: 48, assignmentCount: 2 }] });
+            if (url.pathname.endsWith("/progress/summary")) return json({ summary: { package: { aggregatePercent: 40 }, asOf: "2026-12-13", lines: [{ lineId: "tl_synth_1", description: "6 inch carbon steel pipe, schedule 40, welded joints", baselineQuantity: 1000, baselineUnit: "LF", installed: 400 }] } });
+            if (url.pathname.endsWith("/busts/badges")) return json({ byTakeoffLine: {}, byWorkStep: { forge_wps_synth_02: { count: 1, dimensions: ["scope"] } }, byCraftDay: {} });
+            if (url.pathname.endsWith("/field-verifications/badges")) return json({ byWorkStep: { forge_wps_synth_01: { count: 1, statuses: ["submitted"] } }, byTakeoffLine: {} });
+            return json({});
+          });
+        }
         await page.goto(url, { waitUntil: "domcontentloaded", timeout: 60000 });
         await page.waitForSelector('[data-fixture-ready="true"]', { timeout: 60000 });
         if (c === "projects-list") {
@@ -1693,6 +1835,14 @@ async function main() {
           // cards (phone) or the table (desktop), not just the mount.
           await page.waitForFunction(
             () => document.querySelector("[data-projects-cards] article") || document.querySelector("[data-scheduling-projects] table"),
+            { timeout: 60000 },
+          );
+        }
+        if (c === "work-steps") {
+          // The grid renders after the intercepted steps fetch resolves
+          // — wait for the first step row and the blank add-rows.
+          await page.waitForFunction(
+            () => document.querySelector('[data-step-id="forge_wps_synth_01"]') && document.querySelector("[data-blank-row]"),
             { timeout: 60000 },
           );
         }
@@ -1763,6 +1913,8 @@ async function main() {
           check.rental = await measureRental(page);
         } else if (c === "projects-list") {
           check.projectsList = await measureProjectsList(page);
+        } else if (c === "work-steps") {
+          check.workSteps = await measureWorkSteps(page);
         }
         const shot = path.join(OUT, `${tag}-${c}-${width}.png`);
         await page.screenshot({ path: shot });
@@ -2250,6 +2402,72 @@ async function main() {
             if (p.tableRows !== 3) fail(`projects-list desktop table expected 3 rows, got ${p.tableRows}`);
             const wantHeaders = ["Name", "Start Date", "Finish Date", "Created", "Last Modified", "Actions"];
             if (JSON.stringify(p.tableHeaders) !== JSON.stringify(wantHeaders)) fail(`projects-list desktop table headers changed: ${JSON.stringify(p.tableHeaders)}`);
+          }
+        }
+        if (c === "work-steps" && check.workSteps) {
+          const w = check.workSteps;
+          // Stacked band is below lg (1024px): the 7-column grid
+          // needs ~976px of viewport, so 640–1023 stacks too (the
+          // before-run measured scrollWidth 953 at 768px).
+          const isPhone = width < 1024;
+          if (!w.tablePresent) fail("work-steps table not rendered");
+          if (w.rows.length !== 4) fail(`work-steps expected 4 step rows, got ${w.rows.length}`);
+          if (w.blankRows.length !== 10) fail(`work-steps expected 10 blank add-rows, got ${w.blankRows.length}`);
+          const wantTitles = [
+            "Isolate line and drain section",
+            "Unbolt and remove the exchanger channel cover",
+            "Install the replacement valve",
+            "Leak test the joints and restore the line",
+          ];
+          const wantDescs = [
+            "Isolate the line section, drain to the closed drain header, and verify zero energy at both blinds before breaking containment",
+            "Unbolt and remove the channel cover, inspect the pass partition gasket face, and stage the replacement gasket set at the bundle pull area",
+            "Install the replacement valve with new spiral-wound gaskets, torque the flange bolts in the cross pattern to the specified preload",
+            "Leak test the joints at operating pressure, hold for thirty minutes, then restore the line to service and remove the blinds",
+          ];
+          const inViewport = (r) => r && r.left >= -1 && r.right <= w.innerWidth + 1;
+          w.rows.forEach((row, i) => {
+            if (row.cellCount !== 7) fail(`work-steps row ${i + 1} expected 7 cells, got ${row.cellCount}`);
+            if (!row.titleText || !row.titleText.includes(wantTitles[i])) fail(`work-steps row ${i + 1} title not fully rendered: ${JSON.stringify(row.titleText)}`);
+            if (!row.descText || !row.descText.includes(wantDescs[i])) fail(`work-steps row ${i + 1} description not fully rendered: ${JSON.stringify(row.descText)}`);
+            for (const [label, r] of [["title", row.titleRect], ["description", row.descRect], ["craft", row.craftRect], ["days", row.daysRect], ["hours", row.hoursRect], ["actions", row.actionsRect]]) {
+              if (!r) fail(`work-steps row ${i + 1} missing ${label} rect`);
+              else if (!inViewport(r)) fail(`work-steps row ${i + 1} ${label} outside viewport: ${JSON.stringify(r)}`);
+            }
+          });
+          if (isPhone) {
+            if (w.headerVisible) fail("work-steps desktop column-header row visible at phone width (stacked layout should replace it)");
+            w.rows.forEach((row, i) => {
+              if (row.titleClipped) fail(`work-steps row ${i + 1} title truncated at phone width (scrollWidth beyond clientWidth)`);
+              if (row.descClipped) fail(`work-steps row ${i + 1} description truncated at phone width (scrollWidth beyond clientWidth)`);
+              if (row.titleRect && row.descRect && row.descRect.top < row.titleRect.bottom - 1) {
+                fail(`work-steps row ${i + 1} description not stacked below title: title=${JSON.stringify(row.titleRect)} desc=${JSON.stringify(row.descRect)}`);
+              }
+              const labels = Object.fromEntries(row.metaLabels.map((l) => [l.text, l.visible]));
+              for (const want of ["Craft:", "Planned days:", "Planned hours:"]) {
+                if (!labels[want]) fail(`work-steps row ${i + 1} meta label "${want}" not visible at phone width: ${JSON.stringify(row.metaLabels)}`);
+              }
+            });
+            w.blankRows.forEach((row, i) => {
+              if (!inViewport(row.titleRect) || !inViewport(row.descRect)) {
+                fail(`work-steps blank row ${i + 1} cells outside viewport: title=${JSON.stringify(row.titleRect)} desc=${JSON.stringify(row.descRect)}`);
+              }
+            });
+          } else {
+            if (!w.headerVisible) fail("work-steps desktop column-header row not visible");
+            const wantHeaders = ["#", "Title", "Description", "Craft", "Planned days", "Planned hours", "Actions"];
+            if (JSON.stringify(w.headers) !== JSON.stringify(wantHeaders)) fail(`work-steps desktop headers changed: ${JSON.stringify(w.headers)}`);
+            w.rows.forEach((row, i) => {
+              if (row.titleRect && row.descRect) {
+                // Same grid row: the cells' vertical spans overlap
+                // (desktop centers cells, so tops legitimately
+                // differ when one wraps taller than the other).
+                const overlap = row.titleRect.bottom > row.descRect.top && row.descRect.bottom > row.titleRect.top;
+                if (!overlap) fail(`work-steps row ${i + 1} title/description not on one desktop row: title=${JSON.stringify(row.titleRect)} desc=${JSON.stringify(row.descRect)}`);
+                if (row.descRect.left <= row.titleRect.left) fail(`work-steps row ${i + 1} description not right of title on desktop`);
+              }
+              if (row.metaLabels.some((l) => l.visible)) fail(`work-steps row ${i + 1} phone meta labels visible at desktop width: ${JSON.stringify(row.metaLabels)}`);
+            });
           }
         }
         results.checks.push(check);
