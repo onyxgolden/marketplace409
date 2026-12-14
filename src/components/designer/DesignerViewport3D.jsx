@@ -284,12 +284,21 @@ export function walkStartPose(built, { heightIn = WALK_EYE_HEIGHT_IN } = {}) {
   const radius = centroid
     ? centroid.radius
     : Math.max(f.maxX - f.minX, f.maxZ - f.minZ) / 4;
-  const margin = 12;
+  const margin = Math.min(12, Math.max(0, Math.min(f.maxX - f.minX, f.maxZ - f.minZ) / 2 - 1));
   const want = Math.max(96, fitDistanceForRadius(radius, 50, 0.55));
   const southRoom = f.maxZ - margin - tz;
   const northRoom = tz - (f.minZ + margin);
+  // FR12 advisory: prefer the side that fits the desired stand-off
+  // (south on ties, the historic default); when neither fits, take
+  // the larger room. The FR11 rule took south whenever it had 96in
+  // even with several times that room to the north, spawning closer
+  // than the fit needs. The margin shrinks on floors narrower than
+  // twice the margin so the x clamp below can never invert and
+  // spawn outside the floor.
+  const southFits = southRoom >= want;
+  const northFits = northRoom >= want;
   let pz;
-  if (southRoom >= Math.min(want, 96) || southRoom >= northRoom) {
+  if (southFits || (!northFits && southRoom >= northRoom)) {
     pz = tz + Math.min(want, Math.max(southRoom, 0));
   } else {
     pz = tz - Math.min(want, Math.max(northRoom, 0));
@@ -1390,6 +1399,26 @@ export default function DesignerViewport3D({
   const framedWhileHiddenRef = useRef(false);
   const framedBoundsRef = useRef(null);
   const cameraTouchedRef = useRef(false);
+  // FR12 framing provenance (FR11 verdict P2-1/P2-2). P2-1: the
+  // show transition can only judge the PREVIOUS committed build —
+  // a same-identity edit whose rebuild is still pending at show
+  // commits afterwards, and build-commit framing requires a changed
+  // identity, so the entry reframe never resolved against the
+  // current bounds and the first frame showed them unframed.
+  // pendingBuildRef tracks the latest requested build
+  // ({ generation, autoFitKey }); at show, an untouched entry with
+  // a same-identity build pending records an entry obligation
+  // ({ generation, autoFitKey, staleAtShow }) that the build commit
+  // resolves against the CURRENT bounds before the first-frame
+  // signal — generation-bound, so a superseded build never resolves
+  // it and the surviving build does; intervening user positioning
+  // (cameraTouched) or a hide cancels the yank, never the record.
+  // P2-2: cameraTouched is also set by explicit user camera
+  // positioning that never fires OrbitControls' 'start' —
+  // named-view recall, ViewCube snap/drag, and Walk/Fly look/move —
+  // so a deliberately positioned camera is never reframed away.
+  const pendingBuildRef = useRef(null);
+  const pendingEntryFramingRef = useRef(null);
   // setCameraMode is defined below the setup effect; the effect's
   // Escape handler reaches it through this ref (synced every render).
   const setCameraModeRef = useRef(null);
@@ -1448,6 +1477,12 @@ export default function DesignerViewport3D({
     camera.position.set(position.x, position.y, position.z);
     controls.target.set(target.x, target.y, target.z);
     controls.update();
+    // FR12 (FR11 verdict P2-2): recalling a saved view is explicit
+    // user camera positioning, but it moves the camera
+    // programmatically — OrbitControls' 'start' never fires, so
+    // without this the entry reframe could overwrite the recalled
+    // view on a later hide/show. Mark it touched like a gesture.
+    cameraTouchedRef.current = true;
   }, []);
   const deleteNamedView = useCallback(
     (id) => dispatch?.({ type: "SET_CAMERA_VIEWS", views: removeNamedView(design.cameraViews || [], id) }),
@@ -2107,8 +2142,19 @@ export default function DesignerViewport3D({
     const applyGizmoAction = (action) => {
       if (!action) return;
       const target = controls.target;
-      if (action.type === "compass") snapToCompassDirection(camera, controls, target, action.direction);
-      else if (action.type === "face") snapToFaceNormal(camera, controls, target, action.normal);
+      // FR12 (FR11 verdict P2-2): a ViewCube snap is explicit user
+      // camera positioning that never fires OrbitControls' 'start'
+      // — mark it touched so the entry reframe cannot overwrite
+      // the snapped pose on a later hide/show.
+      if (action.type === "compass") {
+        if (snapToCompassDirection(camera, controls, target, action.direction)) {
+          cameraTouchedRef.current = true;
+        }
+      } else if (action.type === "face") {
+        if (snapToFaceNormal(camera, controls, target, action.normal)) {
+          cameraTouchedRef.current = true;
+        }
+      }
     };
 
     // Pin the size popup above the selection: project its world anchor to
@@ -2246,6 +2292,12 @@ export default function DesignerViewport3D({
           pointerLockControls.moveRight(step.rightDistance);
           if (mode === "walk") camera.position.y = WALK_EYE_HEIGHT_IN;
           else camera.position.y += step.upDistance;
+          // FR12 (FR11 verdict P2-2): first-person movement is user
+          // camera positioning — a pending entry obligation must
+          // not re-pose a camera the user has walked somewhere.
+          if (step.forwardDistance !== 0 || step.rightDistance !== 0 || step.upDistance !== 0) {
+            cameraTouchedRef.current = true;
+          }
         }
       } else {
         controls.update();
@@ -2427,6 +2479,9 @@ export default function DesignerViewport3D({
         if (!gd.moved && Math.hypot(dx, dy) > 3) gd.moved = true;
         if (gd.moved) {
           orbitCameraByDrag(camera, controls, controls.target, dx, dy);
+          // FR12 (FR11 verdict P2-2): orbiting via the ViewCube is
+          // user camera positioning with no OrbitControls 'start'.
+          cameraTouchedRef.current = true;
           gd.x = e.clientX;
           gd.y = e.clientY;
         }
@@ -2502,6 +2557,15 @@ export default function DesignerViewport3D({
     mount.addEventListener("pointermove", onPointerMove);
     mount.addEventListener("pointerup", onPointerUp, true);
     mount.addEventListener("pointercancel", onPointerCancel, true);
+    // FR12 (FR11 verdict P2-2): pointer-lock mouse-look rotates the
+    // camera inside PointerLockControls, invisible to the
+    // OrbitControls 'start' provenance. Any mouse movement while
+    // locked is the user aiming the camera — mark it touched so a
+    // pending entry obligation never re-poses over their aim.
+    const onLockedMouseMove = () => {
+      if (pointerLockedRef.current) cameraTouchedRef.current = true;
+    };
+    renderer.domElement.ownerDocument.addEventListener("mousemove", onLockedMouseMove);
 
     // A ResizeObserver, not a window resize listener: toggling this pane's
     // CSS visibility (2D-only <-> split <-> 3D-only) and dragging the split
@@ -2579,9 +2643,9 @@ export default function DesignerViewport3D({
         const entryMode = cameraModeRef.current;
         const entryBuilt = builtRef.current;
         if (entryBuilt?.floor && framedForKeyRef.current !== UNFRAMED) {
+          const staleFraming =
+            framedWhileHiddenRef.current || boundsMovedSince(framedBoundsRef.current, entryBuilt);
           if (entryMode === "orbit" || entryMode === "dollhouse") {
-            const staleFraming =
-              framedWhileHiddenRef.current || boundsMovedSince(framedBoundsRef.current, entryBuilt);
             if (staleFraming && !cameraTouchedRef.current) {
               // Entry reframe (FR11): the framing landed hidden at
               // the fallback aspect, or same-identity edits moved
@@ -2609,6 +2673,27 @@ export default function DesignerViewport3D({
               camera.lookAt(pose.lookAt.x, pose.lookAt.y, pose.lookAt.z);
               recordFraming(entryBuilt);
             }
+          }
+          // FR12 (FR11 verdict P2-1): everything above judged the
+          // PREVIOUS committed build. If a same-identity rebuild is
+          // still pending (the user edited in 2D and switched
+          // before it committed), the entry obligation is not
+          // discharged by framing stale bounds — carry it to the
+          // build commit, which resolves it against the current
+          // bounds before the first-frame signal. Generation-bound:
+          // a superseded build never resolves it, the surviving
+          // build does. A touched camera records no obligation.
+          const pendingBuild = pendingBuildRef.current;
+          if (
+            pendingBuild &&
+            pendingBuild.autoFitKey === framedForKeyRef.current &&
+            !cameraTouchedRef.current
+          ) {
+            pendingEntryFramingRef.current = {
+              generation: pendingBuild.generation,
+              autoFitKey: pendingBuild.autoFitKey,
+              staleAtShow: staleFraming,
+            };
           }
         }
         // Framing may have landed while hidden, fitted to the
@@ -2664,6 +2749,7 @@ export default function DesignerViewport3D({
       mount.removeEventListener("pointermove", onPointerMove);
       mount.removeEventListener("pointerup", onPointerUp, true);
       mount.removeEventListener("pointercancel", onPointerCancel, true);
+      renderer.domElement.ownerDocument.removeEventListener("mousemove", onLockedMouseMove);
       window.removeEventListener("keydown", onKeyDown, true);
       window.removeEventListener("keyup", onKeyUp, true);
       pointerLockControls.removeEventListener("lock", onPointerLockChange);
@@ -2742,6 +2828,8 @@ export default function DesignerViewport3D({
       framedWhileHiddenRef.current = false;
       framedBoundsRef.current = null;
       cameraTouchedRef.current = false;
+      pendingBuildRef.current = null;
+      pendingEntryFramingRef.current = null;
       requestLockRef.current = null;
       envRT?.dispose();
       pmrem?.dispose();
@@ -2771,6 +2859,12 @@ export default function DesignerViewport3D({
     // itself: the commit below frames only if the camera was not yet
     // framed for this identity (see framedForKeyRef).
     const buildAutoFitKey = autoFitKey;
+    // FR12 (FR11 verdict P2-1): mirror the pending build so the
+    // show transition can tell a same-identity rebuild is still in
+    // flight and carry the entry obligation to this commit. Cleared
+    // when this generation commits or fails; a newer request
+    // overwrites it (the superseded build never commits).
+    pendingBuildRef.current = { generation: requestedBuildGeneration, autoFitKey: buildAutoFitKey };
     // Fix round 3: mirror the generation so the async build below can
     // detect that a newer request (or unmount) has superseded it.
     latestBuildGenerationRef.current = requestedBuildGeneration;
@@ -3274,7 +3368,61 @@ export default function DesignerViewport3D({
         if (framed) {
           framedForKeyRef.current = buildAutoFitKey;
           recordFraming(built);
+          // Identity framing just framed the current bounds — any
+          // carried entry obligation predates it and is discharged.
+          pendingEntryFramingRef.current = null;
         }
+      } else {
+        // FR12 (FR11 verdict P2-1): same-identity commit — identity
+        // framing above does not run, so resolve any entry
+        // obligation the show transition carried through this
+        // pending build. Resolve only for the surviving build of
+        // the obligation's identity (generation at or past the
+        // obligation's: a superseded build never reaches here, its
+        // replacement does), only while the pane is visible and
+        // the camera untouched since entry, and only when the
+        // framing is actually stale for the CURRENT bounds —
+        // framing was stale at show, or this build moved the
+        // bounds past the framed snapshot. Runs before
+        // noteBuildCommitted below so the first frame of the new
+        // scene is already framed. A hide in between leaves the
+        // snapshot stale, so the next show reframes instead; an
+        // identity change takes the framing branch above and the
+        // obligation is dropped with it.
+        const obligation = pendingEntryFramingRef.current;
+        if (
+          obligation &&
+          obligation.autoFitKey === buildAutoFitKey &&
+          requestedBuildGeneration >= obligation.generation
+        ) {
+          pendingEntryFramingRef.current = null;
+          if (
+            !cameraTouchedRef.current &&
+            paneVisibleRef.current &&
+            (obligation.staleAtShow || boundsMovedSince(framedBoundsRef.current, built))
+          ) {
+            const mode = cameraModeRef.current;
+            let resolved = false;
+            if (mode === "dollhouse") {
+              resolved = frameDollhouseOnModel(camera, controls, built);
+            } else if (mode === "walk" || mode === "fly") {
+              const pose = walkStartPose(built, {
+                heightIn: mode === "fly" ? FLY_START_HEIGHT_IN : WALK_EYE_HEIGHT_IN,
+              });
+              if (pose) {
+                camera.position.set(pose.position.x, pose.position.y, pose.position.z);
+                camera.lookAt(pose.lookAt.x, pose.lookAt.y, pose.lookAt.z);
+                resolved = true;
+              }
+            } else {
+              resolved = frameCameraOnModel(camera, controls, built);
+            }
+            if (resolved) recordFraming(built);
+          }
+        }
+      }
+      if (pendingBuildRef.current?.generation === requestedBuildGeneration) {
+        pendingBuildRef.current = null;
       }
       builtRef.current = built;
 
@@ -3320,6 +3468,13 @@ export default function DesignerViewport3D({
         isStale,
         onError: (err) => {
           firstFrameSignalRef.current.noteBuildFailed(requestedBuildGeneration, err);
+          // FR12: this generation is no longer pending. The entry
+          // obligation (if any) survives: a Retry re-runs this same
+          // generation and its commit resolves it; a superseding
+          // edit resolves it at its own commit.
+          if (pendingBuildRef.current?.generation === requestedBuildGeneration) {
+            pendingBuildRef.current = null;
+          }
           const message = err instanceof Error ? err.message : String(err);
           lastBuildErrorRef.current = { generation: requestedBuildGeneration, message };
           onSceneBuildErrorRef.current?.({

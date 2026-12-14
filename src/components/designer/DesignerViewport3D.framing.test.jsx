@@ -2049,3 +2049,281 @@ describe("FR11 Walk spawn faces the unit", () => {
     expect(center.z).toBeLessThan(1);
   });
 });
+
+// FR12 (FR11 verdict P2-1/P2-2, drop 5cc85f08d): the show transition
+// judges the PREVIOUS committed build, so a same-identity edit whose
+// rebuild was still pending at show committed afterwards without any
+// entry reframe (build-commit framing requires a changed identity) —
+// the first frame showed current bounds unframed. And cameraTouched
+// missed explicit user positioning that never fires OrbitControls'
+// 'start' (named-view recall, ViewCube), so a deliberately recalled
+// view could be reframed away on show. FR12 carries a
+// generation-bound entry obligation through the pending build and
+// marks explicit positioning as touched. Negative controls on
+// 03be9c6e: scenarios 1, 4, 5 fail (3 also fails; 2 is a guard).
+describe("FR12 pending-build entry obligation (FR11 P2-1)", () => {
+  function boundsMovingEdit(base) {
+    let edited = base;
+    edited = addWall(edited, { x: 2000, y: 0 }, { x: 2240, y: 0 });
+    edited = addWall(edited, { x: 2240, y: 0 }, { x: 2240, y: 240 });
+    edited = addWall(edited, { x: 2240, y: 240 }, { x: 2000, y: 240 });
+    return edited;
+  }
+
+  async function mountHiddenRoomFramed(key, onCenter, onFirstFrameRendered = vi.fn()) {
+    Object.defineProperty(window, "innerWidth", { value: 1024, configurable: true });
+    Object.defineProperty(window, "innerHeight", { value: 768, configurable: true });
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push({ root });
+    const el = (design) => (
+      <DesignerViewport3D
+        design={design}
+        autoFitKey={key}
+        selection={null}
+        multiSelection={[]}
+        dispatch={vi.fn()}
+        onFloorCenterChange={onCenter}
+        onFirstFrameRendered={onFirstFrameRendered}
+        onSceneBuildError={vi.fn()}
+      />
+    );
+    act(() => {
+      root.render(el(roomDesign()));
+    });
+    const canvas = container.querySelector("canvas");
+    const mount = canvas.parentElement;
+    const layout = { hidden: true, left: 0, top: 0, mountW: 0, mountH: 0 };
+    installLayout(canvas, mount, layout);
+    fireResizeFor(mount, 0, 0);
+    const camera = capturedCameras[capturedCameras.length - 1];
+    const roomFit = expectedFit(buildThreeScene(roomDesign()), 800 / 600);
+    const creationPose = new THREE.Vector3(360, 360, 360);
+    expect(
+      await waitFor(
+        () =>
+          camera.position.distanceTo(creationPose) > 5 &&
+          Math.abs(camDistTo(camera, roomFit.target) - roomFit.dist) < roomFit.dist * 0.02,
+      ),
+    ).toBe(true);
+    return { root, el, canvas, mount, layout, camera };
+  }
+
+  it("hidden edit -> show -> pending build commits: entry reframe resolves on current bounds at first frame", { timeout: 30000 }, async () => {
+    const onCenter = vi.fn();
+    const firstFrameDists = [];
+    let cameraRef = null;
+    const onFirstFrameRendered = () => {
+      if (cameraRef) firstFrameDists.push(cameraRef.position.clone());
+    };
+    const { root, el, mount, layout, camera } = await mountHiddenRoomFramed(
+      "fr12-pending:level_1",
+      onCenter,
+      onFirstFrameRendered,
+    );
+    cameraRef = camera;
+
+    // Edit in 2D (bounds 0..240 -> 0..2240), then switch to 3D
+    // BEFORE the rebuild commits (120ms debounce + async build):
+    // the show transition can only judge the previous build.
+    const edited = boundsMovingEdit(roomDesign());
+    const editedBuilt = buildThreeScene(edited);
+    const fit = expectedFit(editedBuilt, 1024 / 640);
+    act(() => {
+      root.render(el(edited));
+    });
+    showPane(mount, layout, 1024, 640);
+
+    // The pending build commits: the entry obligation resolves
+    // against the CURRENT bounds — target moves to the new center
+    // and the whole edited design fits the frustum.
+    expect(await waitFor(() => centeredOn(onCenter, 1120, 120))).toBe(true);
+    expect(Math.abs(camDistTo(camera, fit.target) - fit.dist)).toBeLessThan(fit.dist * 0.02);
+    for (const ndc of boundsCornersNdc(camera, editedBuilt)) {
+      expect(Math.abs(ndc.x)).toBeLessThanOrEqual(1.001);
+      expect(Math.abs(ndc.y)).toBeLessThanOrEqual(1.001);
+    }
+    // First frame of the new scene was already framed (resolution
+    // precedes the first-frame signal).
+    expect(firstFrameDists.length).toBeGreaterThan(0);
+    const firstDist = firstFrameDists[0].distanceTo(new THREE.Vector3(fit.target.x, fit.target.y, fit.target.z));
+    expect(Math.abs(firstDist - fit.dist)).toBeLessThan(fit.dist * 0.02);
+  });
+
+  it("user positions the camera while the build is pending: commit does not yank it", { timeout: 30000 }, async () => {
+    const onCenter = vi.fn();
+    const { root, el, canvas, mount, layout, camera } = await mountHiddenRoomFramed(
+      "fr12-pending-touched:level_1",
+      onCenter,
+    );
+    for (const el2 of [canvas, mount]) {
+      el2.setPointerCapture = () => {};
+      el2.releasePointerCapture = () => {};
+      el2.hasPointerCapture = () => false;
+    }
+    Object.defineProperty(canvas, "clientWidth", { value: 1024, configurable: true });
+    Object.defineProperty(canvas, "clientHeight", { value: 640, configurable: true });
+
+    const edited = boundsMovingEdit(roomDesign());
+    act(() => {
+      root.render(el(edited));
+    });
+    showPane(mount, layout, 1024, 640);
+    // Pan immediately — the build is still pending (debounce has
+    // not fired), so this positioning intervenes before commit.
+    const pointer = (type, init) => new window.PointerEvent(type, { bubbles: true, ...init });
+    onCenter.mockClear();
+    act(() => {
+      canvas.dispatchEvent(pointer("pointerdown", { pointerId: 1, button: 2, buttons: 2, clientX: 512, clientY: 320 }));
+      canvas.dispatchEvent(pointer("pointermove", { pointerId: 1, button: 2, buttons: 2, clientX: 612, clientY: 320 }));
+      canvas.dispatchEvent(pointer("pointerup", { pointerId: 1, button: 2, buttons: 0, clientX: 612, clientY: 320 }));
+    });
+    const panned = () =>
+      onCenter.mock.calls.some((c) => Math.abs(c[0].x - 120) > 5 || Math.abs(c[0].y - 120) > 5);
+    expect(await waitFor(panned)).toBe(true);
+    const userPos = camera.position.clone();
+
+    await settle(2500); // pending build commits under the user's camera
+    expect(centeredOn(onCenter, 1120, 120)).toBe(false);
+    expect(camera.position.distanceTo(userPos)).toBeLessThan(2);
+  });
+
+  it("superseded pending build: obligation resolves against the surviving build only", { timeout: 30000 }, async () => {
+    const onCenter = vi.fn();
+    const { root, el, mount, layout, camera } = await mountHiddenRoomFramed(
+      "fr12-superseded:level_1",
+      onCenter,
+    );
+
+    // Edit A moves bounds to 2240 (center 1120); show; edit B
+    // supersedes A before A commits, moving bounds to 4240
+    // (center 2120).
+    const editA = boundsMovingEdit(roomDesign());
+    act(() => {
+      root.render(el(editA));
+    });
+    showPane(mount, layout, 1024, 640);
+    let editB = editA;
+    editB = addWall(editB, { x: 4000, y: 0 }, { x: 4240, y: 0 });
+    editB = addWall(editB, { x: 4240, y: 0 }, { x: 4240, y: 240 });
+    editB = addWall(editB, { x: 4240, y: 240 }, { x: 4000, y: 240 });
+    const builtB = buildThreeScene(editB);
+    act(() => {
+      root.render(el(editB));
+    });
+
+    expect(await waitFor(() => centeredOn(onCenter, 2120, 120))).toBe(true);
+    // A's bounds were never framed: its build never committed.
+    expect(centeredOn(onCenter, 1120, 120)).toBe(false);
+    const fit = expectedFit(builtB, 1024 / 640);
+    expect(Math.abs(camDistTo(camera, fit.target) - fit.dist)).toBeLessThan(fit.dist * 0.02);
+    for (const ndc of boundsCornersNdc(camera, builtB)) {
+      expect(Math.abs(ndc.x)).toBeLessThanOrEqual(1.001);
+      expect(Math.abs(ndc.y)).toBeLessThanOrEqual(1.001);
+    }
+  });
+});
+
+describe("FR12 explicit positioning provenance (FR11 P2-2)", () => {
+  function mountVisibleRoom(design, key, onCenter) {
+    Object.defineProperty(window, "innerWidth", { value: 1024, configurable: true });
+    Object.defineProperty(window, "innerHeight", { value: 768, configurable: true });
+    const { root, container, canvas, mount } = mountViewport(design, key, onCenter);
+    const layout = { hidden: false, left: 0, top: 0, mountW: 1024, mountH: 640 };
+    installLayout(canvas, mount, layout);
+    for (const el of [canvas, mount]) {
+      el.setPointerCapture = () => {};
+      el.releasePointerCapture = () => {};
+      el.hasPointerCapture = () => false;
+    }
+    Object.defineProperty(canvas, "clientWidth", { value: 1024, configurable: true });
+    Object.defineProperty(canvas, "clientHeight", { value: 640, configurable: true });
+    fireResize(1024, 640);
+    return { root, container, canvas, mount, layout };
+  }
+
+  function boundsMovingEdit(base) {
+    let edited = base;
+    edited = addWall(edited, { x: 2000, y: 0 }, { x: 2240, y: 0 });
+    edited = addWall(edited, { x: 2240, y: 0 }, { x: 2240, y: 240 });
+    edited = addWall(edited, { x: 2240, y: 240 }, { x: 2000, y: 240 });
+    return edited;
+  }
+
+  it("saved-view recall -> bounds-moving edit -> hide/show: recalled view is preserved", { timeout: 30000 }, async () => {
+    const onCenter = vi.fn();
+    const design = roomDesign();
+    design.cameraViews = [
+      {
+        id: "v1",
+        name: "View 1",
+        pose: { position: { x: 700, y: 400, z: 700 }, target: { x: 60, y: 30, z: 60 } },
+      },
+    ];
+    const { root, container, mount, layout } = mountVisibleRoom(design, "fr12-recall:level_1", onCenter);
+    expect(await waitFor(() => centeredOn(onCenter, 120, 120))).toBe(true);
+    const camera = capturedCameras[capturedCameras.length - 1];
+
+    // Recall the saved view: explicit positioning with no
+    // OrbitControls 'start' event.
+    const recallBtn = container.querySelector('button[title="Return to View 1"]');
+    expect(recallBtn).toBeTruthy();
+    onCenter.mockClear();
+    act(() => {
+      recallBtn.dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+    });
+    expect(await waitFor(() => centeredOn(onCenter, 60, 60))).toBe(true);
+    await settle(300);
+    const recalledPos = camera.position.clone();
+    expect(recalledPos.distanceTo(new THREE.Vector3(700, 400, 700))).toBeLessThan(2);
+
+    // Hide, move the bounds under the same identity, show: the
+    // entry reframe must not overwrite the recalled view.
+    hidePane(mount, layout);
+    const edited = boundsMovingEdit(design);
+    edited.cameraViews = design.cameraViews;
+    act(() => {
+      root.render(viewportEl(edited, "fr12-recall:level_1", onCenter));
+    });
+    await settle(2500); // rebuild commits while hidden
+    onCenter.mockClear();
+    showPane(mount, layout, 1024, 640);
+    await settle();
+    expect(centeredOn(onCenter, 1120, 120)).toBe(false);
+    expect(camera.position.distanceTo(recalledPos)).toBeLessThan(2);
+  });
+
+  it("ViewCube navigation -> bounds-moving edit -> hide/show: ViewCube pose is preserved", { timeout: 30000 }, async () => {
+    const onCenter = vi.fn();
+    const { root, canvas, mount, layout } = mountVisibleRoom(roomDesign(), "fr12-viewcube:level_1", onCenter);
+    expect(await waitFor(() => centeredOn(onCenter, 120, 120))).toBe(true);
+    const camera = capturedCameras[capturedCameras.length - 1];
+    await settle(300);
+    const framedPos = camera.position.clone();
+
+    // Drag the ViewCube (box at 1024x640: left 922, top 12, size
+    // 90): explicit orbiting with no OrbitControls 'start'.
+    const pointer = (type, init) => new window.PointerEvent(type, { bubbles: true, ...init });
+    act(() => {
+      canvas.dispatchEvent(pointer("pointerdown", { pointerId: 1, button: 0, buttons: 1, clientX: 967, clientY: 57 }));
+      canvas.dispatchEvent(pointer("pointermove", { pointerId: 1, button: 0, buttons: 1, clientX: 1017, clientY: 57 }));
+      canvas.dispatchEvent(pointer("pointerup", { pointerId: 1, button: 0, buttons: 0, clientX: 1017, clientY: 57 }));
+    });
+    expect(await waitFor(() => camera.position.distanceTo(framedPos) > 10)).toBe(true);
+    await settle(300);
+    const cubePos = camera.position.clone();
+
+    hidePane(mount, layout);
+    const edited = boundsMovingEdit(roomDesign());
+    act(() => {
+      root.render(viewportEl(edited, "fr12-viewcube:level_1", onCenter));
+    });
+    await settle(2500);
+    onCenter.mockClear();
+    showPane(mount, layout, 1024, 640);
+    await settle();
+    expect(centeredOn(onCenter, 1120, 120)).toBe(false);
+    expect(camera.position.distanceTo(cubePos)).toBeLessThan(2);
+  });
+});

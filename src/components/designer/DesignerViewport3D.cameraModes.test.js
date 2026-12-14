@@ -75,6 +75,33 @@ describe("walkStartPose", () => {
     expect(walkStartPose({ floor: null })).toBeNull();
     expect(walkStartPose(null)).toBeNull();
   });
+
+  it("FR12 advisory: short south room, ample north room — spawn takes the side that fits the stand-off", () => {
+    // Unit near the maxZ edge: 138in of south room vs 838in north.
+    // FR11 took south on its 96in rule and spawned 138in out; the
+    // fit wants ~450in, which only the north side can give.
+    const northAmple = {
+      floor: { minX: 0, minZ: 0, maxX: 1000, maxZ: 1000 },
+      equipment: [{ x: 500, z: 850, widthIn: 200, depthIn: 100 }],
+    };
+    const pose = walkStartPose(northAmple, { heightIn: 66 });
+    expect(pose.lookAt).toEqual({ x: 500, y: 66, z: 850 });
+    expect(pose.position.z).toBeLessThan(850);
+    expect(850 - pose.position.z).toBeGreaterThan(300);
+  });
+
+  it("FR12 advisory: floor narrower than twice the margin — spawn stays inside the floor", () => {
+    const tiny = {
+      floor: { minX: 0, minZ: 0, maxX: 10, maxZ: 10 },
+      equipment: [{ x: 9, z: 5, widthIn: 2, depthIn: 2 }],
+    };
+    const pose = walkStartPose(tiny, { heightIn: 66 });
+    expect(pose.position.x).toBeGreaterThanOrEqual(0);
+    expect(pose.position.x).toBeLessThanOrEqual(10);
+    expect(pose.position.z).toBeGreaterThanOrEqual(0);
+    expect(pose.position.z).toBeLessThanOrEqual(10);
+    expect(pose.position.z).not.toBe(pose.lookAt.z);
+  });
 });
 
 describe("frameDollhouseOnModel", () => {
