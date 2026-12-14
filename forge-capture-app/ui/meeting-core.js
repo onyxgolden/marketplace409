@@ -300,6 +300,21 @@ export function isDefaultDeviceSelection(selection) {
   return selection === "" || selection === "default";
 }
 
+/// PR #884 FR4: `default` and `communications` are alias device IDs
+/// real hardware/drivers expose for the system-default and
+/// system-communications-default ROLES — neither names one physical
+/// endpoint (see verifyAcquiredTrackIdentity's hardware note below).
+/// Treating either as if it were a concrete id anywhere in the
+/// identity-proof chain — an expected/pinned id passed into
+/// verifyAcquiredTrackIdentity, a bound result's own recorded physical
+/// id, or a resolver's candidate siblings — can authorize or bind a
+/// wrong/ambiguous endpoint exactly like trusting an alias-reporting
+/// acquisition readback would. Returns null for either alias (treated
+/// as "no concrete evidence"), the id unchanged otherwise.
+export function normalizeConcreteDeviceId(id) {
+  return id === "default" || id === "communications" ? null : id || null;
+}
+
 /// Resolve the enumerated device list to the physical microphone the
 /// system default currently points at. Browsers list the default input
 /// twice: once with deviceId "default" and once under its concrete
@@ -321,10 +336,13 @@ export function resolveDefaultInputDevice(devices) {
   const list = devices || [];
   const def = list.find((d) => d && d.deviceId === "default");
   if (!def) return null;
+  // PR #884 FR4: `communications` is just as much an alias role as
+  // `default` is — excluding only the latter let a `communications`
+  // entry sharing the default's groupId count as "the" concrete
+  // sibling, the same alias-as-concrete guess FR2's ambiguous-default
+  // rejection exists to forbid.
   const concreteMatches = def.groupId
-    ? list.filter(
-        (d) => d && d.deviceId && d.deviceId !== "default" && d.groupId === def.groupId
-      )
+    ? list.filter((d) => d && normalizeConcreteDeviceId(d.deviceId) && d.groupId === def.groupId)
     : [];
   if (concreteMatches.length > 1) {
     return { deviceId: null, groupId: def.groupId || null, label: def.label || "", ambiguous: true };
@@ -385,8 +403,14 @@ function proveBoundDevice(bound, selection, devices) {
   // The physical device the test measured: the track-reported id when
   // available; for an explicit test without track settings, the exact
   // selection itself (a saved exact-constraint test ran on that id).
+  // PR #884 FR4: `actualDeviceId` is a track getSettings() readback —
+  // the same hardware can report the literal alias string
+  // "default"/"communications" there as an unpinned acquisition's
+  // readback does (see verifyAcquiredTrackIdentity's note below);
+  // normalize it the same way so a bound alias readback is never
+  // trusted as a concrete physical id either.
   const boundPhysicalId =
-    bound.actualDeviceId || (boundDefaultClass ? null : bound.selection);
+    normalizeConcreteDeviceId(bound.actualDeviceId) || (boundDefaultClass ? null : bound.selection);
 
   let currentPhysicalId = null;
   let currentGroupId = null;
@@ -515,7 +539,18 @@ export function evaluateBoundPreflight(bound, { selection = "", devices = null, 
 /// exactly the "unpinned group-only or alias acquisition" the P1
 /// review forbids authorizing a tested recording.
 export function verifyAcquiredTrackIdentity(expected, actual, { pinnedDeviceId = null } = {}) {
-  if (!expected || (!expected.deviceId && !expected.groupId)) {
+  // PR #884 FR4: normalize EVERY id this function compares — expected,
+  // pinned, and the acquired readback — the same way, not just the
+  // readback. `expected.deviceId`/`pinnedDeviceId` ultimately trace back
+  // to a resolver result or a bound test's own track readback; either
+  // could itself be the literal alias string "default"/"communications"
+  // (see the hardware note below for why that string shows up at all)
+  // if some upstream caller ever let one through unnormalized. An alias
+  // on either side of a comparison is "no concrete evidence," never a
+  // concrete id, so normalize before any equality check runs.
+  const expectedDeviceId = normalizeConcreteDeviceId(expected && expected.deviceId);
+  const expectedGroupId = (expected && expected.groupId) || null;
+  if (!expected || (!expectedDeviceId && !expectedGroupId)) {
     return { proven: true, reason: "unenforced" };
   }
   // Real WebView2 hardware (PR #884 FR2 hardware proof, 2026-12-14): an
@@ -530,14 +565,13 @@ export function verifyAcquiredTrackIdentity(expected, actual, { pinnedDeviceId =
   // it to "no concrete evidence" rather than treating it as concrete —
   // the pinned-exact-constraint path below, not a groupId fallback, is
   // what actually authorizes this case now (see FR3 doc above).
-  const rawActualDeviceId = (actual && actual.deviceId) || null;
-  const actualDeviceId =
-    rawActualDeviceId === "default" || rawActualDeviceId === "communications" ? null : rawActualDeviceId;
+  const actualDeviceId = normalizeConcreteDeviceId(actual && actual.deviceId);
   const actualGroupId = (actual && actual.groupId) || null;
+  const normalizedPinnedDeviceId = normalizeConcreteDeviceId(pinnedDeviceId);
 
   // (a) concrete acquired-ID match.
-  if (expected.deviceId && actualDeviceId) {
-    return expected.deviceId === actualDeviceId
+  if (expectedDeviceId && actualDeviceId) {
+    return expectedDeviceId === actualDeviceId
       ? { proven: true, reason: "device-match" }
       : { proven: false, reason: "device-mismatch" };
   }
@@ -547,14 +581,14 @@ export function verifyAcquiredTrackIdentity(expected, actual, { pinnedDeviceId =
   // A concrete groupId readback that actively contradicts the expected
   // group is still rejected — the pin proves the deviceId path, not
   // immunity to a readback that actually disagrees.
-  if (expected.deviceId && pinnedDeviceId && pinnedDeviceId === expected.deviceId) {
-    if (expected.groupId && actualGroupId && actualGroupId !== expected.groupId) {
+  if (expectedDeviceId && normalizedPinnedDeviceId && normalizedPinnedDeviceId === expectedDeviceId) {
+    if (expectedGroupId && actualGroupId && actualGroupId !== expectedGroupId) {
       return { proven: false, reason: "device-mismatch" };
     }
     return { proven: true, reason: "pinned-exact-constraint" };
   }
 
-  if (expected.deviceId) {
+  if (expectedDeviceId) {
     // A concrete endpoint was expected and neither (a) nor (b) proved
     // it — an unpinned or alias-only acquisition (including a bare
     // groupId match) never stands in for a concrete expectation.
@@ -685,6 +719,11 @@ export class MeetingSession {
       (typeof AudioContext !== "undefined" ? AudioContext : null) ||
       null;
     this.onEvent = onEvent || (() => {});
+    // PR #884 FR4: set once, outside reset() — reset() runs again at
+    // the top of every startRecording() call, and a disposed session
+    // must never be revived by that. dispose() is the only thing that
+    // ever sets this true.
+    this.disposed = false;
     this.reset();
   }
 
@@ -867,6 +906,19 @@ export class MeetingSession {
         ? { audio: { deviceId: { exact: deviceId } } }
         : { audio: true };
       this.stream = await this.mediaDevices.getUserMedia(constraints);
+      // PR #884 FR4: dispose() can run while this exact await was in
+      // flight — it stops whatever tracks were already held at that
+      // moment, but `this.stream` was still null then (the attempt
+      // hadn't acquired anything yet), so stopTracks() was a no-op and
+      // the late-resolving stream this line just assigned would
+      // otherwise sail on to identity verification, upload, and the
+      // recorder on a session nobody owns anymore. Release it here and
+      // abort before any of that — the fence is checked again after
+      // every further await below, for the same reason.
+      if (this.disposed) {
+        await this.cleanupAfterFailedStart();
+        return;
+      }
       // PR #884 FR2: verify the ACQUIRED track's identity against the
       // preflight proof BEFORE any upload begins or the recorder
       // starts — never trust the request alone. `expectedIdentity` is
@@ -910,6 +962,12 @@ export class MeetingSession {
       // Permission unlocks device labels: refresh so the picker and the
       // sidecar can name the real microphone.
       await this.listInputDevices();
+      if (this.disposed) {
+        // Same fence, same reason, one await later: dispose() landed
+        // while this attempt was re-enumerating for a display label.
+        await this.cleanupAfterFailedStart();
+        return;
+      }
       const dev = this.devices.find((d) => d.deviceId === deviceId);
       this.deviceLabel = dev && dev.label ? dev.label : deviceId ? "Selected microphone" : "System default";
       this.uploadId = await this.invoke("meeting_upload_begin", {
@@ -919,6 +977,14 @@ export class MeetingSession {
           nameHint: null,
         },
       });
+      if (this.disposed) {
+        // One await later still: the upload may have genuinely begun
+        // server-side by now — cleanupAfterFailedStart cancels it (it
+        // checks this.uploadId itself) rather than leaving it dangling,
+        // and nothing below (the audio graph, recorder.start) ever runs.
+        await this.cleanupAfterFailedStart();
+        return;
+      }
       if (!this.uploadId || typeof this.uploadId !== "string") {
         throw new Error("backend returned no upload id");
       }
@@ -955,6 +1021,13 @@ export class MeetingSession {
       this.startMeter();
     } catch (err) {
       await this.cleanupAfterFailedStart();
+      // PR #884 FR4: the checkpoints above catch a SUCCESSFUL late
+      // resolution after dispose(); a late REJECTION (e.g. getUserMedia
+      // or meeting_upload_begin itself rejecting after dispose() already
+      // ran) lands here instead, past every checkpoint. Same rule: no
+      // state flip, no emit, on a session nobody owns anymore — just
+      // finish the cleanup dispose() couldn't do itself and stop.
+      if (this.disposed) return;
       this.state = "failed";
       this.reason = describeRecordingError(err);
       this.emit();
@@ -1251,6 +1324,14 @@ export class MeetingSession {
   }
 
   dispose() {
+    // PR #884 FR4: marks the session permanently dead BEFORE the rest
+    // of this method's own (synchronous) cleanup runs, so any
+    // in-flight startRecording() attempt's own fence checks (above)
+    // see it the instant their next await resumes — including a
+    // pending getUserMedia whose stream hadn't been assigned to
+    // this.stream yet when the cleanup below ran, and which this
+    // method therefore could not have stopped itself.
+    this.disposed = true;
     this.stopPolling();
     this.stopMeter();
     try {

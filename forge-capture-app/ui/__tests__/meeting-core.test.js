@@ -18,6 +18,7 @@ import {
   preflightLevelCheck,
   isDefaultDeviceSelection,
   resolveDefaultInputDevice,
+  normalizeConcreteDeviceId,
   bindTestAudioResult,
   evaluateBoundPreflight,
   verifyAcquiredTrackIdentity,
@@ -414,6 +415,80 @@ describe("MeetingSession recording", () => {
     expect(stop).toHaveBeenCalled();
     expect(invoke).not.toHaveBeenCalledWith("meeting_upload_begin", expect.anything());
   });
+
+  // --- attempt-lifecycle fence: dispose() during acquisition (PR #884 FR4) --
+  //
+  // The FR3 residual P1: dispose() stops currently HELD tracks, but
+  // `this.stream` is still null while getUserMedia is pending — dispose()
+  // has nothing to stop yet. If that late acquisition is then allowed to
+  // resolve normally, it assigns the stream, passes identity
+  // verification, and can reach meeting_upload_begin/recorder.start on a
+  // session nobody owns anymore. Negative control: both fixtures below
+  // were run against FR3 head `fd615356` directly (reverting just the
+  // `this.disposed` checkpoints in startRecording/dispose) before filing
+  // FR4 — both FAIL there (the late acquisition reaches
+  // meeting_upload_begin and/or the recorder starts); see
+  // results/claude/capture-meeting-audio-hardening-fixround4-2026-12-14.md.
+
+  it("dispose() during a pending getUserMedia releases the late-acquired stream, never uploads, never starts the recorder (PR #884 FR4)", async () => {
+    const stop = vi.fn();
+    const track = { stop, getSettings: () => ({ deviceId: "mic-a", groupId: "grp-a" }) };
+    const stream = { getTracks: () => [track], getAudioTracks: () => [track] };
+    let resolveGum;
+    const getUserMedia = vi.fn(() => new Promise((r) => { resolveGum = r; }));
+    const invoke = vi.fn(async (cmd) => (cmd === "meeting_upload_begin" ? "mu-fr4-1" : null));
+    const { session } = makeSession({ invokeImpl: invoke, mediaDevices: makeMediaDevices({ getUserMedia }) });
+
+    const attempt = session.startRecording({
+      deviceId: "mic-a",
+      expectedIdentity: { deviceId: "mic-a", groupId: "grp-a" },
+    });
+    await flushMicrotasks(); // reach the getUserMedia await; this.stream is still null here
+
+    session.dispose(); // torn down (e.g. tab switch) WHILE acquisition is still pending
+
+    resolveGum(stream); // the late acquisition finally resolves
+    await attempt;
+    await flushMicrotasks();
+
+    expect(stop).toHaveBeenCalled(); // the late stream was released, not left open
+    expect(invoke).not.toHaveBeenCalledWith("meeting_upload_begin", expect.anything());
+    expect(FakeRecorder.instances.length).toBe(0); // no recorder was ever created
+    expect(session.state).toBe("starting"); // no disposed UI continuation: no state flip, no emit
+  });
+
+  it("dispose() after meeting_upload_begin resolves cancels the late upload and never starts the recorder (PR #884 FR4)", async () => {
+    const track = { stop: vi.fn(), getSettings: () => ({ deviceId: "mic-a", groupId: "grp-a" }) };
+    const stream = { getTracks: () => [track], getAudioTracks: () => [track] };
+    const getUserMedia = vi.fn(async () => stream);
+    let resolveUploadBegin;
+    const invoke = vi.fn((cmd) => {
+      if (cmd === "meeting_upload_begin") {
+        return new Promise((r) => {
+          resolveUploadBegin = r;
+        });
+      }
+      return Promise.resolve(null);
+    });
+    const { session } = makeSession({ invokeImpl: invoke, mediaDevices: makeMediaDevices({ getUserMedia }) });
+
+    const attempt = session.startRecording({
+      deviceId: "mic-a",
+      expectedIdentity: { deviceId: "mic-a", groupId: "grp-a" },
+    });
+    await flushMicrotasks(); // getUserMedia + listInputDevices settle
+    await flushMicrotasks();
+
+    session.dispose(); // torn down while meeting_upload_begin is still in flight
+
+    resolveUploadBegin("mu-fr4-3"); // the upload genuinely began server-side, just late
+    await attempt;
+    await flushMicrotasks();
+
+    expect(invoke).toHaveBeenCalledWith("meeting_upload_cancel", { id: "mu-fr4-3" });
+    expect(FakeRecorder.instances.length).toBe(0); // no recorder was ever created
+    expect(session.state).toBe("starting"); // no disposed UI continuation: no state flip, no emit
+  });
 });
 
 // --- level quality + AGC pure functions -------------------------------------
@@ -557,6 +632,48 @@ describe("isDefaultDeviceSelection / resolveDefaultInputDevice", () => {
       { deviceId: "mic-y", groupId: "grp-shared", label: "Mic Y" },
     ]);
     expect(resolved).toEqual({ deviceId: null, groupId: "grp-shared", label: "Default", ambiguous: true });
+  });
+
+  // PR #884 FR4: the resolver excluded only the literal "default" id
+  // from counting as a concrete sibling — "communications" is just as
+  // much an alias ROLE, not a concrete endpoint, and a driver can
+  // expose both roles sharing one physical group. Before this fix, a
+  // "communications" entry sharing the default's groupId would be
+  // wrongly returned as THE concrete default device. Negative control:
+  // on FR3 head `fd615356`, this returns
+  // `{ deviceId: "communications", groupId: "grp-shared", label: "Default" }`
+  // (wrongly resolved) — verified by running this exact assertion
+  // against that head before filing FR4.
+  it("never treats a 'communications' alias entry as the concrete default sibling", () => {
+    const resolved = resolveDefaultInputDevice([
+      { deviceId: "default", groupId: "grp-shared", label: "Default" },
+      { deviceId: "communications", groupId: "grp-shared", label: "Communications" },
+    ]);
+    expect(resolved).toEqual({ deviceId: null, groupId: "grp-shared", label: "Default" });
+  });
+
+  it("still resolves the one real concrete sibling when a 'communications' alias shares its group", () => {
+    const resolved = resolveDefaultInputDevice([
+      { deviceId: "default", groupId: "grp-shared", label: "Default" },
+      { deviceId: "communications", groupId: "grp-shared", label: "Communications" },
+      { deviceId: "mic-a", groupId: "grp-shared", label: "Mic A" },
+    ]);
+    expect(resolved).toEqual({ deviceId: "mic-a", groupId: "grp-shared", label: "Default" });
+  });
+});
+
+describe("normalizeConcreteDeviceId (PR #884 FR4)", () => {
+  it("treats default/communications as no concrete evidence", () => {
+    expect(normalizeConcreteDeviceId("default")).toBeNull();
+    expect(normalizeConcreteDeviceId("communications")).toBeNull();
+  });
+  it("passes a real concrete id through unchanged", () => {
+    expect(normalizeConcreteDeviceId("mic-a")).toBe("mic-a");
+  });
+  it("normalizes empty/missing to null", () => {
+    expect(normalizeConcreteDeviceId("")).toBeNull();
+    expect(normalizeConcreteDeviceId(null)).toBeNull();
+    expect(normalizeConcreteDeviceId(undefined)).toBeNull();
   });
 });
 
@@ -748,6 +865,31 @@ describe("evaluateBoundPreflight (device-identity proof before level)", () => {
     expect(blocked.resolvedDeviceId).toBeUndefined();
     expect(blocked.resolvedGroupId).toBeUndefined();
   });
+
+  // PR #884 FR4: a bound result's own `actualDeviceId` is itself a
+  // track getSettings() readback — the same hardware alias quirk
+  // verifyAcquiredTrackIdentity's hardware note documents for an
+  // ACQUIRED track's readback (real WebView2 can report the literal
+  // string "default"/"communications" there) applies to a saved TEST
+  // result's readback too. Trusting that alias string as the measured
+  // physical id, instead of falling back to the real explicit selection
+  // the test actually ran against, wrongly treats an alias as concrete
+  // — here it manifests as a false block on a genuinely unchanged
+  // explicit device, because the alias string never equals a real
+  // concrete id. Negative control: on FR3 head `fd615356`, the first
+  // assertion below returns `block: true, reason: "device-mismatch"`
+  // (wrongly blocked) — verified by running this exact assertion
+  // against that head before filing FR4.
+  it("falls back to the real explicit selection, not a bound result's own alias-reporting readback", () => {
+    const boundAliasReadback = boundOn(GOOD, { requested: "mic-a", actual: "communications", group: "grp-a" });
+    const matched = evaluateBoundPreflight(boundAliasReadback, { selection: "mic-a", devices: DEVICES_A_DEFAULT });
+    expect(matched.block).toBe(false);
+    expect(matched.reason).toBe("good");
+
+    const mismatched = evaluateBoundPreflight(boundAliasReadback, { selection: "mic-b", devices: DEVICES_A_DEFAULT });
+    expect(mismatched.block).toBe(true);
+    expect(mismatched.reason).toBe("device-mismatch");
+  });
 });
 
 // --- acquired-track identity verification (PR #884 FR2) ----------------------
@@ -869,6 +1011,31 @@ describe("verifyAcquiredTrackIdentity", () => {
       proven: false,
       reason: "device-unproven",
     });
+  });
+
+  // PR #884 FR4: normalize aliases on the EXPECTED/PINNED side too, not
+  // just the acquired readback. Two alias strings ("communications" ==
+  // "communications") comparing equal to each other proves nothing
+  // concrete — before normalizing expected/pinned the same way the
+  // readback already was, a pinned alias matching an expected alias
+  // wrongly passed via the pinned-exact-constraint path. Negative
+  // control: on FR3 head `fd615356`, this returns `{ proven: true,
+  // reason: "pinned-exact-constraint" }` (wrongly proven) — verified by
+  // running this exact assertion against that head before filing FR4.
+  it("never trusts matching alias strings on the expected/pinned side as a concrete identity", () => {
+    expect(
+      verifyAcquiredTrackIdentity(
+        { deviceId: "communications", groupId: "grp-a" },
+        { deviceId: null, groupId: "grp-a" },
+        { pinnedDeviceId: "communications" }
+      )
+    ).toEqual({ proven: false, reason: "group-only-unproven" });
+  });
+
+  it("degrades an alias-only expected identity (no groupId either) to unenforced, same as no expectation at all", () => {
+    expect(
+      verifyAcquiredTrackIdentity({ deviceId: "communications", groupId: null }, { deviceId: "mic-a", groupId: "grp-a" })
+    ).toEqual({ proven: true, reason: "unenforced" });
   });
 });
 

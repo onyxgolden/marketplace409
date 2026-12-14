@@ -852,3 +852,85 @@ describe("attempt fence — a reassigned pendingDeviceProof is followed until st
     handle = null; // already disposed; afterEach must not dispose it again
   });
 });
+
+// --- the second-await window: the snapshot can still go stale (PR #884 FR4) -
+//
+// FR3 closed the FIRST await's reassignment race (pendingDeviceProof
+// followed until stable). The residual: after that wait, Record
+// snapshots attemptBound/attemptInvalidated ONCE and then awaits its OWN
+// listCurrentDevices() enumeration — a SECOND await the snapshot does
+// not survive. A devicechange that invalidates the binding and then
+// (per the product's own "switching back does not resurrect it" rule)
+// reverts to looking fine, entirely during that second await, latches
+// testResultInvalidated live while this attempt's stale snapshot still
+// says "not invalidated." The freshly-fetched `devices` list alone does
+// not carry that latched state — it just reports whatever the default
+// currently resolves to, which by the time Record's own gated
+// enumeration is released looks exactly as it did before anything
+// happened.
+//
+// Negative control: run directly against FR3 head `fd615356` (reverting
+// just the new boundTestResult/testResultInvalidated re-check below) —
+// FAILS there (uploadBegun() is true; Record proceeds on the stale
+// snapshot) — verified before filing FR4; see
+// results/claude/capture-meeting-audio-hardening-fixround4-2026-12-14.md.
+
+describe("attempt fence — the second-await window does not ride a snapshot the live binding has since invalidated (PR #884 FR4)", () => {
+  it("a devicechange that invalidates and then reverts WHILE Record's own enumeration is gated is not ignored by the stale snapshot", async () => {
+    await mount();
+    // Selection stays "System default"; proof resolves to mic-a (good tone).
+    await runTestAudioToCompletion();
+    expect(el("test-audio-status").textContent).toMatch(/audio captured/i);
+
+    let release;
+    world.enumGateOnce = new Promise((r) => { release = r; });
+    el("meeting-record-btn").click();
+    await flush(2); // past the (already-resolved) first wait and the snapshot, into Record's OWN listCurrentDevices() — now gated, before any getUserMedia call
+
+    expect(uploadBegun()).toBe(false);
+
+    // The default moves to mic-b AND a devicechange fires WHILE Record's
+    // own enumeration sits gated open. That devicechange's own
+    // revalidation runs its OWN, separate (ungated — enumGateOnce was
+    // already consumed by Record's call) enumeration, sees the real
+    // mismatch, and invalidates the live binding.
+    world.defaultDeviceId = "mic-b";
+    world.fireDeviceChange();
+    await flush(5); // the devicechange's own revalidation settles and invalidates
+
+    // Revert before Record's gate is released: the default moves back to
+    // mic-a and a second devicechange fires. onDeviceChange short-
+    // circuits on the now-null boundTestResult (switching back does not
+    // resurrect an invalidated result) — the live state stays latched.
+    world.defaultDeviceId = "mic-a";
+    world.fireDeviceChange();
+    await flush(5);
+
+    // Release Record's own gated enumeration: the devices list it gets
+    // back reflects the REVERTED, fine-looking state (default is mic-a
+    // again) — no sign of a problem in the fresh data itself. Only the
+    // live, latched testResultInvalidated flag (not the stale snapshot
+    // this attempt took before any of this happened) carries the truth.
+    release();
+    await flush(10);
+
+    expect(uploadBegun()).toBe(false);
+    expectRecordBlocked();
+    expect(el("meeting-status").textContent).toMatch(/microphone|test audio/i);
+  });
+
+  // The required positive control: an attempt with no racing
+  // invalidation at all must still complete normally — the new
+  // boundTestResult/testResultInvalidated re-check above must not block
+  // (or otherwise interfere with) a clean run.
+  it("a clean Record click with no racing devicechange is not blocked by the new second-await check", async () => {
+    await mount();
+    await runTestAudioToCompletion();
+    expect(el("test-audio-status").textContent).toMatch(/audio captured/i);
+
+    await clickRecord();
+
+    expect(uploadBegun()).toBe(true);
+    await stopIfRecording();
+  });
+});

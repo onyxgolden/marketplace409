@@ -484,6 +484,30 @@ export function renderMeetingControls(container, deps = {}) {
       recordAttemptPending = false;
       return;
     }
+    // PR #884 FR4: the residual half of the P1 this closes — `devices`
+    // above is fetched FRESH, but `attemptBound`/`attemptInvalidated`
+    // were snapshotted BEFORE this enumeration await, and a
+    // devicechange landing and settling its own revalidation entirely
+    // during that await (queued onto pendingDeviceProof, which was
+    // already resolved by the time we got here, so it runs and settles
+    // on its own, unobserved by anything this attempt is still
+    // awaiting) can latch testResultInvalidated / null out
+    // boundTestResult without this attempt ever seeing it — the fresh
+    // devices list alone does not carry that latched state. Evaluating
+    // preflight against the stale snapshot in that case can authorize a
+    // binding the live state has already invalidated. Re-check both
+    // against what they were at the snapshot; any change during this
+    // await means the ground moved and this attempt is no longer
+    // trustworthy — abort it rather than reason from stale evidence.
+    if (boundTestResult !== attemptBound || testResultInvalidated !== attemptInvalidated) {
+      setStatus(
+        "The microphone or test result changed while starting to record — click Record again.",
+        "error"
+      );
+      recordAttemptPending = false;
+      refreshControlAvailability();
+      return;
+    }
     const preflight = evaluateBoundPreflight(attemptBound, {
       selection: attemptSelection,
       devices,
@@ -520,9 +544,23 @@ export function renderMeetingControls(container, deps = {}) {
         languageHint: languageSel.value,
         expectedIdentity,
       });
+      if (gen !== meetingGeneration) {
+        // PR #884 FR4: disposed while startRecording's own acquisition
+        // (getUserMedia) or upload-begin await was in flight.
+        // MeetingSession's own fence (meeting-core.js) already released
+        // the late stream and cancelled any late upload before this
+        // resolved — never mind continuing into refreshDevices/
+        // setStatus on a torn-down component.
+        recordAttemptPending = false;
+        return;
+      }
       await refreshDevices(false);
       if (preflight.text) setStatus(preflight.text, "warning");
     } catch (err) {
+      if (gen !== meetingGeneration) {
+        recordAttemptPending = false;
+        return;
+      }
       // startRecording already moved the session to failed and emitted;
       // the record row shows the error. A verified identity mismatch
       // additionally latches the fail-closed state: the binding that
@@ -533,8 +571,10 @@ export function renderMeetingControls(container, deps = {}) {
         invalidateTestResult("device-change");
       }
     } finally {
-      recordAttemptPending = false;
-      refreshControlAvailability();
+      if (gen === meetingGeneration) {
+        recordAttemptPending = false;
+        refreshControlAvailability();
+      }
     }
   });
 
