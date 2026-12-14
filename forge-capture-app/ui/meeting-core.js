@@ -387,7 +387,6 @@ function proveBoundDevice(bound, selection, devices) {
   // selection itself (a saved exact-constraint test ran on that id).
   const boundPhysicalId =
     bound.actualDeviceId || (boundDefaultClass ? null : bound.selection);
-  const boundGroupId = bound.actualGroupId || null;
 
   let currentPhysicalId = null;
   let currentGroupId = null;
@@ -416,17 +415,19 @@ function proveBoundDevice(bound, selection, devices) {
       ? { proven: true, reason: "device-match", physicalId: currentPhysicalId, groupId: currentGroupId }
       : { proven: false, reason: "device-mismatch" };
   }
-  // No concrete id on one side: the groupId still identifies one
-  // physical device across its enumerated entries — but only because
-  // the current side already resolved to something narrower than the
-  // bare alias (an unambiguous default, or an explicit selection);
-  // the ambiguous case above never reaches here.
-  if (boundGroupId && currentGroupId) {
-    return boundGroupId === currentGroupId
-      ? { proven: true, reason: "device-match", physicalId: currentPhysicalId, groupId: currentGroupId }
-      : { proven: false, reason: "device-mismatch" };
-  }
-  return { proven: false, reason: "device-unproven" };
+  // PR #884 FR3: no concrete id on at least one side means the only
+  // remaining evidence is a groupId — and a groupId names the physical
+  // GROUP, not the one endpoint that was actually measured or is about
+  // to be acquired. A group can carry more than one concrete capture
+  // endpoint (see resolveDefaultInputDevice's ambiguous case above), so
+  // a matching bare groupId never establishes which endpoint answered,
+  // and a mismatching one is no more informative than "unproven" — in
+  // neither case is the endpoint uniquely established. This used to
+  // return proven on a bare groupId match alone (boundGroupId &&
+  // currentGroupId); that was the P1 residual: a same-group wrong
+  // endpoint with no concrete id could still pass. Fail closed exactly
+  // like the ambiguous-default case and demand a named mic + fresh test.
+  return { proven: false, reason: "group-only-unproven" };
 }
 
 /// The Record-time preflight decision: device-identity proof first,
@@ -438,9 +439,10 @@ function proveBoundDevice(bound, selection, devices) {
 /// failure (the binding is stale) from a level block (the binding
 /// holds; the bound test was silent); the two resolved* fields carry
 /// the CURRENT concrete identity the proof actually matched (null when
-/// blocked, or when proven only via a bare groupId with no concrete
-/// entry at all) — the record attempt pins its own acquisition
-/// constraint to this, not to the selection string, per FR2.
+/// blocked; always concrete when proven, since PR #884 FR3 — a bare
+/// groupId alone no longer proves — see proveBoundDevice) — the record
+/// attempt pins its own acquisition constraint to this, not to the
+/// selection string, per FR2.
 export function evaluateBoundPreflight(bound, { selection = "", devices = null, invalidated = false } = {}) {
   if (!bound || !bound.result) {
     if (invalidated) return { block: true, reason: "invalidated", text: REQUIRE_FRESH_TEST_TEXT };
@@ -454,8 +456,14 @@ export function evaluateBoundPreflight(bound, { selection = "", devices = null, 
   }
   const proof = proveBoundDevice(bound, selection, devices);
   if (!proof.proven) {
+    // PR #884 FR3: a group-only proof gets the same "pick a named mic"
+    // guidance as an ambiguous/unresolvable default — retesting the
+    // same alias can't fix an endpoint a groupId was never able to
+    // name in the first place.
     const text =
-      proof.reason === "default-unproven" || proof.reason === "default-ambiguous"
+      proof.reason === "default-unproven" ||
+      proof.reason === "default-ambiguous" ||
+      proof.reason === "group-only-unproven"
         ? REQUIRE_EXPLICIT_DEVICE_TEXT
         : REQUIRE_FRESH_TEST_TEXT;
     return { block: true, reason: proof.reason, text };
@@ -470,23 +478,43 @@ export function evaluateBoundPreflight(bound, { selection = "", devices = null, 
   };
 }
 
-/// PR #884 FR2: verify the stream an attempt actually ACQUIRED against
-/// the identity the preflight proof above authorized it against,
-/// before that stream is allowed anywhere near `meeting_upload_begin`
-/// or `recorder.start`. The proof resolves identity from an
-/// enumeration snapshot; acquisition (`getUserMedia`) is a second,
-/// separate, unsynchronized async step, and the OS default can move in
-/// the gap between them even when the request pinned a concrete
-/// deviceId (a device can vanish/get remapped at exactly the wrong
-/// moment) — this is the actual backstop, not just the pin. `expected`
-/// is `{ deviceId, groupId }` (both possibly null); when both are
-/// null/absent there is nothing to enforce — the pre-existing,
-/// never-tested path, unauthenticated by design and left that way
-/// here. `actual` is the acquired track's own `getSettings()`
-/// readback shape. Mirrors `proveBoundDevice`'s concrete-id-first,
-/// groupId-only-as-fallback rule; never passes on an alias or missing
-/// evidence.
-export function verifyAcquiredTrackIdentity(expected, actual) {
+/// PR #884 FR2/FR3: verify the stream an attempt actually ACQUIRED
+/// against the identity the preflight proof above authorized it
+/// against, before that stream is allowed anywhere near
+/// `meeting_upload_begin` or `recorder.start`. The proof resolves
+/// identity from an enumeration snapshot; acquisition (`getUserMedia`)
+/// is a second, separate, unsynchronized async step, and the OS
+/// default can move in the gap between them even when the request
+/// pinned a concrete deviceId (a device can vanish/get remapped at
+/// exactly the wrong moment) — this is the actual backstop, not just
+/// the pin. `expected` is `{ deviceId, groupId }` (both possibly
+/// null); when both are null/absent there is nothing to enforce — the
+/// pre-existing, never-tested path, unauthenticated by design and left
+/// that way here. `actual` is the acquired track's own `getSettings()`
+/// readback shape.
+///
+/// PR #884 FR3 closes the residual P1: a groupId names the physical
+/// GROUP, never the one endpoint that actually answered — this used
+/// to fall back to a bare groupId match as sufficient proof even when
+/// `expected.deviceId` named a concrete endpoint, which let a
+/// same-group WRONG endpoint pass whenever its reported deviceId was
+/// missing or an alias. Authorization now requires one of:
+///   (a) the acquired track's own concrete deviceId matches the
+///       expected concrete deviceId directly — the strongest evidence;
+///   (b) a documented successful exact-constraint acquisition: the
+///       caller pins `pinnedDeviceId` to the SAME concrete id the
+///       request's own `{ deviceId: { exact } }` constraint used (see
+///       MeetingSession.startRecording) — the browser's `exact`
+///       contract (throw `OverconstrainedError` or grant exactly that
+///       device) is itself the proof, which is what lets a hardware
+///       readback that aliases to "default"/"communications" (see the
+///       note below) still authorize, as long as nothing concrete in
+///       the readback actively contradicts it.
+/// A bare groupId match alone — pinned or not — is never sufficient;
+/// neither is an unpinned, alias-reporting acquisition. Both are
+/// exactly the "unpinned group-only or alias acquisition" the P1
+/// review forbids authorizing a tested recording.
+export function verifyAcquiredTrackIdentity(expected, actual, { pinnedDeviceId = null } = {}) {
   if (!expected || (!expected.deviceId && !expected.groupId)) {
     return { proven: true, reason: "unenforced" };
   }
@@ -498,24 +526,45 @@ export function verifyAcquiredTrackIdentity(expected, actual) {
   // were a concrete id compared it against the preflight's real
   // resolved id and always "mismatched," even on hardware where nothing
   // actually changed (confirmed via this exact scenario: groupId
-  // matched, deviceId did not, purely because of the alias). Fall back
-  // to groupId exactly as resolveDefaultInputDevice/proveBoundDevice
-  // already do for the alias elsewhere in this file.
+  // matched, deviceId did not, purely because of the alias). Normalize
+  // it to "no concrete evidence" rather than treating it as concrete —
+  // the pinned-exact-constraint path below, not a groupId fallback, is
+  // what actually authorizes this case now (see FR3 doc above).
   const rawActualDeviceId = (actual && actual.deviceId) || null;
   const actualDeviceId =
     rawActualDeviceId === "default" || rawActualDeviceId === "communications" ? null : rawActualDeviceId;
   const actualGroupId = (actual && actual.groupId) || null;
+
+  // (a) concrete acquired-ID match.
   if (expected.deviceId && actualDeviceId) {
     return expected.deviceId === actualDeviceId
       ? { proven: true, reason: "device-match" }
       : { proven: false, reason: "device-mismatch" };
   }
-  if (expected.groupId && actualGroupId) {
-    return expected.groupId === actualGroupId
-      ? { proven: true, reason: "device-match" }
-      : { proven: false, reason: "device-mismatch" };
+
+  // (b) a documented successful exact concrete constraint: the request
+  // itself pinned getUserMedia to expected.deviceId and it succeeded.
+  // A concrete groupId readback that actively contradicts the expected
+  // group is still rejected — the pin proves the deviceId path, not
+  // immunity to a readback that actually disagrees.
+  if (expected.deviceId && pinnedDeviceId && pinnedDeviceId === expected.deviceId) {
+    if (expected.groupId && actualGroupId && actualGroupId !== expected.groupId) {
+      return { proven: false, reason: "device-mismatch" };
+    }
+    return { proven: true, reason: "pinned-exact-constraint" };
   }
-  return { proven: false, reason: "device-unproven" };
+
+  if (expected.deviceId) {
+    // A concrete endpoint was expected and neither (a) nor (b) proved
+    // it — an unpinned or alias-only acquisition (including a bare
+    // groupId match) never stands in for a concrete expectation.
+    return { proven: false, reason: "device-unproven" };
+  }
+  // No concrete identity was ever expected (a group-only preflight
+  // result) — a bare groupId match still never establishes one
+  // physical endpoint; same rule as proveBoundDevice's own
+  // group-only-unproven rejection.
+  return { proven: false, reason: "group-only-unproven" };
 }
 
 export const MEETING_STATES = Object.freeze([
@@ -838,10 +887,19 @@ export class MeetingSession {
       } catch {
         idSettings = {};
       }
-      const identityProof = verifyAcquiredTrackIdentity(expectedIdentity, {
-        deviceId: idSettings.deviceId || null,
-        groupId: idSettings.groupId || null,
-      });
+      const identityProof = verifyAcquiredTrackIdentity(
+        expectedIdentity,
+        {
+          deviceId: idSettings.deviceId || null,
+          groupId: idSettings.groupId || null,
+        },
+        // `deviceId` (this function's own param) is exactly what the
+        // constraint above pinned via `{ exact }`, when truthy — the
+        // "documented successful exact concrete constraint" FR3
+        // requires before an alias/missing readback can still
+        // authorize (see verifyAcquiredTrackIdentity's own doc).
+        { pinnedDeviceId: deviceId || null }
+      );
       if (!identityProof.proven) {
         const err = new Error(
           `acquired track identity (${identityProof.reason}) did not match the bound preflight proof`

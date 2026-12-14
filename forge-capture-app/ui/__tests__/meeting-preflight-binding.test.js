@@ -87,16 +87,41 @@ function makeWorld() {
     acquiredDeviceOverride: null,
     ambiguousGroupExtra: false, // injects a second concrete entry sharing the default's groupId
     lastTrack: null,
+    // PR #884 FR3 attempt-fence fixtures only (null by default, so
+    // every pre-existing fixture above is unaffected): the NEXT
+    // enumerateDevices() call awaits this once, then clears it — lets
+    // a test hold a devicechange/selection-change revalidation open
+    // long enough to queue a SECOND one behind it before either
+    // resolves, exercising the actual `pendingDeviceProof` reassignment
+    // race (not a stand-in).
+    enumGateOnce: null,
+    enumCalls: 0,
+    // When non-empty, each enumerateDevices() call (after any gate)
+    // shifts one override and reports THAT as the resolved default,
+    // regardless of world.defaultDeviceId — lets a test pin exactly
+    // which of several in-flight, chained enumeration calls sees which
+    // default, independent of real microtask interleaving.
+    defaultDeviceIdSequence: [],
   };
 
   world.mediaDevices = {
     enumerateDevices: async () => {
+      world.enumCalls += 1;
+      if (world.enumGateOnce) {
+        const gate = world.enumGateOnce;
+        world.enumGateOnce = null;
+        await gate;
+      }
+      const effectiveDefault =
+        world.defaultDeviceIdSequence.length > 0
+          ? world.defaultDeviceIdSequence.shift()
+          : world.defaultDeviceId;
       const list = [
         {
           kind: "audioinput",
           deviceId: "default",
-          groupId: DEVICE_META[world.defaultDeviceId].groupId,
-          label: `Default - ${DEVICE_META[world.defaultDeviceId].label}`,
+          groupId: DEVICE_META[effectiveDefault].groupId,
+          label: `Default - ${DEVICE_META[effectiveDefault].label}`,
         },
         { kind: "audioinput", deviceId: "mic-a", groupId: "grp-a", label: "Mic A" },
         { kind: "audioinput", deviceId: "mic-b", groupId: "grp-b", label: "Mic B" },
@@ -106,7 +131,7 @@ function makeWorld() {
         list.push({
           kind: "audioinput",
           deviceId: "mic-a-dup",
-          groupId: DEVICE_META[world.defaultDeviceId].groupId,
+          groupId: DEVICE_META[effectiveDefault].groupId,
           label: "Mic A (duplicate endpoint)",
         });
       }
@@ -685,5 +710,145 @@ describe("acquisition race + control freeze — the FR2 P1 residual", () => {
     const lastGum = world.gumCalls[world.gumCalls.length - 1];
     expect(lastGum.requested).toBe("mic-a"); // the attempt's own snapshot, unaffected by the late flick
     await stopIfRecording();
+  });
+});
+
+// --- the attempt fence: a single await does not follow a reassigned ---------
+// promise (PR #884 FR3, the attempt-fence tail of the P1 residual)
+//
+// Record's click handler used to do a single `await pendingDeviceProof`,
+// with a comment claiming a devicechange landing during that wait is
+// "still awaited since this reads pendingDeviceProof fresh." That claim
+// is false: `await` captures the PROMISE the variable holds at that
+// moment, not a live binding — a devicechange/selection-change queued
+// WHILE already awaiting it reassigns the variable to a freshly chained
+// promise the original await never sees. The fix loops until the
+// variable stops changing out from under it. These fixtures hold a
+// queued revalidation open (via world.enumGateOnce) long enough to
+// queue a SECOND one behind it before either settles — the actual
+// deferred paths, not a stand-in for them.
+//
+// All three were run against the single-await code directly (reverting
+// just the loop below, before filing FR3): the "devicechange queued
+// during the wait" timing fixture and the "disposal during the wait"
+// fixture BOTH still pass on the single-await version too — Record's
+// own pre-existing, unrelated Record-time re-enumeration (the same
+// fresh-devices re-check evaluateBoundPreflight always does right
+// before deciding) happens to also block on the same leftover gate in
+// this exact construction, so they are regression/mechanism pins for
+// FR3, not negative controls — labeled as such here rather than
+// overclaimed (same practice as the FR2 file's own labeling above).
+// The "deferred A -> B -> A" fixture IS a genuine negative control: it
+// FAILS on the single-await code (confirmed directly) because the B
+// step's invalidation is real and the single await resolves before
+// that invalidation's own chained continuation runs, so the stale,
+// still-good snapshot rides through to a wrongful recording. It was
+// also run against FR2 head 77af9bf0 itself before filing — see
+// results/claude/capture-meeting-audio-hardening-fixround3-2026-12-14.md.
+
+describe("attempt fence — a reassigned pendingDeviceProof is followed until stable (PR #884 FR3)", () => {
+  it("a devicechange queued WHILE Record is already waiting on an earlier one is still followed before it proceeds", async () => {
+    await mount();
+    selectDevice("mic-a");
+    await runTestAudioToCompletion();
+    expect(el("test-audio-status").textContent).toMatch(/audio captured/i);
+
+    // Both devicechanges report the UNCHANGED default (mic-a) — they
+    // exist purely to prove the timing of the wait, not to test any
+    // particular invalidation outcome (that's covered elsewhere).
+    world.defaultDeviceIdSequence = ["mic-a", "mic-a"];
+
+    let release1;
+    world.enumGateOnce = new Promise((r) => { release1 = r; });
+    world.fireDeviceChange(); // queues P1; its own enumeration blocks on the gate
+
+    el("meeting-record-btn").click();
+    await flush(2); // past the click handler's synchronous prelude, into `await waitedOn` (= P1)
+
+    expect(el("meeting-record-btn").disabled).toBe(true); // still mid-attempt
+    expect(uploadBegun()).toBe(false);
+
+    // A SECOND devicechange lands while Record is still awaiting the
+    // first — reassigns pendingDeviceProof to a freshly chained promise
+    // Record's original (captured) reference never sees.
+    let release2;
+    world.enumGateOnce = new Promise((r) => { release2 = r; });
+    world.fireDeviceChange(); // queues P2 = P1.then(...); pendingDeviceProof is now P2
+
+    release1();
+    await flush(5); // P1 settles; the fixed code notices the reassignment and starts awaiting P2
+
+    // P2's own enumeration is gated and has not been released yet: if
+    // Record had only awaited P1 (the bug), it would already have
+    // moved on by now (either recording or blocked on ITS OWN
+    // unguarded re-check) — it has not, because it is still following
+    // P2.
+    expect(el("meeting-record-btn").disabled).toBe(true);
+    expect(uploadBegun()).toBe(false);
+
+    release2();
+    await flush(10);
+
+    // Nothing ever actually changed: the attempt completes normally.
+    expect(uploadBegun()).toBe(true);
+    await stopIfRecording();
+  });
+
+  it("a deferred A -> B -> A selection flick during the wait still latches the invalidation, not the picker's final value", async () => {
+    await mount();
+    selectDevice("mic-a");
+    await runTestAudioToCompletion();
+    expect(el("test-audio-status").textContent).toMatch(/audio captured/i);
+
+    let release1;
+    world.enumGateOnce = new Promise((r) => { release1 = r; });
+    world.fireDeviceChange(); // queues P1 (a no-op: default is unchanged), opens the window
+
+    el("meeting-record-btn").click();
+    await flush(2); // Record is now awaiting P1
+
+    // Forced programmatically (the picker is frozen, same as the
+    // existing "does not retarget its acquisition" fixture above) — a
+    // deferred A -> B -> A: both flicks queue their own revalidation,
+    // chained behind P1, BEFORE either Record or P1 has settled.
+    const sel = el("meeting-device");
+    sel.value = "mic-b";
+    sel.dispatchEvent(new Event("change", { bubbles: true })); // queues revalidate("mic-b")
+    sel.value = "mic-a";
+    sel.dispatchEvent(new Event("change", { bubbles: true })); // queues revalidate("mic-a"), chained after it
+
+    release1();
+    await flush(15); // P1, then revalidate("mic-b"), then revalidate("mic-a") all settle
+
+    expectRecordBlocked();
+    // Blocked via the latched invalidation (the B step), not a level
+    // block — a fresh test is required even though the picker is back
+    // on A and A's own original result was good.
+    expect(el("meeting-status").textContent).toMatch(/test audio/i);
+    await stopIfRecording();
+  });
+
+  it("dispose() during the pendingDeviceProof wait leaves no trace: no upload, no recorder, quiet cleanup", async () => {
+    await mount();
+    selectDevice("mic-a");
+    await runTestAudioToCompletion();
+
+    let release;
+    world.enumGateOnce = new Promise((r) => { release = r; });
+    world.fireDeviceChange(); // queues a proof that will not settle until released
+
+    const recordersBefore = FakeRecorder.instances.length;
+    const gumCallsBefore = world.gumCalls.length; // Test audio above already made its own call
+    el("meeting-record-btn").click();
+    await flush(2); // Record is now awaiting the gated proof, before any getUserMedia call
+
+    handle.dispose(); // torn down mid-wait, same as a tab switch away from Meeting mode
+    release();
+    await flush(10);
+
+    expect(uploadBegun()).toBe(false);
+    expect(FakeRecorder.instances.length).toBe(recordersBefore); // no recorder was ever created
+    expect(world.gumCalls.length).toBe(gumCallsBefore); // this attempt never reached getUserMedia
+    handle = null; // already disposed; afterEach must not dispose it again
   });
 });

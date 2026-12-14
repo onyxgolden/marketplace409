@@ -678,7 +678,7 @@ describe("evaluateBoundPreflight (device-identity proof before level)", () => {
     const bound = boundOn(GOOD, { requested: "", actual: null, group: null });
     const res = evaluateBoundPreflight(bound, { selection: "", devices: DEVICES_A_DEFAULT });
     expect(res.block).toBe(true);
-    expect(res.reason).toBe("device-unproven");
+    expect(res.reason).toBe("group-only-unproven");
   });
 
   it("proves identity across default/explicit spellings of the same physical device", () => {
@@ -691,12 +691,26 @@ describe("evaluateBoundPreflight (device-identity proof before level)", () => {
     expect(evaluateBoundPreflight(viaExplicit, { selection: "", devices: DEVICES_B_DEFAULT }).block).toBe(true);
   });
 
-  it("falls back to groupId identity when no concrete id is available", () => {
+  // PR #884 FR3 — the residual P1: a groupId names the physical GROUP,
+  // never the one endpoint actually measured/selected (a group can
+  // carry more than one concrete capture endpoint). Before this fix,
+  // a bare groupId match alone (no concrete id on either side) was
+  // accepted as proof; that let a same-group WRONG endpoint pass
+  // whenever its concrete id was missing. Negative control: on FR2
+  // head 77af9bf0, the FIRST assertion below returns `block: false`
+  // (wrongly proven) — verified by running this exact test against
+  // that head before filing FR3.
+  it("rejects a group-only bound proof even when the groupId matches — no concrete id ever establishes the endpoint", () => {
     const bound = boundOn(GOOD, { requested: "", actual: null, group: "grp-a" });
     const groupOnlyDevices = [{ deviceId: "default", groupId: "grp-a", label: "Default" }];
-    expect(evaluateBoundPreflight(bound, { selection: "", devices: groupOnlyDevices }).block).toBe(false);
+    const matched = evaluateBoundPreflight(bound, { selection: "", devices: groupOnlyDevices });
+    expect(matched.block).toBe(true);
+    expect(matched.reason).toBe("group-only-unproven");
+    expect(matched.text).toMatch(/select your microphone by name/i);
     const movedDevices = [{ deviceId: "default", groupId: "grp-b", label: "Default" }];
-    expect(evaluateBoundPreflight(bound, { selection: "", devices: movedDevices }).block).toBe(true);
+    const moved = evaluateBoundPreflight(bound, { selection: "", devices: movedDevices });
+    expect(moved.block).toBe(true);
+    expect(moved.reason).toBe("group-only-unproven");
   });
 
   // PR #884 FR2, closure points 3 + 5: an ambiguous default (more than
@@ -768,38 +782,83 @@ describe("verifyAcquiredTrackIdentity", () => {
     ).toEqual({ proven: false, reason: "device-mismatch" });
   });
 
-  it("falls back to groupId when the acquired track reports no concrete deviceId", () => {
+  // PR #884 FR3 — the residual P1 this closes: a groupId names the
+  // physical GROUP, never the one endpoint that actually answered. A
+  // bare groupId match (no concrete id on either side, and no pinned
+  // exact-constraint evidence) must never authorize by itself — a
+  // same-group WRONG endpoint reports exactly this shape. Negative
+  // control: on FR2 head 77af9bf0, the first assertion below returns
+  // `{ proven: true, reason: "device-match" }` (wrongly proven) —
+  // verified by running this exact test against that head before
+  // filing FR3.
+  it("rejects a bare groupId match with no concrete id and no pinned constraint on either side", () => {
     expect(
       verifyAcquiredTrackIdentity({ deviceId: null, groupId: "grp-a" }, { deviceId: null, groupId: "grp-a" })
-    ).toEqual({ proven: true, reason: "device-match" });
+    ).toEqual({ proven: false, reason: "group-only-unproven" });
     expect(
       verifyAcquiredTrackIdentity({ deviceId: null, groupId: "grp-a" }, { deviceId: null, groupId: "grp-b" })
-    ).toEqual({ proven: false, reason: "device-mismatch" });
+    ).toEqual({ proven: false, reason: "group-only-unproven" });
   });
 
   // Real WebView2 hardware proof (PR #884 FR2, 2026-12-14): an unpinned
   // getUserMedia({audio:true}) grant's own getSettings() reported the
   // literal alias string "default" as its deviceId on real hardware —
   // not a resolved concrete id, even though nothing about the physical
-  // device had changed (groupId matched). Before this fix, that alias
-  // was compared as if it were concrete and always "mismatched."
-  it("treats an acquired deviceId of the literal alias \"default\"/\"communications\" as unresolved, falling back to groupId", () => {
+  // device had changed (groupId matched).
+  //
+  // PR #884 FR3 — the residual P1: before this fix, that alias was
+  // rescued by falling back to a bare groupId match, which is exactly
+  // the "unpinned group-only or alias acquisition" the P1 review
+  // forbids — a same-group WRONG endpoint reporting the same alias
+  // would pass identically. The alias can now only be rescued by a
+  // DOCUMENTED pinned exact-constraint acquisition (the request itself
+  // pinned getUserMedia to this exact concrete id, and it succeeded —
+  // see MeetingSession.startRecording), never by groupId alone.
+  it("an alias-reporting acquisition fails closed when unpinned, and is rescued only by a documented exact-constraint pin", () => {
+    // Unpinned (no pinnedDeviceId evidence): fails closed, alias or not.
     expect(
       verifyAcquiredTrackIdentity({ deviceId: "mic-a", groupId: "grp-a" }, { deviceId: "default", groupId: "grp-a" })
-    ).toEqual({ proven: true, reason: "device-match" });
+    ).toEqual({ proven: false, reason: "device-unproven" });
     expect(
       verifyAcquiredTrackIdentity(
         { deviceId: "mic-a", groupId: "grp-a" },
         { deviceId: "communications", groupId: "grp-a" }
       )
-    ).toEqual({ proven: true, reason: "device-match" });
-    // The alias is unenforceable as a concrete id even when groupId
-    // itself actually mismatches too — still fails closed, just via the
-    // groupId comparison rather than a false "concrete match" on the
-    // literal alias string.
+    ).toEqual({ proven: false, reason: "device-unproven" });
+    // Negative control: on FR2 head 77af9bf0, this first assertion
+    // returns `{ proven: true, reason: "device-match" }` (wrongly
+    // proven via the groupId fallback) — verified against that head.
+
+    // Pinned: the request's own exact constraint named this concrete
+    // id and getUserMedia succeeded — that contract is the proof.
     expect(
-      verifyAcquiredTrackIdentity({ deviceId: "mic-a", groupId: "grp-a" }, { deviceId: "default", groupId: "grp-b" })
+      verifyAcquiredTrackIdentity(
+        { deviceId: "mic-a", groupId: "grp-a" },
+        { deviceId: "default", groupId: "grp-a" },
+        { pinnedDeviceId: "mic-a" }
+      )
+    ).toEqual({ proven: true, reason: "pinned-exact-constraint" });
+
+    // Pinned, but the readback's own concrete groupId actively
+    // contradicts the expected one — the pin proves the deviceId path,
+    // not immunity to a readback that disagrees on the group.
+    expect(
+      verifyAcquiredTrackIdentity(
+        { deviceId: "mic-a", groupId: "grp-a" },
+        { deviceId: "default", groupId: "grp-b" },
+        { pinnedDeviceId: "mic-a" }
+      )
     ).toEqual({ proven: false, reason: "device-mismatch" });
+
+    // Pinned to a DIFFERENT device than expected: never rescues —
+    // equality between pinnedDeviceId and expected.deviceId is required.
+    expect(
+      verifyAcquiredTrackIdentity(
+        { deviceId: "mic-a", groupId: "grp-a" },
+        { deviceId: "default", groupId: "grp-a" },
+        { pinnedDeviceId: "mic-b" }
+      )
+    ).toEqual({ proven: false, reason: "device-unproven" });
   });
 
   it("fails closed when the acquired track reports no identity at all", () => {

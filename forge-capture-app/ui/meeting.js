@@ -442,12 +442,29 @@ export function renderMeetingControls(container, deps = {}) {
     // about-to-be-invalidated boundTestResult. The picker is already
     // frozen above, so nothing NEW can queue from a user action after
     // this point; a genuine devicechange landing during the wait
-    // legitimately extends the chain and is still awaited since this
-    // reads `pendingDeviceProof` fresh, not a snapshot taken earlier.
-    try {
-      await pendingDeviceProof;
-    } catch {
-      /* a settled proof's own failure is not this attempt's concern */
+    // legitimately extends the chain and must still be awaited.
+    //
+    // PR #884 FR3: a single `await pendingDeviceProof` does NOT do
+    // that, despite the claim the comment above used to make — `await`
+    // captures the promise the VARIABLE holds at the moment this line
+    // runs, not a live binding to the variable itself. If a devicechange
+    // lands while we're mid-wait and `queueDeviceProof` reassigns
+    // `pendingDeviceProof` to a freshly chained promise, our already-
+    // in-flight `await` resolves on the OLD promise and never sees the
+    // new one — this attempt could then snapshot boundTestResult/
+    // testResultInvalidated BEFORE that newer revalidation (which might
+    // invalidate them) has actually run. Loop until the variable stops
+    // changing out from under us instead — that is "follow the promise
+    // until stable."
+    let waitedOn = pendingDeviceProof;
+    for (;;) {
+      try {
+        await waitedOn;
+      } catch {
+        /* a settled proof's own failure is not this attempt's concern */
+      }
+      if (pendingDeviceProof === waitedOn) break;
+      waitedOn = pendingDeviceProof;
     }
     if (gen !== meetingGeneration) {
       recordAttemptPending = false;
