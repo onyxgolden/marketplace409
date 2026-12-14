@@ -374,6 +374,7 @@ export default function DesignerCanvasArea({
       <div data-testid="canvas-pane-3d" className="relative h-full min-w-0 flex-1" hidden={!show3d}>
         <DesignerViewport3D
           design={design}
+          autoFitKey={autoFitKey}
           selection={selection}
           multiSelection={multiSelection}
           dispatch={dispatch}

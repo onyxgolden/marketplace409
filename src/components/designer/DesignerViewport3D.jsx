@@ -129,6 +129,20 @@ export function frameCameraOnModel(camera, controls, built) {
   return true;
 }
 
+/**
+ * Whether OrbitControls may accept input: only in the orbit-driven
+ * modes (Orbit/Dollhouse) and only while the pane is visible. A
+ * disabled OrbitControls returns from its pointerdown handler before
+ * calling setPointerCapture — three.js calls it unguarded, and an
+ * inactive pointer id (a gesture interrupted by the pane hiding
+ * mid-switch) throws InvalidStateError. Keeping controls inert while
+ * hidden and in first-person modes makes the escape/cancel path
+ * error-clean at our layer. Pure, for tests.
+ */
+export function orbitControlsEnabledFor(mode, paneVisible) {
+  return paneVisible === true && (mode === "orbit" || mode === "dollhouse");
+}
+
 // ---- Walk / Fly / Dollhouse camera modes ----
 //
 // Orbit (existing) and Dollhouse both drive the camera through OrbitControls;
@@ -1094,6 +1108,14 @@ function buildEquipmentComponentsGroupInto(group, design, instanceId, { stdMater
  */
 export default function DesignerViewport3D({
   design,
+  // Identity of the design being shown (project + level, the same key
+  // PlanCanvas auto-fits on). The one-time camera framing is keyed to
+  // this identity, not to the mount: a design REPLACED in a live
+  // viewport (project switch, level switch, recovery load) must frame
+  // on its own bounds, while edits within one design never move the
+  // camera. Null = no identity supplied; framing then happens once
+  // per mount, as before.
+  autoFitKey = null,
   selection = null,
   multiSelection = EMPTY_MULTI,
   dispatch = null,
@@ -1142,7 +1164,18 @@ export default function DesignerViewport3D({
   const highlightedRef = useRef([]); // [{ mesh, originalMaterial }]
   const tierRef = useRef(TIERS.balanced);
   const tierNameRef = useRef("balanced");
-  const initialCameraSetRef = useRef(false);
+  // The autoFitKey identity the camera was last framed for (null = not
+  // framed yet). Framing re-runs when a commit's identity differs —
+  // a replaced design frames on its own bounds instead of inheriting
+  // the previous design's camera (the sky-only default view on the
+  // FCCU plot plan: framed once for a prior design near the origin,
+  // never re-framed for the plot plan thousands of inches away).
+  const framedForKeyRef = useRef(null);
+  // Whether the pane currently has a real size (ResizeObserver). Drives
+  // OrbitControls enablement: controls must be inert while hidden so
+  // a late pointer event can never reach three.js's unguarded
+  // setPointerCapture during a view switch.
+  const paneVisibleRef = useRef(false);
   const rebuildTimerRef = useRef(null);
   const builtRef = useRef(null); // last buildThreeScene descriptor, for reset-view
   // Camera mode: 'orbit' (default, existing behavior) | 'dollhouse' (OrbitControls,
@@ -1297,6 +1330,11 @@ export default function DesignerViewport3D({
 
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.maxPolarAngle = Math.PI / 2 - 0.02;
+    // Inert until the ResizeObserver reports a real size (applySize
+    // enables it for orbit-driven modes on show): the pane may start
+    // hidden, and a hidden pane's controls must never capture a
+    // pointer (orbitControlsEnabledFor).
+    controls.enabled = false;
     controls.update();
     controlsRef.current = controls;
 
@@ -1703,6 +1741,10 @@ export default function DesignerViewport3D({
       // longer corresponds to a screen position a raycast should trust.
       if (cameraModeRef.current === "walk" || cameraModeRef.current === "fly") {
         if (!pointerLockedRef.current && e.button === 0) pointerLockControls.lock();
+        // Never let a first-person press reach OrbitControls: it is
+        // disabled in these modes, and claiming the event here keeps
+        // its pointer-capture path out of the gesture entirely.
+        e.stopPropagation();
         return;
       }
       // ViewCube gizmo claims any press inside its on-screen box before
@@ -1829,19 +1871,44 @@ export default function DesignerViewport3D({
     // divider both change this element's size without the window itself
     // resizing, and a window-only listener would miss both.
     let wasHidden = true; // the pane may start hidden (2D-only on mount)
+    // End any in-flight entity/gizmo drag without throwing: a hide
+    // mid-gesture (escape to 2D during a build) must not leave a drag
+    // armed or a pointer captured on a display:none element.
+    const endActiveDragsOnHide = () => {
+      pressAt = null;
+      if (dragRef.current) {
+        try {
+          mount.releasePointerCapture(dragRef.current.pointerId);
+        } catch {
+          // already released (or never captured); nothing to undo
+        }
+        dragRef.current = null;
+      }
+      gizmoDragRef.current = null;
+    };
     const applySize = (w, h) => {
       if (!(w > 0) || !(h > 0)) {
         wasHidden = true; // a hidden (display:none) pane reports 0x0 — skip, don't corrupt the camera
+        paneVisibleRef.current = false;
+        // Inert while hidden: a late pointer event must never reach
+        // OrbitControls' unguarded setPointerCapture with a pointer
+        // the hide already cancelled (the escape-mid-build
+        // InvalidStateErrors). Drags end here, not on some later
+        // pointerup that may never arrive.
+        endActiveDragsOnHide();
+        controls.enabled = false;
         // Fix round 1 (PR #850, verdict P1): a hide discards any pending
         // first-frame generation, so a stale callback can never clear a
         // later switch's overlay.
         firstFrameSignal.noteBecameHidden();
         return;
       }
+      paneVisibleRef.current = true;
       camera.aspect = w / h;
       camera.updateProjectionMatrix();
       renderer.setSize(w, h);
       if (wasHidden) {
+        controls.enabled = orbitControlsEnabledFor(cameraModeRef.current, true);
         // This pane just became visible (2D -> 3D or 2D -> Split). Arm a
         // new one-shot generation; the animate loop fires it from the
         // first renderer.render() after this point. (The previous
@@ -1923,12 +1990,13 @@ export default function DesignerViewport3D({
       }
       highlightedRef.current = [];
       registryRef.current = new Map();
-      initialCameraSetRef.current = false;
+      framedForKeyRef.current = null;
       envRT?.dispose();
       pmrem?.dispose();
       releaseTextureCaches();
       renderer.dispose();
-      if (renderer.domElement.parentNode === mount) mount.removeChild(renderer.domElement);
+      const canvasEl = renderer.domElement;
+      if (canvasEl?.parentNode === mount) mount.removeChild(canvasEl);
       rendererRef.current = null;
       sceneRef.current = null;
       cameraRef.current = null;
@@ -1947,6 +2015,10 @@ export default function DesignerViewport3D({
     // Requested on every effect run, even when the build is deferred
     // (#851): the gate tracks the request, not the commit.
     const requestedBuildGeneration = firstFrameSignalRef.current.noteBuildRequested();
+    // The design identity THIS build is for, captured with the design
+    // itself: the commit below frames only if the camera was not yet
+    // framed for this identity (see framedForKeyRef).
+    const buildAutoFitKey = autoFitKey;
     // Fix round 3: mirror the generation so the async build below can
     // detect that a newer request (or unmount) has superseded it.
     latestBuildGenerationRef.current = requestedBuildGeneration;
@@ -2407,21 +2479,32 @@ export default function DesignerViewport3D({
 
       const camera = cameraRef.current;
       const controls = controlsRef.current;
-      // "First build" means the first one with something in it: a design
-      // that starts empty (the placeholder shown before "Recover unsaved
-      // work", or a fresh design before its first wall) must not use up the
-      // one-time framing on nothing and leave the real house off-screen.
-      // The camera is centered automatically ONLY on the first non-empty
-      // build; edits after that never move it out from under the user. The
-      // reset-view button re-runs this same framing on demand.
+      // Framing is once per DESIGN IDENTITY (autoFitKey: project +
+      // level), not once per mount. "First build" still means the
+      // first one with something in it: a design that starts empty
+      // (the placeholder shown before "Recover unsaved work", or a
+      // fresh design before its first wall) must not use up the
+      // framing on nothing and leave the real house off-screen — a
+      // build with no floor frames nothing and records nothing, so
+      // the first non-empty build for the identity still frames.
+      // Edits within one identity never move the camera out from
+      // under the user. But a REPLACED design (project switch, level
+      // switch, recovery load — LOAD_DESIGN into this live viewport)
+      // carries a new identity, so its first commit re-frames on its
+      // own bounds; the mount-scoped flag this replaces left the
+      // camera framed on the previous design, which read as a
+      // sky-only default view on any design whose bounds sit far
+      // from the previous one's. The reset-view button re-runs this
+      // same framing on demand.
       //
-      // Which framing depends on whatever camera mode is CURRENT at the
-      // moment the first build lands — not always Orbit's. A user can pick
-      // Walk before the model finishes its first build (a fresh/empty design,
-      // or a slow initial load); without this branch, this one-time framing
-      // would always call frameCameraOnModel and silently teleport them back
-      // to the elevated Orbit view the instant real geometry arrives.
-      if (!initialCameraSetRef.current) {
+      // Which framing depends on whatever camera mode is CURRENT at
+      // the moment the build lands — not always Orbit's. A user can
+      // pick Walk before the model finishes its first build (a
+      // fresh/empty design, or a slow initial load); without this
+      // branch, the framing would always call frameCameraOnModel and
+      // silently teleport them back to the elevated Orbit view the
+      // instant real geometry arrives.
+      if (framedForKeyRef.current !== buildAutoFitKey) {
         const mode = cameraModeRef.current;
         let framed = false;
         if (mode === "dollhouse") {
@@ -2436,7 +2519,7 @@ export default function DesignerViewport3D({
         } else {
           framed = frameCameraOnModel(camera, controls, built);
         }
-        if (framed) initialCameraSetRef.current = true;
+        if (framed) framedForKeyRef.current = buildAutoFitKey;
       }
       builtRef.current = built;
 
@@ -2504,7 +2587,7 @@ export default function DesignerViewport3D({
         rebuildTimerRef.current = null;
       }
     };
-  }, [design, modelEpoch]);
+  }, [design, modelEpoch, autoFitKey]);
 
   // ---- highlight: on selection change, cheap ----
   useEffect(() => {
@@ -2554,9 +2637,14 @@ export default function DesignerViewport3D({
       dragRef.current = null;
     }
     gizmoDragRef.current = null;
-    // Idempotent either way (a no-op if nothing was dragging): always restore
-    // it, rather than only when one of the two drag refs was actually set.
-    if (controlsRef.current) controlsRef.current.enabled = true;
+    // Idempotent either way (a no-op if nothing was dragging): always
+    // restore enablement for the CURRENT mode + visibility, rather
+    // than only when one of the two drag refs was actually set.
+    // (setCameraMode assigns cameraModeRef before calling this, so
+    // the helper sees the incoming mode.)
+    if (controlsRef.current) {
+      controlsRef.current.enabled = orbitControlsEnabledFor(cameraModeRef.current, paneVisibleRef.current);
+    }
   };
 
   // Switches which controls object drives the camera. Orbit and Dollhouse
@@ -2566,7 +2654,6 @@ export default function DesignerViewport3D({
   // re-entering later (or switching to Orbit) never inherits stale motion.
   const setCameraMode = (mode) => {
     if (mode === cameraModeRef.current) return;
-    forceEndActiveDrag();
     const wasFirstPerson = cameraModeRef.current === "walk" || cameraModeRef.current === "fly";
     if (wasFirstPerson) {
       resetFirstPersonInputState(moveStateRef, flyVelocityRef, sprintHeldSinceMsRef);
@@ -2575,6 +2662,10 @@ export default function DesignerViewport3D({
     }
     cameraModeRef.current = mode;
     setCameraModeState(mode);
+    // After the mode assignment, so the enablement restore inside
+    // forceEndActiveDrag keys off the incoming mode: OrbitControls
+    // is inert in Walk/Fly and while hidden (orbitControlsEnabledFor).
+    forceEndActiveDrag();
 
     const controls = controlsRef.current;
     if (mode === "dollhouse") {
