@@ -1336,3 +1336,237 @@ describe("FR9 pointer-lock request serialization", () => {
     }
   }, 30000);
 });
+
+// ---- Fix round 10 (FR9 verdict P2, redundant error settles the
+// wrong generation) ----
+//
+// A promise-backed requestPointerLock emits two failure signals:
+// the promise rejection AND a generation-less pointerlockerror.
+// FR9 settled A on its rejection and pumped queued B immediately;
+// A's redundant error then read B's slot and settled B, leaving
+// B's native request outstanding without ownership. FR10 records
+// the settlement kind in the slot: promise-backed requests settle
+// on their promise alone (their error settles nothing), and only
+// an event-settled (legacy void) request outstanding at an
+// error's arrival — not already settled by a change event — is
+// settled by it. The rejection-then-old-error case fails against
+// FR9 source (B branded unavailable, slot freed under it).
+
+describe("FR10 pointer-lock settlement attribution", () => {
+  it("rejection settles A and pumps B; A's redundant pointerlockerror cannot settle B", async () => {
+    const onCenter = vi.fn();
+    const errors = [];
+    const onError = (e) => errors.push(e.message || String(e.error || e));
+    window.addEventListener("error", onError);
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    let harness;
+    try {
+      const { container, canvas, mount } = mountViewport(roomDesign(), "fr10a:level_1", onCenter);
+      stubCapture(canvas, mount);
+      harness = installLockHarness(canvas);
+      fireResize(1024, 640);
+      expect(await waitFor(() => centeredOn(onCenter, 120, 120))).toBe(true);
+
+      // A requested in Walk; Escape invalidates it; reentry
+      // queues B behind A's outstanding native request.
+      act(() => modeButton(container, "Walk").click());
+      act(() => lockPrompt(container).click());
+      expect(harness.deferreds.length).toBe(1);
+      act(() => {
+        window.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      });
+      act(() => modeButton(container, "Walk").click());
+      act(() => lockPrompt(container).click());
+      expect(harness.requestCalls).toBe(1);
+
+      // A's rejection settles A and pumps B immediately.
+      await harness.settleReject(0);
+      expect(harness.deferreds.length).toBe(2);
+      expect(container.textContent).not.toContain("Pointer lock unavailable");
+
+      // NOW A's redundant pointerlockerror arrives. B is
+      // promise-backed: the error is A's second signal and must
+      // settle nothing — B stays owned and unbranded. (FR9
+      // settled B here: branded unavailable, slot freed.)
+      await harness.failWithErrorEvent();
+      expect(container.textContent).not.toContain("Pointer lock unavailable");
+      expect(lockPrompt(container)?.textContent).toContain("Click to look around");
+
+      // B succeeds and is judged normally.
+      await harness.acquireAndSettle(1);
+      expect(harness.exitCalls).toBe(0);
+      expect(document.pointerLockElement).toBe(canvas);
+      expect(lockPrompt(container)).toBeFalsy();
+
+      expect(errors).toEqual([]);
+    } finally {
+      harness?.restore();
+      consoleSpy.mockRestore();
+      window.removeEventListener("error", onError);
+    }
+  }, 30000);
+
+  it("error before rejection on the same promise-backed request settles exactly once", async () => {
+    const onCenter = vi.fn();
+    const errors = [];
+    const onError = (e) => errors.push(e.message || String(e.error || e));
+    window.addEventListener("error", onError);
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    let harness;
+    try {
+      const { container, canvas, mount } = mountViewport(roomDesign(), "fr10b:level_1", onCenter);
+      stubCapture(canvas, mount);
+      harness = installLockHarness(canvas);
+      fireResize(1024, 640);
+      expect(await waitFor(() => centeredOn(onCenter, 120, 120))).toBe(true);
+
+      act(() => modeButton(container, "Walk").click());
+      act(() => lockPrompt(container).click());
+      expect(harness.requestCalls).toBe(1);
+
+      // The error arrives FIRST. The request is promise-backed,
+      // so the error settles nothing: the slot still owns the
+      // request (a duplicate click coalesces, no branding).
+      await harness.failWithErrorEvent();
+      expect(container.textContent).not.toContain("Pointer lock unavailable");
+      act(() => lockPrompt(container).click());
+      expect(harness.requestCalls).toBe(1);
+
+      // The rejection then settles it — once. Failure branded,
+      // no automatic retry issued.
+      await harness.settleReject(0);
+      expect(lockPrompt(container)?.textContent).toContain("Pointer lock unavailable");
+      expect(harness.requestCalls).toBe(1);
+
+      // A further redundant error after settlement is a no-op,
+      // and the user's retry proceeds normally.
+      await harness.failWithErrorEvent();
+      expect(harness.requestCalls).toBe(1);
+      act(() => lockPrompt(container).click());
+      expect(harness.requestCalls).toBe(2);
+      await harness.acquireAndSettle(1);
+      expect(document.pointerLockElement).toBe(canvas);
+      expect(lockPrompt(container)).toBeFalsy();
+
+      expect(errors).toEqual([]);
+    } finally {
+      harness?.restore();
+      consoleSpy.mockRestore();
+      window.removeEventListener("error", onError);
+    }
+  }, 30000);
+
+  it("legacy void: error settles only the outstanding unsettled void request; a change-settled successor is immune", async () => {
+    const onCenter = vi.fn();
+    const errors = [];
+    const onError = (e) => errors.push(e.message || String(e.error || e));
+    window.addEventListener("error", onError);
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    let harness;
+    try {
+      const { container, canvas, mount } = mountViewport(roomDesign(), "fr10c:level_1", onCenter);
+      stubCapture(canvas, mount);
+      harness = installLockHarness(canvas, { legacy: true });
+      fireResize(1024, 640);
+      expect(await waitFor(() => centeredOn(onCenter, 120, 120))).toBe(true);
+
+      // Void A: the error is its only failure signal and
+      // settles it.
+      act(() => modeButton(container, "Walk").click());
+      act(() => lockPrompt(container).click());
+      expect(harness.requestCalls).toBe(1);
+      await harness.failWithErrorEvent();
+      expect(lockPrompt(container)?.textContent).toContain("Pointer lock unavailable");
+
+      // Void B starts and is settled by its change event
+      // (acquisition accepted).
+      act(() => lockPrompt(container).click());
+      expect(harness.requestCalls).toBe(2);
+      await harness.acquire();
+      expect(document.pointerLockElement).toBe(canvas);
+      expect(lockPrompt(container)).toBeFalsy();
+
+      // A stale second error now arrives: B was already settled
+      // by its change event, so the error settles nothing — the
+      // held lock stands untouched.
+      await harness.failWithErrorEvent();
+      expect(harness.exitCalls).toBe(0);
+      expect(document.pointerLockElement).toBe(canvas);
+      expect(lockPrompt(container)).toBeFalsy();
+      expect(container.textContent).not.toContain("Pointer lock unavailable");
+
+      // Consecutive genuine void failures still settle (the
+      // legacy path is retained, never wedged): exit, request
+      // C, its own error settles it as a failure.
+      await harness.browserExit();
+      expect(lockPrompt(container)?.textContent).toContain("Click to look around");
+      act(() => lockPrompt(container).click());
+      expect(harness.requestCalls).toBe(3);
+      await harness.failWithErrorEvent();
+      expect(lockPrompt(container)?.textContent).toContain("Pointer lock unavailable");
+
+      // And the next void request proceeds and acquires.
+      act(() => lockPrompt(container).click());
+      expect(harness.requestCalls).toBe(4);
+      await harness.acquire();
+      expect(document.pointerLockElement).toBe(canvas);
+      expect(lockPrompt(container)).toBeFalsy();
+
+      expect(errors).toEqual([]);
+    } finally {
+      harness?.restore();
+      consoleSpy.mockRestore();
+      window.removeEventListener("error", onError);
+    }
+  }, 30000);
+
+  it("pumped request failing for lack of user activation lands in the user-retryable state, no retry loop", async () => {
+    const onCenter = vi.fn();
+    const errors = [];
+    const onError = (e) => errors.push(e.message || String(e.error || e));
+    window.addEventListener("error", onError);
+    let harness;
+    try {
+      const { container, canvas, mount } = mountViewport(roomDesign(), "fr10d:level_1", onCenter);
+      stubCapture(canvas, mount);
+      harness = installLockHarness(canvas);
+      fireResize(1024, 640);
+      expect(await waitFor(() => centeredOn(onCenter, 120, 120))).toBe(true);
+
+      // A outstanding; Escape + reentry queues B. A's rejection
+      // pumps B — issued from a settlement callback, not a user
+      // gesture, so it may lack transient activation.
+      act(() => modeButton(container, "Walk").click());
+      act(() => lockPrompt(container).click());
+      act(() => {
+        window.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      });
+      act(() => modeButton(container, "Walk").click());
+      act(() => lockPrompt(container).click());
+      expect(harness.requestCalls).toBe(1);
+      await harness.settleReject(0);
+      expect(harness.requestCalls).toBe(2);
+
+      // B rejects (activation failure): same user-retryable
+      // state as a direct rejection — prompt present and
+      // clickable — and the native request count stays bounded
+      // (no automatic retry loop).
+      await harness.settleReject(1);
+      expect(lockPrompt(container)?.textContent).toContain("Pointer lock unavailable");
+      expect(harness.requestCalls).toBe(2);
+
+      // The user's click (a fresh gesture) retries and locks.
+      act(() => lockPrompt(container).click());
+      expect(harness.requestCalls).toBe(3);
+      await harness.acquireAndSettle(2);
+      expect(document.pointerLockElement).toBe(canvas);
+      expect(lockPrompt(container)).toBeFalsy();
+      expect(harness.requestCalls).toBe(3);
+
+      expect(errors).toEqual([]);
+    } finally {
+      harness?.restore();
+      window.removeEventListener("error", onError);
+    }
+  }, 30000);
+});

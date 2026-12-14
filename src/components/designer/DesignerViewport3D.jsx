@@ -1352,7 +1352,8 @@ export default function DesignerViewport3D({
   // lock landed to whichever generation was pending — a stale
   // settlement could release a newer valid lock. FR9 serializes
   // native requests: lockSlotRef is the single native-request
-  // slot ({ state: "outstanding" | "releasing", gen } or null).
+  // slot ({ state: "outstanding" | "releasing", gen, settlement }
+  // or null; settlement "promise" | "event" on outstanding slots).
   // A new intent while the slot is busy only updates
   // wantedLockGenRef; its native request issues when the slot
   // reconciles (terminal settlement: acquisition judged, promise
@@ -1360,7 +1361,19 @@ export default function DesignerViewport3D({
   // returns settle on the change/error events). With at most
   // one native request outstanding, any lock that lands is
   // attributable to that request alone, so a stale callback can
-  // never release a newer lock. Mode exit and hide never wait
+  // never release a newer lock. FR10 (FR9 verdict P2): the slot
+  // also records HOW its request settles — "promise" (modern
+  // requestPointerLock return value) or "event" (legacy void
+  // return). A promise-backed request emits TWO failure signals
+  // (rejection AND a generation-less pointerlockerror); settling
+  // it on the rejection pumps the next intent immediately, and
+  // the redundant error then arrived with the NEXT generation
+  // in the slot and settled that instead, leaving its native
+  // request outstanding without ownership. So a promise-backed
+  // request settles on its promise alone and its redundant
+  // error settles nothing; only an event-settled (void) request
+  // outstanding at the error's arrival — and not already
+  // settled by a change event — is settled by it. Mode exit and hide never wait
   // on the slot: they clear the intent and release a held lock
   // immediately; the outstanding request reconciles whenever it
   // settles. Component-level refs (not effect closures) so
@@ -1562,10 +1575,17 @@ export default function DesignerViewport3D({
     };
 
     // Terminal failure settlement (promise rejection,
-    // pointerlockerror, sync throw): free the slot, report
-    // failure only if this generation is still the standing
-    // intent (a stale rejection must not brand the next Walk
-    // entry "unavailable"), then issue any queued intent.
+    // pointerlockerror on an event-settled request, sync throw):
+    // free the slot, report failure only if this generation is
+    // still the standing intent (a stale rejection must not
+    // brand the next Walk entry "unavailable"), then issue any
+    // queued intent. A pumped request can fail for lack of
+    // transient user activation (the click that queued it is
+    // spent by the time it issues): it lands here exactly like
+    // a direct rejection — standing intent branded unavailable,
+    // prompt left clickable for a user retry, and no automatic
+    // retry loop (the pump only issues while an intent stands,
+    // and failure clears it).
     const settleRequestFailure = (gen) => {
       const slot = lockSlotRef.current;
       if (slot?.state !== "outstanding" || slot.gen !== gen) return;
@@ -1615,11 +1635,22 @@ export default function DesignerViewport3D({
     // Legacy browsers return undefined and signal failure via
     // pointerlockerror instead — the error listener below settles
     // the slot on that path too, so serialization never wedges.
+    // FR10: the slot records the settlement kind. It starts as
+    // "event" and is upgraded to "promise" synchronously when
+    // the call returns a promise — no event can interleave
+    // synchronous JS, so the kind is always settled before any
+    // pointerlockerror could be delivered. A promise-backed
+    // request then settles on its promise alone; the redundant
+    // pointerlockerror the browser also fires for it must not
+    // settle it early, nor the next generation pumped by its
+    // rejection.
     const issueNativeRequest = (gen) => {
-      lockSlotRef.current = { state: "outstanding", gen };
+      lockSlotRef.current = { state: "outstanding", gen, settlement: "event" };
       try {
         const pending = renderer.domElement.requestPointerLock();
         if (pending && typeof pending.then === "function") {
+          const slot = lockSlotRef.current;
+          if (slot?.state === "outstanding" && slot.gen === gen) slot.settlement = "promise";
           pending.then(
             () => onRequestResolved(gen),
             () => settleRequestFailure(gen),
@@ -1683,12 +1714,26 @@ export default function DesignerViewport3D({
     pointerLockControls.addEventListener("lock", onPointerLockChange);
     pointerLockControls.addEventListener("unlock", onPointerLockChange);
 
-    // Legacy failure signal (and a redundant one on the promise
-    // path, where the rejection settles first): with at most
-    // one request outstanding, the error is attributable to it.
+    // Legacy failure signal. Attribution rule (FR10): the
+    // generation-less error settles ONLY a currently-outstanding
+    // request that is awaiting event settlement (legacy void
+    // return) and has not already been settled by a change
+    // event — a change-settled request is no longer outstanding,
+    // so its slot state already fences it. A promise-backed
+    // request is never settled here: its error is the redundant
+    // second signal of a request whose promise is the sole
+    // settlement authority, and attributing it to whatever
+    // generation occupies the slot at arrival is exactly the
+    // FR9 P2 (rejection settles A, pumps B, A's error settles
+    // B). For void requests the attribution is sound by
+    // serialization: at most one native request is outstanding,
+    // a void request emits exactly one failure signal, and
+    // signals arrive in request order — an error arriving while
+    // void request B is outstanding is B's own, never a leftover
+    // from A (A's single signal was consumed settling A).
     const onPointerLockError = () => {
       const slot = lockSlotRef.current;
-      if (slot?.state === "outstanding") settleRequestFailure(slot.gen);
+      if (slot?.state === "outstanding" && slot.settlement === "event") settleRequestFailure(slot.gen);
     };
     renderer.domElement.ownerDocument.addEventListener("pointerlockerror", onPointerLockError);
 
