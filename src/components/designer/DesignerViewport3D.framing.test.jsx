@@ -20,6 +20,16 @@
 //    in Walk/Fly (orbitControlsEnabledFor), drags end on hide, and
 //    first-person presses never reach OrbitControls.
 //
+// Fix round 6 (FR5 verdict P2 + advisories): the "not framed yet"
+// state was null, which is also the omitted-autoFitKey identity —
+// null !== null is false, so an omitted-key viewport never framed
+// its first non-empty build. A distinct UNFRAMED sentinel restores
+// the once-per-mount fallback. Drag-end restores now go through
+// orbitControlsEnabledFor (never a bare true), the app pointer
+// handlers return early while the pane is hidden, and the escape
+// fixture covers visible-to-hidden active drags, not only a
+// starts-hidden pane.
+//
 // The viewport needs a WebGL context jsdom lacks, so THREE's
 // WebGLRenderer/PMREMGenerator are stubbed; everything else (scene
 // build, OrbitControls, framing math) is the real code. Camera
@@ -248,6 +258,38 @@ describe("identity-keyed framing (mounted viewport)", () => {
     expect(onCenter.mock.calls.length).toBe(0);
   }, 30000);
 
+  it("omitted autoFitKey: empty-to-nonempty frames exactly once, later designs keep the mount framing", async () => {
+    const onCenter = vi.fn();
+    // autoFitKey omitted (undefined -> the null default identity).
+    const { root } = mountViewport(createEmptyDesign("empty"), undefined, onCenter);
+    fireResize(1024, 640);
+    // The empty build commits with no floor: nothing frames.
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 2500));
+    });
+    expect(centeredOn(onCenter, 120, 120)).toBe(false);
+
+    // First non-empty build, key still omitted: must frame (FR5 P2 —
+    // the null sentinel collided with the omitted identity, so this
+    // never fired and the once-per-mount fallback was dead).
+    onCenter.mockClear();
+    act(() => {
+      root.render(viewportEl(roomDesign(), undefined, onCenter));
+    });
+    expect(await waitFor(() => centeredOn(onCenter, 120, 120))).toBe(true);
+
+    // Same omitted identity: even a replaced design does not
+    // re-frame — framing happened once for this mount.
+    onCenter.mockClear();
+    act(() => {
+      root.render(viewportEl(plotDesign(), undefined, onCenter));
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 2500));
+    });
+    expect(onCenter.mock.calls.length).toBe(0);
+  }, 30000);
+
   it("escape mid-build: hide before the build commits, stray pointer input throws nothing, framing still lands on show", async () => {
     const onCenter = vi.fn();
     const errors = [];
@@ -271,6 +313,98 @@ describe("identity-keyed framing (mounted viewport)", () => {
       // Show again: the build commits and framing lands.
       fireResize(1024, 640);
       expect(await waitFor(() => centeredOn(onCenter, 3918, 2710.5))).toBe(true);
+      expect(errors).toEqual([]);
+    } finally {
+      window.removeEventListener("error", onError);
+    }
+  }, 30000);
+
+  it("visible-to-hidden mid-drag: active Orbit and gizmo drags end cleanly, controls inert while hidden, restored on show", async () => {
+    const onCenter = vi.fn();
+    const errors = [];
+    const onError = (e) => errors.push(e.message || String(e.error || e));
+    window.addEventListener("error", onError);
+    try {
+      const { canvas, mount } = mountViewport(roomDesign(), "proj-d:level_1", onCenter);
+      // jsdom lacks pointer capture; stub it so OrbitControls can
+      // hold a real active drag (the app's own capture calls are
+      // already try/caught).
+      for (const el of [canvas, mount]) {
+        el.setPointerCapture = () => {};
+        el.releasePointerCapture = () => {};
+        el.hasPointerCapture = () => false;
+      }
+      // OrbitControls scales pan/rotate by domElement.clientHeight,
+      // which jsdom reports as 0 (NaN target) — give the canvas the
+      // same real size the mount already gets.
+      Object.defineProperty(canvas, "clientWidth", { value: 1024, configurable: true });
+      Object.defineProperty(canvas, "clientHeight", { value: 640, configurable: true });
+      fireResize(1024, 640);
+      expect(await waitFor(() => centeredOn(onCenter, 120, 120))).toBe(true);
+
+      const pointer = (type, init) => new window.PointerEvent(type, { bubbles: true, ...init });
+      const panDrag = (pointerId) => {
+        canvas.dispatchEvent(pointer("pointerdown", { pointerId, button: 2, buttons: 2, clientX: 512, clientY: 320 }));
+        canvas.dispatchEvent(pointer("pointermove", { pointerId, button: 2, buttons: 2, clientX: 612, clientY: 320 }));
+        canvas.dispatchEvent(pointer("pointerup", { pointerId, button: 2, buttons: 0, clientX: 612, clientY: 320 }));
+      };
+      const panned = () =>
+        onCenter.mock.calls.some((c) => Math.abs(c[0].x - 120) > 5 || Math.abs(c[0].y - 120) > 5);
+
+      // Controls live while visible: a right-drag pan moves the target.
+      onCenter.mockClear();
+      act(() => panDrag(1));
+      expect(await waitFor(panned)).toBe(true);
+
+      // Start another pan drag and hide MID-DRAG (escape to 2D with
+      // the pointer still down and captured).
+      act(() => {
+        canvas.dispatchEvent(pointer("pointerdown", { pointerId: 2, button: 2, buttons: 2, clientX: 512, clientY: 320 }));
+        canvas.dispatchEvent(pointer("pointermove", { pointerId: 2, button: 2, buttons: 2, clientX: 562, clientY: 320 }));
+      });
+      fireResize(0, 0);
+      // Late move/up for the interrupted pointer: no throw, no errors.
+      act(() => {
+        canvas.dispatchEvent(pointer("pointermove", { pointerId: 2, button: 2, buttons: 2, clientX: 662, clientY: 320 }));
+        canvas.dispatchEvent(pointer("pointerup", { pointerId: 2, button: 2, buttons: 0, clientX: 662, clientY: 320 }));
+      });
+      // Let the interrupted drag's already-queued pan land before
+      // measuring: the assertion below is that a FRESH pan attempt
+      // while hidden moves nothing.
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 400));
+      });
+      // Controls inert while hidden: a fresh pan attempt moves nothing.
+      onCenter.mockClear();
+      act(() => panDrag(3));
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 400));
+      });
+      expect(onCenter.mock.calls.length).toBe(0);
+
+      // Show: controls restored — pan works again.
+      fireResize(1024, 640);
+      onCenter.mockClear();
+      act(() => panDrag(4));
+      expect(await waitFor(panned)).toBe(true);
+
+      // Gizmo drag interrupted by a hide: press inside the ViewCube
+      // box (top-right at 1024x640: left 922, top 12, size 90), drag,
+      // hide, release. The drag's cleanup must not leave controls
+      // stuck disabled or wrongly enabled — after show, pan works.
+      act(() => {
+        canvas.dispatchEvent(pointer("pointerdown", { pointerId: 5, button: 0, buttons: 1, clientX: 967, clientY: 57 }));
+        canvas.dispatchEvent(pointer("pointermove", { pointerId: 5, button: 0, buttons: 1, clientX: 987, clientY: 57 }));
+      });
+      fireResize(0, 0);
+      act(() => {
+        canvas.dispatchEvent(pointer("pointerup", { pointerId: 5, button: 0, buttons: 0, clientX: 987, clientY: 57 }));
+      });
+      fireResize(1024, 640);
+      onCenter.mockClear();
+      act(() => panDrag(6));
+      expect(await waitFor(panned)).toBe(true);
+
       expect(errors).toEqual([]);
     } finally {
       window.removeEventListener("error", onError);

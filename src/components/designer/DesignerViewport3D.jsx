@@ -143,6 +143,17 @@ export function orbitControlsEnabledFor(mode, paneVisible) {
   return paneVisible === true && (mode === "orbit" || mode === "dollhouse");
 }
 
+/**
+ * "Camera not framed yet" marker for framedForKeyRef. It must be a
+ * value no autoFitKey can equal: null cannot serve, because null is
+ * also the omitted-autoFitKey identity — with null as the initial
+ * state, the commit check `framedForKey !== buildAutoFitKey` is
+ * false for an omitted key (null !== null), so the first non-empty
+ * build would never frame and the documented once-per-mount
+ * fallback would silently never fire (FR5 verdict P2).
+ */
+const UNFRAMED = Symbol("unframed");
+
 // ---- Walk / Fly / Dollhouse camera modes ----
 //
 // Orbit (existing) and Dollhouse both drive the camera through OrbitControls;
@@ -1164,13 +1175,15 @@ export default function DesignerViewport3D({
   const highlightedRef = useRef([]); // [{ mesh, originalMaterial }]
   const tierRef = useRef(TIERS.balanced);
   const tierNameRef = useRef("balanced");
-  // The autoFitKey identity the camera was last framed for (null = not
-  // framed yet). Framing re-runs when a commit's identity differs —
-  // a replaced design frames on its own bounds instead of inheriting
-  // the previous design's camera (the sky-only default view on the
-  // FCCU plot plan: framed once for a prior design near the origin,
-  // never re-framed for the plot plan thousands of inches away).
-  const framedForKeyRef = useRef(null);
+  // The autoFitKey identity the camera was last framed for (UNFRAMED =
+  // not framed yet; null is a real identity — the omitted-key
+  // once-per-mount fallback — so it cannot double as "not framed").
+  // Framing re-runs when a commit's identity differs — a replaced
+  // design frames on its own bounds instead of inheriting the
+  // previous design's camera (the sky-only default view on the FCCU
+  // plot plan: framed once for a prior design near the origin, never
+  // re-framed for the plot plan thousands of inches away).
+  const framedForKeyRef = useRef(UNFRAMED);
   // Whether the pane currently has a real size (ResizeObserver). Drives
   // OrbitControls enablement: controls must be inert while hidden so
   // a late pointer event can never reach three.js's unguarded
@@ -1734,6 +1747,12 @@ export default function DesignerViewport3D({
     // listener on the canvas, so an entity drag can claim the gesture
     // (stopPropagation) before the camera starts orbiting.
     const onPointerDown = (e) => {
+      // Hidden pane: the ResizeObserver is asynchronous, so a late
+      // event can arrive after a hide was processed. In-flight drags
+      // were already ended by endActiveDragsOnHide, so returning
+      // loses no cleanup — and no gesture (or pointer-lock request)
+      // may start on a hidden pane.
+      if (!paneVisibleRef.current) return;
       // Walk/Fly are navigation-only: no entity picking or dragging while
       // first-person controls are active. A click either requests pointer
       // lock (mouse-look starts) or, if already locked, does nothing — the
@@ -1785,6 +1804,7 @@ export default function DesignerViewport3D({
       e.stopPropagation();
     };
     const onPointerMove = (e) => {
+      if (!paneVisibleRef.current) return;
       if (cameraModeRef.current === "walk" || cameraModeRef.current === "fly") return;
       if (gizmoDragRef.current) {
         const gd = gizmoDragRef.current;
@@ -1822,11 +1842,15 @@ export default function DesignerViewport3D({
         // already released (or never captured); nothing to undo
       }
       dragRef.current = null;
-      controls.enabled = true;
+      // Restore through the helper, never a bare true: a drag ending
+      // after a hide or mode change must not re-enable controls the
+      // helper says stay inert (FR5 verdict advisory).
+      controls.enabled = orbitControlsEnabledFor(cameraModeRef.current, paneVisibleRef.current);
       e.stopPropagation();
       return true;
     };
     const onPointerUp = (e) => {
+      if (!paneVisibleRef.current) return;
       if (cameraModeRef.current === "walk" || cameraModeRef.current === "fly") return;
       if (gizmoDragRef.current) {
         const gd = gizmoDragRef.current;
@@ -1836,7 +1860,7 @@ export default function DesignerViewport3D({
         } catch {
           // already released (or never captured); nothing to undo
         }
-        controls.enabled = true;
+        controls.enabled = orbitControlsEnabledFor(cameraModeRef.current, paneVisibleRef.current);
         if (!gd.moved) applyGizmoAction(gd.action);
         e.stopPropagation();
         return;
@@ -1854,10 +1878,11 @@ export default function DesignerViewport3D({
       }
     };
     const onPointerCancel = (e) => {
+      if (!paneVisibleRef.current) return;
       pressAt = null;
       if (gizmoDragRef.current) {
         gizmoDragRef.current = null;
-        controls.enabled = true;
+        controls.enabled = orbitControlsEnabledFor(cameraModeRef.current, paneVisibleRef.current);
       }
       endEntityDrag(e);
     };
@@ -1990,7 +2015,7 @@ export default function DesignerViewport3D({
       }
       highlightedRef.current = [];
       registryRef.current = new Map();
-      framedForKeyRef.current = null;
+      framedForKeyRef.current = UNFRAMED;
       envRT?.dispose();
       pmrem?.dispose();
       releaseTextureCaches();
