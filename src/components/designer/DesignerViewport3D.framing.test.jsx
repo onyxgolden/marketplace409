@@ -30,6 +30,18 @@
 // fixture covers visible-to-hidden active drags, not only a
 // starts-hidden pane.
 //
+// Fix round 8 (FR7 verdict P2): requestPointerLock resolves
+// asynchronously, and FR7 fenced only rejection — a delayed lock
+// SUCCESS landing after Escape/hide/mode-switch was accepted
+// unconditionally, trapping the cursor in a mode the user had
+// left. Requests now carry a generation token; mode changes and
+// hides invalidate the pending generation, and the acquisition
+// handler releases a lock that no longer answers a pending
+// generation in a state that wants it. The FR8 tests drive real
+// delayed acquisitions through PointerLockControls (stubbed
+// document.pointerLockElement + pointerlockchange), which the
+// FR7 rejecting fixture never exercised.
+//
 // The viewport needs a WebGL context jsdom lacks, so THREE's
 // WebGLRenderer/PMREMGenerator are stubbed; everything else (scene
 // build, OrbitControls, framing math) is the real code. Camera
@@ -635,6 +647,280 @@ describe("FR7 Walk mode can always be left", () => {
 
       expect(errors).toEqual([]);
     } finally {
+      window.removeEventListener("error", onError);
+    }
+  }, 30000);
+});
+
+// ---- Fix round 8 (FR7 verdict P2, delayed pointer-lock acquisition) ----
+//
+// requestPointerLock settles asynchronously. FR7 caught rejection
+// only and accepted every acquisition, so a success landing after
+// Escape/hide trapped the cursor. FR8 fences acquisition with a
+// request generation: mode changes and hides invalidate the
+// pending generation, and a lock that no longer answers a pending
+// generation (or lands in a mode/visibility that does not want
+// it) is released on the spot. These tests drive delayed
+// acquisitions through the real PointerLockControls listener via
+// a stubbed document.pointerLockElement — the success race the
+// FR7 rejecting fixture could not reach. Each delayed-success
+// case fails against FR7 source (no exitPointerLock, lock
+// retained).
+
+describe("FR8 delayed pointer-lock acquisition fence", () => {
+  const modeButton = (container, label) =>
+    [...container.querySelectorAll("button")].find((b) => b.textContent === label);
+  const lockPrompt = (container) =>
+    [...container.querySelectorAll("button")].find(
+      (b) => b.textContent.includes("Click to look around") || b.textContent.includes("Pointer lock unavailable"),
+    );
+
+  // Controllable pointer-lock environment: requestPointerLock
+  // returns deferred promises the test settles by hand;
+  // acquire() performs the browser's half of a successful lock
+  // (pointerLockElement set + pointerlockchange, which drives
+  // PointerLockControls' real listener); exitPointerLock records
+  // releases and performs the browser's unlock half.
+  function installLockHarness(canvas) {
+    let lockEl = null;
+    let exitCalls = 0;
+    const deferreds = [];
+    Object.defineProperty(document, "pointerLockElement", {
+      configurable: true,
+      get: () => lockEl,
+    });
+    document.exitPointerLock = () => {
+      exitCalls += 1;
+      if (lockEl) {
+        lockEl = null;
+        // Browsers queue pointerlockchange asynchronously;
+        // dispatching it synchronously here would nest inside
+        // PointerLockControls' lock dispatch, which sets
+        // isLocked=true only AFTER dispatching — the nested
+        // unlock would be overwritten and isLocked would stick
+        // true. A microtask models the real ordering.
+        queueMicrotask(() => document.dispatchEvent(new window.Event("pointerlockchange")));
+      }
+    };
+    canvas.requestPointerLock = () => {
+      let resolve;
+      let reject;
+      const promise = new Promise((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      deferreds.push({ resolve, reject });
+      return promise;
+    };
+    return {
+      deferreds,
+      get exitCalls() {
+        return exitCalls;
+      },
+      async acquireAndSettle() {
+        await act(async () => {
+          lockEl = canvas;
+          document.dispatchEvent(new window.Event("pointerlockchange"));
+          deferreds[deferreds.length - 1].resolve();
+          await new Promise((r) => setTimeout(r, 20));
+        });
+      },
+      async rejectLatest() {
+        await act(async () => {
+          deferreds[deferreds.length - 1].reject(new Error("WrongDocumentError"));
+          await new Promise((r) => setTimeout(r, 20));
+        });
+      },
+      restore() {
+        delete document.pointerLockElement;
+        // jsdom has no native exitPointerLock; leave a harmless
+        // stub so the viewport's unmount cleanup (which unlocks
+        // a still-held lock) cannot throw after restore.
+        document.exitPointerLock = () => {};
+      },
+    };
+  }
+
+  function stubCapture(canvas, mount) {
+    for (const el of [canvas, mount]) {
+      el.setPointerCapture = () => {};
+      el.releasePointerCapture = () => {};
+      el.hasPointerCapture = () => false;
+    }
+    Object.defineProperty(canvas, "clientWidth", { value: 1024, configurable: true });
+    Object.defineProperty(canvas, "clientHeight", { value: 640, configurable: true });
+  }
+
+  const pointer = (type, init) => new window.PointerEvent(type, { bubbles: true, ...init });
+  const panDrag = (canvas, pointerId) => {
+    canvas.dispatchEvent(pointer("pointerdown", { pointerId, button: 2, buttons: 2, clientX: 512, clientY: 320 }));
+    canvas.dispatchEvent(pointer("pointermove", { pointerId, button: 2, buttons: 2, clientX: 612, clientY: 320 }));
+    canvas.dispatchEvent(pointer("pointerup", { pointerId, button: 2, buttons: 0, clientX: 612, clientY: 320 }));
+  };
+  const pannedFrom120 = (onCenter) =>
+    onCenter.mock.calls.some((c) => Math.abs(c[0].x - 120) > 5 || Math.abs(c[0].y - 120) > 5);
+
+  it("Escape to Orbit before a delayed acquisition resolves: lock released, Orbit controls live, no trap", async () => {
+    const onCenter = vi.fn();
+    const errors = [];
+    const onError = (e) => errors.push(e.message || String(e.error || e));
+    window.addEventListener("error", onError);
+    let harness;
+    try {
+      const { container, canvas, mount } = mountViewport(roomDesign(), "fr8a:level_1", onCenter);
+      stubCapture(canvas, mount);
+      harness = installLockHarness(canvas);
+      fireResize(1024, 640);
+      expect(await waitFor(() => centeredOn(onCenter, 120, 120))).toBe(true);
+
+      // Enter Walk and request lock; the request stays in flight.
+      act(() => modeButton(container, "Walk").click());
+      expect(lockPrompt(container)).toBeTruthy();
+      act(() => lockPrompt(container).click());
+      expect(harness.deferreds.length).toBe(1);
+
+      // Escape leaves Walk BEFORE the acquisition lands.
+      act(() => {
+        window.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      });
+      expect(modeButton(container, "Orbit").getAttribute("aria-pressed")).toBe("true");
+
+      // The delayed success lands in Orbit: it must be released,
+      // never accepted.
+      await harness.acquireAndSettle();
+      expect(harness.exitCalls).toBe(1);
+      expect(document.pointerLockElement).toBeNull();
+      expect(modeButton(container, "Orbit").getAttribute("aria-pressed")).toBe("true");
+
+      // Orbit controls restored: a pan drag moves the target.
+      onCenter.mockClear();
+      act(() => panDrag(canvas, 11));
+      expect(await waitFor(() => pannedFrom120(onCenter))).toBe(true);
+
+      expect(errors).toEqual([]);
+    } finally {
+      harness?.restore();
+      window.removeEventListener("error", onError);
+    }
+  }, 30000);
+
+  it("hide before a delayed acquisition resolves: lock released; re-lock after show is retained", async () => {
+    const onCenter = vi.fn();
+    const errors = [];
+    const onError = (e) => errors.push(e.message || String(e.error || e));
+    window.addEventListener("error", onError);
+    let harness;
+    try {
+      const { container, canvas, mount } = mountViewport(roomDesign(), "fr8b:level_1", onCenter);
+      stubCapture(canvas, mount);
+      harness = installLockHarness(canvas);
+      fireResize(1024, 640);
+      expect(await waitFor(() => centeredOn(onCenter, 120, 120))).toBe(true);
+
+      act(() => modeButton(container, "Walk").click());
+      act(() => lockPrompt(container).click());
+      expect(harness.deferreds.length).toBe(1);
+
+      // Hide (switch to 2D) while the request is in flight, then
+      // the acquisition lands: released, not accepted hidden.
+      fireResize(0, 0);
+      await harness.acquireAndSettle();
+      expect(harness.exitCalls).toBe(1);
+      expect(document.pointerLockElement).toBeNull();
+
+      // Show again: still Walk, prompt back (not locked), and a
+      // fresh request that lands while visible is retained.
+      fireResize(1024, 640);
+      expect(modeButton(container, "Walk").getAttribute("aria-pressed")).toBe("true");
+      expect(lockPrompt(container)?.textContent).toContain("Click to look around");
+      act(() => lockPrompt(container).click());
+      expect(harness.deferreds.length).toBe(2);
+      await harness.acquireAndSettle();
+      expect(harness.exitCalls).toBe(1);
+      expect(document.pointerLockElement).toBe(canvas);
+      expect(lockPrompt(container)).toBeFalsy();
+
+      expect(errors).toEqual([]);
+    } finally {
+      harness?.restore();
+      window.removeEventListener("error", onError);
+    }
+  }, 30000);
+
+  it("acquisition while still in Walk and visible is retained (normal path unchanged)", async () => {
+    const onCenter = vi.fn();
+    const errors = [];
+    const onError = (e) => errors.push(e.message || String(e.error || e));
+    window.addEventListener("error", onError);
+    let harness;
+    try {
+      const { container, canvas, mount } = mountViewport(roomDesign(), "fr8c:level_1", onCenter);
+      stubCapture(canvas, mount);
+      harness = installLockHarness(canvas);
+      fireResize(1024, 640);
+      expect(await waitFor(() => centeredOn(onCenter, 120, 120))).toBe(true);
+
+      act(() => modeButton(container, "Walk").click());
+      act(() => lockPrompt(container).click());
+      await harness.acquireAndSettle();
+      expect(harness.exitCalls).toBe(0);
+      expect(document.pointerLockElement).toBe(canvas);
+      expect(lockPrompt(container)).toBeFalsy();
+
+      // Escape (the press that reaches the page after the
+      // browser's own lock-exit) switches to Orbit and releases.
+      act(() => {
+        window.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      });
+      expect(modeButton(container, "Orbit").getAttribute("aria-pressed")).toBe("true");
+      expect(harness.exitCalls).toBe(1);
+      expect(document.pointerLockElement).toBeNull();
+
+      // Orbit pan live after the round trip.
+      onCenter.mockClear();
+      act(() => panDrag(canvas, 12));
+      expect(await waitFor(() => pannedFrom120(onCenter))).toBe(true);
+
+      expect(errors).toEqual([]);
+    } finally {
+      harness?.restore();
+      window.removeEventListener("error", onError);
+    }
+  }, 30000);
+
+  it("stale rejection after leaving Walk does not brand the next Walk entry unavailable", async () => {
+    const onCenter = vi.fn();
+    const errors = [];
+    const onError = (e) => errors.push(e.message || String(e.error || e));
+    window.addEventListener("error", onError);
+    let harness;
+    try {
+      const { container, canvas, mount } = mountViewport(roomDesign(), "fr8d:level_1", onCenter);
+      stubCapture(canvas, mount);
+      harness = installLockHarness(canvas);
+      fireResize(1024, 640);
+      expect(await waitFor(() => centeredOn(onCenter, 120, 120))).toBe(true);
+
+      // Request in Walk, leave via Escape, THEN the request
+      // rejects: the stale rejection is fenced.
+      act(() => modeButton(container, "Walk").click());
+      act(() => lockPrompt(container).click());
+      act(() => {
+        window.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      });
+      expect(modeButton(container, "Orbit").getAttribute("aria-pressed")).toBe("true");
+      await harness.rejectLatest();
+
+      // Re-enter Walk: the prompt offers lock, not the failure
+      // state (a rejection while still in Walk still lands in
+      // "Pointer lock unavailable" — covered by the FR7 test).
+      act(() => modeButton(container, "Walk").click());
+      expect(lockPrompt(container)?.textContent).toContain("Click to look around");
+      expect(container.textContent).not.toContain("Pointer lock unavailable");
+
+      expect(errors).toEqual([]);
+    } finally {
+      harness?.restore();
       window.removeEventListener("error", onError);
     }
   }, 30000);

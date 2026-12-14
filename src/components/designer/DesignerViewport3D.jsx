@@ -1336,6 +1336,22 @@ export default function DesignerViewport3D({
   const pointerLockControlsRef = useRef(null);
   const [pointerLocked, setPointerLocked] = useState(false);
   const pointerLockedRef = useRef(false);
+  // Pointer-lock acquisition fence (FR8, FR7 verdict P2):
+  // requestPointerLock resolves asynchronously, so a lock can land
+  // AFTER the user already left Walk/Fly (Escape, mode switch) or
+  // hid the pane — accepting it would trap the cursor in a mode
+  // the user exited. Every request takes a generation token;
+  // pendingLockGenRef holds the generation still awaiting
+  // acquisition, acceptedLockGenRef the generation of the lock
+  // currently held. Any mode change or hide invalidates the
+  // pending generation, and the acquisition handler releases a
+  // lock whose generation is no longer pending (or whose mode /
+  // visibility no longer wants it) instead of accepting it.
+  // Component-level refs (not effect closures) so setCameraMode,
+  // defined outside the setup effect, can invalidate too.
+  const lockGenRef = useRef(0);
+  const pendingLockGenRef = useRef(null);
+  const acceptedLockGenRef = useRef(null);
   const moveStateRef = useRef({ forward: false, backward: false, left: false, right: false, up: false, down: false });
   const flyVelocityRef = useRef({ forward: 0, right: 0, up: 0 });
   const sprintHeldSinceMsRef = useRef(null); // performance.now() timestamp Space was last pressed, or null while released
@@ -1464,14 +1480,50 @@ export default function DesignerViewport3D({
     const pointerLockControls = new PointerLockControls(camera, renderer.domElement);
     pointerLockControlsRef.current = pointerLockControls;
     const onPointerLockChange = () => {
-      const locked = pointerLockControls.isLocked;
-      pointerLockedRef.current = locked;
-      setPointerLocked(locked);
-      if (locked) setLockFailed(false);
+      // Authoritative acquisition state is the document's lock
+      // element, not event ordering (FR8): PointerLockControls
+      // dispatches lock/unlock BEFORE assigning isLocked, so
+      // reading isLocked inside this handler observes the
+      // pre-transition value — the fence below must judge the
+      // element the browser actually locked.
+      const locked = renderer.domElement.ownerDocument.pointerLockElement === renderer.domElement;
+      if (locked) {
+        // Eligibility fence on actual acquisition: accept only if
+        // this lock answers a request generation that is still
+        // pending AND the current state still wants it (Walk/Fly,
+        // pane visible). A delayed success landing after Escape,
+        // a mode switch, or a hide finds its generation
+        // invalidated — release it immediately and never mark the
+        // pane locked, so the cursor is never trapped in a mode
+        // the user already left. The unlock event that follows
+        // the release resets first-person input state.
+        const gen = pendingLockGenRef.current;
+        const mode = cameraModeRef.current;
+        const eligible = gen !== null && (mode === "walk" || mode === "fly") && paneVisibleRef.current;
+        if (!eligible) {
+          try {
+            pointerLockControls.unlock();
+          } catch {
+            // exitPointerLock unavailable — nothing else can
+            // release it from here; never throw out of the
+            // lock path.
+          }
+          return;
+        }
+        pendingLockGenRef.current = null;
+        acceptedLockGenRef.current = gen;
+        pointerLockedRef.current = true;
+        setPointerLocked(true);
+        setLockFailed(false);
+        return;
+      }
+      acceptedLockGenRef.current = null;
+      pointerLockedRef.current = false;
+      setPointerLocked(false);
       // See resetFirstPersonInputState's own doc comment: losing lock while
       // still in Walk/Fly can't rely on a matching keyup ever arriving for
       // whatever was held.
-      if (!locked) resetFirstPersonInputState(moveStateRef, flyVelocityRef, sprintHeldSinceMsRef);
+      resetFirstPersonInputState(moveStateRef, flyVelocityRef, sprintHeldSinceMsRef);
     };
     pointerLockControls.addEventListener("lock", onPointerLockChange);
     pointerLockControls.addEventListener("unlock", onPointerLockChange);
@@ -1487,13 +1539,57 @@ export default function DesignerViewport3D({
     // lock is unavailable while mode switching stays reachable.
     const requestLock = () => {
       if (pointerLockControls.isLocked) return;
+      // Never even ask from a state that would reject the
+      // acquisition: first-person mode + visible pane only.
+      const mode = cameraModeRef.current;
+      if ((mode !== "walk" && mode !== "fly") || !paneVisibleRef.current) return;
+      // Generation token for this request (FR8 fence): a newer
+      // request supersedes it; a mode change or hide invalidates
+      // it. Both promise outcomes are fenced against it, so a
+      // stale settlement can neither mark lock unavailable nor
+      // leave a late acquisition standing.
+      const gen = ++lockGenRef.current;
+      pendingLockGenRef.current = gen;
       try {
         const pending = renderer.domElement.requestPointerLock();
-        if (pending && typeof pending.catch === "function") {
-          pending.catch(() => setLockFailed(true));
+        if (pending && typeof pending.then === "function") {
+          pending.then(
+            () => {
+              // Belt for a success whose lock event has not been
+              // judged yet: if this generation was invalidated
+              // (not pending, not the accepted one) and the
+              // canvas somehow holds the lock, release it. The
+              // acquisition handler is the primary fence; this
+              // only fires when it has not consumed the lock.
+              if (
+                pendingLockGenRef.current !== gen &&
+                acceptedLockGenRef.current !== gen &&
+                renderer.domElement.ownerDocument.pointerLockElement === renderer.domElement
+              ) {
+                try {
+                  pointerLockControls.unlock();
+                } catch {
+                  // never throw out of the lock path
+                }
+              }
+            },
+            () => {
+              // Only a still-pending generation may report
+              // failure: a rejection landing after the user left
+              // Walk/Fly must not brand the next Walk entry
+              // "unavailable".
+              if (pendingLockGenRef.current === gen) {
+                pendingLockGenRef.current = null;
+                setLockFailed(true);
+              }
+            },
+          );
         }
       } catch {
-        setLockFailed(true);
+        if (pendingLockGenRef.current === gen) {
+          pendingLockGenRef.current = null;
+          setLockFailed(true);
+        }
       }
     };
     requestLockRef.current = requestLock;
@@ -2145,6 +2241,20 @@ export default function DesignerViewport3D({
         // InvalidStateErrors). Drags end here, not on some later
         // pointerup that may never arrive.
         endActiveDragsOnHide();
+        // A hide ends any pointer-lock session (FR8 fence): an
+        // acquisition still in flight is invalidated so its late
+        // success is released, not accepted into a hidden pane;
+        // a lock already held is released now rather than left
+        // to whatever the browser does with a display:none
+        // element. The unlock event resets input state.
+        pendingLockGenRef.current = null;
+        if (pointerLockControls.isLocked) {
+          try {
+            pointerLockControls.unlock();
+          } catch {
+            // never throw out of the lock path
+          }
+        }
         controls.enabled = false;
         // Fix round 1 (PR #850, verdict P1): a hide discards any pending
         // first-frame generation, so a stale callback can never clear a
@@ -2221,6 +2331,9 @@ export default function DesignerViewport3D({
       window.removeEventListener("keyup", onKeyUp, true);
       pointerLockControls.removeEventListener("lock", onPointerLockChange);
       pointerLockControls.removeEventListener("unlock", onPointerLockChange);
+      // Fence any request still in flight: its late settlement
+      // finds no pending generation and touches nothing.
+      pendingLockGenRef.current = null;
       if (pointerLockControls.isLocked) pointerLockControls.unlock();
       pointerLockControls.dispose();
       pointerLockControlsRef.current = null;
@@ -2945,6 +3058,13 @@ export default function DesignerViewport3D({
   // re-entering later (or switching to Orbit) never inherits stale motion.
   const setCameraMode = (mode) => {
     if (mode === cameraModeRef.current) return;
+    // Any mode change invalidates a pointer-lock request still
+    // awaiting acquisition (FR8 fence): a delayed success must
+    // not land in the incoming mode — Escape to Orbit, a
+    // Walk<->Fly switch, and button switches all pass through
+    // here. A lock already held is released below when leaving
+    // first person.
+    pendingLockGenRef.current = null;
     const wasFirstPerson = cameraModeRef.current === "walk" || cameraModeRef.current === "fly";
     if (wasFirstPerson) {
       resetFirstPersonInputState(moveStateRef, flyVelocityRef, sprintHeldSinceMsRef);
