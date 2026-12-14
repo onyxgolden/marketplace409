@@ -484,22 +484,38 @@ export function renderMeetingControls(container, deps = {}) {
       recordAttemptPending = false;
       return;
     }
-    // PR #884 FR4: the residual half of the P1 this closes — `devices`
-    // above is fetched FRESH, but `attemptBound`/`attemptInvalidated`
-    // were snapshotted BEFORE this enumeration await, and a
-    // devicechange landing and settling its own revalidation entirely
-    // during that await (queued onto pendingDeviceProof, which was
-    // already resolved by the time we got here, so it runs and settles
-    // on its own, unobserved by anything this attempt is still
-    // awaiting) can latch testResultInvalidated / null out
-    // boundTestResult without this attempt ever seeing it — the fresh
-    // devices list alone does not carry that latched state. Evaluating
-    // preflight against the stale snapshot in that case can authorize a
-    // binding the live state has already invalidated. Re-check both
-    // against what they were at the snapshot; any change during this
-    // await means the ground moved and this attempt is no longer
-    // trustworthy — abort it rather than reason from stale evidence.
-    if (boundTestResult !== attemptBound || testResultInvalidated !== attemptInvalidated) {
+    // PR #884 FR4: `devices` above is fetched FRESH, but
+    // `attemptBound`/`attemptInvalidated` were snapshotted BEFORE this
+    // enumeration await, and a devicechange landing and settling its
+    // own revalidation entirely during that await (queued onto
+    // pendingDeviceProof, which was already resolved by the time we
+    // got here, so it runs and settles on its own, unobserved by
+    // anything this attempt is still awaiting) can latch
+    // testResultInvalidated / null out boundTestResult without this
+    // attempt ever seeing it — the fresh devices list alone does not
+    // carry that latched state. Evaluating preflight against the stale
+    // snapshot in that case can authorize a binding the live state has
+    // already invalidated. Re-check both against what they were at the
+    // snapshot; any change during this await means the ground moved
+    // and this attempt is no longer trustworthy — abort it rather than
+    // reason from stale evidence.
+    //
+    // PR #884 FR5: that re-check alone still misses a devicechange that
+    // QUEUES its own revalidation during this very await without
+    // SETTLING it before listCurrentDevices() resolves —
+    // `pendingDeviceProof` gets reassigned to a freshly chained promise
+    // (see queueDeviceProof), but the revalidation itself is still
+    // pending, so `boundTestResult`/`testResultInvalidated` above have
+    // not changed YET and the re-check sees no difference. The promise
+    // identity itself is the earlier signal: if `pendingDeviceProof` no
+    // longer `===` the stable value this attempt waited on, a proof is
+    // in flight whose outcome this attempt's snapshot cannot reflect —
+    // abort on that alone, before its outcome even matters.
+    if (
+      pendingDeviceProof !== waitedOn ||
+      boundTestResult !== attemptBound ||
+      testResultInvalidated !== attemptInvalidated
+    ) {
       setStatus(
         "The microphone or test result changed while starting to record — click Record again.",
         "error"

@@ -890,6 +890,30 @@ describe("evaluateBoundPreflight (device-identity proof before level)", () => {
     expect(mismatched.block).toBe(true);
     expect(mismatched.reason).toBe("device-mismatch");
   });
+
+  // PR #884 FR5 — the residual P1: `isDefaultDeviceSelection` excludes
+  // only "" and "default", so an explicit "communications" selection
+  // took the non-default-class branch, where the bound-result fallback
+  // and the current-selection comparison both used the RAW,
+  // unnormalized string. "communications" == "communications" then
+  // self-matched as if it were a concrete physical id, even though
+  // neither side carries any real evidence — exactly the alias-as-
+  // concrete guess every other branch in this file already forbids.
+  // Negative control: on FR4 head `5aa28253`, this returns `block:
+  // false, resolvedDeviceId: "communications"` (wrongly proven) —
+  // verified by running this exact assertion against that head before
+  // filing FR5.
+  it("rejects a 'communications' alias selection as an unprovable role, even when bound and current selection strings match", () => {
+    const bound = boundOn(GOOD, { requested: "communications", actual: null, group: null });
+    const devices = [
+      { deviceId: "communications", groupId: "grp-a", label: "Communications" },
+      { deviceId: "mic-a", groupId: "grp-a", label: "Mic A" },
+    ];
+    const res = evaluateBoundPreflight(bound, { selection: "communications", devices });
+    expect(res.block).toBe(true);
+    expect(res.reason).toBe("group-only-unproven");
+    expect(res.resolvedDeviceId).toBeUndefined();
+  });
 });
 
 // --- acquired-track identity verification (PR #884 FR2) ----------------------
@@ -1032,9 +1056,37 @@ describe("verifyAcquiredTrackIdentity", () => {
     ).toEqual({ proven: false, reason: "group-only-unproven" });
   });
 
-  it("degrades an alias-only expected identity (no groupId either) to unenforced, same as no expectation at all", () => {
+  // PR #884 FR5 — the residual P1: an alias-only expected identity (no
+  // groupId either) used to be treated as "nothing to enforce," same
+  // as the genuinely absent (null/empty) pristine-path expectation.
+  // That collapsed exactly the tested-flow bypass this round closes —
+  // a self-matched "communications" resolver result (see
+  // proveBoundDevice) reaches here as `{ deviceId: "communications",
+  // groupId: null }`, which is a caller asking for enforcement, not the
+  // pristine path. Negative control: on FR4 head `5aa28253`, this
+  // returns `{ proven: true, reason: "unenforced" }` (wrongly
+  // authorized, any actual device) — verified by running this exact
+  // assertion against that head before filing FR5.
+  it("fails closed on an alias-only expected identity (no groupId either), never degrades to unenforced", () => {
     expect(
       verifyAcquiredTrackIdentity({ deviceId: "communications", groupId: null }, { deviceId: "mic-a", groupId: "grp-a" })
+    ).toEqual({ proven: false, reason: "device-unproven" });
+  });
+
+  // The pristine never-tested path itself (expected is null, or
+  // `{ deviceId: null, groupId: null }`) must still degrade to
+  // unenforced — only a NONEMPTY alias-only deviceId is rejected by
+  // the fixture above; a genuinely absent one is not a caller asking
+  // for anything. Same assertions as the first test in this describe
+  // block, re-pinned here beside the alias case so the two can't drift
+  // apart silently.
+  it("keeps the genuinely absent expected identity unenforced, unlike the alias-only case above", () => {
+    expect(verifyAcquiredTrackIdentity(null, { deviceId: "mic-a", groupId: "grp-a" })).toEqual({
+      proven: true,
+      reason: "unenforced",
+    });
+    expect(
+      verifyAcquiredTrackIdentity({ deviceId: null, groupId: null }, { deviceId: "mic-a", groupId: "grp-a" })
     ).toEqual({ proven: true, reason: "unenforced" });
   });
 });

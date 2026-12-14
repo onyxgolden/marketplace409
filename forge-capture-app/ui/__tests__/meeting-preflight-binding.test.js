@@ -96,6 +96,20 @@ function makeWorld() {
     // race (not a stand-in).
     enumGateOnce: null,
     enumCalls: 0,
+    // PR #884 FR5 communications-alias fixtures only (false/"mic-a" by
+    // default, so every pre-existing fixture above is unaffected): when
+    // true, enumerateDevices() also lists a "communications" alias
+    // entry sharing commsDeviceId's physical groupId — modeling the
+    // OS/driver communications-role endpoint. getUserMedia's exact
+    // constraint "communications" resolves to whichever physical device
+    // commsDeviceId names right now (can be moved underneath the app,
+    // same as defaultDeviceId), but the acquired track's own
+    // getSettings() readback reports the literal alias string itself
+    // with no groupId — the real WebView2 hardware quirk documented in
+    // meeting-core.js (verifyAcquiredTrackIdentity's hardware note):
+    // alias readback, no concrete evidence, no group either.
+    includeCommunicationsAlias: false,
+    commsDeviceId: "mic-a",
     // When non-empty, each enumerateDevices() call (after any gate)
     // shifts one override and reports THAT as the resolved default,
     // regardless of world.defaultDeviceId — lets a test pin exactly
@@ -135,6 +149,14 @@ function makeWorld() {
           label: "Mic A (duplicate endpoint)",
         });
       }
+      if (world.includeCommunicationsAlias) {
+        list.push({
+          kind: "audioinput",
+          deviceId: "communications",
+          groupId: DEVICE_META[world.commsDeviceId].groupId,
+          label: `Communications - ${DEVICE_META[world.commsDeviceId].label}`,
+        });
+      }
       return list;
     },
     getUserMedia: async (constraints) => {
@@ -144,7 +166,12 @@ function makeWorld() {
           : null;
       if (world.gumGate) await world.gumGate;
       const resolved =
-        world.acquiredDeviceOverride || (!exact || exact === "default" ? world.defaultDeviceId : exact);
+        world.acquiredDeviceOverride ||
+        (exact === "communications"
+          ? world.commsDeviceId
+          : !exact || exact === "default"
+            ? world.defaultDeviceId
+            : exact);
       world.gumCalls.push({ requested: exact, resolved });
       if (exact && world.failDevices.has(exact)) {
         const err = new Error("device not found");
@@ -152,10 +179,19 @@ function makeWorld() {
         throw err;
       }
       world.currentSamples = world.samplesByDevice[resolved] || SILENCE;
+      // PR #884 FR5: a "communications"-exact acquisition reports the
+      // alias string ITSELF back via getSettings(), with no groupId —
+      // the real hardware quirk meeting-core.js documents, modeled here
+      // instead of asserted. Every other constraint keeps the concrete
+      // readback the pre-existing fixtures above depend on.
+      const settings =
+        exact === "communications"
+          ? { deviceId: "communications", groupId: null }
+          : { deviceId: resolved, groupId: DEVICE_META[resolved].groupId };
       const track = {
         label: DEVICE_META[resolved].label,
         stop: vi.fn(),
-        getSettings: () => ({ deviceId: resolved, groupId: DEVICE_META[resolved].groupId }),
+        getSettings: () => settings,
       };
       world.lastTrack = track;
       return { getTracks: () => [track], getAudioTracks: () => [track] };
@@ -932,5 +968,126 @@ describe("attempt fence — the second-await window does not ride a snapshot the
 
     expect(uploadBegun()).toBe(true);
     await stopIfRecording();
+  });
+});
+
+// --- the queued-proof identity window: a second-await re-check alone --------
+// is not enough (PR #884 FR5)
+//
+// FR4 added a re-check of boundTestResult/testResultInvalidated AFTER
+// Record's own listCurrentDevices() enumeration — but a devicechange can
+// QUEUE a new revalidation onto pendingDeviceProof during that very
+// enumeration without SETTLING it before the enumeration resolves:
+// queueDeviceProof reassigns the module's pendingDeviceProof variable to
+// a freshly chained promise the instant it is called, synchronously,
+// regardless of whether the chained function has run yet. Until that
+// queued revalidation actually settles, boundTestResult/
+// testResultInvalidated are untouched, so FR4's re-check sees no
+// difference and lets the stale snapshot ride through. The fix: also
+// compare pendingDeviceProof's own identity against the value this
+// attempt stably waited on — a change there means a proof is in flight
+// whose outcome this snapshot cannot reflect, so abort on that alone.
+//
+// Negative control: run directly against FR4 head `5aa28253` (reverting
+// just the `pendingDeviceProof !== waitedOn` clause below) — FAILS there
+// (uploadBegun() is true; Record proceeds on the stale snapshot while the
+// queued proof is still unresolved) — verified before filing FR5; see
+// results/claude/capture-meeting-audio-hardening-fixround5-2026-12-14.md.
+
+describe("attempt fence — a queued-but-unresolved proof aborts the attempt even though the snapshot itself is unchanged (PR #884 FR5)", () => {
+  it("a devicechange that QUEUES a new revalidation while Record's own enumeration is gated aborts, even though neither has resolved and nothing actually changed", async () => {
+    await mount();
+    // Selection stays "System default"; proof resolves to mic-a (good tone).
+    await runTestAudioToCompletion();
+    expect(el("test-audio-status").textContent).toMatch(/audio captured/i);
+
+    let releaseRecordEnum;
+    world.enumGateOnce = new Promise((r) => { releaseRecordEnum = r; });
+    el("meeting-record-btn").click();
+    await flush(2); // past the (already-resolved) first wait and the snapshot, into Record's OWN listCurrentDevices() — now gated, before any getUserMedia call
+
+    expect(uploadBegun()).toBe(false);
+
+    // A devicechange fires WHILE Record's own enumeration sits gated
+    // open. queueDeviceProof reassigns `pendingDeviceProof` to a freshly
+    // chained promise SYNCHRONOUSLY, the instant this call runs — gate
+    // its own (separate) enumeration too, so that reassignment lands
+    // without the devicechange's own revalidation ever resolving before
+    // Record's own gate below is released: boundTestResult and
+    // testResultInvalidated genuinely never change in this fixture.
+    let releaseDeviceChangeEnum;
+    world.enumGateOnce = new Promise((r) => { releaseDeviceChangeEnum = r; });
+    world.fireDeviceChange();
+    await flush(2); // the devicechange's own revalidation starts and sits on its own gate, unresolved
+
+    // Release ONLY Record's own gated enumeration: it resolves with a
+    // fresh, unchanged-looking devices list, and boundTestResult /
+    // testResultInvalidated are still exactly what they were at the
+    // snapshot — the FR4 re-check alone would see no difference here.
+    releaseRecordEnum();
+    await flush(5);
+
+    // The promise-identity check catches it anyway.
+    expect(uploadBegun()).toBe(false);
+    expectRecordBlocked();
+
+    releaseDeviceChangeEnum(); // let the queued revalidation finish before afterEach tears down
+    await flush(10);
+  });
+});
+
+// --- communications-alias self-match: an alias role is never provable -------
+// as a concrete physical endpoint (PR #884 FR5)
+//
+// proveBoundDevice's non-default-class branch used to compare the bound
+// result's selection against the current selection as RAW strings — an
+// explicit "communications" selection (a role alias, same category as
+// "default", but not excluded by isDefaultDeviceSelection) therefore
+// self-matched against itself ("communications" === "communications")
+// with no concrete evidence on either side, and the acquired-identity
+// check downstream degraded that alias-only resolved identity to
+// "unenforced" rather than failing closed. Either bug alone reopens the
+// P1 this whole fix round exists to close: a tested-looking recording
+// that is not actually tied to any physical microphone.
+//
+// Negative control: run directly against FR4 head `5aa28253` (reverting
+// the proveBoundDevice normalization and the verifyAcquiredTrackIdentity
+// alias-only fail-closed clause) — FAILS there (Record proceeds: an
+// acquisition is attempted and the upload begins) — verified before
+// filing FR5; see
+// results/claude/capture-meeting-audio-hardening-fixround5-2026-12-14.md.
+
+describe("communications-alias self-match — the FR5 P1 residual", () => {
+  it("a tested 'communications' selection with alias readback and absent group never authorizes recording, even across a silent role remap", async () => {
+    world.includeCommunicationsAlias = true;
+    await mount();
+
+    selectDevice("communications");
+    await runTestAudioToCompletion();
+    // The test itself still reports success: it measured real samples
+    // off the physical device the role currently maps to. The bug is
+    // entirely in what that result is allowed to authorize afterward.
+    expect(el("test-audio-status").textContent).toMatch(/audio captured/i);
+
+    const gumBefore = world.gumCalls.length;
+    await clickRecord();
+    // Never provable: the alias readback carries no concrete evidence
+    // and the role carries no groupId either — Record must refuse to
+    // treat "communications" == "communications" as proof of anything,
+    // not ride it through as an unenforced, pristine-path acquisition.
+    expect(world.gumCalls.length).toBe(gumBefore); // never even attempted acquisition
+    expectRecordBlocked();
+    expect(el("meeting-status").textContent).toMatch(/select your microphone by name/i);
+
+    // The role silently remaps to a different physical endpoint — the
+    // same alias-only test result must still refuse to authorize it.
+    // This was never a question of WHICH device answers underneath the
+    // role; an alias role can never stand in for a provable physical
+    // identity in the first place.
+    world.commsDeviceId = "mic-b";
+    await clickRecord();
+    expect(world.gumCalls.length).toBe(gumBefore);
+    expectRecordBlocked();
+    expect(el("meeting-status").textContent).toMatch(/select your microphone by name/i);
   });
 });

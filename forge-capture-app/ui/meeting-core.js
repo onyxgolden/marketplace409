@@ -409,8 +409,15 @@ function proveBoundDevice(bound, selection, devices) {
   // readback does (see verifyAcquiredTrackIdentity's note below);
   // normalize it the same way so a bound alias readback is never
   // trusted as a concrete physical id either.
+  // PR #884 FR5: the fallback used to be raw `bound.selection` —
+  // `isDefaultDeviceSelection` only excludes "" and "default", so an
+  // explicit "communications" selection (also an alias ROLE, not a
+  // concrete endpoint — same as `default`) fell through unnormalized
+  // here. Normalizing it the same way the acquired-readback fallback
+  // already is closes that gap.
   const boundPhysicalId =
-    normalizeConcreteDeviceId(bound.actualDeviceId) || (boundDefaultClass ? null : bound.selection);
+    normalizeConcreteDeviceId(bound.actualDeviceId) ||
+    (boundDefaultClass ? null : normalizeConcreteDeviceId(bound.selection));
 
   let currentPhysicalId = null;
   let currentGroupId = null;
@@ -426,7 +433,16 @@ function proveBoundDevice(bound, selection, devices) {
     currentPhysicalId = resolved.deviceId;
     currentGroupId = resolved.groupId;
   } else {
-    currentPhysicalId = selection;
+    // PR #884 FR5: the residual P1 — this used to be the raw
+    // `selection` string, so an explicit "communications" selection
+    // compared equal to a bound result's own (also unnormalized)
+    // "communications" fallback above: two alias strings matching each
+    // other is a self-match, not proof of a physical endpoint. The
+    // lookup just below still uses the raw `selection` — the enumerated
+    // list can legitimately carry an entry whose literal deviceId IS
+    // "communications", and finding it (for presence / groupId) is not
+    // the same as trusting that string as concrete evidence.
+    currentPhysicalId = normalizeConcreteDeviceId(selection);
     if (devices && devices.length > 0) {
       const entry = devices.find((d) => d && d.deviceId === selection);
       if (!entry) return { proven: false, reason: "device-missing" };
@@ -548,10 +564,23 @@ export function verifyAcquiredTrackIdentity(expected, actual, { pinnedDeviceId =
   // if some upstream caller ever let one through unnormalized. An alias
   // on either side of a comparison is "no concrete evidence," never a
   // concrete id, so normalize before any equality check runs.
-  const expectedDeviceId = normalizeConcreteDeviceId(expected && expected.deviceId);
+  const rawExpectedDeviceId = (expected && expected.deviceId) || null;
+  const expectedDeviceId = normalizeConcreteDeviceId(rawExpectedDeviceId);
   const expectedGroupId = (expected && expected.groupId) || null;
-  if (!expected || (!expectedDeviceId && !expectedGroupId)) {
+  if (!expected || (!rawExpectedDeviceId && !expectedGroupId)) {
     return { proven: true, reason: "unenforced" };
+  }
+  // PR #884 FR5: `rawExpectedDeviceId` being nonempty but normalizing
+  // to null means a caller DID ask for something to be enforced — it
+  // was an alias string ("default"/"communications"), not the
+  // genuinely absent expectation the "unenforced" shortcut above exists
+  // for (that case has `rawExpectedDeviceId === null`). Collapsing an
+  // alias-only expectation into "nothing to enforce" is exactly the
+  // tested-flow bypass this closes: a self-matched alias resolver
+  // result (see proveBoundDevice) must fail closed here, not fall
+  // through as if it were the pristine never-tested path.
+  if (rawExpectedDeviceId && !expectedDeviceId && !expectedGroupId) {
+    return { proven: false, reason: "device-unproven" };
   }
   // Real WebView2 hardware (PR #884 FR2 hardware proof, 2026-12-14): an
   // unpinned `getUserMedia({audio:true})` grant's OWN getSettings() can
