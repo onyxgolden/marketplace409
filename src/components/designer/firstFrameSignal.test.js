@@ -238,3 +238,82 @@ describe("scene-ready gating (fix round 2, verdict finding A)", () => {
     expect(calls).toBe(2);
   });
 });
+
+describe("paint gate (fix round 3, live-check defect 2026-12-12)", () => {
+  // The defect: the overlay committed with the view switch, but the
+  // animate loop's first render ran in that same frame's animation
+  // callbacks — before the paint step — blocked for seconds, and the
+  // first-frame signal removed the overlay before any paint showed it.
+  // The gate: the first animation frame after a show must not render, so
+  // that frame paints the overlay; rendering (and the signal) happen
+  // from the next frame on.
+  function withCommittedBuild(signal) {
+    const gen = signal.noteBuildRequested();
+    signal.noteBuildCommitted(gen);
+  }
+
+  it("the first animation frame after a show may not render; the second may", () => {
+    const signal = createFirstFrameSignal();
+    withCommittedBuild(signal);
+    signal.noteBecameVisible();
+    expect(signal.noteAnimationFrame()).toBe(false); // frame paints the overlay
+    expect(signal.noteAnimationFrame()).toBe(true); // next frame renders
+    expect(signal.noteAnimationFrame()).toBe(true);
+  });
+
+  it("ordering: no render (and no signal) can precede the overlay's paint frame", () => {
+    const signal = createFirstFrameSignal();
+    withCommittedBuild(signal);
+    const events = [];
+    signal.noteBecameVisible();
+    // Frame 1: gate closed — the loop skips its render; the browser
+    // paints the overlay at the end of this frame.
+    if (signal.noteAnimationFrame()) events.push("render");
+    events.push("paint");
+    // Frame 2: gate open — render runs and signals, after the paint.
+    if (signal.noteAnimationFrame()) {
+      events.push("render");
+      signal.noteFrameRendered(() => events.push("signal"));
+    }
+    expect(events).toEqual(["paint", "render", "signal"]);
+  });
+
+  it("the gate applies even before the first build commits (the overlay paints before any render)", () => {
+    const signal = createFirstFrameSignal();
+    signal.noteBecameVisible(); // no build committed yet
+    expect(signal.noteAnimationFrame()).toBe(false);
+    expect(signal.noteAnimationFrame()).toBe(true);
+    // Renders still do not signal until the build commits (fix round 2).
+    let calls = 0;
+    expect(signal.noteFrameRendered(() => calls++)).toBe(false);
+    expect(calls).toBe(0);
+  });
+
+  it("steady state: once the signal has fired, every frame may render", () => {
+    const signal = createFirstFrameSignal();
+    withCommittedBuild(signal);
+    signal.noteBecameVisible();
+    signal.noteAnimationFrame(); // paint frame
+    signal.noteAnimationFrame(); // render frame
+    signal.noteFrameRendered(() => {});
+    expect(signal.noteAnimationFrame()).toBe(true);
+    expect(signal.noteAnimationFrame()).toBe(true);
+  });
+
+  it("a hide before the paint frame discards the gate; the next show re-arms it", () => {
+    const signal = createFirstFrameSignal();
+    withCommittedBuild(signal);
+    signal.noteBecameVisible();
+    signal.noteBecameHidden(); // hid again before any frame ran
+    expect(signal.noteAnimationFrame()).toBe(true); // nothing pending: no skip owed
+    signal.noteBecameVisible();
+    expect(signal.noteAnimationFrame()).toBe(false); // new show: paint first again
+    expect(signal.noteAnimationFrame()).toBe(true);
+  });
+
+  it("frames before any visibility are never gated", () => {
+    const signal = createFirstFrameSignal();
+    expect(signal.noteAnimationFrame()).toBe(true);
+    expect(signal.noteAnimationFrame()).toBe(true);
+  });
+});

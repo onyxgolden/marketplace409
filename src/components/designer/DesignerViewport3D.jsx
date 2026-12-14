@@ -39,6 +39,10 @@ import { createFurnitureModelCache, furniturePartGeometry } from "./furnitureMod
 // one-shot visibility generation, fired from the actual render path — see
 // firstFrameSignal.js.
 import { createFirstFrameSignal } from "./firstFrameSignal";
+// Fix round 3 (PR #850, live-check defect 2026-12-12): the rebuild yields
+// for a paint before its synchronous heavy work and between construction
+// categories — see paintYield.js.
+import { waitForNextPaint, yieldToMainThread } from "./paintYield";
 import {
   acquireTextureCaches,
   plasterTexture,
@@ -1164,6 +1168,11 @@ export default function DesignerViewport3D({
   // a build actually lands; the loop fires the signal only from a render
   // of the committed current scene.
   const firstFrameSignalRef = useRef(createFirstFrameSignal());
+  // Fix round 3: the latest requested build generation, mirrored here so
+  // an in-flight async build can tell it has been superseded (a newer
+  // design/modelEpoch arrived, or the viewport unmounted — the setup
+  // cleanup bumps it) and abort instead of committing a stale scene.
+  const latestBuildGenerationRef = useRef(0);
   // Fix round 2: re-runs the latest scheduled build (the error-retry
   // handle handed to the parent with a build failure). The rebuild effect
   // assigns it on every run, so it always builds the current design.
@@ -1508,6 +1517,18 @@ export default function DesignerViewport3D({
       // reopenable "if actual post-D2 trace warrants it" — this trace does.
       if (mount.clientWidth === 0 || mount.clientHeight === 0) return;
 
+      // Fix round 3 (PR #850, live-check defect 2026-12-12): paint gate.
+      // The first animation frame after the pane becomes visible must
+      // not render: animation callbacks run BEFORE the frame's paint, so
+      // rendering here (first full-size render = seconds of shader
+      // compiles/uploads) blocked the very paint that would have shown
+      // the loading overlay, and the first-frame signal then removed it
+      // unseen. Skipping this one frame lets it paint the overlay;
+      // rendering resumes next frame. The gate sits AFTER the hidden-pane
+      // return above, so frames skipped while hidden never consume the
+      // paint skip (#851 composition: keep this ordering).
+      if (!firstFrameSignal.noteAnimationFrame()) return;
+
       const mode = cameraModeRef.current;
       if (mode === "walk" || mode === "fly") {
         if (pointerLockedRef.current) {
@@ -1806,6 +1827,10 @@ export default function DesignerViewport3D({
         recordingStreamRef.current = null;
       }
       if (rebuildTimerRef.current) clearTimeout(rebuildTimerRef.current);
+      // Fix round 3: invalidate any in-flight async build — its next
+      // staleness check aborts it instead of committing into a torn-down
+      // scene.
+      latestBuildGenerationRef.current += 1;
       controls.dispose();
       // ViewCube gizmo: dispose the cube's geometry/material, its edge lines,
       // and every compass sprite's canvas texture + material — nothing here
@@ -1863,11 +1888,27 @@ export default function DesignerViewport3D({
     // Requested on every effect run, even when the build is deferred
     // (#851): the gate tracks the request, not the commit.
     const requestedBuildGeneration = firstFrameSignalRef.current.noteBuildRequested();
+    // Fix round 3: mirror the generation so the async build below can
+    // detect that a newer request (or unmount) has superseded it.
+    latestBuildGenerationRef.current = requestedBuildGeneration;
     // Named (not an anonymous timer callback) so the build-failure retry
     // can re-run it: retryBuildRef always holds the latest scheduled
     // build, i.e. the current design. Calling it directly clears any
     // pending debounce timer first, so a retry never double-builds.
-    const runBuild = () => {
+    //
+    // Fix round 3 (live-check defect 2026-12-12): the build is ASYNC. It
+    // first yields for a browser paint — so the loading overlay / busy
+    // button committed by the view switch is actually seen before any
+    // synchronous heavy work starts — then yields between construction
+    // categories so the overlay's spinner and elapsed timer stay alive
+    // during the build. The scene group is built off-scene and swapped
+    // in only at the end, exactly as before, so chunking changes nothing
+    // about the final render. A build superseded mid-flight (newer
+    // design, or unmount) aborts at its next yield and disposes its
+    // partial group; the commit below is guarded by the same staleness
+    // check with no await between check and swap, so a stale build can
+    // never overwrite a newer scene.
+    const runBuildAsync = async () => {
       if (rebuildTimerRef.current) {
         clearTimeout(rebuildTimerRef.current);
         rebuildTimerRef.current = null;
@@ -1875,6 +1916,14 @@ export default function DesignerViewport3D({
       const scene = sceneRef.current;
       const materialCache = materialCacheRef.current;
       if (!scene || !materialCache) return; // setup effect has not run yet (or has torn down)
+      const isStale = () =>
+        latestBuildGenerationRef.current !== requestedBuildGeneration || sceneRef.current !== scene;
+
+      // Paint before heavy work: buildThreeScene + mesh construction can
+      // block the main thread for seconds on a big design; the loading
+      // feedback committed by the click must paint first.
+      await waitForNextPaint();
+      if (isStale()) return;
 
       let built;
       try {
@@ -1927,6 +1976,17 @@ export default function DesignerViewport3D({
       const tier = tierRef.current;
       const tierName = tierNameRef.current;
 
+      // Fix round 3: yield between construction categories so the
+      // loading overlay stays alive during the build; abort (disposing
+      // the partial off-scene group) if a newer build superseded this
+      // one while it was yielded. Returns false when the build aborted.
+      const continueUnlessStale = async () => {
+        await yieldToMainThread();
+        if (!isStale()) return true;
+        disposeContentGroup(group);
+        return false;
+      };
+
       // floor
       if (built.floor) {
         const fw = built.floor.maxX - built.floor.minX;
@@ -1961,6 +2021,8 @@ export default function DesignerViewport3D({
         group.add(floorMesh);
       }
 
+      if (!(await continueUnlessStale())) return;
+
       // decks: wood boards over joists or a concrete pad, top at the drop below the threshold
       for (const deck of built.decks || []) {
         const mesh = shadowed(
@@ -1976,6 +2038,8 @@ export default function DesignerViewport3D({
         );
         group.add(mesh);
       }
+
+      if (!(await continueUnlessStale())) return;
 
       // walls (+ window sills/headers)
       const wallMaterial = tier.textured
@@ -2008,6 +2072,8 @@ export default function DesignerViewport3D({
         if (seg.openingId) register(highlightRegistryKey("opening", seg.openingId), mesh);
       }
 
+      if (!(await continueUnlessStale())) return;
+
       // window glass
       for (const pane of built.glass || []) {
         const length = Math.hypot(pane.b.x - pane.a.x, pane.b.y - pane.a.y);
@@ -2023,6 +2089,8 @@ export default function DesignerViewport3D({
         mesh.userData.entityId = pane.openingId;
         if (pane.openingId) register(highlightRegistryKey("opening", pane.openingId), mesh);
       }
+
+      if (!(await continueUnlessStale())) return;
 
       // furniture: a vendored CC0 model when one fits the piece's footprint
       // and has loaded, otherwise composed groups from pure part descriptors
@@ -2053,6 +2121,8 @@ export default function DesignerViewport3D({
         register(highlightRegistryKey("furniture", item.id), fGroup);
       }
 
+      if (!(await continueUnlessStale())) return;
+
       // process equipment: composed assemblies (heads, skirts, saddles,
       // skids, tag labels) — selectable like furniture.
       for (const eq of built.equipment || []) {
@@ -2071,6 +2141,8 @@ export default function DesignerViewport3D({
         if (components) group.add(components);
       }
 
+      if (!(await continueUnlessStale())) return;
+
       // site/outdoor symbols (deck, patio, driveway, walkway, fence, shed,
       // garden bed, pool): flat slabs at grade or low boxes — selectable
       // like the other symbol placements.
@@ -2088,6 +2160,8 @@ export default function DesignerViewport3D({
         group.add(mesh);
         register(highlightRegistryKey("symbol", so.id), mesh);
       }
+      if (!(await continueUnlessStale())) return;
+
       // pipe runs: cylinders, joint spheres and risers from the pure
       // descriptors (world plan coordinates, elevation as y) — selectable
       // like equipment.
@@ -2108,6 +2182,8 @@ export default function DesignerViewport3D({
       // Labels are hidden by default; re-apply the toggle state after every
       // rebuild (new sprites are born hidden).
       group.traverse((o) => { if (o.isSprite && o.userData.isTagLabel) o.visible = showLabelsRef.current; });
+
+      if (!(await continueUnlessStale())) return;
 
       // stairs: composed runs + landings from pure descriptors, with railings.
       const stairWood = stdMaterial({ color: "#8f6f4b", roughness: 0.75 });
@@ -2220,8 +2296,18 @@ export default function DesignerViewport3D({
         sGroup.position.set(stair.x, yBase, stair.z);
         sGroup.rotation.y = stair.rotY;
         group.add(sGroup);
+        // Stairs are the heaviest per-item loop (steps + balusters);
+        // yield per stair so the overlay stays alive through them.
+        if (!(await continueUnlessStale())) return;
       }
 
+      // Fix round 3: final staleness guard with no await between check
+      // and swap — a build superseded during its last yield must never
+      // overwrite the newer scene.
+      if (isStale()) {
+        disposeContentGroup(group);
+        return;
+      }
       contentGroupRef.current = swapContentGroup(scene, contentGroupRef.current, group);
       registryRef.current = registry;
 
@@ -2297,6 +2383,31 @@ export default function DesignerViewport3D({
         lastBuildErrorRef.current = null;
         onSceneBuildErrorRef.current?.(null);
       }
+    };
+    // Fix round 3: one in-flight build per generation — a double Retry
+    // click must not run two concurrent builds of the same design (the
+    // synchronous build could never overlap itself). A construction-time
+    // throw (buildThreeScene failures are handled inside runBuildAsync)
+    // gets the same visible error + Retry contract as a build failure,
+    // never a silent forever-spin.
+    let buildInFlight = false;
+    const runBuild = () => {
+      if (buildInFlight) return;
+      buildInFlight = true;
+      runBuildAsync()
+        .catch((err) => {
+          if (latestBuildGenerationRef.current !== requestedBuildGeneration) return;
+          firstFrameSignalRef.current.noteBuildFailed(requestedBuildGeneration, err);
+          const message = err instanceof Error ? err.message : String(err);
+          lastBuildErrorRef.current = { generation: requestedBuildGeneration, message };
+          onSceneBuildErrorRef.current?.({
+            message,
+            retry: () => retryBuildRef.current?.(),
+          });
+        })
+        .finally(() => {
+          buildInFlight = false;
+        });
     };
     // The retry handle always runs the latest scheduled build.
     retryBuildRef.current = runBuild;

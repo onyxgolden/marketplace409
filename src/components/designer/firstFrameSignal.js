@@ -28,6 +28,19 @@
  *
  * Each visibility signals at most once; stale build or render callbacks
  * can never clear a later switch's overlay.
+ *
+ * Fix round 3 (live-check defect, 2026-12-12): the signal also owns the
+ * PAINT GATE. The overlay committed in the same React commit that
+ * un-hides the pane, but a browser rendering update runs animation-frame
+ * callbacks BEFORE painting — so the animate loop's first full-size
+ * renderer.render() (seconds of shader compiles/uploads on a big design)
+ * blocked the very frame that should have painted the overlay, and the
+ * first-frame signal then removed it unseen. noteAnimationFrame() is
+ * called once per animation frame, before rendering: it returns false
+ * for the first frame after a show, letting that frame reach its paint
+ * step with the overlay visible, and true from the next frame on. The
+ * render that fires the signal therefore always happens after at least
+ * one paint with the overlay on screen.
  */
 
 export function createFirstFrameSignal() {
@@ -36,17 +49,39 @@ export function createFirstFrameSignal() {
   let requestedBuild = 0;
   let committedBuild = null; // null until the first build commits
   let failedBuild = null; // { generation, error } of the latest failed build, or null
+  let paintSkipRemaining = 0; // frames to skip rendering after a show (paint gate)
 
   return {
     /** The pane transitioned hidden -> visible: arm a new one-shot signal. */
     noteBecameVisible() {
       visibilityGeneration += 1;
       pendingVisibility = visibilityGeneration;
+      // Paint gate: the first animation frame after this show must not
+      // render — it has to reach its paint step so the loading overlay
+      // is actually seen before any render can block the frame.
+      paintSkipRemaining = 1;
     },
 
     /** The pane transitioned visible -> hidden: drop any unsignalled generation. */
     noteBecameHidden() {
       pendingVisibility = null;
+      paintSkipRemaining = 0;
+    },
+
+    /**
+     * One animation frame is about to run. Returns whether the loop may
+     * render this frame: false only for the first frame after a show
+     * whose first-frame signal is still pending (the paint gate — that
+     * frame paints the loading overlay instead), true otherwise. Call
+     * this once per frame, before rendering; a frame that returns false
+     * must not call noteFrameRendered (nothing rendered).
+     */
+    noteAnimationFrame() {
+      if (pendingVisibility !== null && paintSkipRemaining > 0) {
+        paintSkipRemaining -= 1;
+        return false;
+      }
+      return true;
     },
 
     /**
