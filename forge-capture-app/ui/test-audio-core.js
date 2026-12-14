@@ -21,9 +21,33 @@
 // TestAudioSession and `aggregateLevels` below) — there is no separate
 // "decorative" animation path.
 
-import { pickAudioMime, describeRecordingError } from "./meeting-core.js";
+import {
+  pickAudioMime,
+  describeRecordingError,
+  computeLevels,
+  aggregateLevels,
+  amplitudeToDbfs,
+  finiteDbfs,
+  audioVerdict,
+  SILENCE_PEAK_AMPLITUDE,
+  SILENCE_RMS_AMPLITUDE,
+} from "./meeting-core.js";
 
-export { pickAudioMime, describeRecordingError };
+// Level-measurement primitives moved to meeting-core.js (2026-12-13
+// hardening) since meeting recording now needs them too, for the same
+// reason test audio always did: never guess a level, measure it. Re-
+// exported here unchanged so every existing caller/test keeps working.
+export {
+  pickAudioMime,
+  describeRecordingError,
+  computeLevels,
+  aggregateLevels,
+  amplitudeToDbfs,
+  finiteDbfs,
+  audioVerdict,
+  SILENCE_PEAK_AMPLITUDE,
+  SILENCE_RMS_AMPLITUDE,
+};
 
 /// Target clip length. "About 5 seconds" per the brief — long enough to
 /// catch a word or two, short enough to never feel like a real recording.
@@ -46,94 +70,6 @@ export const TEST_AUDIO_STATES = Object.freeze([
   "failed",
   "cancelled",
 ]);
-
-// --- level measurement ------------------------------------------------------
-//
-// Linear amplitude thresholds (samples are in [-1, 1]). Chosen so normal
-// room noise / mic self-noise (well under -50 dBFS RMS on most hardware)
-// reads as silence, while speech at a normal distance from the mic (which
-// peaks well above -30 dBFS even when quiet) reads as captured. A silent
-// clip must NOT pass — these thresholds are the enforcement of that rule,
-// not a decoration on top of it.
-
-export const SILENCE_PEAK_AMPLITUDE = 0.02; // ~ -34 dBFS
-export const SILENCE_RMS_AMPLITUDE = 0.006; // ~ -44 dBFS
-
-/// Floor used when clamping dB for display/transport — true silence is
-/// -Infinity dBFS, which neither JSON nor a human needs to see.
-const DB_FLOOR = -120;
-
-/// Peak (max absolute sample) and RMS (root-mean-square) of one sample
-/// window. The only inputs this function trusts are the samples themselves.
-export function computeLevels(samples) {
-  let peak = 0;
-  let sumSquares = 0;
-  const n = samples.length;
-  for (let i = 0; i < n; i += 1) {
-    const v = samples[i];
-    const abs = Math.abs(v);
-    if (abs > peak) peak = abs;
-    sumSquares += v * v;
-  }
-  const rms = n > 0 ? Math.sqrt(sumSquares / n) : 0;
-  return { peak, rms };
-}
-
-/// Combine every tick's { peak, rms } into one clip-level verdict: the max
-/// peak seen (catches a short burst of speech) and the power-average RMS
-/// across ticks (a fair "how loud overall" figure that isn't skewed by one
-/// tick's window size).
-export function aggregateLevels(ticks) {
-  if (!ticks || ticks.length === 0) return { peak: 0, rms: 0 };
-  let peak = 0;
-  let sumSquares = 0;
-  for (const t of ticks) {
-    if (t.peak > peak) peak = t.peak;
-    sumSquares += t.rms * t.rms;
-  }
-  return { peak, rms: Math.sqrt(sumSquares / ticks.length) };
-}
-
-/// Linear amplitude -> dBFS. 0 amplitude is -Infinity, not clamped here —
-/// callers that need a finite number for display or transport clamp it
-/// themselves (see `formatDbfs` / `finiteDbfs`), so the raw math stays
-/// honest about true silence.
-export function amplitudeToDbfs(amplitude) {
-  const a = Math.abs(amplitude);
-  if (a <= 0) return -Infinity;
-  return 20 * Math.log10(a);
-}
-
-/// Clamp to a finite floor for JSON transport (JSON has no Infinity/NaN).
-export function finiteDbfs(amplitude) {
-  const db = amplitudeToDbfs(amplitude);
-  return Number.isFinite(db) ? Math.max(db, DB_FLOOR) : DB_FLOOR;
-}
-
-function formatDbfs(amplitude) {
-  const db = finiteDbfs(amplitude);
-  return `${db.toFixed(1)} dBFS`;
-}
-
-/// Plain-words verdict from measured levels. A silent clip (both peak and
-/// RMS under their thresholds) FAILS — this is the one function that
-/// decides pass/fail, and it never special-cases "well it was probably
-/// fine": the levels are what they measured, nothing more.
-export function audioVerdict({ peak, rms }) {
-  const captured = peak >= SILENCE_PEAK_AMPLITUDE || rms >= SILENCE_RMS_AMPLITUDE;
-  const peakText = formatDbfs(peak);
-  const rmsText = formatDbfs(rms);
-  if (captured) {
-    return {
-      captured: true,
-      text: `Audio captured — peak ${peakText}, average ${rmsText}.`,
-    };
-  }
-  return {
-    captured: false,
-    text: `No audio detected — this looks like silence (peak ${peakText}, average ${rmsText}). Check the selected microphone and try again.`,
-  };
-}
 
 function concatBytes(parts) {
   let total = 0;
@@ -216,8 +152,20 @@ export class TestAudioSession {
     this.tickLevels = [];
     this.lastWaveform = null;
     this.deviceLabel = "";
+    // Device identity of the current attempt (PR #884 fix round 1):
+    // `deviceId` is the selection the caller asked for ("" = system
+    // default); `actualDeviceId`/`actualGroupId` are read back from
+    // the acquired stream's track, so a saved result can be bound to
+    // the physical microphone it measured even when the selection was
+    // the movable system default. Null when the track reports no
+    // settings — the preflight proof treats that as unprovable for a
+    // default selection and fails closed.
+    this.deviceId = "";
+    this.actualDeviceId = null;
+    this.actualGroupId = null;
+    this.actualDeviceLabel = "";
     this.startedAt = 0;
-    this.result = null; // { path, fileName, peak, rms, captured, text }
+    this.result = null; // { path, fileName, peak, rms, captured, text, requestedDeviceId, actualDeviceId, actualGroupId, deviceLabel }
   }
 
   get active() {
@@ -248,6 +196,7 @@ export class TestAudioSession {
     this.reset();
     const gen = this.generation;
     this.state = "starting";
+    this.deviceId = deviceId;
     this.deviceLabel = deviceLabel || (deviceId ? "Selected microphone" : "System default");
     this.emit();
     try {
@@ -278,6 +227,27 @@ export class TestAudioSession {
         return;
       }
       this.stream = stream;
+      // Bind this attempt to the physical device the stream actually
+      // came from. For an exact-device constraint this confirms the
+      // selection; for "system default" it is the ONLY record of which
+      // microphone the default named at test time — the preflight
+      // proof compares it against what the default names at Record
+      // time, so a default that moved underneath the app cannot ride
+      // this test's verdict.
+      const track =
+        (typeof stream.getAudioTracks === "function" ? stream.getAudioTracks()[0] : null) ||
+        stream.getTracks()[0] ||
+        null;
+      let settings = {};
+      try {
+        settings =
+          (track && typeof track.getSettings === "function" && track.getSettings()) || {};
+      } catch {
+        settings = {};
+      }
+      this.actualDeviceId = settings.deviceId || null;
+      this.actualGroupId = settings.groupId || null;
+      this.actualDeviceLabel = (track && track.label) || "";
       this.audioCtx = new this.AudioContextImpl();
       const source = this.audioCtx.createMediaStreamSource(this.stream);
       this.analyser = this.audioCtx.createAnalyser();
@@ -546,6 +516,14 @@ export class TestAudioSession {
         rms: aggregate.rms,
         captured: verdict.captured,
         text: verdict.text,
+        // Device identity this verdict was measured on (see start()):
+        // the requested selection plus the track-reported physical
+        // device. The meeting preflight binds on these and refuses to
+        // let the verdict authorize any other input.
+        requestedDeviceId: this.deviceId,
+        actualDeviceId: this.actualDeviceId,
+        actualGroupId: this.actualGroupId,
+        deviceLabel: this.deviceLabel,
       };
       this.state = "saved";
       this.emit();

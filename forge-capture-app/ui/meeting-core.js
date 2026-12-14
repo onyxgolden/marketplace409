@@ -35,6 +35,601 @@ export const MEETING_STREAM_CAP_BYTES = 512 * 1024 * 1024;
 // Never hang the UI waiting for a misbehaving MediaRecorder.
 export const MEETING_STOP_TIMEOUT_MS = 5000;
 
+// --- level measurement ------------------------------------------------------
+//
+// Moved here from test-audio-core.js (which re-exports these) because the
+// 2026-12-13 hardening defect lives in the recording path these same
+// primitives now also drive: a quiet desk meeting recorded fine, streamed
+// fine, and STILL came back with an empty transcript (2026-11-06) because
+// nothing ever measured what actually reached the encoder. Linear
+// amplitude thresholds (samples are in [-1, 1]); chosen so normal room
+// noise / mic self-noise reads as silence while speech at a normal
+// distance from the mic reads as captured.
+
+export const SILENCE_PEAK_AMPLITUDE = 0.02; // ~ -34 dBFS
+export const SILENCE_RMS_AMPLITUDE = 0.006; // ~ -44 dBFS
+
+/// Floor used when clamping dB for display/transport — true silence is
+/// -Infinity dBFS, which neither JSON nor a human needs to see.
+const DB_FLOOR = -120;
+
+/// Peak (max absolute sample) and RMS (root-mean-square) of one sample
+/// window. The only inputs this function trusts are the samples themselves.
+export function computeLevels(samples) {
+  let peak = 0;
+  let sumSquares = 0;
+  const n = samples.length;
+  for (let i = 0; i < n; i += 1) {
+    const v = samples[i];
+    const abs = Math.abs(v);
+    if (abs > peak) peak = abs;
+    sumSquares += v * v;
+  }
+  const rms = n > 0 ? Math.sqrt(sumSquares / n) : 0;
+  return { peak, rms };
+}
+
+/// Combine every tick's { peak, rms } into one clip-level verdict: the max
+/// peak seen (catches a short burst of speech) and the power-average RMS
+/// across ticks (a fair "how loud overall" figure that isn't skewed by one
+/// tick's window size).
+export function aggregateLevels(ticks) {
+  if (!ticks || ticks.length === 0) return { peak: 0, rms: 0 };
+  let peak = 0;
+  let sumSquares = 0;
+  for (const t of ticks) {
+    if (t.peak > peak) peak = t.peak;
+    sumSquares += t.rms * t.rms;
+  }
+  return { peak, rms: Math.sqrt(sumSquares / ticks.length) };
+}
+
+/// Linear amplitude -> dBFS. 0 amplitude is -Infinity, not clamped here —
+/// callers that need a finite number for display or transport clamp it
+/// themselves (see `formatDbfs` / `finiteDbfs`), so the raw math stays
+/// honest about true silence.
+export function amplitudeToDbfs(amplitude) {
+  const a = Math.abs(amplitude);
+  if (a <= 0) return -Infinity;
+  return 20 * Math.log10(a);
+}
+
+/// Clamp to a finite floor for JSON transport (JSON has no Infinity/NaN).
+export function finiteDbfs(amplitude) {
+  const db = amplitudeToDbfs(amplitude);
+  return Number.isFinite(db) ? Math.max(db, DB_FLOOR) : DB_FLOOR;
+}
+
+function formatDbfs(amplitude) {
+  const db = finiteDbfs(amplitude);
+  return `${db.toFixed(1)} dBFS`;
+}
+
+/// Plain-words verdict from measured levels. A silent clip (both peak and
+/// RMS under their thresholds) FAILS — this is the one function that
+/// decides pass/fail, and it never special-cases "well it was probably
+/// fine": the levels are what they measured, nothing more.
+export function audioVerdict({ peak, rms }) {
+  const captured = peak >= SILENCE_PEAK_AMPLITUDE || rms >= SILENCE_RMS_AMPLITUDE;
+  const peakText = formatDbfs(peak);
+  const rmsText = formatDbfs(rms);
+  if (captured) {
+    return {
+      captured: true,
+      text: `Audio captured — peak ${peakText}, average ${rmsText}.`,
+    };
+  }
+  return {
+    captured: false,
+    text: `No audio detected — this looks like silence (peak ${peakText}, average ${rmsText}). Check the selected microphone and try again.`,
+  };
+}
+
+// --- live level quality + automatic gain (speech-level normalization) ------
+//
+// The 2026-11-06 defect recording (`meeting-2026-11-06t20-48-51z.webm`,
+// 121.38s) measured peak 0.22 but RMS only 0.0012 — a single transient
+// spike (a click/bump) made `audioVerdict`'s OR-based peak-or-rms check
+// above call it "captured," while the actual sustained speech energy was
+// far too quiet for Whisper to recognize as speech at all (confirmed:
+// empty transcript). That is exactly why `classifyLevel` below is RMS-only
+// for the "is this going to transcribe" question — peak alone is fooled by
+// one loud moment in an otherwise inaudible recording. `audioVerdict`
+// itself is left untouched (same thresholds, same text) since it answers a
+// different, narrower question for the ~5s test-audio clip: "did anything
+// at all reach the recorder."
+
+/// Upper boundary of the "quiet" tier - above the silence floor but still
+/// below where Whisper reliably hears speech. RMS-only, see above.
+export const QUIET_RMS_AMPLITUDE = 0.02; // ~ -34 dBFS
+
+export function classifyLevel({ rms }) {
+  if (rms < SILENCE_RMS_AMPLITUDE) return "silent";
+  if (rms < QUIET_RMS_AMPLITUDE) return "quiet";
+  return "good";
+}
+
+/// Plain-words, always-has-something-to-say live verdict shown while a
+/// meeting is recording. Unlike `audioVerdict` there is no pass/fail here,
+/// only an honest description of what the raw (pre-gain) mic is giving the
+/// gain stage to work with.
+export function liveLevelText(levels) {
+  const quality = classifyLevel(levels);
+  if (quality === "silent") {
+    return "No audio detected — check the selected microphone.";
+  }
+  if (quality === "quiet") {
+    return "Too quiet — move closer to the mic or raise its input volume. Boosting automatically, but louder at the source transcribes better.";
+  }
+  return "Level looks good.";
+}
+
+/// Target RMS amplitude after gain - inside Whisper's usable range for
+/// speech (~-16.5 dBFS), comfortably above the quiet tier, short of 0 dBFS
+/// so normal pitch/volume variation during speech doesn't push the
+/// compressor hard.
+export const AGC_TARGET_RMS_AMPLITUDE = 0.15;
+/// Never attenuate — a desk mic that's already loud enough doesn't need
+/// "fixing," and the DynamicsCompressor in the signal path (see
+/// `MeetingSession.startRecording`) is the safety net against clipping,
+/// not a lower gain bound.
+export const AGC_MIN_GAIN = 1;
+/// +26 dB ceiling. The 2026-11-06 defect's RMS (0.0012, ~ -58.4 dBFS) is
+/// extreme; the per-tick window during actual speech moments reads
+/// louder than that whole-clip average (long silent stretches pull the
+/// average down), but rescuing even the worst real case seen on this
+/// machine needs a wide ceiling. Higher would start amplifying mic
+/// self-noise/room hiss into something louder than the speech it's meant
+/// to rescue.
+export const AGC_MAX_GAIN = 20;
+/// How far gain moves toward a HIGHER target each tick (the signal got
+/// quieter). Deliberately slow: proven against a real 130-second loud
+/// recording on this machine with natural pauses between sentences - a
+/// symmetric 0.25 let gain climb far enough during a pause that the next
+/// spoken word clipped (1.76% of samples in that file). Climbing slowly
+/// means a brief pause barely moves gain before real speech resumes.
+export const AGC_RISE_SMOOTHING = 0.05;
+/// How far gain moves toward a LOWER target each tick (the signal got
+/// louder). Fast, on purpose - the moment real speech returns after a
+/// quiet stretch, gain must come back down before encoding that word, not
+/// several ticks later. Asymmetric attack/release is standard AGC/limiter
+/// design; here it's phrased in terms of gain (inverse of signal level),
+/// so "signal got louder" is "gain falls fast."
+export const AGC_FALL_SMOOTHING = 0.9;
+/// How often the gain is retuned and the live level verdict recalculated.
+export const MEETING_METER_TICK_MS = 200;
+/// AnalyserNode window size - same reasoning as test-audio-core.js.
+export const MEETING_METER_FFT_SIZE = 1024;
+/// Never target a gain that would push this tick's own peak past this
+/// ceiling - real speech carries far more peak than RMS (RMS is always
+/// well under peak for anything with pauses/consonants), so chasing the
+/// RMS target alone would keep "fixing" an already-loud recording whose
+/// peak has no headroom left. Proven against a real 130s loud recording on
+/// this machine (peak 1.02, rms 0.04): RMS-only targeting wanted ~3.75x
+/// gain, which would have driven that already-hot signal straight into
+/// hard clipping. Leaves 10% headroom for the DynamicsCompressor
+/// downstream to shape transients without hard-clipping them.
+export const AGC_PEAK_CEILING = 0.9;
+
+/// The gain that would land the given RAW (pre-gain) rms exactly on
+/// target, clamped to [AGC_MIN_GAIN, AGC_MAX_GAIN] and never past
+/// `AGC_PEAK_CEILING` for THIS tick's own peak (see AGC_PEAK_CEILING).
+/// True digital silence (rms === 0) has no signal to distort, so it's
+/// clamped to the ceiling — ready the instant real but quiet signal
+/// appears, rather than leaving the mic unboosted through an entire
+/// silent stretch.
+export function computeTargetGain(rms, peak) {
+  if (!(rms > 0)) return AGC_MAX_GAIN;
+  const rmsGain = AGC_TARGET_RMS_AMPLITUDE / rms;
+  const peakSafeGain = peak > 0 ? AGC_PEAK_CEILING / peak : AGC_MAX_GAIN;
+  const ideal = Math.min(rmsGain, peakSafeGain);
+  return Math.min(AGC_MAX_GAIN, Math.max(AGC_MIN_GAIN, ideal));
+}
+
+/// Move partway from the currently-applied gain toward the target gain -
+/// slowly if the target is higher (see AGC_RISE_SMOOTHING), fast if it's
+/// lower (see AGC_FALL_SMOOTHING).
+export function smoothGain(currentGain, targetGain) {
+  const smoothing = targetGain < currentGain ? AGC_FALL_SMOOTHING : AGC_RISE_SMOOTHING;
+  return currentGain + (targetGain - currentGain) * smoothing;
+}
+
+/// Decide whether a PRIOR test-audio result should block or warn before a
+/// real meeting recording starts. `lastTestAudio` is the TestAudioSession
+/// result shape (`{ peak, rms, captured, text }`) or null/undefined when
+/// no test has been run yet this session. Deliberately stricter than
+/// `audioVerdict.captured`: a test clip can pass the "did anything reach
+/// the recorder" bar (peak-or-rms) and still be too quiet, by sustained
+/// RMS, for a real meeting to transcribe reliably — see the defect note
+/// above `classifyLevel`.
+export function preflightLevelCheck(lastTestAudio) {
+  if (!lastTestAudio) {
+    return { block: false, text: null };
+  }
+  const quality = classifyLevel(lastTestAudio);
+  if (quality === "silent") {
+    return {
+      block: true,
+      text: "Your last audio test detected no audio at all — the selected microphone looks silent. Fix the input (check device/volume) and run Test audio again before recording a real meeting.",
+    };
+  }
+  if (quality === "quiet") {
+    return {
+      block: false,
+      text: "Your last audio test was quiet — recording will boost it automatically, but speaking closer to the mic or raising its input volume transcribes more reliably.",
+    };
+  }
+  return { block: false, text: null };
+}
+
+// --- preflight device binding (PR #884 fix round 1) -------------------------
+//
+// preflightLevelCheck alone answers "was the last test loud enough" — it
+// cannot answer "was that test run on the microphone about to record".
+// The P1 this closes: test microphone A (good), select silent microphone
+// B (or let the system default move to B), click Record, and A's good
+// result silently authorized B. A test result is therefore BOUND to the
+// device identity it was measured on, and Record re-proves that identity
+// against the current selection before the level verdict is consulted:
+//
+//   - An explicit selection is a concrete deviceId. The test ran with an
+//     exact-device constraint, and the saved result carries the actual
+//     device the test stream's track reported (getSettings), so identity
+//     is proven by concrete-device equality (falling back to the exact
+//     selection string only when track settings were unavailable).
+//   - A "system default" selection ("" in the picker, or the enumerated
+//     "default" entry) names no physical device — the OS can move it
+//     underneath the app without the selection string changing. Default
+//     identity is therefore proven physically: the test track's actual
+//     device (id, else groupId) must equal the device the CURRENT
+//     enumeration resolves the default to. Anything unprovable fails
+//     closed: Record blocks and demands a fresh test of the selected
+//     microphone, instead of recording on a stale authorization.
+//
+// A session that never ran a test keeps the pre-existing behavior
+// (record, with live metering as the backstop). Once a result exists
+// and is invalidated (device change, a new test beginning/failing/
+// being cancelled, a devicechange proof failure), the fail-closed
+// state persists until a fresh test saves for the selected device —
+// switching back to the original device does not resurrect it.
+
+/// Picker selections that mean "whatever the system default is right
+/// now" rather than one physical microphone: the picker's own "" entry
+/// and the enumerated "default" deviceId entry.
+export function isDefaultDeviceSelection(selection) {
+  return selection === "" || selection === "default";
+}
+
+/// PR #884 FR4: `default` and `communications` are alias device IDs
+/// real hardware/drivers expose for the system-default and
+/// system-communications-default ROLES — neither names one physical
+/// endpoint (see verifyAcquiredTrackIdentity's hardware note below).
+/// Treating either as if it were a concrete id anywhere in the
+/// identity-proof chain — an expected/pinned id passed into
+/// verifyAcquiredTrackIdentity, a bound result's own recorded physical
+/// id, or a resolver's candidate siblings — can authorize or bind a
+/// wrong/ambiguous endpoint exactly like trusting an alias-reporting
+/// acquisition readback would. Returns null for either alias (treated
+/// as "no concrete evidence"), the id unchanged otherwise.
+export function normalizeConcreteDeviceId(id) {
+  return id === "default" || id === "communications" ? null : id || null;
+}
+
+/// Resolve the enumerated device list to the physical microphone the
+/// system default currently points at. Browsers list the default input
+/// twice: once with deviceId "default" and once under its concrete
+/// deviceId, both sharing one groupId — the concrete entry is the
+/// physical identity. Returns { deviceId, groupId, label } (deviceId
+/// null when only the group could be resolved) or null when the list
+/// carries no default entry at all.
+///
+/// PR #884 FR2: a groupId can carry MORE than one concrete entry (a
+/// device with multiple logical capture endpoints, or two physical
+/// mics a driver groups together) — picking the first match with
+/// `find`, as this used to, silently treats an arbitrary one of them as
+/// "the default," which is exactly the alias-as-concrete guess the P1
+/// residual forbids. `ambiguous: true` (deviceId left null) marks that
+/// case so callers reject it outright instead of guessing; omitted
+/// (not even `false`) when resolution was unambiguous, so existing
+/// shape-pinned callers/tests are unaffected.
+export function resolveDefaultInputDevice(devices) {
+  const list = devices || [];
+  const def = list.find((d) => d && d.deviceId === "default");
+  if (!def) return null;
+  // PR #884 FR4: `communications` is just as much an alias role as
+  // `default` is — excluding only the latter let a `communications`
+  // entry sharing the default's groupId count as "the" concrete
+  // sibling, the same alias-as-concrete guess FR2's ambiguous-default
+  // rejection exists to forbid.
+  const concreteMatches = def.groupId
+    ? list.filter((d) => d && normalizeConcreteDeviceId(d.deviceId) && d.groupId === def.groupId)
+    : [];
+  if (concreteMatches.length > 1) {
+    return { deviceId: null, groupId: def.groupId || null, label: def.label || "", ambiguous: true };
+  }
+  const concrete = concreteMatches[0] || null;
+  return {
+    deviceId: concrete ? concrete.deviceId : null,
+    groupId: def.groupId || null,
+    label: def.label || (concrete && concrete.label) || "",
+  };
+}
+
+/// Bind a saved Test-audio result to the device identity it was
+/// measured on. `selection` is the picker value captured when the test
+/// started; the result's own requested/actual device fields (recorded
+/// by TestAudioSession from the test stream's track) are authoritative
+/// for the physical identity. Returns null for a missing result.
+export function bindTestAudioResult(result, selection) {
+  if (!result) return null;
+  return {
+    result,
+    selection:
+      typeof result.requestedDeviceId === "string"
+        ? result.requestedDeviceId
+        : selection || "",
+    actualDeviceId: result.actualDeviceId || null,
+    actualGroupId: result.actualGroupId || null,
+  };
+}
+
+const REQUIRE_FRESH_TEST_TEXT =
+  "The selected microphone has not been tested since it changed — run Test audio for the selected microphone before recording a real meeting.";
+
+/// PR #884 FR2, closure point 5: when the system default's identity
+/// cannot be resolved at all (no default entry, or — the ambiguous
+/// case below — more than one concrete endpoint sharing its group),
+/// no amount of retesting the SAME "System default" selection fixes
+/// that; it is the alias itself that is unprovable on this hardware.
+/// Telling the user to pick their microphone by name, not retest the
+/// alias again, is what actually ends the loop.
+const REQUIRE_EXPLICIT_DEVICE_TEXT =
+  "The system default microphone's identity can't be verified on this hardware — select your microphone by name from the list (not \"System default\") and run Test audio before recording a real meeting.";
+
+/// Prove the bound result was measured on the device `selection` names
+/// NOW. `devices` is the current input enumeration, or null when
+/// enumeration itself failed (presence then goes unchecked for an
+/// explicit selection whose identity already matches — the recording
+/// attempt fails honestly if the device is really gone — while a
+/// default selection, whose identity only enumeration can resolve,
+/// fails closed). Returns { proven, reason, physicalId, groupId } —
+/// `physicalId`/`groupId` (present only when proven) are the CURRENT
+/// resolved identity, handed back so the caller can pin the record
+/// attempt's own acquisition to it (PR #884 FR2) instead of re-asking
+/// for "default" a second time at getUserMedia and risking a second,
+/// unsynchronized resolution of a default that moved in between.
+function proveBoundDevice(bound, selection, devices) {
+  const boundDefaultClass = isDefaultDeviceSelection(bound.selection);
+  // The physical device the test measured: the track-reported id when
+  // available; for an explicit test without track settings, the exact
+  // selection itself (a saved exact-constraint test ran on that id).
+  // PR #884 FR4: `actualDeviceId` is a track getSettings() readback —
+  // the same hardware can report the literal alias string
+  // "default"/"communications" there as an unpinned acquisition's
+  // readback does (see verifyAcquiredTrackIdentity's note below);
+  // normalize it the same way so a bound alias readback is never
+  // trusted as a concrete physical id either.
+  // PR #884 FR5: the fallback used to be raw `bound.selection` —
+  // `isDefaultDeviceSelection` only excludes "" and "default", so an
+  // explicit "communications" selection (also an alias ROLE, not a
+  // concrete endpoint — same as `default`) fell through unnormalized
+  // here. Normalizing it the same way the acquired-readback fallback
+  // already is closes that gap.
+  const boundPhysicalId =
+    normalizeConcreteDeviceId(bound.actualDeviceId) ||
+    (boundDefaultClass ? null : normalizeConcreteDeviceId(bound.selection));
+
+  let currentPhysicalId = null;
+  let currentGroupId = null;
+  if (isDefaultDeviceSelection(selection)) {
+    const resolved = resolveDefaultInputDevice(devices);
+    if (!resolved) return { proven: false, reason: "default-unproven" };
+    // A groupId shared by more than one concrete endpoint names a
+    // physical group, not one microphone — picking one of them (the
+    // pre-FR2 bug: a bare `find`) could authorize recording on a
+    // DIFFERENT endpoint in that group than the one actually measured.
+    // Reject outright; never treat the alias as concrete by guessing.
+    if (resolved.ambiguous) return { proven: false, reason: "default-ambiguous" };
+    currentPhysicalId = resolved.deviceId;
+    currentGroupId = resolved.groupId;
+  } else {
+    // PR #884 FR5: the residual P1 — this used to be the raw
+    // `selection` string, so an explicit "communications" selection
+    // compared equal to a bound result's own (also unnormalized)
+    // "communications" fallback above: two alias strings matching each
+    // other is a self-match, not proof of a physical endpoint. The
+    // lookup just below still uses the raw `selection` — the enumerated
+    // list can legitimately carry an entry whose literal deviceId IS
+    // "communications", and finding it (for presence / groupId) is not
+    // the same as trusting that string as concrete evidence.
+    currentPhysicalId = normalizeConcreteDeviceId(selection);
+    if (devices && devices.length > 0) {
+      const entry = devices.find((d) => d && d.deviceId === selection);
+      if (!entry) return { proven: false, reason: "device-missing" };
+      currentGroupId = entry.groupId || null;
+    }
+  }
+
+  if (boundPhysicalId && currentPhysicalId) {
+    return boundPhysicalId === currentPhysicalId
+      ? { proven: true, reason: "device-match", physicalId: currentPhysicalId, groupId: currentGroupId }
+      : { proven: false, reason: "device-mismatch" };
+  }
+  // PR #884 FR3: no concrete id on at least one side means the only
+  // remaining evidence is a groupId — and a groupId names the physical
+  // GROUP, not the one endpoint that was actually measured or is about
+  // to be acquired. A group can carry more than one concrete capture
+  // endpoint (see resolveDefaultInputDevice's ambiguous case above), so
+  // a matching bare groupId never establishes which endpoint answered,
+  // and a mismatching one is no more informative than "unproven" — in
+  // neither case is the endpoint uniquely established. This used to
+  // return proven on a bare groupId match alone (boundGroupId &&
+  // currentGroupId); that was the P1 residual: a same-group wrong
+  // endpoint with no concrete id could still pass. Fail closed exactly
+  // like the ambiguous-default case and demand a named mic + fresh test.
+  return { proven: false, reason: "group-only-unproven" };
+}
+
+/// The Record-time preflight decision: device-identity proof first,
+/// level verdict second. `bound` is a bindTestAudioResult() value or
+/// null; `invalidated` records that a prior result was invalidated
+/// (device change / test begin / test failure / test cancel) and no
+/// fresh test has saved since. Returns { block, text, reason,
+/// resolvedDeviceId, resolvedGroupId } — reason distinguishes a proof
+/// failure (the binding is stale) from a level block (the binding
+/// holds; the bound test was silent); the two resolved* fields carry
+/// the CURRENT concrete identity the proof actually matched (null when
+/// blocked; always concrete when proven, since PR #884 FR3 — a bare
+/// groupId alone no longer proves — see proveBoundDevice) — the record
+/// attempt pins its own acquisition constraint to this, not to the
+/// selection string, per FR2.
+export function evaluateBoundPreflight(bound, { selection = "", devices = null, invalidated = false } = {}) {
+  if (!bound || !bound.result) {
+    if (invalidated) return { block: true, reason: "invalidated", text: REQUIRE_FRESH_TEST_TEXT };
+    return { block: false, reason: "no-test", text: null };
+  }
+  // A bound result without measured levels proves nothing about the
+  // input — never let a malformed result classify as "good" by
+  // falling through the RMS comparisons.
+  if (!Number.isFinite(bound.result.rms) || !Number.isFinite(bound.result.peak)) {
+    return { block: true, reason: "result-unproven", text: REQUIRE_FRESH_TEST_TEXT };
+  }
+  const proof = proveBoundDevice(bound, selection, devices);
+  if (!proof.proven) {
+    // PR #884 FR3: a group-only proof gets the same "pick a named mic"
+    // guidance as an ambiguous/unresolvable default — retesting the
+    // same alias can't fix an endpoint a groupId was never able to
+    // name in the first place.
+    const text =
+      proof.reason === "default-unproven" ||
+      proof.reason === "default-ambiguous" ||
+      proof.reason === "group-only-unproven"
+        ? REQUIRE_EXPLICIT_DEVICE_TEXT
+        : REQUIRE_FRESH_TEST_TEXT;
+    return { block: true, reason: proof.reason, text };
+  }
+  const level = preflightLevelCheck(bound.result);
+  return {
+    block: level.block,
+    reason: level.block ? "silent" : level.text ? "quiet" : "good",
+    text: level.text,
+    resolvedDeviceId: proof.physicalId || null,
+    resolvedGroupId: proof.groupId || null,
+  };
+}
+
+/// PR #884 FR2/FR3: verify the stream an attempt actually ACQUIRED
+/// against the identity the preflight proof above authorized it
+/// against, before that stream is allowed anywhere near
+/// `meeting_upload_begin` or `recorder.start`. The proof resolves
+/// identity from an enumeration snapshot; acquisition (`getUserMedia`)
+/// is a second, separate, unsynchronized async step, and the OS
+/// default can move in the gap between them even when the request
+/// pinned a concrete deviceId (a device can vanish/get remapped at
+/// exactly the wrong moment) — this is the actual backstop, not just
+/// the pin. `expected` is `{ deviceId, groupId }` (both possibly
+/// null); when both are null/absent there is nothing to enforce — the
+/// pre-existing, never-tested path, unauthenticated by design and left
+/// that way here. `actual` is the acquired track's own `getSettings()`
+/// readback shape.
+///
+/// PR #884 FR3 closes the residual P1: a groupId names the physical
+/// GROUP, never the one endpoint that actually answered — this used
+/// to fall back to a bare groupId match as sufficient proof even when
+/// `expected.deviceId` named a concrete endpoint, which let a
+/// same-group WRONG endpoint pass whenever its reported deviceId was
+/// missing or an alias. Authorization now requires one of:
+///   (a) the acquired track's own concrete deviceId matches the
+///       expected concrete deviceId directly — the strongest evidence;
+///   (b) a documented successful exact-constraint acquisition: the
+///       caller pins `pinnedDeviceId` to the SAME concrete id the
+///       request's own `{ deviceId: { exact } }` constraint used (see
+///       MeetingSession.startRecording) — the browser's `exact`
+///       contract (throw `OverconstrainedError` or grant exactly that
+///       device) is itself the proof, which is what lets a hardware
+///       readback that aliases to "default"/"communications" (see the
+///       note below) still authorize, as long as nothing concrete in
+///       the readback actively contradicts it.
+/// A bare groupId match alone — pinned or not — is never sufficient;
+/// neither is an unpinned, alias-reporting acquisition. Both are
+/// exactly the "unpinned group-only or alias acquisition" the P1
+/// review forbids authorizing a tested recording.
+export function verifyAcquiredTrackIdentity(expected, actual, { pinnedDeviceId = null } = {}) {
+  // PR #884 FR4: normalize EVERY id this function compares — expected,
+  // pinned, and the acquired readback — the same way, not just the
+  // readback. `expected.deviceId`/`pinnedDeviceId` ultimately trace back
+  // to a resolver result or a bound test's own track readback; either
+  // could itself be the literal alias string "default"/"communications"
+  // (see the hardware note below for why that string shows up at all)
+  // if some upstream caller ever let one through unnormalized. An alias
+  // on either side of a comparison is "no concrete evidence," never a
+  // concrete id, so normalize before any equality check runs.
+  const rawExpectedDeviceId = (expected && expected.deviceId) || null;
+  const expectedDeviceId = normalizeConcreteDeviceId(rawExpectedDeviceId);
+  const expectedGroupId = (expected && expected.groupId) || null;
+  if (!expected || (!rawExpectedDeviceId && !expectedGroupId)) {
+    return { proven: true, reason: "unenforced" };
+  }
+  // PR #884 FR5: `rawExpectedDeviceId` being nonempty but normalizing
+  // to null means a caller DID ask for something to be enforced — it
+  // was an alias string ("default"/"communications"), not the
+  // genuinely absent expectation the "unenforced" shortcut above exists
+  // for (that case has `rawExpectedDeviceId === null`). Collapsing an
+  // alias-only expectation into "nothing to enforce" is exactly the
+  // tested-flow bypass this closes: a self-matched alias resolver
+  // result (see proveBoundDevice) must fail closed here, not fall
+  // through as if it were the pristine never-tested path.
+  if (rawExpectedDeviceId && !expectedDeviceId && !expectedGroupId) {
+    return { proven: false, reason: "device-unproven" };
+  }
+  // Real WebView2 hardware (PR #884 FR2 hardware proof, 2026-12-14): an
+  // unpinned `getUserMedia({audio:true})` grant's OWN getSettings() can
+  // report the literal alias string "default" (or "communications") as
+  // its deviceId — not a resolved concrete id, even though enumeration
+  // resolves "default" to a real device. Treating that alias as if it
+  // were a concrete id compared it against the preflight's real
+  // resolved id and always "mismatched," even on hardware where nothing
+  // actually changed (confirmed via this exact scenario: groupId
+  // matched, deviceId did not, purely because of the alias). Normalize
+  // it to "no concrete evidence" rather than treating it as concrete —
+  // the pinned-exact-constraint path below, not a groupId fallback, is
+  // what actually authorizes this case now (see FR3 doc above).
+  const actualDeviceId = normalizeConcreteDeviceId(actual && actual.deviceId);
+  const actualGroupId = (actual && actual.groupId) || null;
+  const normalizedPinnedDeviceId = normalizeConcreteDeviceId(pinnedDeviceId);
+
+  // (a) concrete acquired-ID match.
+  if (expectedDeviceId && actualDeviceId) {
+    return expectedDeviceId === actualDeviceId
+      ? { proven: true, reason: "device-match" }
+      : { proven: false, reason: "device-mismatch" };
+  }
+
+  // (b) a documented successful exact concrete constraint: the request
+  // itself pinned getUserMedia to expected.deviceId and it succeeded.
+  // A concrete groupId readback that actively contradicts the expected
+  // group is still rejected — the pin proves the deviceId path, not
+  // immunity to a readback that actually disagrees.
+  if (expectedDeviceId && normalizedPinnedDeviceId && normalizedPinnedDeviceId === expectedDeviceId) {
+    if (expectedGroupId && actualGroupId && actualGroupId !== expectedGroupId) {
+      return { proven: false, reason: "device-mismatch" };
+    }
+    return { proven: true, reason: "pinned-exact-constraint" };
+  }
+
+  if (expectedDeviceId) {
+    // A concrete endpoint was expected and neither (a) nor (b) proved
+    // it — an unpinned or alias-only acquisition (including a bare
+    // groupId match) never stands in for a concrete expectation.
+    return { proven: false, reason: "device-unproven" };
+  }
+  // No concrete identity was ever expected (a group-only preflight
+  // result) — a bare groupId match still never establishes one
+  // physical endpoint; same rule as proveBoundDevice's own
+  // group-only-unproven rejection.
+  return { proven: false, reason: "group-only-unproven" };
+}
+
 export const MEETING_STATES = Object.freeze([
   "idle",
   "starting",
@@ -122,6 +717,9 @@ export function describeRecordingError(err) {
   if (name === "NotReadableError") {
     return "The microphone is busy in another app. Close the other app and try again.";
   }
+  if (name === "MicrophoneIdentityMismatchError") {
+    return "The microphone that actually started recording did not match the one Test audio verified — stopped before anything was uploaded. Run Test audio again for the selected microphone and try again.";
+  }
   return message || "Recording failed.";
 }
 
@@ -131,9 +729,10 @@ export class MeetingSession {
    * @param {(cmd: string, args: object) => Promise<any>} deps.invoke - Tauri invoke bridge
    * @param {object} [deps.mediaDevices] - navigator.mediaDevices (injectable for tests)
    * @param {Function} [deps.MediaRecorderImpl] - MediaRecorder constructor (injectable for tests)
+   * @param {Function} [deps.AudioContextImpl] - AudioContext constructor (injectable for tests)
    * @param {(evt: object) => void} [deps.onEvent] - state-change sink
    */
-  constructor({ invoke, mediaDevices, MediaRecorderImpl, onEvent }) {
+  constructor({ invoke, mediaDevices, MediaRecorderImpl, AudioContextImpl, onEvent }) {
     if (typeof invoke !== "function") throw new Error("invoke is required");
     this.invoke = invoke;
     this.mediaDevices =
@@ -144,12 +743,22 @@ export class MeetingSession {
       MediaRecorderImpl ||
       (typeof MediaRecorder !== "undefined" ? MediaRecorder : null) ||
       null;
+    this.AudioContextImpl =
+      AudioContextImpl ||
+      (typeof AudioContext !== "undefined" ? AudioContext : null) ||
+      null;
     this.onEvent = onEvent || (() => {});
+    // PR #884 FR4: set once, outside reset() — reset() runs again at
+    // the top of every startRecording() call, and a disposed session
+    // must never be revived by that. dispose() is the only thing that
+    // ever sets this true.
+    this.disposed = false;
     this.reset();
   }
 
   reset() {
     this.stopPolling();
+    this.stopMeter();
     this.state = "idle";
     this.jobId = null;
     this.fileName = null;
@@ -169,6 +778,16 @@ export class MeetingSession {
     this.appendChain = Promise.resolve();
     this.submittedAt = 0;
     this.runnerHint = false;
+    this.audioCtx = null;
+    this.analyser = null;
+    this.gainNode = null;
+    this.compressor = null;
+    this.destNode = null;
+    this.currentGain = AGC_MIN_GAIN;
+    this.tickLevels = [];
+    this.levelQuality = null;
+    this.levelText = "";
+    this.lastLevelSummary = null;
   }
 
   get active() {
@@ -206,7 +825,7 @@ export class MeetingSession {
     }
   }
 
-  emit() {
+  emit(extra = {}) {
     this.onEvent({
       state: this.state,
       text: this.statusText(),
@@ -216,7 +835,57 @@ export class MeetingSession {
       elapsedMs: this.startedAt ? Date.now() - this.startedAt : 0,
       receivedBytes: this.receivedBytes,
       runnerHint: this.runnerHint,
+      ...extra,
     });
+  }
+
+  /** One AnalyserNode read from the RAW (pre-gain) signal: retunes the
+   * gain stage toward the AGC target and reports the live plain-words
+   * verdict. The recorder itself never sees this tap - it records
+   * `destNode.stream`, downstream of the gain/compressor this retunes. */
+  meterTick() {
+    if (!this.analyser || !this.gainNode) return;
+    const buf = new Float32Array(this.analyser.fftSize);
+    this.analyser.getFloatTimeDomainData(buf);
+    const levels = computeLevels(buf);
+    this.tickLevels.push(levels);
+    const target = computeTargetGain(levels.rms, levels.peak);
+    this.currentGain = smoothGain(this.currentGain, target);
+    this.gainNode.gain.value = this.currentGain;
+    this.levelQuality = classifyLevel(levels);
+    this.levelText = liveLevelText(levels);
+    this.emit({ levelQuality: this.levelQuality, levelText: this.levelText, appliedGain: this.currentGain });
+  }
+
+  startMeter() {
+    this.stopMeter();
+    this.meterTimer = setInterval(() => this.meterTick(), MEETING_METER_TICK_MS);
+  }
+
+  stopMeter() {
+    if (this.meterTimer !== null && this.meterTimer !== undefined) {
+      clearInterval(this.meterTimer);
+      this.meterTimer = null;
+    }
+  }
+
+  /** Tear down the Web Audio graph (analyser/gain/compressor/destination)
+   * built by `startRecording()`. Never touches `this.stream` - the raw mic
+   * tracks are `stopTracks()`'s job, same as before this graph existed. */
+  closeAudioCtx() {
+    const ctx = this.audioCtx;
+    this.audioCtx = null;
+    this.analyser = null;
+    this.gainNode = null;
+    this.compressor = null;
+    this.destNode = null;
+    if (ctx && typeof ctx.close === "function") {
+      try {
+        ctx.close();
+      } catch {
+        /* best effort */
+      }
+    }
   }
 
   /** Refresh the microphone list. Labels are empty until the user has granted permission. */
@@ -228,11 +897,14 @@ export class MeetingSession {
     const all = await this.mediaDevices.enumerateDevices();
     this.devices = (all || [])
       .filter((d) => d && d.kind === "audioinput")
-      .map((d) => ({ deviceId: d.deviceId || "", label: d.label || "" }));
+      // groupId rides along: it is what ties the enumerated "default"
+      // entry to its concrete device entry when the preflight proof
+      // resolves which physical microphone the default names now.
+      .map((d) => ({ deviceId: d.deviceId || "", label: d.label || "", groupId: d.groupId || "" }));
     return this.devices;
   }
 
-  async startRecording({ deviceId = "", languageHint = "auto" } = {}) {
+  async startRecording({ deviceId = "", languageHint = "auto", expectedIdentity = null } = {}) {
     if (this.state !== "idle" && this.state !== "cancelled" && this.state !== "failed") {
       throw new Error(`cannot record from state ${this.state}`);
     }
@@ -242,6 +914,7 @@ export class MeetingSession {
     if (!this.mediaDevices || typeof this.mediaDevices.getUserMedia !== "function") {
       throw new Error("microphone access is not available");
     }
+    if (!this.AudioContextImpl) throw new Error("live level metering is not supported here");
     this.reset();
     this.state = "starting";
     this.emit();
@@ -250,13 +923,80 @@ export class MeetingSession {
     try {
       this.mime = pickAudioMime((m) => this.MediaRecorderImpl.isTypeSupported(m));
       if (!this.mime) throw new Error("this browser cannot record audio in a supported format");
+      // `deviceId` here is already the caller's best concrete pin (the
+      // preflight proof's resolved physical device when one was bound
+      // and provable, not the bare "default" alias) — see meeting.js.
+      // Even so, this acquisition is its own unsynchronized async step:
+      // the OS default (or the device itself) can still move in the
+      // gap between the proof's enumeration snapshot and this call
+      // actually granting a stream. The constraint narrows the request;
+      // the verification right below is what actually closes the P1.
       const constraints = deviceId
         ? { audio: { deviceId: { exact: deviceId } } }
         : { audio: true };
       this.stream = await this.mediaDevices.getUserMedia(constraints);
+      // PR #884 FR4: dispose() can run while this exact await was in
+      // flight — it stops whatever tracks were already held at that
+      // moment, but `this.stream` was still null then (the attempt
+      // hadn't acquired anything yet), so stopTracks() was a no-op and
+      // the late-resolving stream this line just assigned would
+      // otherwise sail on to identity verification, upload, and the
+      // recorder on a session nobody owns anymore. Release it here and
+      // abort before any of that — the fence is checked again after
+      // every further await below, for the same reason.
+      if (this.disposed) {
+        await this.cleanupAfterFailedStart();
+        return;
+      }
+      // PR #884 FR2: verify the ACQUIRED track's identity against the
+      // preflight proof BEFORE any upload begins or the recorder
+      // starts — never trust the request alone. `expectedIdentity` is
+      // null/empty for the pre-existing never-tested path (nothing to
+      // enforce there); when it carries a device/group identity, a
+      // mismatch or an acquired track that reports no identity at all
+      // fails closed: stop the just-acquired tracks and require a
+      // fresh test, instead of uploading/recording on an unproven or
+      // wrong microphone.
+      const idTrack =
+        (typeof this.stream.getAudioTracks === "function" ? this.stream.getAudioTracks()[0] : null) ||
+        this.stream.getTracks()[0] ||
+        null;
+      let idSettings = {};
+      try {
+        idSettings =
+          (idTrack && typeof idTrack.getSettings === "function" && idTrack.getSettings()) || {};
+      } catch {
+        idSettings = {};
+      }
+      const identityProof = verifyAcquiredTrackIdentity(
+        expectedIdentity,
+        {
+          deviceId: idSettings.deviceId || null,
+          groupId: idSettings.groupId || null,
+        },
+        // `deviceId` (this function's own param) is exactly what the
+        // constraint above pinned via `{ exact }`, when truthy — the
+        // "documented successful exact concrete constraint" FR3
+        // requires before an alias/missing readback can still
+        // authorize (see verifyAcquiredTrackIdentity's own doc).
+        { pinnedDeviceId: deviceId || null }
+      );
+      if (!identityProof.proven) {
+        const err = new Error(
+          `acquired track identity (${identityProof.reason}) did not match the bound preflight proof`
+        );
+        err.name = "MicrophoneIdentityMismatchError";
+        throw err;
+      }
       // Permission unlocks device labels: refresh so the picker and the
       // sidecar can name the real microphone.
       await this.listInputDevices();
+      if (this.disposed) {
+        // Same fence, same reason, one await later: dispose() landed
+        // while this attempt was re-enumerating for a display label.
+        await this.cleanupAfterFailedStart();
+        return;
+      }
       const dev = this.devices.find((d) => d.deviceId === deviceId);
       this.deviceLabel = dev && dev.label ? dev.label : deviceId ? "Selected microphone" : "System default";
       this.uploadId = await this.invoke("meeting_upload_begin", {
@@ -266,10 +1006,39 @@ export class MeetingSession {
           nameHint: null,
         },
       });
+      if (this.disposed) {
+        // One await later still: the upload may have genuinely begun
+        // server-side by now — cleanupAfterFailedStart cancels it (it
+        // checks this.uploadId itself) rather than leaving it dangling,
+        // and nothing below (the audio graph, recorder.start) ever runs.
+        await this.cleanupAfterFailedStart();
+        return;
+      }
       if (!this.uploadId || typeof this.uploadId !== "string") {
         throw new Error("backend returned no upload id");
       }
-      this.recorder = new this.MediaRecorderImpl(this.stream, { mimeType: this.mime });
+      // Normalize the SAME samples that get recorded, not just the ones a
+      // meter shows: `source` feeds both the raw-signal analyser tap (for
+      // metering/AGC targeting) and the gain/compressor chain the recorder
+      // actually encodes, so a quiet desk meeting is boosted before it is
+      // ever written to disk - not just flagged after the fact.
+      this.audioCtx = new this.AudioContextImpl();
+      const source = this.audioCtx.createMediaStreamSource(this.stream);
+      this.analyser = this.audioCtx.createAnalyser();
+      this.analyser.fftSize = MEETING_METER_FFT_SIZE;
+      source.connect(this.analyser);
+      this.gainNode = this.audioCtx.createGain();
+      this.currentGain = AGC_MIN_GAIN;
+      this.gainNode.gain.value = this.currentGain;
+      source.connect(this.gainNode);
+      // Safety net against clipping from the gain boost above - a loud
+      // source that was already fine stays untouched (gain stays near 1),
+      // a rescued quiet one gets its peaks tamed instead of hard-clipped.
+      this.compressor = this.audioCtx.createDynamicsCompressor();
+      this.gainNode.connect(this.compressor);
+      this.destNode = this.audioCtx.createMediaStreamDestination();
+      this.compressor.connect(this.destNode);
+      this.recorder = new this.MediaRecorderImpl(this.destNode.stream, { mimeType: this.mime });
       this.recorder.ondataavailable = (e) => this.onChunk(e && e.data);
       this.recorder.onerror = (e) => this.onRecorderError(e);
       this.receivedBytes = 0;
@@ -278,8 +1047,16 @@ export class MeetingSession {
       this.startedAt = Date.now();
       this.state = "recording";
       this.emit();
+      this.startMeter();
     } catch (err) {
       await this.cleanupAfterFailedStart();
+      // PR #884 FR4: the checkpoints above catch a SUCCESSFUL late
+      // resolution after dispose(); a late REJECTION (e.g. getUserMedia
+      // or meeting_upload_begin itself rejecting after dispose() already
+      // ran) lands here instead, past every checkpoint. Same rule: no
+      // state flip, no emit, on a session nobody owns anymore — just
+      // finish the cleanup dispose() couldn't do itself and stop.
+      if (this.disposed) return;
       this.state = "failed";
       this.reason = describeRecordingError(err);
       this.emit();
@@ -319,6 +1096,7 @@ export class MeetingSession {
   }
 
   async fail(err) {
+    this.stopMeter();
     try {
       this.stopRecorder();
     } catch {
@@ -333,12 +1111,14 @@ export class MeetingSession {
       this.uploadId = null;
     }
     this.stopTracks();
+    this.closeAudioCtx();
     this.state = "failed";
     this.reason = describeRecordingError(err);
     this.emit();
   }
 
   async cleanupAfterFailedStart() {
+    this.stopMeter();
     try {
       this.stopRecorder();
     } catch {
@@ -353,6 +1133,7 @@ export class MeetingSession {
       this.uploadId = null;
     }
     this.stopTracks();
+    this.closeAudioCtx();
   }
 
   stopRecorder() {
@@ -414,6 +1195,13 @@ export class MeetingSession {
     if (this.state !== "recording") throw new Error(`cannot stop from state ${this.state}`);
     this.state = "stopping";
     this.emit();
+    this.stopMeter();
+    // Computed from the RAW (pre-gain) samples captured across the whole
+    // recording, before tickLevels is cleared by the next reset() - the
+    // honest "what did the mic actually give us" verdict, independent of
+    // whatever the AGC boosted it to.
+    const aggregate = aggregateLevels(this.tickLevels);
+    this.lastLevelSummary = { ...aggregate, quality: classifyLevel(aggregate) };
     const uploadId = this.uploadId;
     await this.stopRecorderAndFlush();
     if (this.state === "failed") {
@@ -436,6 +1224,7 @@ export class MeetingSession {
       this.fileName = res.fileName;
       this.jobId = res.jobId;
       this.stopTracks();
+      this.closeAudioCtx();
       this.submittedAt = Date.now();
       this.state = "queued";
       this.emit();
@@ -443,6 +1232,7 @@ export class MeetingSession {
       return res;
     } catch (err) {
       this.stopTracks();
+      this.closeAudioCtx();
       this.state = "failed";
       this.reason = String((err && err.message) || err);
       this.emit();
@@ -543,12 +1333,14 @@ export class MeetingSession {
       // the upload directly (fail() would land on "failed", not
       // "cancelled").
       const uploadId = this.uploadId;
+      this.stopMeter();
       try {
         this.stopRecorder();
       } catch {
         /* best effort */
       }
       this.stopTracks();
+      this.closeAudioCtx();
       if (uploadId) {
         this.invoke("meeting_upload_cancel", { id: uploadId }).catch(() => {});
         this.uploadId = null;
@@ -561,12 +1353,22 @@ export class MeetingSession {
   }
 
   dispose() {
+    // PR #884 FR4: marks the session permanently dead BEFORE the rest
+    // of this method's own (synchronous) cleanup runs, so any
+    // in-flight startRecording() attempt's own fence checks (above)
+    // see it the instant their next await resumes — including a
+    // pending getUserMedia whose stream hadn't been assigned to
+    // this.stream yet when the cleanup below ran, and which this
+    // method therefore could not have stopped itself.
+    this.disposed = true;
     this.stopPolling();
+    this.stopMeter();
     try {
       this.stopRecorder();
     } catch {
       /* best effort */
     }
     this.stopTracks();
+    this.closeAudioCtx();
   }
 }

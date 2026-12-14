@@ -248,6 +248,53 @@ describe("TestAudioSession — tone fixture", () => {
   });
 });
 
+describe("TestAudioSession — result device identity (PR #884 fix round 1)", () => {
+  it("binds the saved result to the requested selection and the track-reported device", async () => {
+    const track = {
+      label: "Mic B",
+      stop: vi.fn(),
+      getSettings: () => ({ deviceId: "mic-b", groupId: "grp-b" }),
+    };
+    const session = new TestAudioSession({
+      invoke: vi.fn(async () => ({ path: "/lib/x.webm", fileName: "x.webm" })),
+      mediaDevices: {
+        getUserMedia: async () => ({ getTracks: () => [track], getAudioTracks: () => [track] }),
+      },
+      MediaRecorderImpl: FakeRecorder,
+      AudioContextImpl: function () {
+        return new FakeAudioContext(() => toneSamples());
+      },
+      onEvent: () => {},
+      durationMs: TEST_AUDIO_DURATION_MS,
+    });
+
+    // System-default selection: the requested id is "", so the
+    // track-reported device is the only record of which physical
+    // microphone this verdict was measured on.
+    await session.start({ deviceId: "", deviceLabel: "System default" });
+    await vi.advanceTimersByTimeAsync(TEST_AUDIO_DURATION_MS);
+    await flushMicrotasks();
+
+    expect(session.state).toBe("saved");
+    expect(session.result.requestedDeviceId).toBe("");
+    expect(session.result.actualDeviceId).toBe("mic-b");
+    expect(session.result.actualGroupId).toBe("grp-b");
+    expect(session.result.deviceLabel).toBe("System default");
+  });
+
+  it("records null actual identity when the track reports no settings", async () => {
+    const { session } = makeSession({}); // default fake track has no getSettings
+    await session.start({ deviceId: "mic1", deviceLabel: "Fake Mic" });
+    await vi.advanceTimersByTimeAsync(TEST_AUDIO_DURATION_MS);
+    await flushMicrotasks();
+
+    expect(session.state).toBe("saved");
+    expect(session.result.requestedDeviceId).toBe("mic1");
+    expect(session.result.actualDeviceId).toBeNull();
+    expect(session.result.actualGroupId).toBeNull();
+  });
+});
+
 describe("TestAudioSession — silence fixture", () => {
   it("records, measures, and reports no audio — never passes", async () => {
     const invoke = vi.fn(async () => ({ path: "/lib/test-audio-silence.webm", fileName: "test-audio-silence.webm" }));
