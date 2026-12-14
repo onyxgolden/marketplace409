@@ -259,21 +259,118 @@ export const WALK_EYE_HEIGHT_IN = 66;
 export const FLY_START_HEIGHT_IN = 96;
 
 /**
- * Starting camera pose for Walk/Fly mode: centered on the model's floor
- * footprint, at a fixed height, offset toward one edge and looking back
- * across the floor — so the user spawns looking INTO the model instead of
- * staring at the nearest wall. Pure (same `built` descriptor frameCameraOnModel
- * uses); returns null when there's no floor to stand on.
+ * Starting camera pose for Walk/Fly mode: at a fixed height, standing
+ * off from the design's content centroid (equipment first, then
+ * furniture, then the floor center) and looking straight at it — so
+ * the user spawns facing the unit instead of empty plot or the
+ * nearest wall (FR11). Pure (same `built` descriptor
+ * frameCameraOnModel uses); returns null when there's no floor to
+ * stand on.
  */
 export function walkStartPose(built, { heightIn = WALK_EYE_HEIGHT_IN } = {}) {
   if (!built?.floor) return null;
-  const cx = (built.floor.minX + built.floor.maxX) / 2;
-  const cz = (built.floor.minZ + built.floor.maxZ) / 2;
-  const fd = Math.max(built.floor.maxZ - built.floor.minZ, 24);
+  const f = built.floor;
+  // FR11: spawn facing the unit, not the plot rectangle. The floor
+  // rect spans walls + furniture + equipment + outdoor + pipe
+  // extremes, so its center can be empty plot thousands of inches
+  // from the equipment — Walk opened facing nothing (Jason's
+  // 2026-12-13 acceptance fail). The spawn target is the content
+  // centroid (equipment first, then furniture, then floor center);
+  // the spawn stands off far enough for the whole unit to fit a
+  // narrow (phone) frustum, clamped inside the floor.
+  const centroid = contentCentroid(built);
+  const tx = centroid ? centroid.x : (f.minX + f.maxX) / 2;
+  const tz = centroid ? centroid.z : (f.minZ + f.maxZ) / 2;
+  const radius = centroid
+    ? centroid.radius
+    : Math.max(f.maxX - f.minX, f.maxZ - f.minZ) / 4;
+  const margin = 12;
+  const want = Math.max(96, fitDistanceForRadius(radius, 50, 0.55));
+  const southRoom = f.maxZ - margin - tz;
+  const northRoom = tz - (f.minZ + margin);
+  let pz;
+  if (southRoom >= Math.min(want, 96) || southRoom >= northRoom) {
+    pz = tz + Math.min(want, Math.max(southRoom, 0));
+  } else {
+    pz = tz - Math.min(want, Math.max(northRoom, 0));
+  }
+  if (Math.abs(pz - tz) < 24) {
+    // Degenerate: centroid hard against both edges (tiny floor).
+    // Keep a minimum stand-off toward whichever side has room so
+    // lookAt never coincides with the spawn point.
+    pz = southRoom >= northRoom
+      ? tz + Math.min(24, Math.max(southRoom, 1))
+      : tz - Math.min(24, Math.max(northRoom, 1));
+  }
+  const px = Math.min(Math.max(tx, f.minX + margin), f.maxX - margin);
   return {
-    position: { x: cx, y: heightIn, z: cz + fd * 0.3 },
-    lookAt: { x: cx, y: heightIn, z: cz - fd * 0.3 },
+    position: { x: px, y: heightIn, z: pz },
+    lookAt: { x: tx, y: heightIn, z: tz },
   };
+}
+
+/**
+ * Area-weighted centroid of the design's placed content in plan
+ * coordinates, with the content's plan radius around it: equipment
+ * first (the unit), then furniture. Null when neither exists (a
+ * bare room — the caller falls back to the floor center).
+ */
+export function contentCentroid(built) {
+  const groups = [built?.equipment, built?.furniture];
+  for (const group of groups) {
+    if (!Array.isArray(group) || group.length === 0) continue;
+    let weightSum = 0;
+    let xSum = 0;
+    let zSum = 0;
+    const items = [];
+    for (const item of group) {
+      if (!item || !Number.isFinite(item.x) || !Number.isFinite(item.z)) continue;
+      const w = Math.max((item.widthIn || 0) * (item.depthIn || 0), 1);
+      weightSum += w;
+      xSum += item.x * w;
+      zSum += item.z * w;
+      items.push(item);
+    }
+    if (items.length === 0 || weightSum <= 0) continue;
+    const cx = xSum / weightSum;
+    const cz = zSum / weightSum;
+    let radius = 0;
+    for (const item of items) {
+      const hw = (item.widthIn || 0) / 2;
+      const hd = (item.depthIn || 0) / 2;
+      for (const dx of [-hw, hw]) {
+        for (const dz of [-hd, hd]) {
+          radius = Math.max(radius, Math.hypot(item.x + dx - cx, item.z + dz - cz));
+        }
+      }
+    }
+    return { x: cx, z: cz, radius };
+  }
+  return null;
+}
+
+/**
+ * Snapshot of the bounds a framing was computed from (floor rect +
+ * tallest content), and the moved-since check the show transition
+ * uses to decide whether entry must reframe (FR11).
+ */
+export function boundsSnapshot(built) {
+  if (!built?.floor) return null;
+  const f = built.floor;
+  return { minX: f.minX, maxX: f.maxX, minZ: f.minZ, maxZ: f.maxZ, top: builtTallestIn(built) };
+}
+
+export function boundsMovedSince(snapshot, built) {
+  if (!snapshot || !built?.floor) return false;
+  const now = boundsSnapshot(built);
+  const moved = (a, b) => Math.abs(a - b) > 0.5;
+  return (
+    moved(now.minX, snapshot.minX) ||
+    moved(now.maxX, snapshot.maxX) ||
+    moved(now.minZ, snapshot.minZ) ||
+    moved(now.maxZ, snapshot.maxZ) ||
+    moved(now.top, snapshot.top)
+  );
 }
 
 /** Orbit polar-angle range Dollhouse mode is constrained to (radians from straight up). */
@@ -1280,6 +1377,19 @@ export default function DesignerViewport3D({
   // materially, the camera DISTANCE (never target/direction) is
   // refit so the framed model actually fits what is on screen (FR7).
   const framedAspectRef = useRef(null);
+  // FR11 framing provenance. Framing normally lands while the 3D
+  // pane is hidden behind 2D (the rebuild commits before the user
+  // ever switches), fitted at the fallback 800x600 aspect; same-
+  // identity 2D edits can also move the bounds after framing. On
+  // the hidden->visible transition the entry reframes fully when
+  // the framing is stale (landed hidden, or bounds moved since)
+  // AND the user has not moved the camera since framing — a
+  // touched camera is never yanked, it keeps the FR7 distance-only
+  // refit. cameraTouched is set by OrbitControls' own 'start'
+  // event (user gesture only; programmatic update() never fires it).
+  const framedWhileHiddenRef = useRef(false);
+  const framedBoundsRef = useRef(null);
+  const cameraTouchedRef = useRef(false);
   // setCameraMode is defined below the setup effect; the effect's
   // Escape handler reaches it through this ref (synced every render).
   const setCameraModeRef = useRef(null);
@@ -1298,6 +1408,17 @@ export default function DesignerViewport3D({
   const paneVisibleRef = useRef(false);
   const rebuildTimerRef = useRef(null);
   const builtRef = useRef(null); // last buildThreeScene descriptor, for reset-view
+  // Records that the camera was just framed/posed on `built`:
+  // aspect fitted, bounds snapshot, whether the pane was hidden at
+  // the time, and a clean touched flag. Every framing site calls
+  // this so the show transition can tell a stale framing from a
+  // user-positioned camera (FR11).
+  const recordFraming = (built) => {
+    if (cameraRef.current) framedAspectRef.current = cameraRef.current.aspect;
+    framedBoundsRef.current = boundsSnapshot(built);
+    framedWhileHiddenRef.current = !paneVisibleRef.current;
+    cameraTouchedRef.current = false;
+  };
   // Camera mode: 'orbit' (default, existing behavior) | 'dollhouse' (OrbitControls,
   // constrained to an elevated overview) | 'walk' | 'fly' (PointerLockControls,
   // first-person). Only one controls object is ever active; see the setup
@@ -1508,6 +1629,14 @@ export default function DesignerViewport3D({
     controls.enabled = false;
     controls.update();
     controlsRef.current = controls;
+    // FR11: any user camera gesture marks the camera touched, so
+    // the hidden->visible transition never yanks a camera the user
+    // positioned. OrbitControls fires 'start' only from its pointer
+    // handlers — programmatic update()/framing never fires it.
+    const markCameraTouched = () => {
+      cameraTouchedRef.current = true;
+    };
+    controls.addEventListener("start", markCameraTouched);
 
     // Walk/Fly's mouse-look + keyboard movement. Lives alongside OrbitControls
     // for the whole mount; only one of the two is ever driven per frame (see
@@ -2427,6 +2556,15 @@ export default function DesignerViewport3D({
         return;
       }
       paneVisibleRef.current = true;
+      // FR11: setSize BEFORE measuring. Real three writes the
+      // canvas CSS size synchronously, so the rect measured after
+      // setSize is the pane the user actually sees. Measuring first
+      // read the stale pre-show canvas (the 800x600 fallback the
+      // hidden pane was created at), fitted distance at that wrong
+      // aspect, then consumed wasHidden — the animate loop synced
+      // aspect afterwards but never refit distance, leaving the
+      // unit cropped out on first entry (Jason's 2026-12-13 fail).
+      renderer.setSize(w, h);
       // Aspect tracks the VISIBLE strip (FR7), matching the animate
       // loop's per-frame sync: framing fits what the user can see.
       const vis = visibleRectFrom(
@@ -2436,9 +2574,43 @@ export default function DesignerViewport3D({
       );
       camera.aspect = vis && !vis.offscreen ? vis.w / vis.h : w / h;
       camera.updateProjectionMatrix();
-      renderer.setSize(w, h);
       if (wasHidden) {
         controls.enabled = orbitControlsEnabledFor(cameraModeRef.current, true);
+        const entryMode = cameraModeRef.current;
+        const entryBuilt = builtRef.current;
+        if (entryBuilt?.floor && framedForKeyRef.current !== UNFRAMED) {
+          if (entryMode === "orbit" || entryMode === "dollhouse") {
+            const staleFraming =
+              framedWhileHiddenRef.current || boundsMovedSince(framedBoundsRef.current, entryBuilt);
+            if (staleFraming && !cameraTouchedRef.current) {
+              // Entry reframe (FR11): the framing landed hidden at
+              // the fallback aspect, or same-identity edits moved
+              // the bounds since framing, and the user has not
+              // moved the camera since. Frame the CURRENT bounds
+              // at the true visible aspect so the whole design is
+              // in the frustum on first paint. A touched camera
+              // falls through to the FR7 distance-only refit.
+              const framedEntry =
+                entryMode === "dollhouse"
+                  ? frameDollhouseOnModel(camera, controls, entryBuilt)
+                  : frameCameraOnModel(camera, controls, entryBuilt);
+              if (framedEntry) recordFraming(entryBuilt);
+            }
+          } else if (framedWhileHiddenRef.current) {
+            // Walk/Fly pose was applied while hidden — the user
+            // never saw or moved in it (controls are inert hidden,
+            // pointer lock releases on hide). Re-pose on current
+            // bounds so Walk starts facing the unit (FR11).
+            const pose = walkStartPose(entryBuilt, {
+              heightIn: entryMode === "fly" ? FLY_START_HEIGHT_IN : WALK_EYE_HEIGHT_IN,
+            });
+            if (pose) {
+              camera.position.set(pose.position.x, pose.position.y, pose.position.z);
+              camera.lookAt(pose.lookAt.x, pose.lookAt.y, pose.lookAt.z);
+              recordFraming(entryBuilt);
+            }
+          }
+        }
         // Framing may have landed while hidden, fitted to the
         // full-canvas aspect. If the visible aspect differs
         // materially, refit the camera DISTANCE along its current
@@ -2466,6 +2638,7 @@ export default function DesignerViewport3D({
           controls.update();
           framedAspectRef.current = camera.aspect;
         }
+        framedWhileHiddenRef.current = false;
         // This pane just became visible (2D -> 3D or 2D -> Split). Arm a
         // new one-shot generation; the animate loop fires it from the
         // first renderer.render() after this point. (The previous
@@ -2563,8 +2736,12 @@ export default function DesignerViewport3D({
       }
       highlightedRef.current = [];
       registryRef.current = new Map();
+      controls.removeEventListener("start", markCameraTouched);
       framedForKeyRef.current = UNFRAMED;
       framedAspectRef.current = null;
+      framedWhileHiddenRef.current = false;
+      framedBoundsRef.current = null;
+      cameraTouchedRef.current = false;
       requestLockRef.current = null;
       envRT?.dispose();
       pmrem?.dispose();
@@ -3096,7 +3273,7 @@ export default function DesignerViewport3D({
         }
         if (framed) {
           framedForKeyRef.current = buildAutoFitKey;
-          framedAspectRef.current = camera.aspect;
+          recordFraming(built);
         }
       }
       builtRef.current = built;
@@ -3178,8 +3355,8 @@ export default function DesignerViewport3D({
     else if (mode === "walk" || mode === "fly") applyWalkStartPose(mode);
     else frameCameraOnModel(cameraRef.current, controlsRef.current, builtRef.current);
     // The reset fit used the current (visible-strip) aspect; record
-    // it so the show-transition refit doesn't immediately redo it.
-    if (cameraRef.current) framedAspectRef.current = cameraRef.current.aspect;
+    // the framing so the show-transition refit doesn't redo it.
+    recordFraming(builtRef.current);
   };
 
   /** Places the camera at the model's center at the mode's start height, facing into the room. */
@@ -3276,7 +3453,7 @@ export default function DesignerViewport3D({
         controls.maxPolarAngle = DOLLHOUSE_POLAR_RANGE.max;
       }
       frameDollhouseOnModel(cameraRef.current, controls, builtRef.current);
-      if (cameraRef.current) framedAspectRef.current = cameraRef.current.aspect;
+      recordFraming(builtRef.current);
     } else if (mode === "orbit") {
       if (controls) {
         controls.minPolarAngle = 0;
@@ -3284,10 +3461,11 @@ export default function DesignerViewport3D({
       }
       if (wasFirstPerson) {
         frameCameraOnModel(cameraRef.current, controls, builtRef.current);
-        if (cameraRef.current) framedAspectRef.current = cameraRef.current.aspect;
+        recordFraming(builtRef.current);
       }
     } else if (mode === "walk" || mode === "fly") {
       applyWalkStartPose(mode);
+      recordFraming(builtRef.current);
     }
   };
 

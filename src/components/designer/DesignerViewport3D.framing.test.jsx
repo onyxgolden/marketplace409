@@ -71,6 +71,12 @@ vi.mock("three", async (importOriginal) => {
     setSize(w, h) {
       this._w = w;
       this._h = h;
+      // Real three's setSize writes the canvas CSS size synchronously,
+      // so getBoundingClientRect after a setSize reflects the NEW
+      // size — and before it, the PREVIOUS one. FR11's stale-measure
+      // defect lives in that gap; the stub must reproduce it.
+      this.domElement.style.width = `${w}px`;
+      this.domElement.style.height = `${h}px`;
     }
     getSize(v) {
       v.set(this._w, this._h);
@@ -108,22 +114,55 @@ import DesignerViewport3D, {
   orbitControlsEnabledFor,
   visibleRectFrom,
   builtTallestIn,
+  fitDistanceForRadius,
+  boundsRadiusFromTarget,
+  walkStartPose,
 } from "./DesignerViewport3D.jsx";
 import { buildThreeScene } from "@/domains/roomDesigner/designerThreeModel";
-import { createEmptyDesign, addWall } from "@/domains/roomDesigner/designerDocument";
+import { createEmptyDesign, addWall, placeSymbol } from "@/domains/roomDesigner/designerDocument";
 import { buildFccuPlotPlan } from "@/domains/roomDesigner/fccuPlotPlanSample";
 
+// DesignerCanvasArea loads the viewport via next/dynamic; resolve it
+// synchronously (same passthrough as DesignerCanvasArea.test.jsx) so
+// the FR11 composition test mounts the REAL viewport through the
+// production view-switch path.
+vi.mock("next/dynamic", () => ({
+  default: (loader) => {
+    let Resolved = null;
+    loader().then((mod) => {
+      Resolved = mod.default || mod;
+    });
+    return function DynamicPassthrough(props) {
+      if (!Resolved) return null;
+      return <Resolved {...props} />;
+    };
+  },
+}));
+
+import DesignerCanvasArea from "./DesignerCanvasArea.jsx";
+
 let roCallback = null;
+const roObservers = new Set();
 let roots = [];
 
 beforeAll(() => {
   window.localStorage.setItem("forge-3d-quality", "low");
   window.ResizeObserver = class {
     constructor(cb) {
+      this.cb = cb;
+      this.targets = new Set();
+      roObservers.add(this);
       roCallback = cb;
     }
-    observe() {}
-    disconnect() {}
+    observe(t) {
+      this.targets.add(t);
+    }
+    unobserve(t) {
+      this.targets.delete(t);
+    }
+    disconnect() {
+      roObservers.delete(this);
+    }
   };
   const grad = { addColorStop() {} };
   const ctxStub = new Proxy(
@@ -204,7 +243,24 @@ function mountViewport(design, autoFitKey, onFloorCenterChange) {
 
 function fireResize(width, height) {
   act(() => {
-    roCallback?.([{ contentRect: { width, height } }]);
+    for (const o of [...roObservers]) {
+      const targets = o.targets.size ? [...o.targets] : [null];
+      o.cb(targets.map((t) => ({ target: t, contentRect: { width, height } })));
+    }
+  });
+}
+
+/** Fire only the observers watching `el` (or an ancestor/descendant of it). */
+function fireResizeFor(el, width, height) {
+  act(() => {
+    for (const o of [...roObservers]) {
+      const targets = [...o.targets].filter(
+        (t) => t === el || t?.contains?.(el) || el?.contains?.(t),
+      );
+      if (targets.length) {
+        o.cb(targets.map((t) => ({ target: t, contentRect: { width, height } })));
+      }
+    }
   });
 }
 
@@ -1569,4 +1625,427 @@ describe("FR10 pointer-lock settlement attribution", () => {
       window.removeEventListener("error", onError);
     }
   }, 30000);
+});
+
+// ---------------------------------------------------------------------------
+// FR11 (Jason acceptance FAIL 2026-12-13 22:16 CST): switching to 3D he
+// couldn't see the unit; Walk showed nothing. Mechanism (code-verified):
+// framing is one-shot per autoFitKey at the first non-empty build commit,
+// which normally lands while the 3D pane is hidden behind 2D — fitted at
+// the 800/600 fallback aspect. The hidden->visible refit then measured
+// the visible strip from the canvas rect BEFORE renderer.setSize ran
+// (stale 800x600), fitted distance at the stale aspect (or skipped via
+// its 5% gate), and consumed wasHidden; the animate loop later synced
+// the true aspect but never refit distance. At a 430x790 strip the
+// camera sat at 58% of the needed distance and bounds corners projected
+// to |x| ~1.63 — the unit cropped out. Full-width desktop was inert
+// (both aspects share the 25deg vertical half-angle), which is why the
+// GPU recheck passed. Jason's "zoom in on 2D first fixed it" is a
+// sequence artifact: his first entry ran setSize at real size, so his
+// second entry measured the true rect and self-healed. No 2D view state
+// reaches the 3D camera (DesignerCanvasArea passes no scale/offset).
+//
+// These tests drive the production sequence with a faithful layout
+// model: the canvas rect follows the last setSize (StubRenderer now
+// writes style size like real three), display:none reports a zero
+// rect, and the ResizeObserver reports 0x0 while hidden. The FR7
+// fixture stubbed the final rect before fireResize and mounted
+// visible, omitting the stale-canvas mechanism — that gap is why the
+// suite passed while production failed.
+// ---------------------------------------------------------------------------
+
+/** Mutable layout model: mount size + canvas rect follow production rules. */
+function installLayout(canvas, mount, layout) {
+  Object.defineProperty(mount, "clientWidth", { get: () => layout.mountW, configurable: true });
+  Object.defineProperty(mount, "clientHeight", { get: () => layout.mountH, configurable: true });
+  canvas.getBoundingClientRect = () => {
+    if (layout.hidden) {
+      return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0, x: 0, y: 0 };
+    }
+    const w = parseFloat(canvas.style.width) || 0;
+    const h = parseFloat(canvas.style.height) || 0;
+    return {
+      left: layout.left, top: layout.top,
+      right: layout.left + w, bottom: layout.top + h,
+      width: w, height: h, x: layout.left, y: layout.top,
+    };
+  };
+}
+
+function mountHiddenViewport(design, autoFitKey, onFloorCenterChange) {
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  roots.push({ root });
+  act(() => {
+    root.render(viewportEl(design, autoFitKey, onFloorCenterChange));
+  });
+  const canvas = container.querySelector("canvas");
+  const mount = canvas.parentElement;
+  const layout = { hidden: true, left: 0, top: 0, mountW: 0, mountH: 0 };
+  installLayout(canvas, mount, layout);
+  fireResizeFor(mount, 0, 0);
+  return { root, container, canvas, mount, layout };
+}
+
+function showPane(mount, layout, w, h, { left = 0, top = 0 } = {}) {
+  layout.hidden = false;
+  layout.left = left;
+  layout.top = top;
+  layout.mountW = w;
+  layout.mountH = h;
+  fireResizeFor(mount, w, h);
+}
+
+function hidePane(mount, layout) {
+  layout.hidden = true;
+  layout.mountW = 0;
+  layout.mountH = 0;
+  fireResizeFor(mount, 0, 0);
+}
+
+/** The target/radius/distance frameCameraOnModel produces for `built` at `aspect`. */
+function expectedFit(built, aspect) {
+  const f = built.floor;
+  const floorSize = Math.max(f.maxX - f.minX, f.maxZ - f.minZ, 240);
+  const target = {
+    x: (f.minX + f.maxX) / 2,
+    y: Math.min(builtTallestIn(built), floorSize) * 0.3,
+    z: (f.minZ + f.maxZ) / 2,
+  };
+  const radius = boundsRadiusFromTarget(built, target);
+  return { target, radius, dist: fitDistanceForRadius(radius, 50, aspect) };
+}
+
+const camDistTo = (camera, target) =>
+  camera.position.distanceTo(new THREE.Vector3(target.x, target.y, target.z));
+
+const settle = (ms = 800) =>
+  act(async () => {
+    await new Promise((r) => setTimeout(r, ms));
+  });
+
+describe("FR11 hidden-framing show refit (Jason acceptance FAIL)", () => {
+  it("framing lands hidden at fallback aspect; show at 430x790 frames the whole plant", { timeout: 30000 }, async () => {
+    const design = buildFccuPlotPlan().levels[0].design;
+    const built = buildThreeScene(design);
+    const onCenter = vi.fn();
+    Object.defineProperty(window, "innerWidth", { value: 960, configurable: true });
+    Object.defineProperty(window, "innerHeight", { value: 900, configurable: true });
+    const { mount, layout } = mountHiddenViewport(design, "fccu-fr11:level_1", onCenter);
+    const camera = capturedCameras[capturedCameras.length - 1];
+
+    // The build commits while hidden: framing fits the 800/600
+    // fallback aspect (production hidden-mount path).
+    const hiddenFit = expectedFit(built, 800 / 600);
+    expect(
+      await waitFor(() => Math.abs(camDistTo(camera, hiddenFit.target) - hiddenFit.dist) < hiddenFit.dist * 0.02),
+    ).toBe(true);
+
+    // 2D -> 3D switch into a half-window strip. The canvas rect is
+    // still the stale 800x600 at ResizeObserver time.
+    showPane(mount, layout, 430, 790);
+    await settle();
+
+    const stripFit = expectedFit(built, 430 / 790);
+    expect(camera.aspect).toBeCloseTo(430 / 790, 3);
+    expect(Math.abs(camDistTo(camera, stripFit.target) - stripFit.dist)).toBeLessThan(stripFit.dist * 0.02);
+    for (const ndc of boundsCornersNdc(camera, built)) {
+      expect(Math.abs(ndc.x)).toBeLessThanOrEqual(1.001);
+      expect(Math.abs(ndc.y)).toBeLessThanOrEqual(1.001);
+      expect(ndc.z).toBeLessThan(1);
+    }
+  });
+
+  it("show at 360px phone width frames the whole plant on first entry", { timeout: 30000 }, async () => {
+    const design = buildFccuPlotPlan().levels[0].design;
+    const built = buildThreeScene(design);
+    const onCenter = vi.fn();
+    Object.defineProperty(window, "innerWidth", { value: 360, configurable: true });
+    Object.defineProperty(window, "innerHeight", { value: 640, configurable: true });
+    const { mount, layout } = mountHiddenViewport(design, "fccu-fr11-phone:level_1", onCenter);
+    const camera = capturedCameras[capturedCameras.length - 1];
+
+    const hiddenFit = expectedFit(built, 800 / 600);
+    expect(
+      await waitFor(() => Math.abs(camDistTo(camera, hiddenFit.target) - hiddenFit.dist) < hiddenFit.dist * 0.02),
+    ).toBe(true);
+
+    showPane(mount, layout, 360, 640);
+    await settle();
+
+    const phoneFit = expectedFit(built, 360 / 640);
+    expect(Math.abs(camDistTo(camera, phoneFit.target) - phoneFit.dist)).toBeLessThan(phoneFit.dist * 0.02);
+    for (const ndc of boundsCornersNdc(camera, built)) {
+      expect(Math.abs(ndc.x)).toBeLessThanOrEqual(1.001);
+      expect(Math.abs(ndc.y)).toBeLessThanOrEqual(1.001);
+    }
+  });
+
+  it("bounds moved by a same-identity edit while hidden: show reframes on the new bounds", { timeout: 30000 }, async () => {
+    const onCenter = vi.fn();
+    Object.defineProperty(window, "innerWidth", { value: 1024, configurable: true });
+    Object.defineProperty(window, "innerHeight", { value: 768, configurable: true });
+    const { root, mount, layout } = mountHiddenViewport(roomDesign(), "fr11-bounds:level_1", onCenter);
+    const camera = capturedCameras[capturedCameras.length - 1];
+
+    const roomFit = expectedFit(buildThreeScene(roomDesign()), 800 / 600);
+    // The creation pose (360,360,360) sits within 2% of this room's
+    // fit distance, so distance alone cannot prove framing landed:
+    // also require the camera to have MOVED to the framed pose.
+    const creationPose = new THREE.Vector3(360, 360, 360);
+    expect(
+      await waitFor(
+        () =>
+          camera.position.distanceTo(creationPose) > 5 &&
+          Math.abs(camDistTo(camera, roomFit.target) - roomFit.dist) < roomFit.dist * 0.02,
+      ),
+    ).toBe(true);
+
+    // Same identity, bounds-moving edit while still in 2D: a far wall
+    // extends the floor from 0..240 to 0..2240 in x.
+    let edited = roomDesign();
+    edited = addWall(edited, { x: 2000, y: 0 }, { x: 2240, y: 0 });
+    edited = addWall(edited, { x: 2240, y: 0 }, { x: 2240, y: 240 });
+    edited = addWall(edited, { x: 2240, y: 240 }, { x: 2000, y: 240 });
+    const editedBuilt = buildThreeScene(edited);
+    const newCx = (editedBuilt.floor.minX + editedBuilt.floor.maxX) / 2;
+    const newCz = (editedBuilt.floor.minZ + editedBuilt.floor.maxZ) / 2;
+    act(() => {
+      root.render(viewportEl(edited, "fr11-bounds:level_1", onCenter));
+    });
+    await settle(2500); // rebuild commits while hidden; identity framing does not re-run
+
+    showPane(mount, layout, 1024, 640);
+    // Entry must frame the CURRENT bounds: the orbit target moves to
+    // the new center instead of staying on the pre-edit room center.
+    expect(await waitFor(() => centeredOn(onCenter, newCx, newCz))).toBe(true);
+    const fit = expectedFit(editedBuilt, 1024 / 640);
+    expect(Math.abs(camDistTo(camera, fit.target) - fit.dist)).toBeLessThan(fit.dist * 0.02);
+    for (const ndc of boundsCornersNdc(camera, editedBuilt)) {
+      expect(Math.abs(ndc.x)).toBeLessThanOrEqual(1.001);
+      expect(Math.abs(ndc.y)).toBeLessThanOrEqual(1.001);
+    }
+  });
+
+  it("camera touched by the user: show never yanks the target after a bounds-moving edit", { timeout: 30000 }, async () => {
+    const onCenter = vi.fn();
+    const { root, canvas, mount } = mountViewport(roomDesign(), "fr11-touched:level_1", onCenter);
+    const layout = { hidden: false, left: 0, top: 0, mountW: 1024, mountH: 640 };
+    installLayout(canvas, mount, layout);
+    for (const el of [canvas, mount]) {
+      el.setPointerCapture = () => {};
+      el.releasePointerCapture = () => {};
+      el.hasPointerCapture = () => false;
+    }
+    Object.defineProperty(canvas, "clientWidth", { value: 1024, configurable: true });
+    Object.defineProperty(canvas, "clientHeight", { value: 640, configurable: true });
+    fireResize(1024, 640);
+    expect(await waitFor(() => centeredOn(onCenter, 120, 120))).toBe(true);
+    const camera = capturedCameras[capturedCameras.length - 1];
+
+    // The user pans: target leaves the framed center.
+    const pointer = (type, init) => new window.PointerEvent(type, { bubbles: true, ...init });
+    onCenter.mockClear();
+    act(() => {
+      canvas.dispatchEvent(pointer("pointerdown", { pointerId: 1, button: 2, buttons: 2, clientX: 512, clientY: 320 }));
+      canvas.dispatchEvent(pointer("pointermove", { pointerId: 1, button: 2, buttons: 2, clientX: 612, clientY: 320 }));
+      canvas.dispatchEvent(pointer("pointerup", { pointerId: 1, button: 2, buttons: 0, clientX: 612, clientY: 320 }));
+    });
+    const panned = () =>
+      onCenter.mock.calls.some((c) => Math.abs(c[0].x - 120) > 5 || Math.abs(c[0].y - 120) > 5);
+    expect(await waitFor(panned)).toBe(true);
+    const userTarget = onCenter.mock.calls[onCenter.mock.calls.length - 1][0];
+    const userPos = camera.position.clone();
+
+    // Hide, move the bounds under the same identity, show again.
+    hidePane(mount, layout);
+    let edited = roomDesign();
+    edited = addWall(edited, { x: 2000, y: 0 }, { x: 2240, y: 0 });
+    edited = addWall(edited, { x: 2240, y: 0 }, { x: 2240, y: 240 });
+    act(() => {
+      root.render(viewportEl(edited, "fr11-touched:level_1", onCenter));
+    });
+    await settle(2500);
+    showPane(mount, layout, 1024, 640);
+    await settle();
+
+    // The show must not reframe: the new bounds center (1120, 120)
+    // is never reported as the target, and the camera stays where
+    // the user left it (aspect is unchanged across this hide/show,
+    // so not even a distance refit may move it).
+    expect(centeredOn(onCenter, 1120, 120)).toBe(false);
+    expect(camera.position.distanceTo(userPos)).toBeLessThan(2);
+    // Force a fresh target report with a 2px pan: it must still be
+    // the user's target, nowhere near the new bounds center.
+    onCenter.mockClear();
+    act(() => {
+      canvas.dispatchEvent(pointer("pointerdown", { pointerId: 9, button: 2, buttons: 2, clientX: 512, clientY: 320 }));
+      canvas.dispatchEvent(pointer("pointermove", { pointerId: 9, button: 2, buttons: 2, clientX: 514, clientY: 320 }));
+      canvas.dispatchEvent(pointer("pointerup", { pointerId: 9, button: 2, buttons: 0, clientX: 514, clientY: 320 }));
+    });
+    expect(await waitFor(() => onCenter.mock.calls.length > 0)).toBe(true);
+    const reported = onCenter.mock.calls[onCenter.mock.calls.length - 1][0];
+    expect(Math.abs(reported.x - userTarget.x)).toBeLessThan(20);
+    expect(Math.abs(reported.y - userTarget.y)).toBeLessThan(20);
+  });
+
+  it("composition: DesignerCanvasArea 2d -> 3d switch frames the plant in the strip", { timeout: 30000 }, async () => {
+    const design = buildFccuPlotPlan().levels[0].design;
+    const built = buildThreeScene(design);
+    const onCenter = vi.fn();
+    Object.defineProperty(window, "innerWidth", { value: 960, configurable: true });
+    Object.defineProperty(window, "innerHeight", { value: 900, configurable: true });
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push({ root });
+    const areaEl = (view) => (
+      <DesignerCanvasArea
+        view={view}
+        design={design}
+        tool="select"
+        selection={null}
+        multiSelection={[]}
+        calibration={null}
+        pendingCatalogId={null}
+        pendingRoomTemplate="bedroom"
+        pendingPipe={{ diameterIn: 2 }}
+        pendingSymbol={null}
+        pendingCustomShape={null}
+        orthoSnap
+        layerVisibility={{}}
+        dispatch={vi.fn()}
+        zoomRequest={null}
+        autoFitKey="fccu-fr11-area:level_1"
+        onFloorCenterChange={onCenter}
+      />
+    );
+    act(() => {
+      root.render(areaEl("2d"));
+    });
+    await settle(300); // dynamic passthrough resolves
+    const pane3d = container.querySelector('[data-testid="canvas-pane-3d"]');
+    const canvas = pane3d.querySelector("canvas");
+    const mount = canvas.parentElement;
+    const layout = { hidden: true, left: 0, top: 0, mountW: 0, mountH: 0 };
+    installLayout(canvas, mount, layout);
+    fireResizeFor(mount, 0, 0);
+    const camera = capturedCameras[capturedCameras.length - 1];
+    const hiddenFit = expectedFit(built, 800 / 600);
+    expect(
+      await waitFor(() => Math.abs(camDistTo(camera, hiddenFit.target) - hiddenFit.dist) < hiddenFit.dist * 0.02),
+    ).toBe(true);
+
+    act(() => {
+      root.render(areaEl("3d"));
+    });
+    showPane(mount, layout, 430, 790);
+    await settle();
+
+    const stripFit = expectedFit(built, 430 / 790);
+    expect(Math.abs(camDistTo(camera, stripFit.target) - stripFit.dist)).toBeLessThan(stripFit.dist * 0.02);
+    for (const ndc of boundsCornersNdc(camera, built)) {
+      expect(Math.abs(ndc.x)).toBeLessThanOrEqual(1.001);
+      expect(Math.abs(ndc.y)).toBeLessThanOrEqual(1.001);
+    }
+  });
+});
+
+
+  it("repeat entries stay framed: show, hide, show again at the strip", { timeout: 30000 }, async () => {
+    const design = buildFccuPlotPlan().levels[0].design;
+    const built = buildThreeScene(design);
+    const onCenter = vi.fn();
+    Object.defineProperty(window, "innerWidth", { value: 960, configurable: true });
+    Object.defineProperty(window, "innerHeight", { value: 900, configurable: true });
+    const { mount, layout } = mountHiddenViewport(design, "fccu-probe:level_1", onCenter);
+    const camera = capturedCameras[capturedCameras.length - 1];
+    const hiddenFit = expectedFit(built, 800 / 600);
+    expect(
+      await waitFor(() => Math.abs(camDistTo(camera, hiddenFit.target) - hiddenFit.dist) < hiddenFit.dist * 0.02),
+    ).toBe(true);
+    const maxAbsX = () => Math.max(...boundsCornersNdc(camera, built).map((n) => Math.abs(n.x)));
+    const stripFit = expectedFit(built, 430 / 790);
+    // First entry must already be framed (pre-FR11 it cropped at
+    // |x| 1.754 and only a second entry self-healed — Jason's
+    // "zoom in on 2D first" sequence).
+    showPane(mount, layout, 430, 790);
+    await settle();
+    expect(maxAbsX()).toBeLessThanOrEqual(1.001);
+    expect(Math.abs(camDistTo(camera, stripFit.target) - stripFit.dist)).toBeLessThan(stripFit.dist * 0.02);
+    hidePane(mount, layout);
+    await settle(300);
+    showPane(mount, layout, 430, 790);
+    await settle();
+    expect(maxAbsX()).toBeLessThanOrEqual(1.001);
+    expect(Math.abs(camDistTo(camera, stripFit.target) - stripFit.dist)).toBeLessThan(stripFit.dist * 0.02);
+  });
+
+describe("FR11 Walk spawn faces the unit", () => {
+  function offsetUnitDesign() {
+    let d = plotDesign();
+    d = placeSymbol(d, "processEquipment", "centrifugal-pump", 1200, 700);
+    d = placeSymbol(d, "processEquipment", "centrifugal-pump", 1400, 700);
+    d = placeSymbol(d, "processEquipment", "centrifugal-pump", 1200, 900);
+    return d;
+  }
+
+  function equipmentCentroid(built) {
+    let sx = 0;
+    let sz = 0;
+    let sw = 0;
+    for (const e of built.equipment) {
+      const w = Math.max(e.widthIn * e.depthIn, 1);
+      sx += e.x * w;
+      sz += e.z * w;
+      sw += w;
+    }
+    return { x: sx / sw, z: sz / sw };
+  }
+
+  it("offset unit in a large plot: spawn looks at the equipment centroid, inside the frustum", () => {
+    const built = buildThreeScene(offsetUnitDesign());
+    expect(built.equipment.length).toBe(3);
+    const centroid = equipmentCentroid(built);
+    const pose = walkStartPose(built);
+    expect(pose).toBeTruthy();
+    // Spawn stays on the plot.
+    expect(pose.position.x).toBeGreaterThanOrEqual(built.floor.minX);
+    expect(pose.position.x).toBeLessThanOrEqual(built.floor.maxX);
+    expect(pose.position.z).toBeGreaterThanOrEqual(built.floor.minZ);
+    expect(pose.position.z).toBeLessThanOrEqual(built.floor.maxZ);
+    const camera = new THREE.PerspectiveCamera(50, 430 / 790, 1, 24000);
+    camera.position.set(pose.position.x, pose.position.y, pose.position.z);
+    camera.lookAt(pose.lookAt.x, pose.lookAt.y, pose.lookAt.z);
+    camera.updateMatrixWorld();
+    const ndc = new THREE.Vector3(centroid.x, 12, centroid.z).project(camera);
+    expect(Math.abs(ndc.x)).toBeLessThanOrEqual(0.35);
+    expect(Math.abs(ndc.y)).toBeLessThanOrEqual(0.6);
+    expect(ndc.z).toBeLessThan(1);
+    // Facing the unit, not merely containing it at the frame edge.
+    const forward = new THREE.Vector3();
+    camera.getWorldDirection(forward);
+    const toCentroid = new THREE.Vector3(
+      centroid.x - pose.position.x, 0, centroid.z - pose.position.z,
+    ).normalize();
+    expect(forward.x * toCentroid.x + forward.z * toCentroid.z).toBeGreaterThan(0.9);
+  });
+
+  it("room design: spawn stays in the room facing across it (no regression)", () => {
+    const built = buildThreeScene(roomDesign());
+    const pose = walkStartPose(built);
+    expect(pose).toBeTruthy();
+    expect(pose.position.x).toBeGreaterThan(built.floor.minX);
+    expect(pose.position.x).toBeLessThan(built.floor.maxX);
+    expect(pose.position.z).toBeGreaterThan(built.floor.minZ);
+    expect(pose.position.z).toBeLessThan(built.floor.maxZ);
+    const camera = new THREE.PerspectiveCamera(50, 16 / 9, 1, 24000);
+    camera.position.set(pose.position.x, pose.position.y, pose.position.z);
+    camera.lookAt(pose.lookAt.x, pose.lookAt.y, pose.lookAt.z);
+    camera.updateMatrixWorld();
+    const center = new THREE.Vector3(120, 66, 120).project(camera);
+    expect(Math.abs(center.x)).toBeLessThanOrEqual(0.35);
+    expect(center.z).toBeLessThan(1);
+  });
 });

@@ -23,10 +23,42 @@ import {
 describe("walkStartPose", () => {
   const built = { floor: { minX: 0, minZ: 0, maxX: 1000, maxZ: 800 } };
 
-  it("starts at the floor's center, at the given eye height, offset toward one edge", () => {
+  it("bare floor: spawns inside the floor at eye height, looking at the floor center", () => {
     const pose = walkStartPose(built, { heightIn: 66 });
-    expect(pose.position).toEqual({ x: 500, y: 66, z: 400 + 800 * 0.3 });
-    expect(pose.lookAt).toEqual({ x: 500, y: 66, z: 400 - 800 * 0.3 });
+    expect(pose.position.y).toBe(66);
+    expect(pose.position.x).toBe(500);
+    expect(pose.position.z).toBeGreaterThan(400);
+    expect(pose.position.z).toBeLessThanOrEqual(800 - 12);
+    expect(pose.lookAt).toEqual({ x: 500, y: 66, z: 400 });
+  });
+
+  it("FR11: equipment offset in a large plot — spawn looks at the equipment centroid, not the plot center", () => {
+    const withUnit = {
+      floor: { minX: 0, minZ: 0, maxX: 4000, maxZ: 4000 },
+      equipment: [
+        { x: 800, z: 600, widthIn: 36, depthIn: 18 },
+        { x: 1000, z: 600, widthIn: 36, depthIn: 18 },
+        { x: 800, z: 800, widthIn: 36, depthIn: 18 },
+      ],
+    };
+    const pose = walkStartPose(withUnit, { heightIn: 66 });
+    // Equal-area centroid: (866.7, 666.7); spawn stands south of it.
+    expect(pose.lookAt.x).toBeCloseTo(866.67, 1);
+    expect(pose.lookAt.z).toBeCloseTo(666.67, 1);
+    expect(pose.position.x).toBeCloseTo(866.67, 1);
+    expect(pose.position.z).toBeGreaterThan(666.67);
+    expect(pose.position.z).toBeLessThanOrEqual(4000 - 12);
+  });
+
+  it("FR11: unit hard against the south edge — spawn flips north and looks back south", () => {
+    const southUnit = {
+      floor: { minX: 0, minZ: 0, maxX: 1000, maxZ: 1000 },
+      equipment: [{ x: 500, z: 60, widthIn: 100, depthIn: 60 }],
+    };
+    const pose = walkStartPose(southUnit, { heightIn: 66 });
+    expect(pose.lookAt).toEqual({ x: 500, y: 66, z: 60 });
+    expect(pose.position.z).toBeGreaterThan(60);
+    expect(pose.position.z).toBeLessThanOrEqual(1000 - 12);
   });
 
   it("defaults to WALK_EYE_HEIGHT_IN when no height is given", () => {
