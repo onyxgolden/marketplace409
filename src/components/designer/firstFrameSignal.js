@@ -38,9 +38,12 @@
  * first-frame signal then removed it unseen. noteAnimationFrame() is
  * called once per animation frame, before rendering: it returns false
  * for the first frame after a show, letting that frame reach its paint
- * step with the overlay visible, and true from the next frame on. The
- * render that fires the signal therefore always happens after at least
- * one paint with the overlay on screen.
+ * step with the overlay in the DOM, and true from the next frame on.
+ * The render that fires the signal therefore always happens after at
+ * least one frame was given that paint opportunity. It does not prove
+ * a paint reached the screen — compositing is not observable from JS —
+ * so "the overlay was seen" rests on live timing evidence (Finding
+ * B), not on this gate.
  */
 
 export function createFirstFrameSignal() {
@@ -58,7 +61,8 @@ export function createFirstFrameSignal() {
       pendingVisibility = visibilityGeneration;
       // Paint gate: the first animation frame after this show must not
       // render — it has to reach its paint step so the loading overlay
-      // is actually seen before any render can block the frame.
+      // gets its paint opportunity before any render can block the
+      // frame (an opportunity, not proof of an on-screen paint).
       paintSkipRemaining = 1;
     },
 
@@ -72,7 +76,8 @@ export function createFirstFrameSignal() {
      * One animation frame is about to run. Returns whether the loop may
      * render this frame: false only for the first frame after a show
      * whose first-frame signal is still pending (the paint gate — that
-     * frame paints the loading overlay instead), true otherwise. Call
+     * frame reaches its paint step with the overlay in the DOM
+     * instead), true otherwise. Call
      * this once per frame, before rendering; a frame that returns false
      * must not call noteFrameRendered (nothing rendered).
      */

@@ -20,24 +20,34 @@
  *   in firstFrameSignal.js), so the frame that un-hides the pane reaches
  *   its paint step with the overlay visible;
  * - the rebuild awaits waitForNextPaint() before buildThreeScene and
- *   yields between construction categories, so feedback paints first and
- *   stays alive (spinner + elapsed timer) while the build runs.
+ *   yields between construction categories, so feedback gets a paint
+ *   opportunity first and further chances to update (spinner + elapsed
+ *   timer) while the build runs.
  *
- * waitForNextPaint resolves after TWO animation frames: a callback queued
- * with requestAnimationFrame runs before the paint of its frame, so the
- * second callback is proof that at least one paint (the first frame's)
- * has happened. A timeout fallback covers a backgrounded tab, where rAF
- * is paused — the build must not stall forever waiting for a frame that
- * only arrives when the tab is shown again.
+ * waitForNextPaint resolves after TWO animation frames: a callback
+ * queued with requestAnimationFrame runs before its frame's paint
+ * step, so by the second callback the first frame has had its paint
+ * OPPORTUNITY. That is not proof a paint reached the screen — whether
+ * pixels were composited and displayed is not observable from JS, and
+ * the timeout fallback (a backgrounded tab, where rAF is paused) can
+ * resolve with no paint at all; the build must not stall forever
+ * waiting for a frame that only arrives when the tab is shown again.
+ * Whether the overlay is actually seen, and how responsive the switch
+ * feels, is live timing evidence (Finding B), never something these
+ * yields prove. The same bound applies inside the build:
+ * buildThreeScene and each construction-category loop are synchronous
+ * and unbounded, so the yields bound only the gaps between chunks.
  */
 
 const PAINT_FALLBACK_MS = 100;
 
 /**
- * Resolves once the browser has had a paint opportunity — after the
- * second animation frame from now, or after PAINT_FALLBACK_MS if frames
- * are not firing (backgrounded tab). Injectable scheduler/timeout for
- * tests; defaults to the platform rAF/setTimeout.
+ * Resolves after a paint opportunity — once the second animation
+ * frame from now has been reached (the first frame's paint step has
+ * had its chance), or after PAINT_FALLBACK_MS if frames are not
+ * firing (backgrounded tab), in which case no paint may have happened
+ * at all. Injectable scheduler/timeout for tests; defaults to the
+ * platform rAF/setTimeout.
  */
 export function waitForNextPaint({ scheduleFrame, setTimeoutFn } = {}) {
   const raf =

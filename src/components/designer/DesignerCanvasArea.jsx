@@ -155,9 +155,10 @@ export default function DesignerCanvasArea({
   // Derived from the show3d prop DURING render (React's own documented
   // pattern for "adjust state when a prop changes," already used
   // elsewhere in this codebase, e.g. HierarchyProjectSelector's value
-  // sync) rather than in a useEffect — the overlay then paints in the
-  // SAME commit as the view switch itself, not one render-and-effect
-  // round trip later. (Date.now() is impure, so the start time itself is
+  // sync) rather than in a useEffect — the overlay is then part of the
+  // SAME commit as the view switch itself, in the DOM for that
+  // commit's paint opportunity, not one render-and-effect round trip
+  // later. (Date.now() is impure, so the start time itself is
   // captured in the effect below, not here.)
   const [prevShow3d, setPrevShow3d] = useState(show3d);
   const [switchingTo3D, setSwitchingTo3D] = useState(false);

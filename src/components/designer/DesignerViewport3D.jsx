@@ -43,6 +43,10 @@ import { createFirstFrameSignal } from "./firstFrameSignal";
 // for a paint before its synchronous heavy work and between construction
 // categories — see paintYield.js.
 import { waitForNextPaint, yieldToMainThread } from "./paintYield";
+// Fix round 4 (PR #850, FR3 verdict P2): every unsuccessful build exit
+// disposes its partial allocations through one ownership record — see
+// buildOwnership.js.
+import { runOwnedBuild } from "./buildOwnership";
 import {
   acquireTextureCaches,
   plasterTexture,
@@ -461,8 +465,20 @@ function pillPath(ctx, x, y, w, h, r) {
  * files, no new dependencies. `makeLabel` is injected (canvas sprites need
  * DOM, so tests pass a stub or null).
  */
-export function buildEquipmentGroup(eq, { stdMaterial, shadowed, makeLabel = null }) {
+export function buildEquipmentGroup(eq, deps) {
+  // Fix round 4 (FR3 verdict P2): a throw after partial allocation must
+  // not leak the meshes already added — dispose the partial group, then
+  // let the error propagate to the build's error/Retry path.
   const group = new THREE.Group();
+  try {
+    return buildEquipmentGroupInto(group, eq, deps);
+  } catch (err) {
+    disposeContentGroup(group);
+    throw err;
+  }
+}
+
+function buildEquipmentGroupInto(group, eq, { stdMaterial, shadowed, makeLabel = null }) {
   const mat = stdMaterial({ color: eq.color, roughness: 0.55 });
   const darkMetal = stdMaterial({ color: "#64748b", roughness: 0.7 });
   const w = eq.widthIn;
@@ -637,8 +653,19 @@ export function buildEquipmentGroup(eq, { stdMaterial, shadowed, makeLabel = nul
  * riser, all at the descriptor's radius and color. The group is tagged
  * as its pipe run so picking and highlighting work like equipment.
  */
-export function buildPipeGroup(pipe, { stdMaterial, shadowed }) {
+export function buildPipeGroup(pipe, deps) {
+  // Fix round 4 (FR3 verdict P2): dispose the partial group on a
+  // mid-build throw, then rethrow (see buildEquipmentGroup).
   const group = new THREE.Group();
+  try {
+    return buildPipeGroupInto(group, pipe, deps);
+  } catch (err) {
+    disposeContentGroup(group);
+    throw err;
+  }
+}
+
+function buildPipeGroupInto(group, pipe, { stdMaterial, shadowed }) {
   const mat = stdMaterial({ color: pipe.color, roughness: 0.55 });
   const radius = pipe.radiusIn ?? (pipe.diameterIn ?? 2) / 2;
 
@@ -646,10 +673,13 @@ export function buildPipeGroup(pipe, { stdMaterial, shadowed }) {
     const dir = new THREE.Vector3(p2.x - p1.x, p2.y - p1.y, p2.z - p1.z);
     const len = dir.length();
     if (len < 0.01) return;
-    const mesh = shadowed(new THREE.Mesh(new THREE.CylinderGeometry(radius, radius, len, 16), mat));
+    // Fix round 4: attach before transforming, so a throw below still
+    // finds the geometry under the group the wrapper disposes.
+    const mesh = new THREE.Mesh(new THREE.CylinderGeometry(radius, radius, len, 16), mat);
+    group.add(mesh);
+    shadowed(mesh);
     mesh.position.set((p1.x + p2.x) / 2, (p1.y + p2.y) / 2, (p1.z + p2.z) / 2);
     mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.normalize());
-    group.add(mesh);
   };
 
   // Flat segments render at their yIn elevation (rack/grade/step
@@ -723,8 +753,19 @@ export function buildPipeGroup(pipe, { stdMaterial, shadowed }) {
  * tests can click through to the instance. Schematic scale, world
  * coordinates (plan x -> x, plan y -> z, height -> y).
  */
-export function buildFittingsGroup(design, { stdMaterial, shadowed }) {
+export function buildFittingsGroup(design, deps) {
+  // Fix round 4 (FR3 verdict P2): dispose the partial group on a
+  // mid-build throw, then rethrow (see buildEquipmentGroup).
   const group = new THREE.Group();
+  try {
+    return buildFittingsGroupInto(group, design, deps);
+  } catch (err) {
+    disposeContentGroup(group);
+    throw err;
+  }
+}
+
+function buildFittingsGroupInto(group, design, { stdMaterial, shadowed }) {
   const steel = stdMaterial({ color: "#c8ccd2", roughness: 0.35 });
   const hydrantRed = stdMaterial({ color: "#dc2626", roughness: 0.55 });
   const brass = stdMaterial({ color: "#b45309", roughness: 0.4 });
@@ -734,22 +775,23 @@ export function buildFittingsGroup(design, { stdMaterial, shadowed }) {
     return shadowed(mesh);
   };
   const addDisc = (fittingId, x, y, z, r, thickness, dir, mat) => {
-    const mesh = tag(
-      new THREE.Mesh(new THREE.CylinderGeometry(r, r, thickness, 20), mat),
-      fittingId,
-    );
+    // Fix round 4: attach before tagging/transforming (see
+    // buildPipeGroup's cylinderBetween).
+    const mesh = new THREE.Mesh(new THREE.CylinderGeometry(r, r, thickness, 20), mat);
+    group.add(mesh);
+    tag(mesh, fittingId);
     mesh.position.set(x, y, z);
     mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.clone().normalize());
-    group.add(mesh);
   };
   const addBarrel = (fittingId, p1, p2, r, mat) => {
     const dir = new THREE.Vector3(p2.x - p1.x, p2.y - p1.y, p2.z - p1.z);
     const len = dir.length();
     if (len < 0.01) return;
-    const mesh = tag(new THREE.Mesh(new THREE.CylinderGeometry(r, r, len, 16), mat), fittingId);
+    const mesh = new THREE.Mesh(new THREE.CylinderGeometry(r, r, len, 16), mat);
+    group.add(mesh);
+    tag(mesh, fittingId);
     mesh.position.set((p1.x + p2.x) / 2, (p1.y + p2.y) / 2, (p1.z + p2.z) / 2);
     mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.normalize());
-    group.add(mesh);
   };
   const flangePair = (fittingId, x, y, z, sizeIn, axisRad) => {
     const dims = flangeDims(sizeIn);
@@ -868,12 +910,24 @@ export function buildFittingsGroup(design, { stdMaterial, shadowed }) {
  * height -> y), schematic scale — it reads the same domain models the
  * plan, print, and elevation views read.
  */
-export function buildEquipmentComponentsGroup(design, instanceId, { stdMaterial, shadowed }) {
+export function buildEquipmentComponentsGroup(design, instanceId, deps) {
+  // Fix round 4 (FR3 verdict P2): dispose the partial group on a
+  // mid-build throw, then rethrow (see buildEquipmentGroup). The
+  // null returns below happen before any allocation.
+  const group = new THREE.Group();
+  try {
+    return buildEquipmentComponentsGroupInto(group, design, instanceId, deps);
+  } catch (err) {
+    disposeContentGroup(group);
+    throw err;
+  }
+}
+
+function buildEquipmentComponentsGroupInto(group, design, instanceId, { stdMaterial, shadowed }) {
   const inst = (design?.symbols || []).find((s) => s.id === instanceId);
   if (!inst) return null;
   const symbol = findSymbol(inst.domain, inst.symbolId);
   if (!symbol) return null;
-  const group = new THREE.Group();
   const steel = stdMaterial({ color: "#c8ccd2", roughness: 0.35 });
   const grating = stdMaterial({ color: "#6b7280", roughness: 0.8 });
   const coverMat = stdMaterial({ color: "#9ca3af", roughness: 0.5 });
@@ -882,16 +936,19 @@ export function buildEquipmentComponentsGroup(design, instanceId, { stdMaterial,
     const dir = new THREE.Vector3(p2.x - p1.x, p2.y - p1.y, p2.z - p1.z);
     const len = dir.length();
     if (len < 0.01) return;
-    const mesh = shadowed(new THREE.Mesh(new THREE.CylinderGeometry(r, r, len, 16), mat));
+    // Fix round 4: attach before transforming (see buildPipeGroup).
+    const mesh = new THREE.Mesh(new THREE.CylinderGeometry(r, r, len, 16), mat);
+    group.add(mesh);
+    shadowed(mesh);
     mesh.position.set((p1.x + p2.x) / 2, (p1.y + p2.y) / 2, (p1.z + p2.z) / 2);
     mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.normalize());
-    group.add(mesh);
   };
   const addDisc = (cx, cy, cz, r, thickness, dir3, mat) => {
-    const mesh = shadowed(new THREE.Mesh(new THREE.CylinderGeometry(r, r, thickness, 20), mat));
+    const mesh = new THREE.Mesh(new THREE.CylinderGeometry(r, r, thickness, 20), mat);
+    group.add(mesh);
+    shadowed(mesh);
     mesh.position.set(cx, cy, cz);
     mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir3.clone().normalize());
-    group.add(mesh);
   };
   const addAccessPackage = (pkg) => {
     if (!pkg) return;
@@ -1523,8 +1580,10 @@ export default function DesignerViewport3D({
       // rendering here (first full-size render = seconds of shader
       // compiles/uploads) blocked the very paint that would have shown
       // the loading overlay, and the first-frame signal then removed it
-      // unseen. Skipping this one frame lets it paint the overlay;
-      // rendering resumes next frame. The gate sits AFTER the hidden-pane
+      // unseen. Skipping this one frame lets it reach its paint step
+      // with the overlay in the DOM — a paint opportunity, not proof a
+      // paint reached the screen (see paintYield.js); rendering resumes
+      // next frame. The gate sits AFTER the hidden-pane
       // return above, so frames skipped while hidden never consume the
       // paint skip (#851 composition: keep this ordering).
       if (!firstFrameSignal.noteAnimationFrame()) return;
@@ -1897,53 +1956,52 @@ export default function DesignerViewport3D({
     // pending debounce timer first, so a retry never double-builds.
     //
     // Fix round 3 (live-check defect 2026-12-12): the build is ASYNC. It
-    // first yields for a browser paint — so the loading overlay / busy
-    // button committed by the view switch is actually seen before any
-    // synchronous heavy work starts — then yields between construction
-    // categories so the overlay's spinner and elapsed timer stay alive
-    // during the build. The scene group is built off-scene and swapped
-    // in only at the end, exactly as before, so chunking changes nothing
-    // about the final render. A build superseded mid-flight (newer
-    // design, or unmount) aborts at its next yield and disposes its
-    // partial group; the commit below is guarded by the same staleness
+    // first yields for a browser paint opportunity — so the loading
+    // overlay / busy button committed by the view switch can reach a
+    // paint step before any synchronous heavy work starts — then yields
+    // between construction categories so the overlay's spinner and
+    // elapsed timer get chances to update during the build. The scene
+    // group is built off-scene and swapped in only at the end, exactly
+    // as before, so chunking changes nothing about the final render. A
+    // build superseded mid-flight (newer design, or unmount) aborts at
+    // its next yield; the commit below is guarded by the same staleness
     // check with no await between check and swap, so a stale build can
-    // never overwrite a newer scene.
-    const runBuildAsync = async () => {
+    // never overwrite a newer scene. Honesty bound: buildThreeScene and
+    // each category loop below are still synchronous and unbounded —
+    // chunking bounds the gaps BETWEEN categories, not the work inside
+    // one, so live responsiveness is a measurement (Finding B), not
+    // something the yields prove.
+    //
+    // Fix round 4 (FR3 verdict P2): disposal is owned by runOwnedBuild
+    // (buildOwnership.js), not by the staleness exits. Every
+    // unsuccessful exit — construction throw, stale abort, superseded
+    // rejection, early return — disposes the partial group in a
+    // finally; ownership transfers to the scene at the swap below, and
+    // only then. Subgroups attach to the root BEFORE they are
+    // populated, and the subgroup builders dispose their own partial
+    // group on a throw, so no allocation escapes the record.
+    const runBuildAsync = async (ownership, { scene, materialCache, isStale }) => {
       if (rebuildTimerRef.current) {
         clearTimeout(rebuildTimerRef.current);
         rebuildTimerRef.current = null;
       }
-      const scene = sceneRef.current;
-      const materialCache = materialCacheRef.current;
-      if (!scene || !materialCache) return; // setup effect has not run yet (or has torn down)
-      const isStale = () =>
-        latestBuildGenerationRef.current !== requestedBuildGeneration || sceneRef.current !== scene;
 
-      // Paint before heavy work: buildThreeScene + mesh construction can
-      // block the main thread for seconds on a big design; the loading
-      // feedback committed by the click must paint first.
+      // Paint opportunity before heavy work: buildThreeScene + mesh
+      // construction can block the main thread for seconds on a big
+      // design; the loading feedback committed by the click gets its
+      // chance to paint first (a double rAF is an opportunity, not
+      // proof a paint reached the screen — see paintYield.js).
       await waitForNextPaint();
       if (isStale()) return;
 
-      let built;
-      try {
-        built = buildThreeScene(design);
-      } catch (err) {
-        // Fix round 2 (verdict finding A): a failed build never commits,
-        // so the first-frame gate stays closed and the overlay must not
-        // claim success. Report a visible error + Retry to the parent
-        // instead of spinning forever; keep showing the last good build.
-        firstFrameSignalRef.current.noteBuildFailed(requestedBuildGeneration, err);
-        const message = err instanceof Error ? err.message : String(err);
-        lastBuildErrorRef.current = { generation: requestedBuildGeneration, message };
-        onSceneBuildErrorRef.current?.({
-          message,
-          retry: () => retryBuildRef.current?.(),
-        });
-        return;
-      }
+      // A buildThreeScene failure throws into runOwnedBuild's onError,
+      // which applies the fix-round-2 contract: noteBuildFailed (the
+      // first-frame gate stays closed, the overlay never claims
+      // success) plus a visible error + Retry; the last good build
+      // stays on screen.
+      const built = buildThreeScene(design);
 
-      const group = new THREE.Group();
+      const group = ownership.root;
       const registry = new Map();
       const register = (key, mesh) => {
         const list = registry.get(key);
@@ -1977,14 +2035,14 @@ export default function DesignerViewport3D({
       const tierName = tierNameRef.current;
 
       // Fix round 3: yield between construction categories so the
-      // loading overlay stays alive during the build; abort (disposing
-      // the partial off-scene group) if a newer build superseded this
-      // one while it was yielded. Returns false when the build aborted.
+      // loading overlay stays alive during the build; abort if a newer
+      // build superseded this one while it was yielded. Returns false
+      // when the build aborted. Disposal is NOT done here — fix round 4
+      // moved it to runOwnedBuild's finally, which covers this abort
+      // and every other unsuccessful exit exactly once.
       const continueUnlessStale = async () => {
         await yieldToMainThread();
-        if (!isStale()) return true;
-        disposeContentGroup(group);
-        return false;
+        return !isStale();
       };
 
       // floor
@@ -2008,17 +2066,19 @@ export default function DesignerViewport3D({
         const floorShape = new THREE.Shape(toShapePath(built.floor).getPoints());
         for (const hole of built.floor.deckHoles || []) floorShape.holes.push(toShapePath(hole));
         const floorGeometry = new THREE.ShapeGeometry(floorShape);
+        const floorMesh = new THREE.Mesh(floorGeometry, floorMat);
+        // Fix round 4: attach before the UV fixup loop — a throw there
+        // must still find the geometry under the owned root.
+        group.add(floorMesh);
         const uv = floorGeometry.attributes.uv;
         const pos = floorGeometry.attributes.position;
         for (let i = 0; i < pos.count; i += 1) {
           uv.setXY(i, (pos.getX(i) - built.floor.minX) / fw, (-pos.getY(i) - built.floor.minZ) / fd);
         }
         uv.needsUpdate = true;
-        const floorMesh = new THREE.Mesh(floorGeometry, floorMat);
         floorMesh.rotation.x = -Math.PI / 2;
         floorMesh.position.set(0, -0.5, 0);
         floorMesh.receiveShadow = true;
-        group.add(floorMesh);
       }
 
       if (!(await continueUnlessStale())) return;
@@ -2096,6 +2156,10 @@ export default function DesignerViewport3D({
       // and has loaded, otherwise composed groups from pure part descriptors
       for (const item of built.furniture) {
         const fGroup = new THREE.Group();
+        // Fix round 4: attach before populating — a throw while
+        // resolving/instantiating this piece must find its partial
+        // allocations under the owned root.
+        group.add(fGroup);
         const rep = resolveFurnitureRepresentation(item.catalogId, item);
         const model = rep.kind === "model" ? modelCacheRef.current?.instantiate(rep.asset, rep.fit, item.color) : null;
         if (model) {
@@ -2115,7 +2179,6 @@ export default function DesignerViewport3D({
         }
         fGroup.position.set(item.x, item.elevationIn || 0, item.z);
         fGroup.rotation.y = item.rotY;
-        group.add(fGroup);
         fGroup.userData.entityKind = "furniture";
         fGroup.userData.entityId = item.id;
         register(highlightRegistryKey("furniture", item.id), fGroup);
@@ -2127,13 +2190,15 @@ export default function DesignerViewport3D({
       // skids, tag labels) — selectable like furniture.
       for (const eq of built.equipment || []) {
         const eGroup = buildEquipmentGroup(eq, { stdMaterial, shadowed, makeLabel: makeTagSprite });
+        // Fix round 4: attach the moment the builder returns (the
+        // builder disposes its own partial group if it throws).
+        group.add(eGroup);
         // The body sits on its modeled base elevation (R4) — the
         // same datum its components and faces are computed in.
         eGroup.position.set(eq.x, eq.baseElevationIn ?? 0, eq.z);
         eGroup.rotation.y = eq.rotY;
         eGroup.userData.entityKind = "symbol";
         eGroup.userData.entityId = eq.id;
-        group.add(eGroup);
         register(highlightRegistryKey("symbol", eq.id), eGroup);
         // Derived components (nozzle flanges, manway, catwalks,
         // downcomer platforms) ride along in world coordinates.
@@ -2167,9 +2232,10 @@ export default function DesignerViewport3D({
       // like equipment.
       for (const pipe of built.pipes || []) {
         const pGroup = buildPipeGroup(pipe, { stdMaterial, shadowed });
+        // Fix round 4: attach the moment the builder returns.
+        group.add(pGroup);
         pGroup.userData.entityKind = "pipe";
         pGroup.userData.entityId = pipe.id;
-        group.add(pGroup);
         register(highlightRegistryKey("pipe", pipe.id), pGroup);
       }
       // Piping-domain fittings: standalone instances + modeled tee
@@ -2225,6 +2291,9 @@ export default function DesignerViewport3D({
       };
       for (const stair of built.stairs || []) {
         const sGroup = new THREE.Group();
+        // Fix round 4: attach before populating — the per-stair loops
+        // below are the heaviest allocation site in the build.
+        group.add(sGroup);
         const yBase = stair.baseElevationIn || 0;
         const runRects = (stair.parts || []).filter((p) => p.kind === "run").map((p) => runRect(runFrame(p)));
         for (const part of stair.parts || []) {
@@ -2295,7 +2364,6 @@ export default function DesignerViewport3D({
         }
         sGroup.position.set(stair.x, yBase, stair.z);
         sGroup.rotation.y = stair.rotY;
-        group.add(sGroup);
         // Stairs are the heaviest per-item loop (steps + balusters);
         // yield per stair so the overlay stays alive through them.
         if (!(await continueUnlessStale())) return;
@@ -2303,12 +2371,14 @@ export default function DesignerViewport3D({
 
       // Fix round 3: final staleness guard with no await between check
       // and swap — a build superseded during its last yield must never
-      // overwrite the newer scene.
-      if (isStale()) {
-        disposeContentGroup(group);
-        return;
-      }
+      // overwrite the newer scene. (Fix round 4: the abort's disposal
+      // is runOwnedBuild's finally, not this guard.)
+      if (isStale()) return;
       contentGroupRef.current = swapContentGroup(scene, contentGroupRef.current, group);
+      // Fix round 4: ownership transfers to the scene at the swap —
+      // from here the build's finally must not dispose; the group is
+      // live and swapContentGroup owns its eventual disposal.
+      ownership.transfer();
       registryRef.current = registry;
 
       // Fog and shadow frustum track the model's footprint; the camera does
@@ -2387,16 +2457,30 @@ export default function DesignerViewport3D({
     // Fix round 3: one in-flight build per generation — a double Retry
     // click must not run two concurrent builds of the same design (the
     // synchronous build could never overlap itself). A construction-time
-    // throw (buildThreeScene failures are handled inside runBuildAsync)
-    // gets the same visible error + Retry contract as a build failure,
-    // never a silent forever-spin.
+    // throw gets the same visible error + Retry contract as a build
+    // failure, never a silent forever-spin.
+    //
+    // Fix round 4 (FR3 verdict P2): the run goes through runOwnedBuild,
+    // whose finally disposes the partial group on EVERY unsuccessful
+    // exit — construction throw, stale abort, and the superseded
+    // rejection this catch used to return early from without disposing.
+    // onError below is the old rejection handler verbatim: a stale
+    // build stays silent (the newer build owns the error surface), a
+    // current one reports noteBuildFailed + visible error/Retry.
     let buildInFlight = false;
     const runBuild = () => {
       if (buildInFlight) return;
+      const scene = sceneRef.current;
+      const materialCache = materialCacheRef.current;
+      if (!scene || !materialCache) return; // setup effect has not run yet (or has torn down)
       buildInFlight = true;
-      runBuildAsync()
-        .catch((err) => {
-          if (latestBuildGenerationRef.current !== requestedBuildGeneration) return;
+      const isStale = () =>
+        latestBuildGenerationRef.current !== requestedBuildGeneration || sceneRef.current !== scene;
+      runOwnedBuild({
+        createRoot: () => new THREE.Group(),
+        disposeGroup: disposeContentGroup,
+        isStale,
+        onError: (err) => {
           firstFrameSignalRef.current.noteBuildFailed(requestedBuildGeneration, err);
           const message = err instanceof Error ? err.message : String(err);
           lastBuildErrorRef.current = { generation: requestedBuildGeneration, message };
@@ -2404,10 +2488,11 @@ export default function DesignerViewport3D({
             message,
             retry: () => retryBuildRef.current?.(),
           });
-        })
-        .finally(() => {
-          buildInFlight = false;
-        });
+        },
+        build: (ownership) => runBuildAsync(ownership, { scene, materialCache, isStale }),
+      }).finally(() => {
+        buildInFlight = false;
+      });
     };
     // The retry handle always runs the latest scheduled build.
     retryBuildRef.current = runBuild;
