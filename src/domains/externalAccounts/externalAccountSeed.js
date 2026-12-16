@@ -987,6 +987,14 @@ const CONNECTOR_AND_GAP_ROWS = [
     source_reference: "gmail-crosscheck: Welcome to Discover it Business (2020-01-17, forwarded from XP Property Management's Yahoo)",
     notes: "SPREADSHEET GAP (financial — side find). Business credit card; welcome forwarded from XP Property Management's Yahoo — account email unclear, do not invent.",
   }),
+  candidate("best-buy", "Best Buy", "Retail account — Sign in with Google grant", "Other / cross-program", {
+    work_thread_label: "Purchasing — electronics",
+    account_email: GMAIL, record_status: "confirmed_account", setup_status: "ready",
+    api_integration_status: "not_applicable", still_needed: true,
+    source_kind: "email_crosscheck",
+    source_reference: "Google account notice: 'You shared some Google Account data with Best Buy' (2026-12-16 10:09 CST, Sign in with Google)",
+    notes: "Added Dec 16, 2026 on Jason's word after he confirmed the sign-in was his. Seeded despite the store-loyalty exclusion because Best Buy holds a Google third-party data-sharing grant on the primary Google account — a password change does not revoke it, so the grant stays visible here. Revoke anytime at myaccount.google.com/connections.",
+  }),
 ];
 
 // ---------------------------------------------------------------------------

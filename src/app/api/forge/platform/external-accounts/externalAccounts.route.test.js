@@ -242,14 +242,14 @@ describe("external accounts routes", () => {
     expect(client.rpc).not.toHaveBeenCalled();
   });
 
-  it("seed: preview uses the server-side set (139 candidates, v1); apply needs a request id and seeds threads idempotently", async () => {
+  it("seed: preview uses the server-side set (140 candidates, v1); apply needs a request id and seeds threads idempotently", async () => {
     const client = mockSupabase({
       rpcImpl: async (rpc) => {
         if (rpc === "forge_external_accounts_seed_preview") {
-          return { data: { creates: 139, matches: 0, conflicts: 0, items: [] }, error: null };
+          return { data: { creates: 140, matches: 0, conflicts: 0, items: [] }, error: null };
         }
         if (rpc === "forge_external_accounts_seed_apply") {
-          return { data: { created: 139 }, error: null };
+          return { data: { created: 140 }, error: null };
         }
         return { data: { id: "thread-1" }, error: null };
       },
@@ -271,7 +271,7 @@ describe("external accounts routes", () => {
       ([rpc]) => rpc === "forge_external_accounts_seed_preview",
     );
     expect(previewCall[1].p_seed_version).toBe("external_accounts_seed_v1");
-    expect(previewCall[1].p_candidates).toHaveLength(139);
+    expect(previewCall[1].p_candidates).toHaveLength(140);
 
     const noRequestId = await seed(
       jsonRequest("/api/forge/platform/external-accounts/seed", { action: "apply" }),
@@ -286,7 +286,7 @@ describe("external accounts routes", () => {
     );
     expect(applied.status).toBe(200);
     const appliedBody = await applied.json();
-    expect(appliedBody.created).toBe(139);
+    expect(appliedBody.created).toBe(140);
     // Only the Windy thread's account exists in the mock, so exactly
     // one seed thread is added (the Radar thread on Windy).
     expect(appliedBody.threads_added).toBe(1);

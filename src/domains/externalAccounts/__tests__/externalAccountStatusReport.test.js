@@ -127,7 +127,7 @@ describe("external account status report", () => {
     expect(serialized).not.toContain("credential_location");
     expect(serialized).not.toContain("account_email");
     // Counts reconcile with the seed.
-    expect(section.counts.total).toBe(139);
+    expect(section.counts.total).toBe(140);
     expect(section.counts.setup_blocked).toBeGreaterThanOrEqual(1);
     expect(section.counts.stale).toBeGreaterThan(0);
   });
