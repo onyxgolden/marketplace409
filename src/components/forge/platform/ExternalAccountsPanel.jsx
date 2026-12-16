@@ -856,7 +856,7 @@ export default function ExternalAccountsPanel() {
       <section className="mt-4">
         <h2>Seed the reconstructed inventory</h2>
         <p className="text-sm">
-          Loads the 139 accounts from the spreadsheet, the scope brief, and the Gmail cross-check.
+          Loads the 140 accounts from the spreadsheet, the scope brief, and the Gmail cross-check.
           Running it twice adds nothing new — accounts you edited are never overwritten.
         </p>
         <div className="mt-2 flex flex-wrap gap-2">
