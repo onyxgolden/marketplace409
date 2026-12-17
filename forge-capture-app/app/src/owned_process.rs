@@ -2759,10 +2759,15 @@ impl AttemptRecord {
     /// child is created, so a crash before terminal still leaves
     /// attempt evidence. Phase "Reserved", disposition "reserved".
     /// Fix round 17 (P1.1): the reason names the reserving
-    /// process ("(pid N)", the same convention as the FR16 proof
-    /// claim) — an operator release of a pre-claim record may only
-    /// proceed once that process is positively dead, so a live
-    /// reserver can never be released over by another process.
+    /// process ("(pid N, start S)", the same convention as the FR16
+    /// proof claim — PID-reuse-hardened since PR #872 to also carry
+    /// the reserver's creation-time identity, see
+    /// `current_process_claim_tag`) — an operator release of a
+    /// pre-claim record may only proceed once that process is
+    /// positively dead, so a live reserver can never be released
+    /// over by another process, and a PID the OS has since recycled
+    /// for an unrelated live process can never be mistaken for the
+    /// original reserver still being alive.
     pub fn prelaunch(identity: &AttemptIdentity) -> Self {
         let recorded_unix_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -2775,7 +2780,7 @@ impl AttemptRecord {
             request_token: identity.request_token.clone(),
             phase: format!("{:?}", AttemptPhase::Reserved),
             disposition: "reserved".to_string(),
-            reason: format!("prelaunch reservation (pid {})", std::process::id()),
+            reason: format!("prelaunch reservation {}", current_process_claim_tag()),
             publication_proof: None,
             late_commit: false,
             recorded_unix_secs,
@@ -2791,9 +2796,10 @@ impl AttemptRecord {
     /// leaves the key blocked (the disposition is unresolved), never
     /// clean with staging uncleaned. Phase "CleanupPending",
     /// disposition "cleanup_pending". Fix round 17 (P1.1): the
-    /// reason names the writing process ("(pid N)") — like the
+    /// reason names the writing process ("(pid N, start S)" since
+    /// PR #872, see `current_process_claim_tag`) — like the
     /// prelaunch record, an operator release may only proceed
-    /// once that process is positively dead.
+    /// once that process is positively dead, PID-reuse included.
     pub fn cleanup_pending(identity: &AttemptIdentity) -> Self {
         let recorded_unix_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -2806,7 +2812,7 @@ impl AttemptRecord {
             request_token: identity.request_token.clone(),
             phase: "CleanupPending".to_string(),
             disposition: "cleanup_pending".to_string(),
-            reason: format!("cleanup pending (pid {})", std::process::id()),
+            reason: format!("cleanup pending {}", current_process_claim_tag()),
             publication_proof: None,
             late_commit: false,
             recorded_unix_secs,
@@ -3055,6 +3061,30 @@ pub fn truncate_reason(reason: &str) -> String {
         reason.to_string()
     } else {
         format!("{}…", &reason[..MAX])
+    }
+}
+
+// FR20: `pub`, not `pub(crate)` — the binary crate's
+// `pptx_narration_synthesis` module calls this too, and
+// `pub(crate)` is invisible across the crate boundary.
+/// The current process's claimant tag embedded in a claim/
+/// reservation record's reason (PID-reuse hardening, PR #872):
+/// `"(pid N, start S)"`, where `S` is this process's own creation
+/// time (see `process_identity_liveness`) — recorded once, at claim
+/// time, so a later release decision can tell a PID the OS has
+/// since recycled for an unrelated process apart from the process
+/// that actually wrote the claim. Falls back to the bare `"(pid N)"`
+/// marker (no start identity) only if querying this process's own
+/// start time fails, which should not happen in practice; the
+/// release path's parser already treats that shape as "no start
+/// identity available" and falls back to the pre-hardening,
+/// PID-only check, exactly as it does for a record written before
+/// this convention existed.
+pub fn current_process_claim_tag() -> String {
+    let pid = std::process::id();
+    match windows_impl::process_start_time(pid) {
+        Some(start) => format!("(pid {pid}, start {start})"),
+        None => format!("(pid {pid})"),
     }
 }
 
@@ -6295,6 +6325,111 @@ mod windows_impl {
         process_liveness(pid) != super::ProcessLiveness::Dead
     }
 
+    /// Positively observed process creation time ("start identity"),
+    /// queried once at claim/reservation time and persisted
+    /// alongside the PID (PID-reuse hardening, PR #872): a bare PID
+    /// cannot tell a process the OS has since recycled that number
+    /// for apart from the process that actually wrote the claim, so
+    /// the claim/release path also records this. `GetProcessTimes`'
+    /// creation-time `FILETIME`, packed into a `u64` (100 ns ticks
+    /// since 1601-01-01 — opaque other than for equality, never
+    /// interpreted as a wall-clock value). `None` only when the time
+    /// itself cannot be established (no such process, or a query
+    /// failure after a successful open) — a caller persisting a
+    /// claim tag falls back to a PID-only marker in that case, which
+    /// the reading side treats as "no start identity available" (the
+    /// pre-hardening behavior), never as a reason to fail open.
+    pub fn process_start_time(pid: u32) -> Option<u64> {
+        use windows::Win32::Foundation::FILETIME;
+        use windows::Win32::System::Threading::{
+            GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        let queried = (unsafe {
+            GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user)
+        })
+        .is_ok();
+        let _ = unsafe { CloseHandle(handle) };
+        if !queried {
+            return None;
+        }
+        Some(((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64)
+    }
+
+    /// Tri-state liveness of a *specific process identity* — a PID
+    /// plus the creation time recorded for it at claim time
+    /// (PID-reuse hardening, PR #872). `process_liveness` alone
+    /// answers only "is some process alive at this PID right now";
+    /// it cannot tell a live-but-unrelated process the OS has since
+    /// recycled the PID to apart from the process that actually
+    /// wrote the claim. This compares the live occupant's creation
+    /// time against the one recorded at claim time: a mismatch means
+    /// the original claimant is positively gone — `Dead`, never
+    /// `Alive` — whatever the current occupant of that PID is doing.
+    /// Same fail-closed rule as `process_liveness` otherwise: an
+    /// inconclusive query (an open failure other than positive
+    /// non-existence, or a failed times/exit-code query after a
+    /// successful open) is `Unknown`, never `Dead`. A confirmed-same
+    /// identity falls back to the exit-code check exactly like
+    /// `process_liveness`.
+    pub fn process_identity_liveness(
+        pid: u32,
+        claimed_start_time: u64,
+    ) -> super::ProcessLiveness {
+        // FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(liveness) = super::test_liveness_override(pid) {
+            return liveness;
+        }
+        use windows::Win32::Foundation::{ERROR_INVALID_PARAMETER, FILETIME};
+        use windows::Win32::System::Threading::{
+            GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
+        else {
+            if unsafe { GetLastError() } == ERROR_INVALID_PARAMETER {
+                return super::ProcessLiveness::Dead;
+            }
+            return super::ProcessLiveness::Unknown;
+        };
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        let times_ok = (unsafe {
+            GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user)
+        })
+        .is_ok();
+        if !times_ok {
+            let _ = unsafe { CloseHandle(handle) };
+            return super::ProcessLiveness::Unknown;
+        }
+        let current_start =
+            ((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64;
+        if current_start != claimed_start_time {
+            // A live process occupies this PID, but it is not the
+            // one that wrote the claim — the OS has recycled the
+            // number. The original claimant is positively gone.
+            let _ = unsafe { CloseHandle(handle) };
+            return super::ProcessLiveness::Dead;
+        }
+        let mut code = 0u32;
+        let queried = (unsafe { GetExitCodeProcess(handle, &mut code) }).is_ok();
+        let _ = unsafe { CloseHandle(handle) };
+        if !queried {
+            return super::ProcessLiveness::Unknown;
+        }
+        if code == STILL_ACTIVE.0 as u32 {
+            super::ProcessLiveness::Alive
+        } else {
+            super::ProcessLiveness::Dead
+        }
+    }
+
     /// Count of threads in the current process (diagnostics for W10).
     /// Uses a ToolHelp snapshot filtered to this process id.
     pub fn current_process_thread_count() -> Option<u32> {
@@ -6325,8 +6460,8 @@ mod windows_impl {
 
 #[cfg(windows)]
 pub use windows_impl::{
-    current_process_thread_count, is_process_alive, process_liveness, JobObject, LaunchFailure,
-    OwnedHandle, OwnedProcess,
+    current_process_thread_count, is_process_alive, process_identity_liveness, process_liveness,
+    process_start_time, JobObject, LaunchFailure, OwnedHandle, OwnedProcess,
 };
 
 /// Non-Windows: every launch fails explicitly. There is no silent
@@ -6684,11 +6819,45 @@ pub mod windows_impl {
     pub fn is_process_alive(pid: u32) -> bool {
         process_liveness(pid) != super::ProcessLiveness::Dead
     }
+
+    /// Non-Windows fallback for `process_start_time` (PID-reuse
+    /// hardening, PR #872): the Linux test-build equivalent of
+    /// `GetProcessTimes`' creation time, `/proc/{pid}/stat`'s
+    /// `starttime` field (field 22, in clock ticks since boot).
+    /// `None` when it cannot be read (no such process, or an
+    /// unparseable `stat` — e.g. the `comm` field itself containing
+    /// `)`, handled by searching from the last `)`).
+    pub fn process_start_time(pid: u32) -> Option<u64> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let after_comm = stat.rfind(')')?;
+        stat[after_comm + 2..].split_whitespace().nth(19)?.parse().ok()
+    }
+
+    /// Non-Windows fallback for `process_identity_liveness`
+    /// (PID-reuse hardening, PR #872): compares the live occupant's
+    /// `/proc` start time against the one recorded at claim time. A
+    /// mismatch means the original claimant is positively gone
+    /// (`Dead`), whatever currently occupies that PID. The shipped
+    /// app is Windows-only; this path never gates a production
+    /// release.
+    pub fn process_identity_liveness(pid: u32, claimed_start_time: u64) -> super::ProcessLiveness {
+        // FR21: gate on the test-support feature — #[cfg(test)] in the lib is invisible to the bin crate's test build.
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(liveness) = super::test_liveness_override(pid) {
+            return liveness;
+        }
+        match process_start_time(pid) {
+            Some(start) if start == claimed_start_time => process_liveness(pid),
+            Some(_) => super::ProcessLiveness::Dead,
+            None => super::ProcessLiveness::Unknown,
+        }
+    }
 }
 
 #[cfg(not(windows))]
 pub use windows_impl::{
-    current_process_thread_count, is_process_alive, process_liveness, LaunchFailure, OwnedProcess,
+    current_process_thread_count, is_process_alive, process_identity_liveness, process_liveness,
+    process_start_time, LaunchFailure, OwnedProcess,
 };
 
 // ---------------------------------------------------------------------------

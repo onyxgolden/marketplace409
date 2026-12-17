@@ -240,9 +240,10 @@ use tauri::Emitter;
 
 use forge_capture_app::owned_process::{
     acquire_record_store_guard, append_attempt_record, append_attempt_record_locked,
-    is_unresolved_disposition, load_attempt_records, load_attempt_records_locked,
-    process_liveness, truncate_reason, AttemptDisposition, AttemptIdentity, AttemptPhase,
-    AttemptRecord, Deadlines, LaunchFailure, LaunchSpec, OwnedProcess, ProcessLiveness,
+    current_process_claim_tag, is_unresolved_disposition, load_attempt_records,
+    load_attempt_records_locked, process_identity_liveness, process_liveness, truncate_reason,
+    AttemptDisposition, AttemptIdentity, AttemptPhase, AttemptRecord, Deadlines, LaunchFailure,
+    LaunchSpec, OwnedProcess, ProcessLiveness,
 };
 // Fix round 19: the test-only contention probe and the guard
 // constructor for a probed file (both `#[cfg(any(test, feature = "test-support"))] pub` in the
@@ -804,14 +805,20 @@ fn persist_proof_claim_record(
     }
     let generation = next_record_generation(&records, identity);
     // Fix round 16: the claim names its claimant process — the
-    // "(pid N)" suffix is the staleness discriminator. A claim is
-    // only live while its claimant is alive: a crashed claimant,
-    // or one that exited normally after the shutdown sweep
-    // converted its marker, leaves a stale claim the operator may
-    // release (see `proof_claim_pid` and the release path).
-    let record =
-        AttemptRecord::proof_claimed(identity, &format!("{reason} (pid {})", std::process::id()))
-            .with_generation(generation);
+    // "(pid N, start S)" suffix (PID-reuse-hardened since PR #872;
+    // see `current_process_claim_tag`) is the staleness
+    // discriminator. A claim is only live while its claimant is
+    // alive: a crashed claimant, or one that exited normally after
+    // the shutdown sweep converted its marker, leaves a stale claim
+    // the operator may release (see `claim_pid_and_start` and the
+    // release path) — and a PID the OS has since recycled for an
+    // unrelated live process can never be mistaken for the
+    // claimant still being alive.
+    let record = AttemptRecord::proof_claimed(
+        identity,
+        &format!("{reason} {}", current_process_claim_tag()),
+    )
+    .with_generation(generation);
     if let Err(e) = append_attempt_record_locked(&dir, &record) {
         guard.last_write_error = Some(e.clone());
         return Err(e);
@@ -824,14 +831,16 @@ fn persist_proof_claim_record(
     Ok(true)
 }
 
-/// The claimant process id embedded in a "proof_claimed" record's
-/// reason (fix round 16): `persist_proof_claim_record` appends
-/// "(pid N)". A claim is only live while its claimant is alive —
-/// a crashed claimant, or one that exited normally after the
-/// shutdown sweep converted its marker, leaves a stale claim the
-/// operator may release. Returns `None` when the reason carries no
-/// PID (a record written before this convention, or hand-built) —
-/// the release path fails closed on that (refuses), never open.
+/// The bare claimant process id embedded in a "proof_claimed" or
+/// pre-claim record's reason, in the legacy "(pid N)" shape only
+/// (fix round 16/17, pre-PR-#872): `persist_proof_claim_record`,
+/// `AttemptRecord::prelaunch`, and `AttemptRecord::cleanup_pending`
+/// all used to append exactly this. Still used directly as the
+/// fallback parse for a record written before PR #872's PID-reuse
+/// hardening added a start-time marker — see `claim_pid_and_start`,
+/// which every release path actually calls. Returns `None` when the
+/// reason carries no PID at all (a hand-built record) — the release
+/// path fails closed on that (refuses), never open.
 fn proof_claim_pid(reason: &str) -> Option<u32> {
     let start = reason.rfind("(pid ")? + "(pid ".len();
     let rest = &reason[start..];
@@ -839,15 +848,53 @@ fn proof_claim_pid(reason: &str) -> Option<u32> {
     rest[..end].parse().ok()
 }
 
-/// The writing process id embedded in a pre-claim record's reason
-/// (fix round 17): `AttemptRecord::prelaunch` and
-/// `AttemptRecord::cleanup_pending` carry "(pid N)" — the same
-/// convention as the FR16 proof claim, parsed by the same suffix
-/// search. Returns `None` when the reason carries no PID (a
-/// record written before this convention, or hand-built) — the
-/// release path fails closed on that (refuses), never open.
-fn record_reserver_pid(reason: &str) -> Option<u32> {
-    proof_claim_pid(reason)
+/// The claimant/reserver identity embedded in a "proof_claimed" or
+/// pre-claim ("reserved"/"cleanup_pending") record's reason
+/// (PID-reuse hardening, PR #872). A record written since this
+/// hardening carries `"(pid N, start S)"` (see
+/// `current_process_claim_tag`) and parses to `(N, Some(S))`; a
+/// record written before it (or hand-built) carries only `"(pid
+/// N)"` and parses to `(N, None)` — the caller falls back to the
+/// bare PID-only liveness check for that shape, exactly the
+/// pre-hardening behavior. Returns `None` only when no PID at all
+/// is parseable, same as `proof_claim_pid`.
+fn claim_pid_and_start(reason: &str) -> Option<(u32, Option<u64>)> {
+    if let Some(after) = reason.rfind("(pid ").map(|i| &reason[i + "(pid ".len()..]) {
+        if let Some(end) = after.find(')') {
+            let inner = &after[..end];
+            if let Some(comma) = inner.find(',') {
+                let pid: u32 = inner[..comma].trim().parse().ok()?;
+                let start: u64 = inner[comma + 1..]
+                    .trim()
+                    .strip_prefix("start ")?
+                    .trim()
+                    .parse()
+                    .ok()?;
+                return Some((pid, Some(start)));
+            }
+        }
+    }
+    proof_claim_pid(reason).map(|pid| (pid, None))
+}
+
+/// The claimant/reserver's liveness for a "proof_claimed" or
+/// pre-claim record's reason (PID-reuse hardening, PR #872): a
+/// record carrying a start-time identity (`claim_pid_and_start`
+/// returns `(pid, Some(start))`) is checked with
+/// `process_identity_liveness`, so a PID the OS has since recycled
+/// for an unrelated live process can never be mistaken for the
+/// original claimant/reserver still being alive. A record written
+/// before this hardening (`(pid, None)`) falls back to the bare
+/// `process_liveness` check, exactly as before. Returns `None` only
+/// when no PID at all is parseable — the caller fails closed on
+/// that, as before.
+fn claimant_liveness(reason: &str) -> Option<(u32, ProcessLiveness)> {
+    let (pid, start) = claim_pid_and_start(reason)?;
+    let liveness = match start {
+        Some(start) => process_identity_liveness(pid, start),
+        None => process_liveness(pid),
+    };
+    Some((pid, liveness))
 }
 
 /// True for a durable disposition that leaves its key unresolved
@@ -1497,8 +1544,14 @@ fn release_durable_record_inner(
                 // liveness is tri-state — only a positively dead
                 // claimant releases; an inconclusive query, or a
                 // claim with no parseable PID, fails closed.
-                match proof_claim_pid(&latest.reason) {
-                    Some(pid) => match process_liveness(pid) {
+                // PID-reuse hardening (PR #872): `claimant_liveness`
+                // checks the claimant's creation-time identity too,
+                // when the record carries one, so a PID the OS has
+                // since recycled for an unrelated live process can
+                // never be mistaken for the claimant still being
+                // alive.
+                match claimant_liveness(&latest.reason) {
+                    Some((pid, liveness)) => match liveness {
                         ProcessLiveness::Dead => {}
                         ProcessLiveness::Alive => {
                             return Err(format!(
@@ -1541,9 +1594,14 @@ fn release_durable_record_inner(
             // record with no parseable PID, fails closed. (This
             // holds for the reconciliation and stale-release
             // paths too: a live reserver means a live owner may
-            // exist, whatever the caller.)
-            match record_reserver_pid(&latest.reason) {
-                Some(pid) => match process_liveness(pid) {
+            // exist, whatever the caller.) PID-reuse hardening (PR
+            // #872): `claimant_liveness` checks the reserver's
+            // creation-time identity too, when the record carries
+            // one, so a PID the OS has since recycled for an
+            // unrelated live process can never be mistaken for the
+            // original reserver still being alive.
+            match claimant_liveness(&latest.reason) {
+                Some((pid, liveness)) => match liveness {
                     ProcessLiveness::Dead => {}
                     ProcessLiveness::Alive => {
                         return Err(format!(
@@ -10094,7 +10152,7 @@ mod tests {
             "the prelaunch record is the attempt's first record"
         );
         assert!(
-            record.reason.contains(&format!("(pid {helper_pid})")),
+            record.reason.contains(&format!("(pid {helper_pid}, start ")),
             "the prelaunch record must name its reserver, got: {}",
             record.reason
         );
@@ -11406,6 +11464,231 @@ mod tests {
         );
     }
 
+    /// `claim_pid_and_start` parses both the PID-reuse-hardened
+    /// shape (PR #872) and the pre-hardening legacy shape it still
+    /// falls back to for old data; `proof_claim_pid` is pinned
+    /// separately above (it stays as the legacy-only parser
+    /// `claim_pid_and_start` delegates to).
+    #[test]
+    fn claim_pid_and_start_parses_new_and_legacy_formats() {
+        assert_eq!(
+            claim_pid_and_start("reconciliation: proof owner claimed (pid 1234, start 9876543210)"),
+            Some((1234, Some(9876543210)))
+        );
+        assert_eq!(
+            claim_pid_and_start("reconciliation: proof owner claimed (pid 1234)"),
+            Some((1234, None))
+        );
+        assert_eq!(claim_pid_and_start("no pid here"), None);
+    }
+
+    /// PID-reuse hardening (PR #872, dispatched as
+    /// `commands/claude/pr872-pid-reuse-proof-dec17.md`): the
+    /// claim/release path must never mistake a PID the OS has
+    /// recycled for an unrelated live process for the original
+    /// claimant/reserver still being alive. Two genuinely separate
+    /// real OS processes exercise this — no same-process thread
+    /// stands in for either, per FR16's own rule that a
+    /// same-process claimant can never prove the cross-process
+    /// fence.
+    ///
+    /// Helper A reserves the attempt through the real, unmodified
+    /// production path (`try_reserve`, inside its own process, via
+    /// `spawn_helper("reserve_and_exit", ...)`), so the durable
+    /// record's "(pid N, start S)" tag is entirely production-
+    /// written, not test-constructed — then A exits (the same
+    /// "crash" convention the FR15 restart test already relies on:
+    /// the record state machine cannot tell a graceful exit from a
+    /// crash, only that no terminal record followed the
+    /// reservation). Helper B is a second, wholly unrelated,
+    /// independently spawned real process, kept alive, that never
+    /// touches the synthesis store at all.
+    ///
+    /// True OS PID reuse cannot be forced deterministically (the OS
+    /// alone assigns PIDs) — so the reuse condition is presented to
+    /// the checks directly: B's own real, live PID is paired with
+    /// A's now-stale recorded identity, exactly the shape a real
+    /// reuse would present (a live process at that PID whose
+    /// creation time does not match the one on record).
+    ///
+    /// Two cases, same live process B throughout:
+    /// - A record carrying A's start-time identity next to B's pid
+    ///   (simulating reuse) must release: the identity mismatch
+    ///   proves A is positively gone, whatever B is doing.
+    /// - A record in the legacy "(pid N)" shape (no start marker —
+    ///   the pre-#872 convention `claim_pid_and_start` still falls
+    ///   back to for old data) naming the SAME live pid must refuse:
+    ///   this is the negative control. Without an identity to check,
+    ///   the PID-only fallback cannot tell B apart from A and
+    ///   reports B as "Alive" — proving this fixture actually
+    ///   catches the bug the identity check fixes, not a scenario
+    ///   the old code already handled correctly.
+    #[test]
+    fn fr_pid_reuse_release_decision_uses_identity_not_bare_pid() {
+        let (jobs, store) = test_jobs();
+        let dir = test_store_dir(&store);
+        let key: JobKey = ("proj-pid-reuse".to_string(), "step-pid-reuse".to_string());
+        let attempt_a = unique_attempt("att-pid-reuse-a");
+        let token_a = "req-pid-reuse-a";
+
+        // Helper A: real separate process, real production
+        // reservation, then exits.
+        let mut helper_a = spawn_helper(
+            "reserve_and_exit",
+            "none",
+            &dir,
+            &key,
+            &attempt_a,
+            token_a,
+            "pid-reuse-a",
+        );
+        helper_a.wait_exit(Duration::from_secs(30));
+        assert!(
+            helper_a.result().contains("reserve=ok"),
+            "helper A's reservation must succeed, got: {}",
+            helper_a.result()
+        );
+        drop(helper_a);
+
+        // Read back A's genuine, production-written identity —
+        // never re-derive it — then confirm A is positively dead
+        // before trusting it as the stale half of the simulated
+        // reuse.
+        let identity_a = AttemptIdentity::new(key.0.clone(), key.1.clone(), &attempt_a, token_a);
+        let record_a = latest_test_record(&store, &identity_a)
+            .expect("helper A's reservation must commit a prelaunch record");
+        assert_eq!(record_a.disposition, "reserved");
+        let (pid_a, start_a) = claim_pid_and_start(&record_a.reason)
+            .expect("the record must carry a parseable claimant identity");
+        let start_a = start_a.expect(
+            "a record written by current production code must carry a start-time identity",
+        );
+        assert_eq!(
+            process_liveness(pid_a),
+            ProcessLiveness::Dead,
+            "helper A must be positively dead before this test proceeds"
+        );
+
+        // Helper B: a second, unrelated, real process — alive, and
+        // never registered with the synthesis store.
+        #[cfg(windows)]
+        let mut cmd = std::process::Command::new("cmd");
+        #[cfg(windows)]
+        cmd.args(["/C", "ping", "-n", "30", "127.0.0.1", ">", "nul"]);
+        #[cfg(not(windows))]
+        let mut cmd = std::process::Command::new("/bin/sleep");
+        #[cfg(not(windows))]
+        cmd.arg("30");
+        let mut helper_b = cmd.spawn().expect("helper B must spawn");
+        let pid_b = helper_b.id();
+        assert_ne!(
+            pid_b, pid_a,
+            "helper B must be a genuinely different process from helper A"
+        );
+
+        // Direct proof on the raw primitive first: identity, not
+        // the bare PID, decides.
+        assert_eq!(
+            process_identity_liveness(pid_b, start_a),
+            ProcessLiveness::Dead,
+            "a live process at A's recorded pid, but with a different creation-time \
+             identity, must be treated as A being gone — never as A still being alive"
+        );
+
+        let auth = OperatorRecoveryAuthorization {
+            operator_confirmed: true,
+            reason: "test recovery".to_string(),
+        };
+
+        // Case 1 (the fix): a record simulating the reuse — B's
+        // real live pid, A's stale start identity.
+        let attempt_sim = unique_attempt("att-pid-reuse-sim");
+        let token_sim = "req-pid-reuse-sim";
+        let identity_sim = AttemptIdentity::new(key.0.clone(), key.1.clone(), &attempt_sim, token_sim);
+        let sim_record = AttemptRecord::proof_claimed(
+            &identity_sim,
+            &format!("simulated pid-reuse claim (pid {pid_b}, start {start_a})"),
+        )
+        .with_generation(0);
+        append_attempt_record(&dir, &sim_record).expect("the simulated-reuse record must append");
+        assert!(
+            release_blocked_synthesis_step(&jobs, &store, &key, &attempt_sim, token_sim, &auth)
+                .expect("the release over a pid-reuse-simulated stale claim must not error"),
+            "the release must commit: the live pid's creation time does not match the \
+             claim's recorded identity, so the original claimant is positively gone"
+        );
+
+        // Case 2 (the negative control): the identical live pid,
+        // named by a legacy-format record (no start marker).
+        let attempt_legacy = unique_attempt("att-pid-reuse-legacy");
+        let token_legacy = "req-pid-reuse-legacy";
+        let identity_legacy =
+            AttemptIdentity::new(key.0.clone(), key.1.clone(), &attempt_legacy, token_legacy);
+        let legacy_record = AttemptRecord::proof_claimed(
+            &identity_legacy,
+            &format!("simulated pid-reuse claim, legacy format (pid {pid_b})"),
+        )
+        .with_generation(0);
+        append_attempt_record(&dir, &legacy_record).expect("the legacy record must append");
+        let err =
+            release_blocked_synthesis_step(&jobs, &store, &key, &attempt_legacy, token_legacy, &auth)
+                .expect_err(
+                    "the legacy PID-only fallback must be fooled by this exact reuse \
+                     scenario — proving the fixture catches a real bug, not a scenario \
+                     the old code already handled correctly",
+                );
+        assert!(
+            err.contains("live proof owner"),
+            "the (wrong, pre-#872) refusal must still name a live proof owner, got: {err}"
+        );
+
+        let _ = helper_b.kill();
+        let _ = helper_b.wait();
+    }
+
+    /// PID-reuse hardening (PR #872): an inconclusive identity
+    /// liveness query on a NEW-format (start-time-carrying) record
+    /// is `Unknown` — never `Dead` — and fails closed exactly like
+    /// the pre-#872 bare-PID path
+    /// (`operator_release_refused_when_reserver_liveness_unknown`,
+    /// fix round 17, below). The real Windows query failures
+    /// (OpenProcess access denial, a successful open followed by a
+    /// failed GetProcessTimes/GetExitCodeProcess) cannot be
+    /// triggered on demand, so the override stands in, exactly as
+    /// fix round 17's own tests already do for the bare-PID path.
+    #[test]
+    fn operator_release_refused_when_reserver_identity_liveness_unknown() {
+        let (jobs, store) = test_jobs();
+        let dir = test_store_dir(&store);
+        let key: JobKey = (
+            "proj-pid-reuse-unknown".to_string(),
+            "step-pid-reuse-unknown".to_string(),
+        );
+        let attempt_id = unique_attempt("att-pid-reuse-unknown");
+        let token = "req-pid-reuse-unknown";
+        let identity = AttemptIdentity::new(key.0.clone(), key.1.clone(), &attempt_id, token);
+        let fake_pid = 424247u32;
+        let fake_start = 999u64;
+        let mut record = AttemptRecord::prelaunch(&identity);
+        record.reason = format!("prelaunch reservation (pid {fake_pid}, start {fake_start})");
+        let record = record.with_generation(0);
+        append_attempt_record(&dir, &record).expect("the prelaunch record must append");
+        test_process_liveness_override_set(fake_pid, ProcessLiveness::Unknown);
+        let auth = OperatorRecoveryAuthorization {
+            operator_confirmed: true,
+            reason: "test recovery".to_string(),
+        };
+        let err = release_blocked_synthesis_step(&jobs, &store, &key, &attempt_id, token, &auth)
+            .expect_err(
+                "an operator release over an Unknown identity-checked reserver must be refused",
+            );
+        assert!(
+            err.contains("cannot be shown dead"),
+            "the refusal must name the unprovable liveness, got: {err}"
+        );
+        test_process_liveness_override_clear(fake_pid);
+    }
+
     /// Fix round 15, P1 #1 + P1 #2: a proved cancellation commits
     /// its terminal "cancelled" record before the marker is
     /// removed, so the prelaunch record cannot re-block the key on
@@ -11787,7 +12070,7 @@ mod tests {
             record.disposition
         );
         assert!(
-            record.reason.contains(&format!("(pid {helper_pid})")),
+            record.reason.contains(&format!("(pid {helper_pid}, start ")),
             "the claim must name the live helper, got: {}",
             record.reason
         );
@@ -11953,7 +12236,7 @@ mod tests {
             record.disposition
         );
         assert!(
-            record.reason.contains(&format!("(pid {helper_pid})")),
+            record.reason.contains(&format!("(pid {helper_pid}, start ")),
             "the claim must name the exited helper, got: {}",
             record.reason
         );
