@@ -1,6 +1,7 @@
 "use client";
 import { useState } from "react";
 import { MANUAL_FINANCIAL_EVENT_CATEGORIES } from "@/application/financial/manualFinancialEventCategories";
+import { invalidateRentalDashboardPayload } from "./useRentalDashboardPayload";
 
 const today = () => new Date().toISOString().slice(0, 10);
 const emptyForm = () => ({
@@ -37,6 +38,9 @@ export default function ManualFinancialEventForm({ availableProperties, initialP
       if (!response.ok) throw new Error(body.error);
       setSuccessMessage("Entry saved.");
       setForm({ ...emptyForm(), propertyId: initialPropertyId || "" });
+      // Confirmed write to financial_events (a Summary input): drop the
+      // cached dashboard payload so the next read refetches (FR1 P1.3).
+      invalidateRentalDashboardPayload();
       onSaved?.();
     } catch (reason) {
       setError(reason.message);

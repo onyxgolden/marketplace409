@@ -24,6 +24,47 @@
 //   null) instead of inventing values from created_at/scope_of_work.
 import { NextResponse } from "next/server";
 import { fetchAllOwnerFinancialEvents } from "@/domains/rentec-financial-history-import/fetchAllOwnerFinancialEvents";
+import { rentalReferenceDate } from "./rentalReferenceDate";
+import { validateFinancialAggregates } from "./buildRentalSummaryFromAggregates";
+
+// Slice 2B: server-only rollback switch for the Summary financial
+// aggregate. The aggregate RPC path runs ONLY when the server environment
+// explicitly opts in (FORGE_RENTAL_SUMMARY_AGGREGATES=1); the default is
+// the legacy raw projection. This is not user-controlled — no query param,
+// no client flag, no per-request override — and there is no dual fetch:
+// exactly one of the two event reads runs per request. Flipping the
+// default (cutover) is a separate authorized decision, after the migration
+// is applied and the preview/live measurements + S26+ pass.
+function financialAggregatesEnabled() {
+  return process.env.FORGE_RENTAL_SUMMARY_AGGREGATES === "1";
+}
+
+// Slice 2B aggregate read: one RPC call through the authenticated caller
+// client (never service-role bypass), with the server-resolved effective
+// owner and the single Chicago reference date. An RPC failure is fatal
+// (throwIfError throws, exactly like a failed event fetch): no automatic
+// fallback to the raw path, no zeros, no empty success.
+// FR1 (P1.3): the aggregate is validated at this server boundary BEFORE
+// success — full schema validation plus the requested reference date — so
+// a malformed RPC response (false/0/empty marker, missing required data,
+// wrong date) throws here instead of shipping a corrupt payload the
+// dashboard would have to guess about.
+async function fetchSummaryFinancialAggregates(supabaseClient, effectiveOwnerId) {
+  const referenceDate = rentalReferenceDate();
+  const { data, error } = await supabaseClient.rpc(
+    "rental_summary_financial_aggregates_v1",
+    { p_owner_id: effectiveOwnerId, p_reference_date: referenceDate },
+  );
+  if (error) throw error;
+  if (!data) throw new Error("Rental summary aggregate returned no data.");
+  validateFinancialAggregates(data);
+  if (data.referenceDate !== referenceDate) {
+    throw new Error(
+      `Rental summary aggregate referenceDate ${data.referenceDate} does not match requested date ${referenceDate}.`,
+    );
+  }
+  return { data, error: null };
+}
 
 export const RENTAL_SURFACES = Object.freeze(["summary", "tenants", "tenant-detail"]);
 
@@ -112,6 +153,7 @@ export function mapWorkOrderToMaintenanceQueueItem(workOrder) {
 }
 
 export async function getSummaryProjection({ supabaseClient, effectiveOwnerId, user }) {
+  const aggregatesEnabled = financialAggregatesEnabled();
   const [
     unitsResult, leasesResult, paymentsResult, settlementsResult,
     maintenanceRequestsResult, workOrdersResult, insurancePoliciesResult,
@@ -146,8 +188,17 @@ export async function getSummaryProjection({ supabaseClient, effectiveOwnerId, u
     supabaseClient.from("property_financial_setups")
       .select("property_id, purchase_date, purchase_price_cents, down_payment_cents, closing_costs_cents")
       .eq("owner_id", effectiveOwnerId).order("property_id", { ascending: true }),
-    fetchAllOwnerFinancialEvents(supabaseClient, effectiveOwnerId, { columns: SUMMARY_FINANCIAL_EVENT_COLUMNS })
-      .then((data) => ({ data, error: null })).catch((caught) => ({ data: null, error: caught })),
+    // Slice 2B switch: exactly one event read runs — the aggregate RPC
+    // when opted in, the legacy paginated fetch otherwise. No dual fetch.
+    // FR3 (P1.1): the legacy read is id-ordered — the Summary oracle's
+    // first-seen category order follows the fetched row order, and the SQL
+    // aggregate defines firstSeen as min(id), so the two agree only when
+    // the legacy read is itself ordered by id (PostgreSQL row order without
+    // ORDER BY is unspecified and page boundaries can move between reads).
+    aggregatesEnabled
+      ? fetchSummaryFinancialAggregates(supabaseClient, effectiveOwnerId)
+      : fetchAllOwnerFinancialEvents(supabaseClient, effectiveOwnerId, { columns: SUMMARY_FINANCIAL_EVENT_COLUMNS, order: "id" })
+        .then((data) => ({ data, error: null })).catch((caught) => ({ data: null, error: caught })),
   ]);
   throwIfError(unitsResult, leasesResult, paymentsResult, settlementsResult,
     maintenanceRequestsResult, workOrdersResult, insurancePoliciesResult,
@@ -158,6 +209,13 @@ export async function getSummaryProjection({ supabaseClient, effectiveOwnerId, u
   const photoIds = summaryPhotoRecordIds(units, leases);
   const signedUnits = await signRecordPhotos(supabaseClient, units.filter((unit) => photoIds.has(unit.id)));
   const photoById = new Map(signedUnits.map((unit) => [unit.id, unit.photo_url]));
+  // Slice 2B: in aggregate mode the response carries the validated v1
+  // aggregate (financialAggregate) and an explicit empty financialEvents
+  // list — never raw rows, never reconstructed fake events. In legacy mode
+  // the response is byte-identical to before (financialEvents only).
+  const financialEventsPayload = aggregatesEnabled
+    ? { financialEvents: [], financialAggregate: financialEventsResult.data }
+    : { financialEvents: financialEventsResult.data || [] };
   return {
     success: true,
     surface: "summary",
@@ -176,7 +234,7 @@ export async function getSummaryProjection({ supabaseClient, effectiveOwnerId, u
     schedules: schedulesResult.data || [],
     billingEnabled: billingSettingsResult.data?.billing_enabled === true,
     propertyFinancialSetups: propertyFinancialSetupsResult.data || [],
-    financialEvents: financialEventsResult.data || [],
+    ...financialEventsPayload,
   };
 }
 

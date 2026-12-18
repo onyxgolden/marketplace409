@@ -2,6 +2,7 @@
 import { useRef, useState } from "react";
 import { goldControlClassName } from "@/components/forge/forgeMetallicTheme";
 import { isCommissionsCategory, isZeroOrNegativeAmount } from "@/domains/rentec-financial-history-import/rentecFinancialHistoryImportBatchPlan";
+import { invalidateRentalDashboardPayload } from "./useRentalDashboardPayload";
 
 // no-blank-screens verdict: N/A — no mount-time fetch. Previews and approvals
 // are deliberately user-gated behind explicit buttons (the approval endpoint
@@ -648,6 +649,12 @@ export default function RentecFinancialHistoryImportPanel() {
       // rows for this same year — and only that fresh preview can make the year approvable
       // again. Keeping the stale batch would show "Ready" for rows that no longer exist.
       setBatchPlan((current) => current ? { ...current, eligibleByYear: current.eligibleByYear.filter((candidate) => candidate.year !== batch.year) } : current);
+      // Confirmed import into financial_events (a Summary input): drop the
+      // cached dashboard payload so the next read refetches — but only
+      // when this approval actually inserted rows (an all-represented
+      // approval wrote nothing). Partial/ambiguous failures return early
+      // above and never reach this line (FR1 P1.3).
+      if ((body.insertedCount || 0) > 0) invalidateRentalDashboardPayload();
     } catch (caught) {
       // A stale failure must not overwrite the newer operation's error state (or clear a
       // newer plan's error); only the current generation reports its own failure. A

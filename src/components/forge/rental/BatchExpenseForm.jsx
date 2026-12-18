@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import { goldControlClassName } from "@/components/forge/forgeMetallicTheme";
 import { ForgeLoadingState } from "@/components/forge/ForgeStates";
 import { MANUAL_FINANCIAL_EVENT_CATEGORIES } from "@/application/financial/manualFinancialEventCategories";
+import { invalidateRentalDashboardPayload } from "./useRentalDashboardPayload";
 
 const today = () => new Date().toISOString().slice(0, 10);
 const blankRow = () => ({ eventDate: today(), payee: "", normalizedCategory: "property_repairs", amount: "", memo: "" });
@@ -116,6 +117,9 @@ export default function BatchExpenseForm() {
       });
       setRowErrors(serverErrors);
       setResult({ created: body.created || 0, failed: (body.errors || []).length });
+      // Confirmed batch write to financial_events (a Summary input): drop
+      // the cached dashboard payload so the next read refetches (FR1 P1.3).
+      if ((body.created || 0) > 0) invalidateRentalDashboardPayload();
     } catch (postError) {
       setSubmitError(postError.message);
     } finally {

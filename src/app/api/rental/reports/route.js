@@ -217,7 +217,11 @@ export async function GET(request) {
     }
 
     if (url.searchParams.get("format") === "csv") return csvResponse(loaded.toCsv(), loaded.filename, loaded.dateHint);
-    return NextResponse.json({ success: true, report: loaded.report });
+    // FR2 (P1.3): provenance — the dashboard client validates the reports
+    // half against the summary half (same session, same actor + owner),
+    // so the pair can never mix owner scopes. CSV exports are downloads,
+    // not cached payloads, so they carry no provenance.
+    return NextResponse.json({ success: true, actingUserId: a.user.id, canonicalOwnerId: a.effectiveOwnerId, report: loaded.report });
   } catch (error) {
     if (error?.status === 400) return NextResponse.json({ error: error.message }, { status: 400 });
     console.error("Rental report error", error);
