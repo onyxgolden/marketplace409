@@ -397,6 +397,34 @@ def _row_is_legacy_shaped(row: dict) -> bool:
     return "kind" not in row
 
 
+def _row_is_migrated_legacy_job(row: dict) -> bool:
+    """True ONLY for a row additively migrated from a true v1-shaped
+    legacy row by ``_migrate_legacy_row`` -- never a current/modern
+    publication. Requires ALL of: ``kind == "job"``, the explicit
+    ``migrated_from_legacy`` marker ``_migrate_legacy_row`` sets, and no
+    ``transaction_id`` key at all.
+
+    Fix round 31 (P1): this is the ONLY row shape allowed to skip the
+    transaction_id requirement below. A current-shaped row (job or
+    pptx) that merely has its transaction_id removed/emptied/nulled
+    does NOT satisfy this -- it has no migration marker -- so it fails
+    validation outright instead of silently downgrading to the weaker
+    legacy access policy (the exact regression FR30's P1 finding
+    identified: a damaged modern PPTX row was accepted as "legacy" and
+    granted access through a path that skips COMMITTED-intent checking
+    and full identity binding). PPTX rows can never be migrated-legacy
+    (migration only ever runs on true v1 rows, which are always
+    job-shaped) -- a row claiming kind="pptx" always requires a real
+    transaction_id, no exception, matching the "especially all PPTX"
+    requirement.
+    """
+    return (
+        row.get("kind") == "job"
+        and row.get("migrated_from_legacy") is True
+        and "transaction_id" not in row
+    )
+
+
 def _row_identity(row: dict):
     """(kind, id) for a row. Legacy v1-shaped rows infer kind='job',
     id=job_id, regardless of the document's top-level version."""
@@ -429,6 +457,14 @@ def _migrate_legacy_row(row: dict) -> dict:
     migrated["id"] = row.get("job_id")
     migrated["destination"] = row.get("output_file")
     migrated["content_sha256"] = row.get("output_sha256")
+    # Fix round 31 (P1): an explicit, honest provenance marker -- never
+    # a fabricated transaction_id -- is what lets validate_registry_doc
+    # tell a genuinely migrated legacy row apart from a current-shaped
+    # row that merely lacks a transaction_id (the actual FR30 P1
+    # regression). This marker is set ONLY here, on a row this
+    # function itself determined was legacy-shaped; it is never set on
+    # a fresh publication.
+    migrated["migrated_from_legacy"] = True
     return migrated
 
 
@@ -481,16 +517,36 @@ def validate_registry_doc(doc) -> list:
                 errors.append(f"{where}.content_sha256 must be 64 lowercase hex")
             if not row.get("content_sha256"):
                 errors.append(f"{where}.content_sha256 is required")
-            # transaction_id is OPTIONAL (fix round 30, blocker): a row
-            # with no transaction_id is the documented "legacy, no
-            # publication proof" state that check_access/
-            # conflicting_committed_output already handle explicitly
-            # elsewhere in this module -- absence is not an error, only
-            # a present-but-empty/non-string value is.
-            tx_id = row.get("transaction_id")
-            if tx_id is not None and (not isinstance(tx_id, str) or tx_id == ""):
-                errors.append(
-                    f"{where}.transaction_id must be a non-empty string when present")
+            # Fix round 31 (P1): transaction_id is required for every
+            # kind-present row EXCEPT the one explicit, narrowly-defined
+            # migrated-legacy-job shape (see _row_is_migrated_legacy_job)
+            # -- never inferred from mere absence on a current row. This
+            # closes the FR30 regression: a modern row (especially any
+            # kind="pptx" row) with its transaction_id removed, emptied,
+            # or set to explicit null is now rejected outright (HOLD),
+            # never silently downgraded to the weaker legacy access
+            # policy. Both a missing value and an explicit JSON null are
+            # rejected identically -- no leniency for either shape.
+            if _row_is_migrated_legacy_job(row):
+                if "transaction_id" in row:
+                    errors.append(
+                        f"{where}.transaction_id must be absent on a "
+                        "migrated-legacy row (never fabricated)")
+                # The original v1 fields must still be genuinely present
+                # (additive migration, never dropped) -- a row merely
+                # claiming the migration marker without them is
+                # malformed, not a real migrated legacy row.
+                for field in ("job_id", "output_file", "output_sha256"):
+                    if not row.get(field):
+                        errors.append(
+                            f"{where}.{field} is required on a "
+                            "migrated-legacy row")
+            else:
+                tx_id = row.get("transaction_id")
+                if not isinstance(tx_id, str) or tx_id == "":
+                    errors.append(
+                        f"{where}.transaction_id is required and must be "
+                        "a non-empty string")
             auth = row.get("authorization")
             if auth is not None and not isinstance(auth, dict):
                 errors.append(f"{where}.authorization must be an object")

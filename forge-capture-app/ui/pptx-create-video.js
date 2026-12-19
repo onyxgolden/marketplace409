@@ -52,6 +52,7 @@ import {
   undoStepEdit,
 } from "./pptx-narration-core.js";
 import { createPptxSynthesisHandler } from "./pptx-narration-handlers.js";
+import { createTakePlaybackController } from "./pptx-playback-controller.js";
 
 const NARRATION_SOURCE_LABEL = {
   [NARRATION_SOURCE.SPEAKER_NOTES]: "Speaker notes",
@@ -91,13 +92,26 @@ export function mountPptxCreateVideo(deps = {}) {
 
   let manifest = null; // the open project's PptxVideoProjectV1, or null
   let thumbUrls = new Map(); // slide id -> blob: URL for the card picture
-  // Fix round 30 (P2): Review-narration playback. `takeAudioUrls` caches
-  // one blob: URL per (step, attempt) take so repeat plays don't re-fetch
-  // the WAV bytes; `currentAudio`/`currentAudioKey` track the single take
-  // allowed to play at a time (starting another pauses it first).
-  let takeAudioUrls = new Map(); // "stepId:attemptId" -> blob: URL
-  let currentAudio = null;
-  let currentAudioKey = null;
+  // Fix round 30 (P2) / fix round 31 (P2, FR30 review): Review-narration
+  // playback. One-player-at-a-time, generation-guarded lifecycle lives in
+  // the extracted, independently-tested `pptx-playback-controller.js` --
+  // see that module's header for the exact races this closes. Cache keys
+  // carry `manifest.id` (the OWNING project at request time), never just
+  // step+attempt, so two different projects' same-shaped keys can never
+  // collide.
+  const playback = createTakePlaybackController({
+    invoke: async (projectId, stepId, attemptId) => {
+      const bytes = await invoke("pptx_video_read_narration_take", {
+        projectId,
+        stepId,
+        attemptId,
+      });
+      const blob = new Blob([new Uint8Array(bytes)], { type: "audio/wav" });
+      return URL.createObjectURL(blob);
+    },
+    createAudio: (url) => new Audio(url),
+    revokeObjectURL: (url) => URL.revokeObjectURL(url),
+  });
   let busy = false;
   let currentAbort = null; // AbortController for the in-flight import, if any
   // Fix round 7 (integrated review, P1 request correlation): the
@@ -219,14 +233,10 @@ export function mountPptxCreateVideo(deps = {}) {
   }
 
   function showList() {
+    playback.reset();
     manifest = null;
     for (const url of thumbUrls.values()) URL.revokeObjectURL(url);
     thumbUrls = new Map();
-    if (currentAudio) currentAudio.pause();
-    currentAudio = null;
-    currentAudioKey = null;
-    for (const url of takeAudioUrls.values()) URL.revokeObjectURL(url);
-    takeAudioUrls = new Map();
     projectView.hidden = true;
     narrationView.hidden = true;
     listView.hidden = false;
@@ -728,12 +738,19 @@ export function mountPptxCreateVideo(deps = {}) {
       // a take exists, including a stale one (judging whether a stale
       // take still sounds right is a legitimate use, not an error state).
       if (step.audio) {
-        const playKey = `${step.id}:${step.audio.attemptId}`;
         const playBtn = document.createElement("button");
         playBtn.type = "button";
         playBtn.className = "ghost-btn small";
-        playBtn.textContent =
-          currentAudioKey === playKey && currentAudio && !currentAudio.paused ? "Pause" : "Play";
+        // `data-*` identity, not the captured element itself: fix round
+        // 31 (P2) re-queries the live button by this key from every
+        // playback callback, since this list is rebuilt from scratch
+        // (`list.innerHTML = ""` above) and a captured reference can go
+        // stale mid-playback.
+        playBtn.dataset.playStepId = step.id;
+        playBtn.dataset.playAttemptId = step.audio.attemptId;
+        playBtn.textContent = playback.isPlaying(manifest.id, step.id, step.audio.attemptId)
+          ? "Pause"
+          : "Play";
         playBtn.addEventListener("click", () => onPlayPauseStep(step, playBtn));
         actions.appendChild(playBtn);
       }
@@ -926,62 +943,87 @@ export function mountPptxCreateVideo(deps = {}) {
     synthesisHandler.cancel(stepId);
   }
 
-  /** Play/pause the staged take for one step (fix round 30, P2). Only
-   * one take plays at a time: starting this one pauses whatever else
-   * is playing first. The WAV bytes come over IPC (`pptx_video_read_
-   * narration_take`, not a direct file:// or asset:// URL — this app's
-   * CSP/capabilities grant neither) and are cached per (step, attempt)
-   * as a blob: URL, which the window CSP's `media-src 'self' blob:`
-   * does allow. */
+  /** The LIVE play button for (stepId, attemptId), re-queried fresh
+   * every time rather than trusting a closure-captured element --
+   * `renderNarrationSteps` rebuilds the step list from scratch
+   * (`list.innerHTML = ""`), so a reference captured when playback
+   * started can point at a detached node by the time an async
+   * callback fires. Returns null if the step/button no longer exists
+   * (step removed, or no longer has a take) -- callers must tolerate
+   * that; there is nothing left to update. */
+  function findPlayButton(stepId, attemptId) {
+    const list = $("pptx-narration-steps");
+    if (!list) return null;
+    return list.querySelector(
+      `button[data-play-step-id="${stepId}"][data-play-attempt-id="${attemptId}"]`,
+    );
+  }
+
+  /** Play/pause the staged take for one step (fix round 30, P2; fix
+   * round 31, P2, FR30 review). Only one take plays at a time; the
+   * generation-guarded lifecycle (serialization, project-switch
+   * invalidation, cache keyed by owning project, stale-response
+   * drop at every await) lives in `pptx-playback-controller.js` --
+   * see that module's header for the exact races this closes. The
+   * WAV bytes come over IPC (`pptx_video_read_narration_take`, not a
+   * direct file:// or asset:// URL — this app's CSP/capabilities
+   * grant neither) and are cached as a blob: URL, which the window
+   * CSP's `media-src 'self' blob:` does allow. */
   async function onPlayPauseStep(step, playBtn) {
     const audioInfo = step.audio;
     if (!audioInfo) return;
-    const key = `${step.id}:${audioInfo.attemptId}`;
-    if (currentAudio && currentAudioKey === key && !currentAudio.paused) {
-      currentAudio.pause();
-      return; // the 'pause' listener below resets the button text
+    const owningProjectId = manifest.id;
+    const stepId = step.id;
+    const attemptId = audioInfo.attemptId;
+    if (!playback.isPlaying(owningProjectId, stepId, attemptId)) {
+      // Only the "start a fresh/cached load" path needs a "Loading…"
+      // placeholder; toggling pause on an already-playing take is
+      // handled entirely by the `onPause` callback below.
+      playBtn.disabled = true;
+      playBtn.textContent = "Loading…";
     }
-    if (currentAudio) currentAudio.pause();
-    playBtn.disabled = true;
-    playBtn.textContent = "Loading…";
-    try {
-      let url = takeAudioUrls.get(key);
-      if (!url) {
-        const bytes = await invoke("pptx_video_read_narration_take", {
-          projectId: manifest.id,
-          stepId: step.id,
-          attemptId: audioInfo.attemptId,
-        });
-        const blob = new Blob([new Uint8Array(bytes)], { type: "audio/wav" });
-        url = URL.createObjectURL(blob);
-        takeAudioUrls.set(key, url);
-      }
-      const audio = new Audio(url);
-      currentAudio = audio;
-      currentAudioKey = key;
-      audio.addEventListener("play", () => {
-        playBtn.disabled = false;
-        playBtn.textContent = "Pause";
-      });
-      audio.addEventListener("pause", () => {
-        playBtn.disabled = false;
-        playBtn.textContent = "Play";
-      });
-      audio.addEventListener("ended", () => {
-        playBtn.disabled = false;
-        playBtn.textContent = "Play";
-      });
-      audio.addEventListener("error", () => {
-        playBtn.disabled = false;
-        playBtn.textContent = "Play";
-        setNarrationStatus("Could not play this take — the audio file may be missing or damaged.");
-      });
-      await audio.play();
-    } catch (e) {
-      playBtn.disabled = false;
-      playBtn.textContent = "Play";
-      setNarrationStatus(`Could not play this take: ${describePptxFailure(e)}`);
-    }
+    const outcome = await playback.playOrPause({
+      projectId: owningProjectId,
+      stepId,
+      attemptId,
+      isProjectStillOpen: () => manifest !== null && manifest.id === owningProjectId,
+      onPlay: () => {
+        const btn = findPlayButton(stepId, attemptId);
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "Pause";
+        }
+      },
+      onPause: () => {
+        const btn = findPlayButton(stepId, attemptId);
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "Play";
+        }
+      },
+      onEnded: () => {
+        const btn = findPlayButton(stepId, attemptId);
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "Play";
+        }
+      },
+      onError: (e) => {
+        const btn = findPlayButton(stepId, attemptId);
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "Play";
+        }
+        setNarrationStatus(
+          e instanceof Event
+            ? "Could not play this take — the audio file may be missing or damaged."
+            : `Could not play this take: ${describePptxFailure(e)}`,
+        );
+      },
+    });
+    // "ignored-stale": abandoned mid-flight (project closed/switched, or
+    // superseded by a newer play request) -- nothing live to update.
+    void outcome;
   }
 
   async function openNarrationView() {
@@ -1071,6 +1113,10 @@ export function mountPptxCreateVideo(deps = {}) {
   $("pptx-delete").addEventListener("click", onDelete);
   $("pptx-review-narration").addEventListener("click", openNarrationView);
   $("pptx-narration-back").addEventListener("click", async () => {
+    // Fix round 31 (P2, FR30 review): leaving the narration view must
+    // stop any playing take -- the cache stays (same project, cheap to
+    // resume if the user comes back), only the live player is dropped.
+    playback.stop();
     if (synthesisHandler) {
       synthesisHandler.dispose();
       synthesisHandler = null;

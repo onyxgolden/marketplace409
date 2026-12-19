@@ -367,6 +367,31 @@ fn row_is_legacy_shaped(row: &serde_json::Value) -> bool {
     row.get("kind").is_none()
 }
 
+/// True ONLY for a row additively migrated from a true v1-shaped legacy
+/// row by the Python sidecar's `_migrate_legacy_row` -- never a
+/// current/modern publication. Requires ALL of: `kind == "job"`, the
+/// explicit `migrated_from_legacy` marker that function sets, and no
+/// `transaction_id` key at all.
+///
+/// Fix round 31 (P1): this is the ONLY row shape allowed to skip the
+/// transaction_id requirement in `validate_registry_doc`. A
+/// current-shaped row (job or pptx) that merely has its transaction_id
+/// removed/emptied/nulled does NOT satisfy this -- it has no migration
+/// marker -- so it fails validation outright instead of silently
+/// downgrading to the weaker legacy access policy in
+/// `check_access_locked` (the exact regression FR30's P1 finding
+/// identified). Rust never sets this marker itself (migration is
+/// performed by the Python sidecar, which writes it to the shared
+/// registry file); this function exists so the Rust reader recognizes
+/// and accepts that marker exactly as the Python validator does.
+/// Mirrors `narration-sidecar/managed_output_store.py`'s
+/// `_row_is_migrated_legacy_job` exactly -- both languages must agree.
+fn row_is_migrated_legacy_job(row_obj: &serde_json::Map<String, serde_json::Value>) -> bool {
+    row_obj.get("kind").and_then(|v| v.as_str()) == Some("job")
+        && row_obj.get("migrated_from_legacy").and_then(|v| v.as_bool()) == Some(true)
+        && !row_obj.contains_key("transaction_id")
+}
+
 fn row_identity(row: &serde_json::Value, version: u64) -> (Option<String>, Option<String>) {
     let _ = version; // kept for call-site compatibility; shape decides now.
     if row_is_legacy_shaped(row) {
@@ -470,17 +495,40 @@ pub fn validate_registry_doc(doc: &serde_json::Value) -> Vec<String> {
                 Some(h) if is_sha256_hex(h) => {}
                 _ => errors.push(format!("{where_}.content_sha256 must be 64 lowercase hex")),
             }
-            // transaction_id is OPTIONAL (fix round 30, blocker): a row
-            // with no transaction_id is the documented "legacy, no
-            // publication proof" state that `check_access_locked`/
-            // `conflicting_committed_output` already handle explicitly
-            // elsewhere in this module -- absence is not an error,
-            // only a present-but-empty/non-string value is.
-            if let Some(tx) = row_obj.get("transaction_id") {
-                if tx.as_str().is_none_or(|s| s.is_empty()) {
+            // Fix round 31 (P1): transaction_id is required for every
+            // kind-present row EXCEPT the one explicit, narrowly-defined
+            // migrated-legacy-job shape (see `row_is_migrated_legacy_job`)
+            // -- never inferred from mere absence on a current row. This
+            // closes the FR30 regression: a modern row (especially any
+            // kind="pptx" row) with its transaction_id removed, emptied,
+            // or set to explicit null is now rejected outright (HOLD),
+            // never silently downgraded to the weaker legacy access
+            // policy in `check_access_locked`. Both a missing value and
+            // an explicit JSON null are rejected identically -- no
+            // leniency for either shape.
+            if row_is_migrated_legacy_job(row_obj) {
+                if row_obj.contains_key("transaction_id") {
                     errors.push(format!(
-                        "{where_}.transaction_id must be a non-empty string when present"
+                        "{where_}.transaction_id must be absent on a migrated-legacy row (never fabricated)"
                     ));
+                }
+                for field in ["job_id", "output_file", "output_sha256"] {
+                    if row_obj
+                        .get(field)
+                        .and_then(|v| v.as_str())
+                        .is_none_or(|s| s.is_empty())
+                    {
+                        errors.push(format!(
+                            "{where_}.{field} is required on a migrated-legacy row"
+                        ));
+                    }
+                }
+            } else {
+                match row_obj.get("transaction_id").and_then(|v| v.as_str()) {
+                    Some(s) if !s.is_empty() => {}
+                    _ => errors.push(format!(
+                        "{where_}.transaction_id is required and must be a non-empty string"
+                    )),
                 }
             }
             if let Some(auth) = row_obj.get("authorization") {
@@ -9741,5 +9789,191 @@ mod tests {
         assert_eq!(receipt["verdict"], "PASS");
         assert_eq!(accepted_events(&root).len(), 1);
         assert!(accepted_decision(&root, "job", "job-a").is_some());
+    }
+
+    // --- fix round 31 (P1): transaction_id required for every current-shaped
+    // row except the one explicit migrated-legacy-job shape. FR30's P1
+    // finding: a real, committed v2 PPTX row with its transaction_id field
+    // removed used to validate fine and check_access then granted access
+    // through the weaker legacy policy -- bypassing COMMITTED-intent
+    // checking, full identity binding, and live authorization re-check.
+    // Mirrors `narration-sidecar/test_managed_output_store.py`'s
+    // `TestTransactionIdRequiredOnCurrentRows` /
+    // `TestDamagedModernRowNeverDowngradesToLegacy` exactly -- both
+    // languages must agree.
+
+    fn build_pptx_row(tx: Option<&str>) -> serde_json::Value {
+        let mut row = serde_json::json!({
+            "kind": "pptx", "id": "att-1", "presenter_id": "tyler-welch",
+            "project_id": "proj-1", "step_id": "step-1",
+            "destination": "PptxVideos/proj-1/takes/step-1/att-1.wav",
+            "content_sha256": hex_64('a'), "content_bytes": 10,
+            "status": "active", "authorization": {},
+        });
+        if let Some(tx) = tx {
+            row["transaction_id"] = serde_json::Value::String(tx.to_string());
+        }
+        row
+    }
+
+    #[test]
+    fn fr31_pptx_row_missing_transaction_id_is_rejected() {
+        let row = build_pptx_row(None);
+        let errors = validate_registry_doc(&serde_json::json!({
+            "version": 2, "outputs": [row],
+        }));
+        assert!(
+            errors.iter().any(|e| e.contains("transaction_id is required")),
+            "got {errors:?}"
+        );
+    }
+
+    #[test]
+    fn fr31_pptx_row_null_transaction_id_is_rejected() {
+        let mut row = build_pptx_row(Some("tx-1"));
+        row["transaction_id"] = serde_json::Value::Null;
+        let errors = validate_registry_doc(&serde_json::json!({
+            "version": 2, "outputs": [row],
+        }));
+        assert!(
+            errors.iter().any(|e| e.contains("transaction_id is required")),
+            "got {errors:?}"
+        );
+    }
+
+    #[test]
+    fn fr31_pptx_row_empty_transaction_id_is_rejected() {
+        let row = build_pptx_row(Some(""));
+        let errors = validate_registry_doc(&serde_json::json!({
+            "version": 2, "outputs": [row],
+        }));
+        assert!(
+            errors.iter().any(|e| e.contains("transaction_id is required")),
+            "got {errors:?}"
+        );
+    }
+
+    #[test]
+    fn fr31_fresh_job_row_missing_transaction_id_is_rejected_without_migration_marker() {
+        // A brand-new job-kind row (no migrated_from_legacy marker) gets
+        // NO exemption just because it is kind="job" -- only the exact
+        // migrated-legacy shape is exempt.
+        let mut row = build_pptx_row(None);
+        row["kind"] = serde_json::Value::String("job".to_string());
+        row["project_id"] = serde_json::Value::Null;
+        row["step_id"] = serde_json::Value::Null;
+        let errors = validate_registry_doc(&serde_json::json!({
+            "version": 2, "outputs": [row],
+        }));
+        assert!(
+            errors.iter().any(|e| e.contains("transaction_id is required")),
+            "got {errors:?}"
+        );
+    }
+
+    #[test]
+    fn fr31_migrated_legacy_job_row_without_transaction_id_is_accepted() {
+        let row = serde_json::json!({
+            "kind": "job", "id": "narr-1", "presenter_id": "tyler-welch",
+            "destination": "jobs/narr-1/output.mp4",
+            "content_sha256": hex_64('b'), "content_bytes": 4,
+            "status": "active", "migrated_from_legacy": true,
+            "job_id": "narr-1", "output_file": "jobs/narr-1/output.mp4",
+            "output_sha256": hex_64('b'),
+        });
+        let errors = validate_registry_doc(&serde_json::json!({
+            "version": 2, "outputs": [row],
+        }));
+        assert_eq!(errors, Vec::<String>::new(), "got {errors:?}");
+    }
+
+    #[test]
+    fn fr31_migrated_marker_on_a_pptx_row_never_exempts_it() {
+        // Migration only ever produces job-shaped rows (true legacy rows
+        // are always job_id/output_file/output_sha256); a crafted row
+        // claiming the marker on kind="pptx" gets no exemption either --
+        // "especially all PPTX" never skips the transaction_id rule.
+        let mut row = build_pptx_row(None);
+        row["migrated_from_legacy"] = serde_json::Value::Bool(true);
+        let errors = validate_registry_doc(&serde_json::json!({
+            "version": 2, "outputs": [row],
+        }));
+        assert!(
+            errors.iter().any(|e| e.contains("transaction_id is required")),
+            "got {errors:?}"
+        );
+    }
+
+    #[test]
+    fn fr31_migrated_legacy_row_missing_original_v1_fields_is_rejected() {
+        let row = serde_json::json!({
+            "kind": "job", "id": "narr-1", "presenter_id": "tyler-welch",
+            "destination": "jobs/narr-1/output.mp4",
+            "content_sha256": hex_64('b'), "content_bytes": 4,
+            "status": "active", "migrated_from_legacy": true,
+        });
+        let errors = validate_registry_doc(&serde_json::json!({
+            "version": 2, "outputs": [row],
+        }));
+        assert!(errors.iter().any(|e| e.contains("output_file is required")), "got {errors:?}");
+        assert!(errors.iter().any(|e| e.contains("output_sha256 is required")), "got {errors:?}");
+        assert!(errors.iter().any(|e| e.contains("job_id is required")), "got {errors:?}");
+    }
+
+    #[test]
+    fn fr31_removing_transaction_id_from_a_real_committed_pptx_row_now_holds_the_whole_registry() {
+        // Reproduces the exact independent controlled check the FR30
+        // review ran -- a real, committed v2 PPTX row with its
+        // transaction_id field removed used to validate fine and
+        // check_access then granted access through the weaker legacy
+        // policy. Now the whole registry HOLDs instead (fail closed)
+        // and check_access denies.
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let _intent = committed_pptx_as(&root, "take-a", "tyler-welch", &auth);
+        let (allowed, reason) = check_access(&root, "pptx", "take-a");
+        assert!(allowed, "expected allowed before tamper, got {reason}");
+        assert_eq!(reason, "committed + live bytes + authorization verified");
+
+        let path = root.join("managed-outputs.json");
+        let mut doc: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        for row in doc["outputs"].as_array_mut().unwrap() {
+            if row.get("kind").and_then(|v| v.as_str()) == Some("pptx")
+                && row.get("id").and_then(|v| v.as_str()) == Some("take-a")
+            {
+                row.as_object_mut().unwrap().remove("transaction_id");
+            }
+        }
+        fs::write(&path, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+
+        let err = read_registry(&root).unwrap_err();
+        assert!(err.contains("transaction_id is required"), "got {err}");
+        let (allowed, reason) = check_access(&root, "pptx", "take-a");
+        assert!(!allowed);
+        assert!(reason.contains("registry HOLD"), "got {reason}");
+    }
+
+    #[test]
+    fn fr31_setting_transaction_id_to_null_on_a_real_committed_pptx_row_also_holds() {
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let _intent = committed_pptx_as(&root, "take-a", "tyler-welch", &auth);
+        let path = root.join("managed-outputs.json");
+        let mut doc: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        for row in doc["outputs"].as_array_mut().unwrap() {
+            if row.get("kind").and_then(|v| v.as_str()) == Some("pptx")
+                && row.get("id").and_then(|v| v.as_str()) == Some("take-a")
+            {
+                row["transaction_id"] = serde_json::Value::Null;
+            }
+        }
+        fs::write(&path, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+
+        let err = read_registry(&root).unwrap_err();
+        assert!(err.contains("transaction_id is required"), "got {err}");
+        let (allowed, reason) = check_access(&root, "pptx", "take-a");
+        assert!(!allowed, "got {reason}");
     }
 }

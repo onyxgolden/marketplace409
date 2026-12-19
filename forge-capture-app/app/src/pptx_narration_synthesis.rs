@@ -2533,19 +2533,46 @@ fn verify_project_owns_step(project_id: &str, step_id: &str) -> Result<(), Strin
     }
 }
 
-/// Fix round 30 (P2): reads back a staged narration take's WAV bytes for
-/// in-app playback on the Review-narration surface. There is no asset-
-/// protocol scope configured for this app (`capabilities/default.json`
-/// grants no filesystem/asset permission, and the window CSP's
-/// `media-src` allows only `'self' blob:'`, not an `asset:`/custom
-/// scheme) -- so this returns raw bytes over the same IPC channel
-/// `pptx_video_read_thumb` already uses for images, and the frontend
-/// wraps them in a `Blob` + `URL.createObjectURL`, which that CSP does
-/// allow. `attempt_id` is never caller-trusted as a free-form path: it
-/// goes through the exact same `verify_project_owns_step` +
-/// `resolve_attempt_wav_path` containment/reparse checks the synthesis
-/// write path itself uses, so a caller cannot use this command to read
-/// any file outside that step's own takes directory.
+/// The narration root the shared managed-output store owns:
+/// `%LOCALAPPDATA%\FORGE Capture\narration`, the parent of
+/// [`narration_managed_outputs_path`]. Exposed separately so the
+/// store-authority read path below can be exercised against a tempdir
+/// in tests without touching the real `%LOCALAPPDATA%`.
+fn narration_root() -> Result<PathBuf, String> {
+    let registry_path = narration_managed_outputs_path()?;
+    registry_path
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| "managed-outputs path has no parent".to_string())
+}
+
+/// Fix round 30 (P2) / fix round 31 (P1, FR30 review): reads back a
+/// staged narration take's WAV bytes for in-app playback on the
+/// Review-narration surface. There is no asset-protocol scope
+/// configured for this app (`capabilities/default.json` grants no
+/// filesystem/asset permission, and the window CSP's `media-src` allows
+/// only `'self' blob:'`, not an `asset:`/custom scheme) -- so this
+/// returns raw bytes over the same IPC channel `pptx_video_read_thumb`
+/// already uses for images, and the frontend wraps them in a `Blob` +
+/// `URL.createObjectURL`, which that CSP does allow.
+///
+/// Fix round 31 (P1): FR30's `resolve_attempt_wav_path` only
+/// canonicalized the STEP DIRECTORY and appended the requested leaf
+/// lexically -- it never examined the final leaf itself, so an existing
+/// reparse point named a valid attempt WAV could point outside the
+/// step directory and have its target served, and mere existence of a
+/// file at that path (no registry row required) was treated as proof
+/// of a real take. This command now delegates entirely to
+/// [`read_narration_take_from_store`], which uses the shared store's
+/// own authority (`forge_capture_core::managed_output_store`) -- the
+/// exact same COMMITTED-intent binding, live hash/authorization
+/// verification, and existing-file/non-reparse containment the
+/// synthesis publish path itself is held to -- rather than a bespoke
+/// path join. `verify_project_owns_step` still runs first (real
+/// project/step membership, unrelated to the store); the store
+/// authority then separately binds the registry row's OWN
+/// project_id/step_id to the caller's claim, so a take published under
+/// one project/step can never be served under another.
 #[tauri::command]
 pub fn pptx_video_read_narration_take(
     project_id: String,
@@ -2553,8 +2580,51 @@ pub fn pptx_video_read_narration_take(
     attempt_id: String,
 ) -> Result<Vec<u8>, String> {
     verify_project_owns_step(&project_id, &step_id)?;
-    let wav_path = resolve_attempt_wav_path(&project_id, &step_id, &attempt_id)?;
-    std::fs::read(&wav_path).map_err(|e| format!("cannot read the staged narration take: {e}"))
+    let root = narration_root()?;
+    read_narration_take_from_store(&root, &project_id, &step_id, &attempt_id)
+}
+
+/// Testable core of [`pptx_video_read_narration_take`], parameterized
+/// over the narration root so tests can point it at a tempdir instead
+/// of the real `%LOCALAPPDATA%`.
+///
+/// Binds `(project_id, step_id, attempt_id)` to a real, COMMITTED,
+/// `kind: "pptx"` registry row whose OWN `project_id`/`step_id` match
+/// the caller's claim exactly (never inferred, never a different row
+/// with the same attempt id under another project/step), then reads
+/// the bytes from the store's own validated, contained, live-hash- and
+/// authorization-verified path
+/// (`forge_capture_core::managed_output_store::preview_output_path`) --
+/// the same authority `check_access`/`preview_output_path` already hold
+/// every other managed-output read to. A caller cannot use this to read
+/// an unregistered file, a non-committed or revoked take, a take whose
+/// bytes or authorization no longer verify, or a path that escapes the
+/// project's owned PptxVideos tree via a reparse point at the final
+/// leaf.
+fn read_narration_take_from_store(
+    narration_root: &Path,
+    project_id: &str,
+    step_id: &str,
+    attempt_id: &str,
+) -> Result<Vec<u8>, String> {
+    let attempt_id = validate_id_component("attempt_id", attempt_id)?;
+    let doc = forge_capture_core::managed_output_store::read_registry(narration_root)
+        .map_err(|e| format!("cannot verify narration take: {e}"))?;
+    let row = forge_capture_core::managed_output_store::find_row(&doc, "pptx", &attempt_id)
+        .ok_or_else(|| {
+            "no published narration take is registered for this attempt".to_string()
+        })?;
+    if row.get("project_id").and_then(|v| v.as_str()) != Some(project_id)
+        || row.get("step_id").and_then(|v| v.as_str()) != Some(step_id)
+    {
+        return Err(
+            "narration take is not registered under the requested project/step".to_string(),
+        );
+    }
+    let path =
+        forge_capture_core::managed_output_store::preview_output_path(narration_root, "pptx", &attempt_id)
+            .map_err(|e| format!("cannot verify narration take: {e}"))?;
+    std::fs::read(&path).map_err(|e| format!("cannot read the staged narration take: {e}"))
 }
 
 /// Consent-aware voice picker (brief §Slice 3): lists every enrolled
@@ -2579,14 +2649,19 @@ pub fn pptx_video_list_voices() -> Result<Vec<VoiceOption>, String> {
 /// `%LOCALAPPDATA%` (which this module has no injectable override for,
 /// unlike [`SynthesisJobs::with_store_dir`]).
 ///
-/// A missing presenter directory or an unreadable entry is silently
-/// skipped (not a presenter yet — not an error). A `consent.json` that
-/// exists but fails to parse (bad JSON, or missing one of the fields
-/// still strictly required below) is the defect this fix closes: it is
-/// no longer silently dropped from the list. It is surfaced as an
-/// unavailable entry with a loud `eprintln!` and a reason, so the
-/// picker tells the truth about why a presenter isn't selectable instead
-/// of pretending they don't exist. A consent file that parses using the
+/// A missing presenter directory, or a presenter directory with no
+/// `consent.json` AT ALL, is silently skipped (not a presenter yet —
+/// not an error). Fix round 31 (P2, FR30 review): a `consent.json` that
+/// EXISTS but cannot be read -- unreadable (permission/access error) or
+/// not valid UTF-8, not merely absent -- used to be treated identically
+/// to "no file at all" and silently dropped too; that is the gap this
+/// round closes. It, and a `consent.json` that exists but fails to
+/// parse (bad JSON, or missing one of the fields still strictly
+/// required below), are now both surfaced as an unavailable entry with
+/// a loud `eprintln!`, a reason, and a display name that identifies the
+/// presenter (the presenter id, never an empty string) -- the picker
+/// tells the truth about why a presenter isn't selectable instead of
+/// pretending they don't exist. A consent file that parses using the
 /// newer fields' `#[serde(default)]` fallback (i.e. it predates
 /// `display_name`/`recorded_at`/`reviewed_by`/`granted_at`/
 /// `audit_events`) also gets a loud log, but is listed normally.
@@ -2616,7 +2691,29 @@ fn list_voices_in_dir(presenters_dir: &Path) -> Vec<VoiceOption> {
         let consent_path = path.join("consent.json");
         let consent_text = match std::fs::read_to_string(&consent_path) {
             Ok(s) => s,
-            Err(_) => continue, // no consent receipt at all => not a presenter yet, not listed
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                continue; // no consent receipt at all => not a presenter yet, not listed
+            }
+            Err(e) => {
+                // Fix round 31 (P2): a consent file that EXISTS but could
+                // not be read at all (invalid UTF-8, permission/access
+                // error) must not vanish the same way a genuinely
+                // missing file does -- surface it exactly like a parse
+                // failure below, naming the presenter rather than an
+                // empty display name.
+                eprintln!(
+                    "pptx narration: presenter {presenter_id} has a consent.json that exists \
+                     but could not be read ({e}); listing as unavailable instead of silently \
+                     omitting it"
+                );
+                out.push(VoiceOption {
+                    presenter_id: presenter_id.clone(),
+                    display_name: presenter_id,
+                    available: false,
+                    unavailable_reason: Some(format!("consent record unreadable: {e}")),
+                });
+                continue;
+            }
         };
         let consent: ConsentReceipt = match serde_json::from_str(&consent_text) {
             Ok(c) => c,
@@ -2629,18 +2726,22 @@ fn list_voices_in_dir(presenters_dir: &Path) -> Vec<VoiceOption> {
                      be read ({e}); listing as unavailable instead of silently omitting it"
                 );
                 out.push(VoiceOption {
-                    presenter_id,
-                    display_name: String::new(),
+                    presenter_id: presenter_id.clone(),
+                    display_name: presenter_id,
                     available: false,
                     unavailable_reason: Some(format!("consent record malformed: {e}")),
                 });
                 continue;
             }
         };
-        if consent.recorded_at.is_empty()
-            || consent.granted_at.is_empty()
-            || consent.audit_events.is_empty()
-        {
+        // Fix round 31 (P2): all FIVE `#[serde(default)]` fields the
+        // FR30 P1 fix added to `ConsentReceipt` (display_name,
+        // recorded_at, reviewed_by, granted_at, audit_events) -- the
+        // prior warning checked only three of them, so a receipt
+        // defaulting ONLY `display_name` and/or `reviewed_by` (and
+        // genuinely carrying the other three) predated the current
+        // schema just as much, silently, with no log at all.
+        if consent_predates_current_schema(&consent) {
             eprintln!(
                 "pptx narration: presenter {presenter_id} consent.json predates the current \
                  consent schema (missing display_name/recorded_at/reviewed_by/granted_at/\
@@ -2664,6 +2765,22 @@ fn list_voices_in_dir(presenters_dir: &Path) -> Vec<VoiceOption> {
     // Stable order for the UI: presenter_id, ascending.
     out.sort_by(|a, b| a.presenter_id.cmp(&b.presenter_id));
     out
+}
+
+/// True when `consent` only parsed via one or more of `ConsentReceipt`'s
+/// five `#[serde(default)]` fields (`display_name`, `recorded_at`,
+/// `reviewed_by`, `granted_at`, `audit_events`) -- i.e. the receipt on
+/// disk predates the current consent schema. Fix round 31 (P2, FR30
+/// review): extracted as its own predicate, checking ALL FIVE fields,
+/// so this claim is directly testable rather than only observable via
+/// an `eprintln!` the FR30 version left three of the five fields out
+/// of.
+fn consent_predates_current_schema(consent: &ConsentReceipt) -> bool {
+    consent.display_name.is_empty()
+        || consent.recorded_at.is_empty()
+        || consent.reviewed_by.is_empty()
+        || consent.granted_at.is_empty()
+        || consent.audit_events.is_empty()
 }
 
 fn evaluate_voice_availability(
@@ -7442,23 +7559,193 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[test]
+    fn list_voices_lists_an_existing_but_unreadable_consent_file_as_unavailable() {
+        // Fix round 31 (P2, FR30 review): a consent.json that EXISTS but
+        // cannot be read (here: it is actually a directory, so
+        // `read_to_string` fails with something other than NotFound)
+        // must be surfaced as unavailable, exactly like a parse
+        // failure -- NOT silently skipped the way a genuinely missing
+        // file is.
+        let dir = voices_test_dir("unreadable");
+        let presenters_dir = dir.join("presenters");
+        let presenter_dir = presenters_dir.join("unreadable-presenter");
+        std::fs::create_dir_all(&presenter_dir).unwrap();
+        std::fs::create_dir_all(presenter_dir.join("consent.json")).unwrap();
+
+        let voices = list_voices_in_dir(&presenters_dir);
+        let found = voices
+            .iter()
+            .find(|v| v.presenter_id == "unreadable-presenter")
+            .unwrap_or_else(|| {
+                panic!("an existing-but-unreadable consent file must still be listed (unavailable), got {voices:?}")
+            });
+        assert!(!found.available);
+        assert_eq!(
+            found.display_name, "unreadable-presenter",
+            "the unavailable display name must identify the presenter, not be empty"
+        );
+        assert!(
+            found
+                .unavailable_reason
+                .as_ref()
+                .is_some_and(|r| r.contains("unreadable")),
+            "expected an 'unreadable' reason, got {:?}",
+            found.unavailable_reason
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn list_voices_lists_an_invalid_utf8_consent_file_as_unavailable() {
+        // Fix round 31 (P2): invalid UTF-8 is a `read_to_string` error
+        // (`ErrorKind::InvalidData`), not NotFound -- the FR30 version's
+        // blanket `Err(_) => continue` treated it identically to a
+        // missing file and silently dropped it.
+        let dir = voices_test_dir("invalid-utf8");
+        let presenters_dir = dir.join("presenters");
+        let presenter_dir = presenters_dir.join("badutf8-presenter");
+        std::fs::create_dir_all(&presenter_dir).unwrap();
+        std::fs::write(presenter_dir.join("consent.json"), [0xff, 0xfe, 0x00, 0x01]).unwrap();
+
+        let voices = list_voices_in_dir(&presenters_dir);
+        let found = voices
+            .iter()
+            .find(|v| v.presenter_id == "badutf8-presenter")
+            .unwrap_or_else(|| {
+                panic!("an invalid-UTF-8 consent file must still be listed (unavailable), got {voices:?}")
+            });
+        assert!(!found.available);
+        assert_eq!(found.display_name, "badutf8-presenter");
+        assert!(
+            found
+                .unavailable_reason
+                .as_ref()
+                .is_some_and(|r| r.contains("unreadable")),
+            "expected an 'unreadable' reason, got {:?}",
+            found.unavailable_reason
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn list_voices_malformed_consent_display_name_identifies_the_presenter() {
+        // Fix round 31 (P2): the malformed-JSON branch had the same
+        // empty-display_name bug as the unreadable-file branch.
+        let dir = voices_test_dir("malformed-display-name");
+        let presenters_dir = dir.join("presenters");
+        let presenter_dir = presenters_dir.join("broken-presenter-b");
+        std::fs::create_dir_all(&presenter_dir).unwrap();
+        std::fs::write(
+            presenter_dir.join("consent.json"),
+            r#"{"version":1,"presenter_id":"broken-presenter-b","status":"active","scope":["voice"],"consent_artifact_path":"consent-artifact.mp4"}"#,
+        )
+        .unwrap();
+
+        let voices = list_voices_in_dir(&presenters_dir);
+        let found = voices
+            .iter()
+            .find(|v| v.presenter_id == "broken-presenter-b")
+            .unwrap();
+        assert_eq!(found.display_name, "broken-presenter-b");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // --- consent_predates_current_schema: fix round 31 (P2, FR30
+    // review) -- all five #[serde(default)] fields, not three ---------
+
+    fn consent_receipt_all_fields_present() -> ConsentReceipt {
+        ConsentReceipt {
+            version: 1,
+            presenter_id: "p".to_string(),
+            display_name: "Presenter".to_string(),
+            consent_artifact_path: "consent-artifact.mp4".to_string(),
+            artifact_sha256: "a".repeat(64),
+            recorded_at: "2026-12-01T00:00:00Z".to_string(),
+            reviewed_by: "self".to_string(),
+            scope: vec!["voice".to_string()],
+            status: "active".to_string(),
+            granted_at: "2026-12-01T00:00:00Z".to_string(),
+            revoked_at: None,
+            revoke_reason: None,
+            audit_events: vec![forge_capture_core::narration::ConsentAuditEvent {
+                event: "consent_granted".to_string(),
+                at: "2026-12-01T00:00:00Z".to_string(),
+                by: "self".to_string(),
+                detail: "fixture".to_string(),
+            }],
+        }
+    }
+
+    #[test]
+    fn consent_predates_current_schema_is_false_when_all_five_fields_present() {
+        assert!(!consent_predates_current_schema(&consent_receipt_all_fields_present()));
+    }
+
+    #[test]
+    fn consent_predates_current_schema_catches_each_of_the_five_fields_independently() {
+        // Each of these defaults ONLY the one named field -- the other
+        // four stay genuinely present. The FR30 warning (recorded_at/
+        // granted_at/audit_events only) missed the display_name-only
+        // and reviewed_by-only cases entirely.
+        let mut c = consent_receipt_all_fields_present();
+        c.display_name = String::new();
+        assert!(consent_predates_current_schema(&c), "display_name-only default must be caught");
+
+        let mut c = consent_receipt_all_fields_present();
+        c.recorded_at = String::new();
+        assert!(consent_predates_current_schema(&c), "recorded_at-only default must be caught");
+
+        let mut c = consent_receipt_all_fields_present();
+        c.reviewed_by = String::new();
+        assert!(consent_predates_current_schema(&c), "reviewed_by-only default must be caught");
+
+        let mut c = consent_receipt_all_fields_present();
+        c.granted_at = String::new();
+        assert!(consent_predates_current_schema(&c), "granted_at-only default must be caught");
+
+        let mut c = consent_receipt_all_fields_present();
+        c.audit_events = Vec::new();
+        assert!(consent_predates_current_schema(&c), "audit_events-only default must be caught");
+    }
+
     // --- pptx_video_read_narration_take: fix round 30, P2 (Review
     // narration Play control) -----------------------------------------
 
     #[test]
     fn read_narration_take_returns_the_real_staged_wav_bytes() {
+        // Fix round 31 (P1, FR30 review): the FR30 version of this test
+        // wrote a raw WAV with no publication record and expected
+        // success -- exactly the gap the review flagged ("mere existence
+        // of a file ... is not itself proof that the sidecar's own
+        // store-mediated publish path actually ran"). This now drives a
+        // REAL presenter + REAL COMMITTED store intent + registry row
+        // through the shared store's own public API before reading it
+        // back through the real command end to end (verify_project_owns_step
+        // + the real `%LOCALAPPDATA%` narration root).
         let project_id = "test-read-take-project-a";
+        let presenter_id = "test-read-take-presenter-a";
         write_real_test_project(project_id, &["slide-2"]);
-        let wav_path =
-            resolve_attempt_wav_path(project_id, "step-slide-2", "att-1").unwrap();
+        let store_root = narration_root().unwrap();
+        let wav_root = store_root.parent().unwrap().to_path_buf();
+        let auth = fr31_make_presenter(&store_root, presenter_id);
         let (bytes, _duration) = real_wav_bytes(16000);
-        std::fs::write(&wav_path, &bytes).unwrap();
+        fr31_commit_pptx_take(
+            &store_root, &wav_root, project_id, "step-slide-2", "att-1",
+            presenter_id, &auth, &bytes, "COMMITTED",
+        );
 
-        let got =
-            pptx_video_read_narration_take(project_id.to_string(), "step-slide-2".to_string(), "att-1".to_string())
-                .unwrap();
+        let got = pptx_video_read_narration_take(
+            project_id.to_string(), "step-slide-2".to_string(), "att-1".to_string(),
+        )
+        .unwrap();
         assert_eq!(got, bytes);
 
+        fr31_remove_presenter(&store_root, presenter_id);
+        remove_registry_entry("att-1");
         remove_real_test_project(project_id);
     }
 
@@ -7495,9 +7782,335 @@ mod tests {
             "att-never-synthesized".to_string(),
         )
         .unwrap_err();
-        assert!(err.contains("cannot read the staged narration take"), "got: {err}");
+        assert!(err.contains("no published narration take is registered"), "got: {err}");
 
         remove_real_test_project(project_id);
+    }
+
+    // --- read_narration_take_from_store: fix round 31 (P1, FR30 review)
+    // -- store-authority binding for the Play IPC leaf, parameterized
+    // over a tempdir narration root so these never touch the real
+    // `%LOCALAPPDATA%`. -------------------------------------------------
+
+    fn fr31_fresh_root(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "pptx-fr31-store-{tag}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn fr31_sha256_hex(data: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(data);
+        format!("{:x}", hasher.finalize())
+    }
+
+    /// A real presenter (consent + enrollment + embedding) under
+    /// `store_root/presenters/<presenter>`, captured into a live
+    /// authorization snapshot the same way `create_intent` requires --
+    /// mirrors `forge-capture-core`'s own `make_presenter` test fixture
+    /// exactly, using only that crate's `pub` API.
+    fn fr31_make_presenter(store_root: &Path, presenter: &str) -> Value {
+        use forge_capture_core::managed_output_store as store;
+        let pdir = store_root.join("presenters").join(presenter);
+        std::fs::create_dir_all(&pdir).unwrap();
+        let artifact = pdir.join("consent-artifact.txt");
+        std::fs::write(&artifact, format!("fake consent statement for {presenter}")).unwrap();
+        let ahash = fr31_sha256_hex(&std::fs::read(&artifact).unwrap());
+        std::fs::write(
+            pdir.join("consent.json"),
+            serde_json::to_string(&serde_json::json!({
+                "version": 1, "presenter_id": presenter, "display_name": presenter,
+                "consent_artifact_path": "consent-artifact.txt",
+                "artifact_sha256": ahash, "recorded_at": "2026-12-01T00:00:00Z",
+                "reviewed_by": "self", "scope": ["voice"], "status": "active",
+                "granted_at": "2026-12-01T00:00:00Z", "revoked_at": null,
+                "revoke_reason": null,
+                "audit_events": [{"event": "consent_granted", "at": "2026-12-01T00:00:00Z",
+                                  "by": "self", "detail": "fixture"}],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            pdir.join("enrollment.json"),
+            serde_json::to_string(&serde_json::json!({
+                "version": 1, "presenter_id": presenter,
+                "consent_receipt_version": 1, "consent_artifact_sha256": ahash,
+                "model_id": "openvoice-v2", "model_version": "v2",
+                "model_code_commit": "abc123", "weights_sha256": "a".repeat(64),
+                "reference_audio_sha256": "b".repeat(64), "preprocessing_version": "1",
+                "speaker_embedding_path": "speaker_embedding.json",
+                "reference_clip_path": "reference.wav",
+                "created_at": "2026-12-01T00:00:00Z", "last_used_at": null,
+                "status": "active",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            pdir.join("speaker_embedding.json"),
+            serde_json::to_string(&serde_json::json!({"se": [0.1, 0.2], "model": "openvoice-v2",
+                                "reference_audio_sha256": "b".repeat(64)}))
+            .unwrap(),
+        )
+        .unwrap();
+        store::capture_authorization(store_root, presenter).unwrap()
+    }
+
+    fn fr31_remove_presenter(store_root: &Path, presenter: &str) {
+        let _ = std::fs::remove_dir_all(store_root.join("presenters").join(presenter));
+    }
+
+    /// Replaces `consent-artifact.txt` with NEW bytes (new hash, same
+    /// scope/status) -- the presenter's CURRENT identity no longer
+    /// matches the authorization snapshot an earlier intent captured,
+    /// mirroring a real re-grant/revocation-by-replacement.
+    fn fr31_regrant_consent(store_root: &Path, presenter: &str) {
+        let pdir = store_root.join("presenters").join(presenter);
+        std::fs::write(
+            pdir.join("consent-artifact.txt"),
+            format!("re-granted consent statement for {presenter}"),
+        )
+        .unwrap();
+        let ahash = fr31_sha256_hex(&std::fs::read(pdir.join("consent-artifact.txt")).unwrap());
+        let mut consent: Value =
+            serde_json::from_str(&std::fs::read_to_string(pdir.join("consent.json")).unwrap())
+                .unwrap();
+        consent["artifact_sha256"] = Value::String(ahash);
+        consent["granted_at"] = Value::String("2026-12-01T11:00:00Z".to_string());
+        std::fs::write(
+            pdir.join("consent.json"),
+            serde_json::to_string(&consent).unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// Drives one PPTX take through the shared store's real public API
+    /// (`create_intent` -> `FILES_PUBLISHED` -> registry row ->
+    /// `REGISTERED` -> audit event -> `AUDITED` -> `COMMITTED`) up to
+    /// `target`, then stops -- mirrors `forge-capture-core`'s own
+    /// `drive_pptx_to_state`/`committed_pptx_as` test fixtures exactly,
+    /// using only that crate's `pub` API, so the resulting row/intent is
+    /// genuinely store-valid rather than hand-shaped JSON that happens
+    /// to parse. `wav_root` is the directory directly containing
+    /// `PptxVideos/` (the app-data root); `store_root` is the narration
+    /// root the registry/intents live under -- the same tempdir for
+    /// every test below, distinct only for the one real-`%LOCALAPPDATA%`
+    /// command-level test above.
+    fn fr31_commit_pptx_take(
+        store_root: &Path,
+        wav_root: &Path,
+        project: &str,
+        step: &str,
+        attempt: &str,
+        presenter: &str,
+        auth: &Value,
+        data: &[u8],
+        target: &str,
+    ) -> Value {
+        use forge_capture_core::managed_output_store as store;
+        let wav = wav_root
+            .join("PptxVideos")
+            .join(project)
+            .join("takes")
+            .join(step)
+            .join(format!("{attempt}.wav"));
+        std::fs::create_dir_all(wav.parent().unwrap()).unwrap();
+        std::fs::write(&wav, data).unwrap();
+        let sha = fr31_sha256_hex(data);
+        let len = data.len() as u64;
+        let destination = format!("PptxVideos/{project}/takes/{step}/{attempt}.wav");
+        let _lock = store::acquire_registry_lock(store_root).unwrap();
+        let intent = store::create_intent(
+            store_root, "pptx", attempt, presenter, Some(project), Some(step),
+            &destination, &sha, len, auth, &[],
+        )
+        .unwrap();
+        let tx = intent["transaction_id"].as_str().unwrap().to_string();
+        if target == "PREPARED" {
+            return intent;
+        }
+        store::transition_intent(store_root, &tx, "FILES_PUBLISHED", "").unwrap();
+        if target == "FILES_PUBLISHED" {
+            return store::load_intent(store_root, &tx).unwrap();
+        }
+        let mut doc = store::read_registry(store_root).unwrap();
+        let row = serde_json::json!({
+            "kind": "pptx", "id": attempt, "presenter_id": presenter,
+            "project_id": project, "step_id": step,
+            "destination": destination, "content_sha256": sha, "content_bytes": len,
+            "status": "active", "transaction_id": tx,
+            "publication_state": "committed", "authorization": auth,
+        });
+        doc["outputs"].as_array_mut().unwrap().push(row);
+        store::write_registry(store_root, &doc).unwrap();
+        store::transition_intent(store_root, &tx, "REGISTERED", "").unwrap();
+        if target == "REGISTERED" {
+            return store::load_intent(store_root, &tx).unwrap();
+        }
+        store::append_audit_locked(
+            store_root,
+            &serde_json::json!({
+                "event": "pptx_output_published", "project_id": project, "step_id": step,
+                "presenter_id": presenter, "transaction_id": tx,
+                "destination": destination, "content_sha256": sha,
+            }),
+        )
+        .unwrap();
+        store::transition_intent(store_root, &tx, "AUDITED", "").unwrap();
+        if target == "AUDITED" {
+            return store::load_intent(store_root, &tx).unwrap();
+        }
+        store::transition_intent(store_root, &tx, "COMMITTED", "").unwrap();
+        store::load_intent(store_root, &tx).unwrap()
+    }
+
+    #[test]
+    fn read_narration_take_from_store_returns_bytes_for_a_real_owned_committed_take() {
+        let root = fr31_fresh_root("pass");
+        let auth = fr31_make_presenter(&root, PRESENTER);
+        let data = b"real committed pptx take bytes for fr31";
+        fr31_commit_pptx_take(&root, &root, "proj-a", "step-1", "att-1", PRESENTER, &auth, data, "COMMITTED");
+
+        let got = read_narration_take_from_store(&root, "proj-a", "step-1", "att-1").unwrap();
+        assert_eq!(got, data);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn read_narration_take_from_store_rejects_wrong_project_or_step() {
+        let root = fr31_fresh_root("wrongbind");
+        let auth = fr31_make_presenter(&root, PRESENTER);
+        let data = b"bound to proj-a/step-1";
+        fr31_commit_pptx_take(&root, &root, "proj-a", "step-1", "att-1", PRESENTER, &auth, data, "COMMITTED");
+
+        let wrong_project = read_narration_take_from_store(&root, "proj-OTHER", "step-1", "att-1").unwrap_err();
+        assert!(wrong_project.contains("not registered under the requested project/step"), "got: {wrong_project}");
+
+        let wrong_step = read_narration_take_from_store(&root, "proj-a", "step-OTHER", "att-1").unwrap_err();
+        assert!(wrong_step.contains("not registered under the requested project/step"), "got: {wrong_step}");
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn read_narration_take_from_store_rejects_an_unregistered_attempt() {
+        let root = fr31_fresh_root("unregistered");
+        std::fs::create_dir_all(root.join("PptxVideos/proj-a/takes/step-1")).unwrap();
+        std::fs::write(
+            root.join("PptxVideos/proj-a/takes/step-1/att-1.wav"),
+            b"a file exists but was never published through the store",
+        )
+        .unwrap();
+
+        let err = read_narration_take_from_store(&root, "proj-a", "step-1", "att-1").unwrap_err();
+        assert!(err.contains("no published narration take is registered"), "got: {err}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn read_narration_take_from_store_rejects_a_non_committed_take() {
+        let root = fr31_fresh_root("notcommitted");
+        let auth = fr31_make_presenter(&root, PRESENTER);
+        let data = b"registered but never committed";
+        // Stop at REGISTERED: the registry row exists but the intent
+        // never reached COMMITTED (crash between REGISTERED and AUDITED).
+        fr31_commit_pptx_take(&root, &root, "proj-a", "step-1", "att-1", PRESENTER, &auth, data, "REGISTERED");
+
+        let err = read_narration_take_from_store(&root, "proj-a", "step-1", "att-1").unwrap_err();
+        assert!(err.contains("cannot verify narration take"), "got: {err}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn read_narration_take_from_store_rejects_revoked_or_mismatched_authorization() {
+        let root = fr31_fresh_root("revokedauth");
+        let auth = fr31_make_presenter(&root, PRESENTER);
+        let data = b"committed under an authorization that later changes";
+        fr31_commit_pptx_take(&root, &root, "proj-a", "step-1", "att-1", PRESENTER, &auth, data, "COMMITTED");
+        // Re-grant consent with NEW artifact bytes: the presenter's
+        // CURRENT identity no longer matches the authorization snapshot
+        // the COMMITTED intent captured at creation.
+        fr31_regrant_consent(&root, PRESENTER);
+
+        let err = read_narration_take_from_store(&root, "proj-a", "step-1", "att-1").unwrap_err();
+        assert!(err.contains("cannot verify narration take"), "got: {err}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn read_narration_take_from_store_rejects_changed_bytes() {
+        let root = fr31_fresh_root("changedbytes");
+        let auth = fr31_make_presenter(&root, PRESENTER);
+        let data = b"the original committed bytes";
+        fr31_commit_pptx_take(&root, &root, "proj-a", "step-1", "att-1", PRESENTER, &auth, data, "COMMITTED");
+        std::fs::write(
+            root.join("PptxVideos/proj-a/takes/step-1/att-1.wav"),
+            b"tampered bytes that do not match the registered hash",
+        )
+        .unwrap();
+
+        let err = read_narration_take_from_store(&root, "proj-a", "step-1", "att-1").unwrap_err();
+        assert!(err.contains("cannot verify narration take"), "got: {err}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn read_narration_take_from_store_rejects_a_missing_file() {
+        let root = fr31_fresh_root("missingfile");
+        let auth = fr31_make_presenter(&root, PRESENTER);
+        let data = b"committed then deleted before playback";
+        fr31_commit_pptx_take(&root, &root, "proj-a", "step-1", "att-1", PRESENTER, &auth, data, "COMMITTED");
+        std::fs::remove_file(root.join("PptxVideos/proj-a/takes/step-1/att-1.wav")).unwrap();
+
+        let err = read_narration_take_from_store(&root, "proj-a", "step-1", "att-1").unwrap_err();
+        assert!(err.contains("cannot verify narration take"), "got: {err}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn read_narration_take_from_store_rejects_an_outside_leaf_reparse_point() {
+        // Fix round 31 (P1): the exact gap the FR30 review identified --
+        // the step DIRECTORY is real and owned, but the final LEAF
+        // itself is a reparse point pointing outside the project's
+        // owned PptxVideos tree. A real NTFS directory junction at the
+        // leaf path (unprivileged, unlike a file symlink) proves this:
+        // the test FAILS if the junction cannot be created, never
+        // silently skips.
+        let root = fr31_fresh_root("leafreparse");
+        let auth = fr31_make_presenter(&root, PRESENTER);
+        let data = b"committed real bytes before the leaf is replaced";
+        fr31_commit_pptx_take(&root, &root, "proj-a", "step-1", "att-1", PRESENTER, &auth, data, "COMMITTED");
+        let leaf = root
+            .join("PptxVideos")
+            .join("proj-a")
+            .join("takes")
+            .join("step-1")
+            .join("att-1.wav");
+        std::fs::remove_file(&leaf).unwrap();
+        let outside = root.join("outside-fr31-leaf-target");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("evil.wav"), b"evil bytes outside the owner directory").unwrap();
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J", &leaf.to_string_lossy(), &outside.to_string_lossy()])
+            .status()
+            .expect("cmd must run to create the junction");
+        assert!(status.success(), "mklink /J failed — junction test cannot run, failing loudly");
+
+        let err = read_narration_take_from_store(&root, "proj-a", "step-1", "att-1").unwrap_err();
+        assert!(
+            err.contains("cannot verify narration take"),
+            "a reparse point at the leaf must be rejected by containment, got: {err}"
+        );
+        std::fs::remove_dir_all(&root).ok();
     }
 
     // --- compute_wav_duration_sec: fix round 3, P1.4 residual --------------
