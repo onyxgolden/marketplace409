@@ -29,6 +29,18 @@ sha2 = "0.10"
 # core already uses for the narration lock.
 fs2 = "0.4"
 
+# FR21: `test-support` exposes the library crate's test-only surface
+# (fault-injection setters, liveness overrides, store-lock probe,
+# `set_fail_proof` / `from_test_child`) to the binary crate's tests.
+# A bare `#[cfg(test)]` in the library cannot cross the lib/bin crate
+# boundary, so those items are gated on `#[cfg(any(test, feature =
+# "test-support"))]` instead. Enable it only for test runs:
+# `cargo test --features forge-capture-app/test-support`. It is never
+# enabled for release builds, so none of this surface compiles into
+# the shipped binary.
+[features]
+test-support = []
+
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.62"
 features = [

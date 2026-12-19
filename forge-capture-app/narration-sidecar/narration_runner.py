@@ -40,16 +40,20 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from narration_lib import (  # noqa: E402
+    attempt_id_valid,
     build_ffmpeg_command,
     build_vtt,
     canonical_script_sha256,
     marker_path,
+    presenter_id_valid,
     presenter_lock,
+    resolve_contained_path,
     resolve_marker,
     sha256_file,
     validate_result_dict,
     validate_script_dict,
     verify_job_binding,
+    verify_project_owns_step,
 )
 
 import managed_output_store as store  # noqa: E402
@@ -1683,6 +1687,436 @@ def _generate_segments(root, job_dir, script, presenter_id, checkpoints_dir,
     return segment_results, segment_wavs
 
 
+def _publish_synthesis_output(root: Path, presenter_id: str, attempt_id: str,
+                              partial_wav: Path, final_wav: Path,
+                              ffprobe_bin: str, *, project_id: str,
+                              step_id: str, authorization: dict
+                              ) -> tuple[bool, str | None, str | None, float | None]:
+    """Fix round 7 (integrated review, P1 publication authority): the PPTX
+    take is now published through the SHARED durable publication store
+    (``managed_output_store.publish_output(kind="pptx", ...)``, merged
+    #873). The local ``upsert_pptx_managed_output`` that rewrote
+    ``managed-outputs.json`` directly, the local conflict check, and the
+    bare ``os.replace`` that exposed the final WAV before any registry
+    write are all gone -- this function no longer touches the registry
+    file itself at all.
+
+    Contract, in the store's own terms:
+    - The caller holds the presenter lock; ``publish_output`` takes the
+      shared registry lock (legal order presenter -> registry), so this
+      publication serializes against every other managed-output writer,
+      not just other PPTX attempts.
+    - ``authorization`` is the EXACT snapshot ``capture_authorization``
+      took at dispatch (before any model work, in ``synthesize_text``);
+      the store re-verifies it -- consent receipt version/artifact/scope,
+      enrollment, model id/version/code commit, weights, reference
+      audio, preprocessing, speaker embedding -- under the registry
+      guard, so a revocation, re-grant, or model-identity change that
+      lands mid-synthesis invalidates the work at publish time. The
+      project fence is re-checked under the same guard.
+    - The final WAV's destination is the store-owned
+      ``PptxVideos/<project_id>/takes/<step_id>/<attempt_id>.wav`` -- the
+      take now lives in the project tree the store owns, not in the
+      ``pptx-narration-audio`` cache the store cannot own. The rename
+      into that destination happens inside ``write_finals`` -- after the
+      durable PREPARED intent is persisted and under the registry lock --
+      so a crash after the rename leaves an unresolved intent recovery
+      owns (commit when the bytes + row agree, abort + delete when the
+      publication provably never completed), never a visible
+      unregistered output.
+    - The committed marker is the store's COMMITTED intent state: no
+      consumer may treat the WAV as published on file existence alone.
+      The Rust side (``registry_confirms_publication``) requires the
+      registry row AND the intent in state COMMITTED AND live bytes
+      matching the row -- the same gate the store's own ``check_access``
+      enforces. There is deliberately no separate marker file to
+      disagree with the intent: a crash between the audit step and the
+      COMMITTED flip is finished idempotently by recovery, which a
+      sidecar-owned marker file could not be.
+    - Every store failure maps to the documented never-raises failure
+      tuple ``(False, "publish_failed: ...", None, None)``. On refusal
+      the registry has no row for this attempt and the final path is
+      untouched: only this attempt's own private partial is deleted,
+      and ``final_wav`` is never deleted -- after an intent exists it
+      belongs to recovery, before one exists it belongs to whoever
+      published it. The exact-replay case (same attempt, same bytes,
+      same authorization, already COMMITTED) returns success without
+      touching the finals.
+
+    Returns ``(published, failure_reason, audio_sha256, duration_sec)``.
+    Never raises.
+    """
+    if not presenter_id_valid(presenter_id):
+        partial_wav.unlink(missing_ok=True)
+        return False, "invalid_presenter_id", None, None
+    with presenter_lock(root, presenter_id):
+        consent_ok, reason, _c = check_consent(root, presenter_id)
+        if not consent_ok:
+            partial_wav.unlink(missing_ok=True)
+            return False, f"consent_revoked_at_publish:{reason}", None, None
+        enrollment_path = root / "presenters" / presenter_id / "enrollment.json"
+        enrollment_at_publish = None
+        if enrollment_path.is_file():
+            try:
+                enrollment_at_publish = load_json(enrollment_path)
+            except Exception:
+                enrollment_at_publish = None
+        if not enrollment_at_publish or enrollment_at_publish.get("status") != "active":
+            partial_wav.unlink(missing_ok=True)
+            return False, "enrollment_not_active_at_publish", None, None
+        if not partial_wav.is_file():
+            return False, "synthesis_output_missing", None, None
+        duration_sec = probe_audio_duration_sec(ffprobe_bin, partial_wav) \
+            if ffprobe_bin else None
+        if duration_sec is None or duration_sec <= 0:
+            partial_wav.unlink(missing_ok=True)
+            return False, f"could not measure duration of {partial_wav}", None, None
+        # The store destination is derived from the attempt identity, not
+        # from whatever path string the caller handed in: the final WAV
+        # must be exactly the store-owned path for this (project, step,
+        # attempt), or the store's destination verification would fail
+        # AFTER the rename -- leaving a stray file at a path recovery
+        # does not own. Refuse up front instead.
+        destination = (f"PptxVideos/{project_id}/takes/{step_id}/"
+                       f"{attempt_id}.wav")
+        if (final_wav.name != f"{attempt_id}.wav"
+                or final_wav.parent.name != step_id
+                or final_wav.parent.parent.name != "takes"
+                or final_wav.parent.parent.parent.name != project_id):
+            partial_wav.unlink(missing_ok=True)
+            return False, "final_wav_does_not_match_store_destination", None, None
+        try:
+            audio_sha256 = sha256_file(partial_wav)
+            content_bytes = partial_wav.stat().st_size
+        except OSError:
+            partial_wav.unlink(missing_ok=True)
+            return False, "synthesis_output_missing", None, None
+
+        def write_finals():
+            # Runs under the registry lock, after the durable PREPARED
+            # intent exists. A final already sitting at the destination
+            # is a conflict, not something to overwrite: raise, and the
+            # intent stays PREPARED for recovery (which quarantines it
+            # against the committed take that owns those bytes rather
+            # than deleting either).
+            if final_wav.is_file():
+                raise store.RegistryError(
+                    "final_already_published: a final take already sits "
+                    f"at {final_wav}")
+            try:
+                os.replace(partial_wav, final_wav)
+            except OSError as exc:
+                raise store.RegistryError(
+                    f"could not move staged take to {final_wav}: {exc}")
+
+        def mark_committed():
+            # No separate marker file: the store's COMMITTED intent state
+            # IS the committed marker (see the docstring). Nothing to
+            # flip here -- the store transitions the intent to COMMITTED
+            # immediately after this callback returns.
+            return None
+
+        try:
+            store.publish_output(
+                root, kind="pptx", row_id=attempt_id,
+                presenter_id=presenter_id,
+                project_id=project_id, step_id=step_id,
+                destination=destination,
+                content_sha256=audio_sha256,
+                content_bytes=content_bytes,
+                authorization=authorization,
+                write_finals=write_finals,
+                mark_committed=mark_committed,
+                audit_event={"event": "pptx_step_synthesized",
+                             "presenter_id": presenter_id,
+                             "attempt_id": attempt_id,
+                             "audio_sha256": audio_sha256,
+                             "duration_sec": round(duration_sec, 3)})
+        except store.RegistryError as exc:
+            # Never raises: every store refusal -- fence, authorization
+            # mismatch/unavailable, conflict, finals failure, registry
+            # HOLD -- maps to the failure tuple. The registry has no row
+            # for this attempt and the final path is untouched (see the
+            # docstring); only this attempt's own private partial is
+            # cleaned up. The partial may already be gone (moved by a
+            # write_finals that ran before a later store step failed) --
+            # missing_ok covers that, and any file at the destination
+            # belongs to the unresolved intent recovery owns.
+            partial_wav.unlink(missing_ok=True)
+            return False, f"publish_failed: {exc}", None, None
+        # Success -- including an exact replay, where publish_output
+        # returned the existing row without moving anything. A replay
+        # leaves this attempt's redundant partial behind (its bytes are
+        # already the published take); remove it.
+        partial_wav.unlink(missing_ok=True)
+        return True, None, audio_sha256, round(duration_sec, 3)
+
+
+def synthesize_text(root: Path, presenter_id: str, text: str, out_wav: Path,
+                    checkpoints_dir: Path, ffprobe_bin: str,
+                    receipt_path: str | None = None,
+                    melotts_dir: Path | None = None,
+                    silero_dir: Path | None = None,
+                    attempt_id: str | None = None) -> dict:
+    """Phase 3 Slice 3 (PPTX-to-video per-step narration): synthesize one
+    ad-hoc text string in the presenter's cloned voice. There is no
+    capture video for a PPTX step, so this writes to a private ``.partial``
+    sibling of ``out_wav`` with no job-spool directory and no FFmpeg
+    render -- the per-segment TTS + tone-color-conversion path is
+    otherwise identical to ``_generate_segments``, and every
+    preflight/model-provenance gate ``process_job`` enforces (consent,
+    weights, MeloTTS, BERT) runs here too, before any model work. Fix
+    round 3 (P1.2 residual, closing an explicit prior blocker): requires
+    an ALREADY-active enrollment and refuses (``not_enrolled``) rather
+    than lazily enrolling on demand -- enrollment is a separate,
+    deliberate, human-initiated action (``--enroll-only``), never a side
+    effect of asking for synthesized text. The synthesized audio is
+    published to ``out_wav`` only via ``_publish_synthesis_output``, which
+    re-checks consent live under the presenter lock immediately before
+    publication (fix round 2, P1 consent lifecycle) -- a mid-synthesis
+    revocation discards the private take instead of publishing it. Never
+    raises -- always returns a dict with ``status: "ok"`` or
+    ``status: "failed"`` + ``failure_reason``, so the CLI entry point can
+    print it as JSON unconditionally."""
+    if not presenter_id_valid(presenter_id):
+        return {"status": "failed", "failure_reason": "invalid_presenter_id"}
+    consent_ok, reason, _consent = check_consent(root, presenter_id)
+    if not consent_ok:
+        return {"status": "failed", "failure_reason": reason}
+    # Fix round 3, P1.2 residual (explicit prior blocker, now actually
+    # closed): standalone text synthesis must NEVER have the side effect
+    # of enrolling a new voice. Enrollment is a separate, deliberate,
+    # human-initiated action (``--enroll-only``) with its own consent/
+    # weights/model gates; a direct-text-synthesis caller that happens to
+    # name a not-yet-enrolled presenter gets a clear refusal here, never
+    # a surprise first-time enrollment as a side effect of asking for
+    # audio. Checked AFTER consent (consent is the more fundamental gate
+    # -- a missing consent record should surface as consent_missing, not
+    # a confusing not_enrolled, when both are absent).
+    enrollment_path = root / "presenters" / presenter_id / "enrollment.json"
+    enrollment = None
+    if enrollment_path.is_file():
+        try:
+            enrollment = load_json(enrollment_path)
+        except Exception:
+            enrollment = None
+    if not enrollment or enrollment.get("status") != "active":
+        return {"status": "failed", "failure_reason": "not_enrolled"}
+    # Fix round 3, P1.1 residual: the standalone CLI path never validated
+    # ``--attempt-id``/``--out-wav`` at all before this round -- a direct
+    # (non-Rust-mediated) invocation could point ``out_wav`` anywhere and
+    # overwrite an existing final take. Enforced here, inside
+    # ``synthesize_text`` itself, so the defense applies regardless of
+    # caller (CLI or any future in-process caller), not only when the
+    # Rust layer happens to be the one invoking this.
+    #
+    # Fix round 4 (P1.1 residual): both of these were previously
+    # CONDITIONAL on the value being present at all -- a missing
+    # environment variable or a missing attempt_id bypassed the
+    # boundary entirely rather than failing it. Every PPTX invocation
+    # (Rust-mediated or standalone CLI) now requires both; there is no
+    # longer a "manual debugging, no validation" mode for this entry
+    # point.
+    if not attempt_id or not attempt_id_valid(attempt_id):
+        return {"status": "failed", "failure_reason": "invalid_attempt_id"}
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if not local_app_data:
+        return {"status": "failed", "failure_reason": "synthesis_takes_root_unavailable"}
+    # Fix round 7 (integrated review, P1 publication authority): the
+    # final WAV now lives in the project tree the shared store owns --
+    # <LOCALAPPDATA>/FORGE Capture/PptxVideos/<project>/takes/<step>/
+    # <attempt>.wav -- not in the pptx-narration-audio cache the store
+    # cannot own (see `_publish_synthesis_output`). The containment +
+    # shape checks below enforce exactly that tree.
+    takes_root = Path(local_app_data) / "FORGE Capture" / "PptxVideos"
+    contained_parent = resolve_contained_path(out_wav, takes_root)
+    if contained_parent is None:
+        return {"status": "failed",
+                "failure_reason": "out_wav_escapes_pptx_takes_root"}
+    if out_wav.name != f"{attempt_id}.wav":
+        return {"status": "failed",
+                "failure_reason": "out_wav_name_does_not_match_attempt_id"}
+    # Fix round 4 (P1.1 residual): containment alone only proves out_wav is
+    # SOMEWHERE under the takes root -- it says nothing about the SHAPE of
+    # that location. Without this, a direct (non-Rust-mediated) CLI caller
+    # could point --out-wav at an arbitrary in-root hierarchy (too shallow,
+    # too deep, or with a non-identity-shaped segment), which the
+    # containment check alone would happily accept. The Rust layer only
+    # ever constructs `<takes_root>/<project_id>/takes/<step_id>/
+    # <attempt_id>.wav` (see `resolve_attempt_wav_path`); require that
+    # exact, fixed shape here too, so the standalone CLI path enforces
+    # the same structural ownership boundary rather than trusting whatever
+    # path string it is handed.
+    try:
+        # `contained_parent` is the resolved FULL FILE path (parent dir +
+        # filename, see `resolve_contained_path`'s return value) -- drop
+        # the filename itself before measuring the directory depth, or
+        # every real, correctly-shaped call would be off by one component.
+        rel_parts = contained_parent.parent.relative_to(takes_root.resolve()).parts
+    except (OSError, ValueError):
+        return {"status": "failed",
+                "failure_reason": "out_wav_escapes_pptx_takes_root"}
+    if len(rel_parts) != 3 or rel_parts[1] != "takes":
+        return {"status": "failed",
+                "failure_reason": "out_wav_hierarchy_shape_invalid"}
+    project_id, _takes, step_id = rel_parts
+    if not attempt_id_valid(project_id) or not attempt_id_valid(step_id):
+        return {"status": "failed",
+                "failure_reason": "out_wav_hierarchy_shape_invalid"}
+    # Fix round 5, P1.1 residual #1: the two checks above only prove
+    # project_id/step_id are syntactically VALID identity strings -- they
+    # never proved either one is REAL. A direct (non-Rust-mediated) CLI
+    # call pointing --out-wav at
+    # "<cache>/made-up-project/made-up-step/<attempt>.wav" passed every
+    # prior check in this function even though neither the project nor
+    # the step exists. Mirror the Rust side's actual ownership proof here
+    # (same on-disk project.json, same structural/membership rules -- see
+    # narration_lib.verify_project_owns_step) rather than trusting path
+    # shape as a stand-in for real membership.
+    if not verify_project_owns_step(local_app_data, project_id, step_id):
+        return {"status": "failed",
+                "failure_reason": "out_wav_hierarchy_not_owned"}
+    # No-clobber: an existing FINAL take at this exact path is never
+    # silently overwritten, even by a caller that (incorrectly) reused an
+    # attempt id -- the Rust layer already guarantees uniqueness via its
+    # own generated ids, but the standalone CLI enforces this itself
+    # rather than trusting that guarantee blindly.
+    if out_wav.is_file():
+        return {"status": "failed", "failure_reason": "out_wav_already_exists"}
+    # Fix round 7 (integrated review, P1 publication authority):
+    # capture/bind the exact authorization + model provenance at
+    # dispatch, BEFORE any model work (and before the tmp/partial
+    # reservation below) -- this snapshot is what
+    # ``_publish_synthesis_output`` hands to the shared store, which
+    # re-verifies it under the registry guard at publish time. A
+    # snapshot that cannot be captured (consent artifact replaced,
+    # enrollment/model identity changed or unreadable) refuses the
+    # synthesis outright, never starts model work on an authorization
+    # it cannot prove.
+    try:
+        authorization = store.capture_authorization(root, presenter_id)
+    except store.RegistryError as exc:
+        return {"status": "failed",
+                "failure_reason": f"authorization_capture_failed: {exc}"}
+    out_wav.parent.mkdir(parents=True, exist_ok=True)
+    # Private working area, keyed by attempt_id (fix round 4: attempt_id
+    # is now always present, validated above -- no more "manual CLI run
+    # with no attempt_id, fall back to the output stem" case, which gave
+    # two callers that both omitted --attempt-id for the SAME out_wav a
+    # shared, colliding tmp dir): a concurrent attempt for the SAME
+    # step/out_wav never shares a tmp dir or partial file, so a
+    # failed/cancelled attempt's cleanup can never touch a sibling
+    # attempt's bytes (fix round 2, P1 ownership carried over from the
+    # Rust side's unique attempt paths).
+    #
+    # Fix round 4 (P1.1 residual): this reservation is made as early as
+    # possible -- right after the cheap no-clobber check and BEFORE the
+    # weights/MeloTTS/BERT preflight and the heavy torch/melo/openvoice
+    # imports below -- so a concurrent duplicate attempt fails fast
+    # rather than paying for preflight/imports first. Nothing between
+    # here and the old location depended on this ordering.
+    attempt_key = attempt_id
+    tmp_dir = out_wav.parent / f".tmp-{attempt_key}"
+    # Fix round 3, P1.2 residual: ``.partial.wav``, not a bare ``.partial``
+    # extension, so any real converter that infers format from the file
+    # extension (rather than content) still sees WAV, not an unrecognized
+    # extension.
+    partial_wav = out_wav.parent / f"{out_wav.name}.{attempt_key}.partial.wav"
+    try:
+        # Fix round 4 (P1.1 residual): `exist_ok=True` here could not
+        # tell "this directory is ours from last time" apart from "a
+        # SECOND concurrent caller just created this exact attempt_key's
+        # tmp dir a moment ago" -- both looked like a no-op success. The
+        # Rust layer already guarantees a fresh attempt_id per call, so
+        # a genuine collision here always means two processes are
+        # racing on the same attempt, never legitimate reentry. Fail
+        # closed and distinguishably rather than silently sharing (and
+        # later cross-cleaning) another attempt's private tmp dir.
+        tmp_dir.mkdir(parents=False, exist_ok=False)
+    except FileExistsError:
+        return {"status": "failed", "failure_reason": "attempt_tmp_dir_already_exists"}
+    # Consent was already re-checked above, before the enrollment gate.
+    try:
+        weights = validate_weights_receipt(receipt_path, checkpoints_dir)
+    except RuntimeError as exc:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        return {"status": "failed", "failure_reason": str(exc)}
+    if melotts_dir is None:
+        melotts_dir = resolve_melotts_dir(None)
+    try:
+        validate_melotts_model(receipt_path, melotts_dir)
+    except RuntimeError as exc:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        return {"status": "failed", "failure_reason": str(exc)}
+    try:
+        validate_bert_model(receipt_path)
+    except RuntimeError as exc:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        return {"status": "failed", "failure_reason": str(exc)}
+    # Enrollment itself was already validated as active, above, before any
+    # of this preflight ran (fix round 3, P1.2: no lazy auto-enroll here).
+
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    import torch  # lazy
+    from melo.api import TTS
+    from openvoice.api import ToneColorConverter
+
+    device = "cuda:0" if torch.cuda.is_available() else "cpu"
+    try:
+        converter = ToneColorConverter(
+            str(checkpoints_dir / "converter" / "config.json"), device=device)
+        converter.load_ckpt(str(checkpoints_dir / "converter" / "checkpoint.pth"))
+        tgt_se = load_target_se(root, presenter_id)
+
+        tts = TTS(language="EN", device=device,
+                  config_path=str(Path(melotts_dir) / "config.json"),
+                  ckpt_path=str(Path(melotts_dir) / "checkpoint.pth"))
+        speaker_key, speaker_id = pick_en_speaker(tts)
+        src_se_path = resolve_speaker_embedding_path(checkpoints_dir, speaker_key)
+        if not src_se_path.is_file():
+            return {"status": "failed",
+                    "failure_reason": f"base speaker embedding missing: {src_se_path}"}
+        src_se = torch.load(str(src_se_path), map_location=device)
+
+        tmp_src = tmp_dir / "src.wav"
+        gen_start = time.monotonic()
+        tts.tts_to_file(text, speaker_id, str(tmp_src), speed=1.0)
+        # Written to the PRIVATE partial path -- never out_wav directly.
+        # out_wav only exists once _publish_synthesis_output has
+        # re-checked consent under the presenter lock and atomically
+        # renamed this file into place.
+        converter.convert(str(tmp_src), src_se, tgt_se, str(partial_wav), message="@MyShell")
+        gen_sec = time.monotonic() - gen_start
+    except Exception as exc:
+        partial_wav.unlink(missing_ok=True)
+        return {"status": "failed", "failure_reason": f"synthesis_failed: {exc}"}
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    published, pub_reason, audio_sha256, duration_sec = _publish_synthesis_output(
+        root, presenter_id, attempt_key, partial_wav, out_wav, ffprobe_bin,
+        project_id=project_id, step_id=step_id, authorization=authorization)
+    if not published:
+        return {"status": "failed", "failure_reason": pub_reason}
+    rtf = gen_sec / duration_sec
+    result = {
+        "status": "ok",
+        "presenter_id": presenter_id,
+        "attempt_id": attempt_id,
+        "audio_file": str(out_wav),
+        "audio_sha256": audio_sha256,
+        "duration_sec": duration_sec,
+        "real_time_factor": round(rtf, 3),
+        "outbound_requests": [],
+        "model": {
+            "model_id": "openvoice-v2",
+            "weights_sha256": weights,
+            "base_tts": "melotts",
+        },
+    }
+    return result
+
+
 
 
 def _render(root, job_dir, manifest, script, capture_path, segment_wavs,
@@ -1771,6 +2205,22 @@ def main(argv=None) -> int:
                         help="dir containing ffmpeg.exe/ffprobe.exe (default: PATH, then C:\\forge-bridge\\tools\\ffmpeg\\bin)")
     parser.add_argument("--receipt-path", default=None,
                         help="setup receipt JSON holding the weights SHA-256 (default: C:\\forge-bridge\\narration\\receipt.json)")
+    parser.add_argument("--synthesize-text", action="store_true",
+                        help="Phase 3 Slice 3: synthesize one ad-hoc text string for a PPTX "
+                             "narration step (no job spool, no video render); requires "
+                             "--presenter-id, --text, and --out-wav; prints a JSON result "
+                             "line to stdout")
+    parser.add_argument("--presenter-id", default=None,
+                        help="presenter id for --synthesize-text")
+    parser.add_argument("--text", default=None,
+                        help="text to synthesize for --synthesize-text")
+    parser.add_argument("--out-wav", default=None,
+                        help="output WAV path for --synthesize-text")
+    parser.add_argument("--attempt-id", default=None,
+                        help="caller-assigned attempt id for --synthesize-text; "
+                             "echoed back in the result and used as the "
+                             "RESULT:: sentinel binding so the caller can "
+                             "trust exactly one result frame per attempt")
     args = parser.parse_args(argv)
 
     root = Path(args.narration_root) if args.narration_root else default_narration_root()
@@ -1819,11 +2269,42 @@ def main(argv=None) -> int:
             return 2
         return 0
 
+    if args.synthesize_text:
+        if not args.presenter_id or args.text is None or not args.out_wav:
+            parser.error("--synthesize-text requires --presenter-id, --text, and --out-wav")
+        if not checkpoints_ok:
+            print(json.dumps({"status": "failed", "failure_reason": "checkpoints_missing"}))
+            return 2
+        out_wav = Path(args.out_wav)
+        # Fix round 3, P1.1 residual: no longer blindly creates the
+        # parent directory for a raw, unvalidated path here -- the
+        # containment/no-clobber checks and the actual directory
+        # creation both now live inside `synthesize_text` itself, after
+        # `out_wav`/`attempt_id` have been validated, so the CLI cannot
+        # be tricked into creating directories anywhere a caller points.
+        result = synthesize_text(root, args.presenter_id, args.text, out_wav,
+                                 checkpoints_dir, ffprobe_bin, args.receipt_path,
+                                 melotts_dir, silero_dir, args.attempt_id)
+        # Result-protocol binding (fix round 2, P1 result protocol): when
+        # the caller supplied --attempt-id, the trustworthy result line is
+        # prefixed with it so the Rust side can require an EXACT
+        # attempt-bound sentinel instead of trusting "the last parseable
+        # JSON line" -- stray stdout noise from lazily-imported libraries
+        # can never collide with this prefix by accident, and a second,
+        # mismatched, or missing sentinel is a hard failure on the Rust
+        # side, not silently accepted. No --attempt-id (manual/local CLI
+        # debugging only) keeps the old plain-JSON-line behavior.
+        if args.attempt_id:
+            print(f"RESULT::{args.attempt_id}::{json.dumps(result)}")
+        else:
+            print(json.dumps(result))
+        return 0 if result.get("status") == "ok" else 2
+
     if args.loop and args.once:
         log("ERROR: --loop and --once are mutually exclusive")
         return 2
     if not args.loop and not args.once:
-        parser.error("one of --once, --loop, or --enroll-only is required")
+        parser.error("one of --once, --loop, --enroll-only, or --synthesize-text is required")
 
     # Startup recovery (shared managed-output store): resolve any
     # publication intents left unresolved by a crash (finish, abort,

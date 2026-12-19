@@ -92,24 +92,39 @@ pub struct ConsentAuditEvent {
 /// `artifact_sha256`. A typed consent check runs immediately before
 /// enrollment and immediately before every generation job; a queued job
 /// is rechecked at start.
+///
+/// `display_name`/`recorded_at`/`reviewed_by`/`granted_at`/`audit_events`
+/// carry `#[serde(default)]`: a consent file written before these fields
+/// existed (e.g. the original Slice A presenter onboarding, which predates
+/// this schema) must still deserialize -- a presenter is not silently
+/// dropped from the voice picker because their receipt predates a field
+/// that was added later. `validate_consent_receipt` below still enforces
+/// these fields are non-empty wherever it is actually called (enrollment,
+/// revocation); this struct's deserialization staying tolerant does not
+/// weaken that gate for the flows that use it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ConsentReceipt {
     pub version: u32,
     pub presenter_id: String,
+    #[serde(default)]
     pub display_name: String,
     pub consent_artifact_path: String,
     pub artifact_sha256: String,
     /// ISO-8601 UTC, `YYYY-MM-DDTHH:MM:SSZ`.
+    #[serde(default)]
     pub recorded_at: String,
+    #[serde(default)]
     pub reviewed_by: String,
     /// e.g. `["voice"]`, optionally also `"face"` (face is out of Slice A).
     pub scope: Vec<String>,
     /// `"active"` or `"revoked"`.
     pub status: String,
     /// ISO-8601 UTC, `YYYY-MM-DDTHH:MM:SSZ`.
+    #[serde(default)]
     pub granted_at: String,
     pub revoked_at: Option<String>,
     pub revoke_reason: Option<String>,
+    #[serde(default)]
     pub audit_events: Vec<ConsentAuditEvent>,
 }
 
