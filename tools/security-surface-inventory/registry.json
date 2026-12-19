@@ -1,0 +1,3415 @@
+{
+  "schemaVersion": 1,
+  "pinnedAt": {
+    "head": "51ae8e703590eed5c18623a996bd67465cff0d34",
+    "tree": "1d0046c0c1dfe6588cca3ff24a91acbec540e534"
+  },
+  "discoveryKeywords": [
+    "bank",
+    "payout",
+    "autopay",
+    "refund",
+    "payment",
+    "vendor",
+    "invoice",
+    "charge",
+    "ach",
+    "stripe",
+    "plaid",
+    "reissue",
+    "wire",
+    "transfer",
+    "billing",
+    "withdraw",
+    "deposit",
+    "disburs",
+    "mfa",
+    "passkey",
+    "webauthn",
+    "session",
+    "revoke",
+    "factor",
+    "reconcile",
+    "financing",
+    "1099",
+    "payee",
+    "ledger",
+    "escrow",
+    "fee"
+  ],
+  "apiRoot": "src/app/api",
+  "rows": [
+    {
+      "opId": "AUTH-MFA-POST",
+      "file": "src/app/api/auth/mfa/route.js",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "NOT_MONEY",
+      "actorCohort": "any_authenticated_user",
+      "mutationTarget": "auth.mfa factor enroll/challenge/unenroll — no money/bank table touched",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "Operates on the caller's own factors only; not an owner-scoped money record."
+      },
+      "stepUpEvidence": {
+        "symbol": "requireSecurityAssurance",
+        "note": "This file is itself the only call site of requireSecurityAssurance/AAL2 in the API tree — it is the step-up mechanism, not a subject of it."
+      },
+      "auditEvidence": {
+        "present": true,
+        "note": "MFA enroll/challenge events are audited server-side (see requireSecurityAssurance.js contract notes)."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not applicable — no money action."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not evaluated — out of scope for a non-money action."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "NOT_APPLICABLE",
+      "classificationReason": "MFA enrollment/challenge endpoint; not a money-moving action.",
+      "fileBlob": "55992c6a8f54690f5d24c56aeaf45587d873b97f"
+    },
+    {
+      "opId": "BOOK-SLUG-PAYMENT-SESSION-POST",
+      "file": "src/app/api/book/[slug]/payment-session/route.js",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "EXTERNAL_PAYMENT",
+      "actorCohort": "public_unauthenticated_reservation_token",
+      "mutationTarget": "begin_public_reservation_payment_attempt RPC — Stripe Checkout session for a public booking",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "No FORGE user session: access is a single-use per-reservation access token validated against the booking slug, not a logged-in actor."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "Route is hard-gated to Stripe test mode only (`provider.mode !== \"test\"` -> 409); live-mode use is blocked at the route, independent of step-up."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "No FORGE actor identity to attribute an audit row to."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "providerCapabilityDependency": null,
+      "classification": "NOT_APPLICABLE",
+      "classificationReason": "No FORGE user session exists to step up; route is also currently live-mode-blocked.",
+      "fileBlob": "d4ac815644e524bf58676484f12f6862cd67e9f5"
+    },
+    {
+      "opId": "FINANCIAL-RECONCILE-DUPLICATES",
+      "file": "src/app/api/financial/reconcile-duplicates/route.js",
+      "methods": [
+        "GET",
+        "POST",
+        "DELETE"
+      ],
+      "mutatingMethods": [
+        "POST",
+        "DELETE"
+      ],
+      "category": "OTHER",
+      "actorCohort": "owner_or_co_owner",
+      "mutationTarget": "financial_events — marks/unmarks duplicate transactions via owner-scoped RPC (affects ledger totals)",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "p_owner_id: authenticated.effectiveOwnerId passed into every mutating RPC call."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "No requireSecurityAssurance / AAL2 check before the mark-duplicate or undo RPCs run."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "No dedicated audit table write observed for this route."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNPROVED",
+      "classificationReason": "Examined; mutates ledger dedupe state for the owner's books with no step-up found.",
+      "fileBlob": "ce9378bc7324ab1b2aed9779813b3ae2b44d599e"
+    },
+    {
+      "opId": "FINANCIAL-RECONCILE-TRANSFERS",
+      "file": "src/app/api/financial/reconcile-transfers/route.js",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "owner_or_co_owner",
+      "mutationTarget": "financial_events — confirms matched internal transfer pairs via owner-scoped RPC",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "p_owner_id: authenticated.effectiveOwnerId passed into the confirm RPC."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "No requireSecurityAssurance / AAL2 check before the confirm RPC runs."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "No dedicated audit table write observed."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNPROVED",
+      "classificationReason": "Examined; mutates transfer-matching ledger state with no step-up found.",
+      "fileBlob": "c2e74beeda63550f42eccd5ca8fd42d6f91abfee"
+    },
+    {
+      "opId": "FORGE-AUTH-APP-ROLES-REVOKE-POST",
+      "file": "src/app/api/forge/auth/app-roles/revoke/route.js",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "PERMISSION",
+      "actorCohort": "forge_auth_admin",
+      "mutationTarget": "forge_app_roles_revoke RPC — revokes a role/entitlement/membership grant, not a fund",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "Thin wrapper over forgeAuthRpcRoute; authority/ownership enforced inside the pinned RPC (src/app/api/forge/auth/_lib/rpcRoute.js), not re-derived here."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "No requireSecurityAssurance call in this route or its forgeAuthRpcRoute wrapper."
+      },
+      "auditEvidence": {
+        "present": true,
+        "note": "RPC is documented as owning auditing (see file header comment); not a money audit trail."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "providerCapabilityDependency": null,
+      "classification": "NOT_APPLICABLE",
+      "classificationReason": "Permission/entitlement revocation — mutates access grants, never a fund or bank-destination record.",
+      "fileBlob": "d483a5a06fa9d5cf0def073f536ccfdcfee860e6"
+    },
+    {
+      "opId": "FORGE-AUTH-ENTITLEMENTS-REVOKE-POST",
+      "file": "src/app/api/forge/auth/entitlements/revoke/route.js",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "PERMISSION",
+      "actorCohort": "forge_auth_admin",
+      "mutationTarget": "forge_entitlements_revoke RPC — revokes a role/entitlement/membership grant, not a fund",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "Thin wrapper over forgeAuthRpcRoute; authority/ownership enforced inside the pinned RPC (src/app/api/forge/auth/_lib/rpcRoute.js), not re-derived here."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "No requireSecurityAssurance call in this route or its forgeAuthRpcRoute wrapper."
+      },
+      "auditEvidence": {
+        "present": true,
+        "note": "RPC is documented as owning auditing (see file header comment); not a money audit trail."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "providerCapabilityDependency": null,
+      "classification": "NOT_APPLICABLE",
+      "classificationReason": "Permission/entitlement revocation — mutates access grants, never a fund or bank-destination record.",
+      "fileBlob": "c51a4c505b37e8730beb319e5b82f80c3457e27b"
+    },
+    {
+      "opId": "FORGE-AUTH-INVITATIONS-REVOKE-POST",
+      "file": "src/app/api/forge/auth/invitations/revoke/route.js",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "PERMISSION",
+      "actorCohort": "forge_auth_admin",
+      "mutationTarget": "forge_invitations_revoke RPC — revokes a role/entitlement/membership grant, not a fund",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "Thin wrapper over forgeAuthRpcRoute; authority/ownership enforced inside the pinned RPC (src/app/api/forge/auth/_lib/rpcRoute.js), not re-derived here."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "No requireSecurityAssurance call in this route or its forgeAuthRpcRoute wrapper."
+      },
+      "auditEvidence": {
+        "present": true,
+        "note": "RPC is documented as owning auditing (see file header comment); not a money audit trail."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "providerCapabilityDependency": null,
+      "classification": "NOT_APPLICABLE",
+      "classificationReason": "Permission/entitlement revocation — mutates access grants, never a fund or bank-destination record.",
+      "fileBlob": "d89fc7f9a12538be3193f40e6d11de402cde4131"
+    },
+    {
+      "opId": "FORGE-AUTH-MEMBERSHIPS-REVOKE-POST",
+      "file": "src/app/api/forge/auth/memberships/revoke/route.js",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "PERMISSION",
+      "actorCohort": "forge_auth_admin",
+      "mutationTarget": "forge_memberships_revoke RPC — revokes a role/entitlement/membership grant, not a fund",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "Thin wrapper over forgeAuthRpcRoute; authority/ownership enforced inside the pinned RPC (src/app/api/forge/auth/_lib/rpcRoute.js), not re-derived here."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "No requireSecurityAssurance call in this route or its forgeAuthRpcRoute wrapper."
+      },
+      "auditEvidence": {
+        "present": true,
+        "note": "RPC is documented as owning auditing (see file header comment); not a money audit trail."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "providerCapabilityDependency": null,
+      "classification": "NOT_APPLICABLE",
+      "classificationReason": "Permission/entitlement revocation — mutates access grants, never a fund or bank-destination record.",
+      "fileBlob": "4fcbba58e6ab72b45f7202784a10c9d2dd209c59"
+    },
+    {
+      "opId": "FORGE-AUTH-OPERATORS-REVOKE-POST",
+      "file": "src/app/api/forge/auth/operators/revoke/route.js",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "PERMISSION",
+      "actorCohort": "forge_auth_admin",
+      "mutationTarget": "forge_operators_revoke RPC — revokes a role/entitlement/membership grant, not a fund",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "Thin wrapper over forgeAuthRpcRoute; authority/ownership enforced inside the pinned RPC (src/app/api/forge/auth/_lib/rpcRoute.js), not re-derived here."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "No requireSecurityAssurance call in this route or its forgeAuthRpcRoute wrapper."
+      },
+      "auditEvidence": {
+        "present": true,
+        "note": "RPC is documented as owning auditing (see file header comment); not a money audit trail."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "providerCapabilityDependency": null,
+      "classification": "NOT_APPLICABLE",
+      "classificationReason": "Permission/entitlement revocation — mutates access grants, never a fund or bank-destination record.",
+      "fileBlob": "9b3fddc998eebe473846566184ac1dc41cbe6179"
+    },
+    {
+      "opId": "FORGE-AUTH-PROGRAMMERS-REVOKE-POST",
+      "file": "src/app/api/forge/auth/programmers/revoke/route.js",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "PERMISSION",
+      "actorCohort": "forge_auth_admin",
+      "mutationTarget": "forge_programmers_revoke RPC — revokes a role/entitlement/membership grant, not a fund",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "Thin wrapper over forgeAuthRpcRoute; authority/ownership enforced inside the pinned RPC (src/app/api/forge/auth/_lib/rpcRoute.js), not re-derived here."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "No requireSecurityAssurance call in this route or its forgeAuthRpcRoute wrapper."
+      },
+      "auditEvidence": {
+        "present": true,
+        "note": "RPC is documented as owning auditing (see file header comment); not a money audit trail."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "providerCapabilityDependency": null,
+      "classification": "NOT_APPLICABLE",
+      "classificationReason": "Permission/entitlement revocation — mutates access grants, never a fund or bank-destination record.",
+      "fileBlob": "9ac563d31e4d3e6fa86efcbb27fe8d97d7b84a2b"
+    },
+    {
+      "opId": "FORGE-AUTH-SUPPORT-CONTEXTS-REVOKE-POST",
+      "file": "src/app/api/forge/auth/support-contexts/revoke/route.js",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "PERMISSION",
+      "actorCohort": "forge_auth_admin",
+      "mutationTarget": "forge_support_contexts_revoke RPC — revokes a role/entitlement/membership grant, not a fund",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "Thin wrapper over forgeAuthRpcRoute; authority/ownership enforced inside the pinned RPC (src/app/api/forge/auth/_lib/rpcRoute.js), not re-derived here."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "No requireSecurityAssurance call in this route or its forgeAuthRpcRoute wrapper."
+      },
+      "auditEvidence": {
+        "present": true,
+        "note": "RPC is documented as owning auditing (see file header comment); not a money audit trail."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "providerCapabilityDependency": null,
+      "classification": "NOT_APPLICABLE",
+      "classificationReason": "Permission/entitlement revocation — mutates access grants, never a fund or bank-destination record.",
+      "fileBlob": "b528b65a7c4c8a7327ec05b07972ed5fe7d22e5c"
+    },
+    {
+      "opId": "FORGE-PLATFORM-EXTERNAL-ACCOUNTS-RECONCILE-POST",
+      "file": "src/app/api/forge/platform/external-accounts/reconcile/route.js",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "NOT_MONEY",
+      "actorCohort": "household_member",
+      "mutationTarget": "forge_external_accounts_reconcile_lead RPC — matches a Gmail-derived account lead into the External Accounts Register (login/account directory, not a bank or payment record)",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "requireRegisterHousehold() scopes the RPC call to the caller's own household."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "No step-up check; not applicable — register is a discovery/review queue, never money."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "providerCapabilityDependency": null,
+      "classification": "NOT_APPLICABLE",
+      "classificationReason": "External Accounts Register lead reconciliation — an account directory entry, not a fund or bank-destination mutation.",
+      "fileBlob": "3817d7f9b3051344a7829a71a60cbe7beae14524"
+    },
+    {
+      "opId": "PLAID-EXCHANGE-TOKEN-POST",
+      "file": "src/app/api/plaid/exchange-token/route.ts",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "PAYOUT_BANK",
+      "actorCohort": "owner",
+      "mutationTarget": "persistenceService.persist — durably creates Connection/CredentialReference/FinancialAccount rows linking a Plaid-connected bank account to the owner",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "ownerId = authenticatedApplication.currentOwnerId(); every persisted row is scoped to it."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "No requireSecurityAssurance / AAL2 check before exchanging the public token and persisting the linked account."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "No execution-history/audit row observed for this route (contrast with the Financial Connections disconnect route, which does write one)."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNPROVED",
+      "classificationReason": "Examined; links a real bank account to the owner's workspace with no step-up found.",
+      "fileBlob": "1935e4343aa4539e94feee7f11440de07636b0c7"
+    },
+    {
+      "opId": "PLAID-LINK-TOKEN-POST",
+      "file": "src/app/api/plaid/link-token/route.ts",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "owner",
+      "mutationTarget": "Mints a short-lived Plaid Link token only — no bank/financial row is created or changed by this route",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "Scoped to the authenticated owner for token minting only."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "n/a — no persistence occurs here; the mutating step is /api/plaid/exchange-token."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "providerCapabilityDependency": null,
+      "classification": "NOT_APPLICABLE",
+      "classificationReason": "Token-mint precursor with no persistence; the actual bank-link mutation is exchange-token, classified separately.",
+      "fileBlob": "8867bc44b20534aa989ebb1188e4ff1962340e0f"
+    },
+    {
+      "opId": "PF-ADJUSTMENTS-CONFIRM-POST",
+      "file": "src/app/api/private-financing/accounts/[accountId]/adjustments/confirm/route.js",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "PAYMENT_CORRECTION",
+      "actorCohort": "owner_lender",
+      "mutationTarget": "private_financing_events / private_financing_components — posts a confirmed ledger adjustment (principal/interest correction) for the account",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "p_owner_id: authenticated.effectiveOwnerId on the confirm RPC; account existence checked by accountId before any write."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "No requireSecurityAssurance / AAL2 check before the adjustment is posted."
+      },
+      "auditEvidence": {
+        "present": true,
+        "note": "private_financing_events row itself is the ledger/audit trail (p_event_origin recorded)."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNPROVED",
+      "classificationReason": "Examined; posts a real ledger-amount correction with no step-up found.",
+      "fileBlob": "2d7fcb913d646988bc8803a2afd53ff5ebf97d2e"
+    },
+    {
+      "opId": "PF-ADJUSTMENTS-PREVIEW-POST",
+      "file": "src/app/api/private-financing/accounts/[accountId]/adjustments/preview/route.js",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "owner_lender",
+      "mutationTarget": "Computes a dry-run adjustment preview only — no insert/update/upsert/rpc call in this file",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "Owner-scoped read of account/components for the preview computation."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "n/a — no persistence; the mutating step is adjustments/confirm, classified separately."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "providerCapabilityDependency": null,
+      "classification": "NOT_APPLICABLE",
+      "classificationReason": "Preview/dry-run computation — confirmed no insert/update/upsert/rpc call is made in this file.",
+      "fileBlob": "9f5dfb6c01fcc4de3cb0965d938197da04c5d94c"
+    },
+    {
+      "opId": "PF-BORROWERS-INVITE-POST",
+      "file": "src/app/api/private-financing/accounts/[accountId]/borrowers/invite/route.js",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "NOT_MONEY",
+      "actorCohort": "owner_lender",
+      "mutationTarget": "Creates a borrower invitation/membership row — no fund or bank-destination field",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "p_owner_id: authenticated.effectiveOwnerId, p_account_id: accountId scoped."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "n/a — not a money action."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "notificationEvidence": {
+        "present": true,
+        "note": "Invite is itself a notification (email) to the invitee."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "NOT_APPLICABLE",
+      "classificationReason": "Borrower invitation/membership creation — not a fund or bank-destination mutation.",
+      "fileBlob": "8bc911f105ac58513d7402657d66cf7525c88705"
+    },
+    {
+      "opId": "PF-ACCOUNT-EVENTS-GET",
+      "file": "src/app/api/private-financing/accounts/[accountId]/events/route.js",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "READ_ONLY",
+      "actorCohort": "owner_or_borrower",
+      "mutationTarget": "Read-only ledger/event listing for the account",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "RLS token present in extracted hits (has_workspace_access-style scoping)."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "n/a — GET, no mutation."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "providerCapabilityDependency": null,
+      "classification": "NOT_APPLICABLE",
+      "classificationReason": "GET-only; confirmed no mutating export in this file.",
+      "fileBlob": "05a4aaec2006b76714cfcc24d59839e272a74f1d"
+    },
+    {
+      "opId": "PF-ONLINE-PAYMENTS-POST",
+      "file": "src/app/api/private-financing/accounts/[accountId]/online-payments/route.js",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "owner_lender",
+      "mutationTarget": "private_financing_online_payment_settings upsert — enables/disables online payment collection for the account (money-collection capability toggle)",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "owner_id: auth.effectiveOwnerId, account_id: accountId on the upsert."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "No requireSecurityAssurance / AAL2 check. Route does require explicit body.acknowledged===true and body.confirmation===\"ENABLE\" as a client-side confirmation gate, which is not a fresh-ceremony step-up."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "No audit row beyond the settings row's own updated_at."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNPROVED",
+      "classificationReason": "Examined; toggles a real money-collection capability with no step-up found (typed-confirmation text is not a fresh-ceremony check).",
+      "fileBlob": "e25a5ea8b0b6e861be898e854d0e59a70bd90209"
+    },
+    {
+      "opId": "PF-PAYMENTS-EXTERNAL-CONFIRM-POST",
+      "file": "src/app/api/private-financing/accounts/[accountId]/payments/external/confirm/route.js",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "EXTERNAL_PAYMENT",
+      "actorCohort": "owner_lender",
+      "mutationTarget": "private_financing_events — confirms/posts an externally-received payment against the account ledger",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "p_owner_id: authenticated.effectiveOwnerId, p_account_id: accountId scoped on the confirm RPC."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "No requireSecurityAssurance / AAL2 check before the external payment is confirmed/posted."
+      },
+      "auditEvidence": {
+        "present": true,
+        "note": "Posted as a private_financing_events row (ledger is itself the record)."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNPROVED",
+      "classificationReason": "Examined; posts a real external payment against the ledger with no step-up found.",
+      "fileBlob": "74e96fe0bc7740dc9edddf794b0001076ba0d9a7"
+    },
+    {
+      "opId": "PF-PAYMENTS-EXTERNAL-PREVIEW-POST",
+      "file": "src/app/api/private-financing/accounts/[accountId]/payments/external/preview/route.js",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "owner_lender",
+      "mutationTarget": "Computes a duplicate-payment preview via a read-style RPC (`duplicateResult`) — no ledger insert/update observed",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "Owner/account scoped preview RPC call."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "n/a — no persistence; the mutating step is payments/external/confirm, classified separately."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "providerCapabilityDependency": null,
+      "classification": "NOT_APPLICABLE",
+      "classificationReason": "Preview/dry-run duplicate check only — confirmed no insert/update/upsert in this file.",
+      "fileBlob": "92fb7641a131f464d5d1016fa6bfa537444a50fc"
+    },
+    {
+      "opId": "PF-ACCOUNT-DETAIL-GET",
+      "file": "src/app/api/private-financing/accounts/[accountId]/route.js",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "READ_ONLY",
+      "actorCohort": "owner_or_borrower",
+      "mutationTarget": "Read-only account detail",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "RLS-scoped read."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "n/a — GET, no mutation."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "providerCapabilityDependency": null,
+      "classification": "NOT_APPLICABLE",
+      "classificationReason": "GET-only.",
+      "fileBlob": "bdbb4225e3f49aa15fd960a4694acdbf4c44ade4"
+    },
+    {
+      "opId": "PF-SERVICING-POLICY-POST",
+      "file": "src/app/api/private-financing/accounts/[accountId]/servicing-policy/route.js",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "PAYMENT_CORRECTION",
+      "actorCohort": "owner_lender",
+      "mutationTarget": "private_financing_account_terms_versions / servicing-policy RPC — confirms a new servicing-policy version including payment terms",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "p_owner_id: authenticated.effectiveOwnerId, p_account_id: accountId on the RPC."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "No requireSecurityAssurance / AAL2 check before the new servicing-policy version is confirmed."
+      },
+      "auditEvidence": {
+        "present": true,
+        "note": "Versioned terms table is itself the audit trail (acting_seller_id + version forced server-side per inline comment)."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNPROVED",
+      "classificationReason": "Examined; confirms new payment-terms policy with no step-up found.",
+      "fileBlob": "bab82a849ff7ae9ccece089d8c403cf46a888fb2"
+    },
+    {
+      "opId": "PF-ACCOUNTS-LIST-GET",
+      "file": "src/app/api/private-financing/accounts/route.js",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "READ_ONLY",
+      "actorCohort": "owner_or_borrower",
+      "mutationTarget": "Read-only account list",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "RLS-scoped read."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "n/a — GET, no mutation."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "providerCapabilityDependency": null,
+      "classification": "NOT_APPLICABLE",
+      "classificationReason": "GET-only.",
+      "fileBlob": "2fbce6adda7a8a1124087562cc21c33622ee4a53"
+    },
+    {
+      "opId": "PF-AUTOPAY-EXECUTE-POST",
+      "file": "src/app/api/private-financing/autopay/execute/route.js",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "SYSTEM_TRIGGER",
+      "actorCohort": "system_shared_secret",
+      "mutationTarget": "executePfAutopayAttempt — executes one scheduled autopay charge attempt (same function the sweep cron uses)",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "No user session at all: gated by `Bearer ${PF_AUTOPAY_EXECUTION_SECRET}` shared-secret header, not an owner/actor identity."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "Step-up is a user-session (AAL) concept; this route authenticates via a static shared secret with no session to step up."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Delegates to executePfAutopayAttempt, not reviewed in this pass."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "providerCapabilityDependency": null,
+      "classification": "NOT_APPLICABLE",
+      "classificationReason": "Shared-secret system trigger (manual twin of the autopay sweep cron) — no FORGE user session exists to step up.",
+      "fileBlob": "aabd882f0dea046bbe398cc9305971705fc884f9"
+    },
+    {
+      "opId": "PF-CONVERSATIONS-MESSAGES",
+      "file": "src/app/api/private-financing/conversations/[borrowerId]/messages/route.js",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "NOT_MONEY",
+      "actorCohort": "owner_or_borrower",
+      "mutationTarget": "private_financing conversation messages — text messaging, not money",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "Owner/borrower-scoped conversation."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "n/a — not a money action."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "notificationEvidence": {
+        "present": true,
+        "note": "Unread/notification flags on messages."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "NOT_APPLICABLE",
+      "classificationReason": "Messaging thread — not money.",
+      "fileBlob": "83ec9d3b924c21151371aefe58ec16e89ada6cda"
+    },
+    {
+      "opId": "PF-CONVERSATIONS-LIST-GET",
+      "file": "src/app/api/private-financing/conversations/route.js",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "NOT_MONEY",
+      "actorCohort": "owner",
+      "mutationTarget": "Read-only conversation list",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Owner-scoped read."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "n/a — GET, no mutation."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "providerCapabilityDependency": null,
+      "classification": "NOT_APPLICABLE",
+      "classificationReason": "GET-only, messaging.",
+      "fileBlob": "bef829985321172c758e95bf6aa65cacb8210d95"
+    },
+    {
+      "opId": "PF-CRON-AUTOPAY-SWEEP-GET",
+      "file": "src/app/api/private-financing/cron/autopay-sweep/route.js",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [
+        "GET"
+      ],
+      "category": "SYSTEM_TRIGGER",
+      "actorCohort": "system_shared_secret",
+      "mutationTarget": "Executes the scheduled autopay charge sweep across all due enrollments",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Gated by `Bearer ${CRON_SECRET}` header, not a user session."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Step-up is a user-session concept; this route is a scheduler-triggered job authenticated by shared secret, not a logged-in actor."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Delegates to executePfAutopayAttempt per enrollment; not re-verified here."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "providerCapabilityDependency": null,
+      "classification": "NOT_APPLICABLE",
+      "classificationReason": "CRON_SECRET-gated scheduler job — no FORGE user session exists to step up.",
+      "fileBlob": "b55940af6d05aaea2fa6b1a28cadd24da7ecbc0e"
+    },
+    {
+      "opId": "PF-CRON-PAYMENT-DUE-REMINDERS-GET",
+      "file": "src/app/api/private-financing/cron/payment-due-reminders/route.js",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [
+        "GET"
+      ],
+      "category": "SYSTEM_TRIGGER",
+      "actorCohort": "system_shared_secret",
+      "mutationTarget": "Sends scheduled payment reminder/receipt notifications; no fund movement",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Gated by `Bearer ${CRON_SECRET}` header, not a user session."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Step-up is a user-session concept; this route is a scheduler-triggered job authenticated by shared secret, not a logged-in actor."
+      },
+      "auditEvidence": {
+        "present": true,
+        "note": "Notification send is itself logged."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "notificationEvidence": {
+        "present": true,
+        "note": "This route's entire purpose is sending the notification."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "NOT_APPLICABLE",
+      "classificationReason": "CRON_SECRET-gated scheduler job — no FORGE user session exists to step up.",
+      "fileBlob": "be6fc23361e2fdd2a2ad2514fc473ef320a06c63"
+    },
+    {
+      "opId": "PF-CRON-PAYMENT-RECEIPT-NOTIFICATIONS-GET",
+      "file": "src/app/api/private-financing/cron/payment-receipt-notifications/route.js",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [
+        "GET"
+      ],
+      "category": "SYSTEM_TRIGGER",
+      "actorCohort": "system_shared_secret",
+      "mutationTarget": "Sends scheduled payment reminder/receipt notifications; no fund movement",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Gated by `Bearer ${CRON_SECRET}` header, not a user session."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Step-up is a user-session concept; this route is a scheduler-triggered job authenticated by shared secret, not a logged-in actor."
+      },
+      "auditEvidence": {
+        "present": true,
+        "note": "Notification send is itself logged."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "notificationEvidence": {
+        "present": true,
+        "note": "This route's entire purpose is sending the notification."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "NOT_APPLICABLE",
+      "classificationReason": "CRON_SECRET-gated scheduler job — no FORGE user session exists to step up.",
+      "fileBlob": "5ba8ddb1c938321b33f0a8747d1fc87a3a57e657"
+    },
+    {
+      "opId": "PF-IMPORTS-HISTORICAL-CONFIRM-POST",
+      "file": "src/app/api/private-financing/imports/historical/confirm/route.js",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "VENDOR_PAYMENT",
+      "actorCohort": "owner_lender",
+      "mutationTarget": "Confirms a bulk historical-payment import batch into the account ledger",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "Owner-scoped per authenticated.effectiveOwnerId."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "No requireSecurityAssurance / AAL2 check before the bulk import is confirmed and posted."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "No dedicated audit row beyond the ledger rows themselves, not independently verified this pass."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNPROVED",
+      "classificationReason": "Examined; confirms a bulk payment-history import with no step-up found.",
+      "fileBlob": "d1003580b287d892ce0ee7891f05782122f001c8"
+    },
+    {
+      "opId": "PF-PORTAL-PAYMENT-SESSION-RESUME-POST",
+      "file": "src/app/api/private-financing/portal/payment-session/resume/route.js",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "EXTERNAL_PAYMENT",
+      "actorCohort": "borrower",
+      "mutationTarget": "Resumes a borrower Stripe Checkout payment session",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "getUser(session.access_token)-validated borrower identity (hit scan: getUser()."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "No requireSecurityAssurance / AAL2 check before resuming the payment session."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNPROVED",
+      "classificationReason": "Examined; resumes a real borrower payment session with no step-up found.",
+      "fileBlob": "66f47e3e7e9b982da470ecd2e0efc0db5c86adbf"
+    },
+    {
+      "opId": "PF-PORTAL-PAYMENT-SESSION-POST",
+      "file": "src/app/api/private-financing/portal/payment-session/route.js",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "EXTERNAL_PAYMENT",
+      "actorCohort": "borrower",
+      "mutationTarget": "Creates a borrower Stripe Checkout payment session for a financing payment",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "getUser(session.access_token)-validated borrower identity."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "No requireSecurityAssurance / AAL2 check before creating the payment session."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNPROVED",
+      "classificationReason": "Examined; creates a real borrower payment session with no step-up found.",
+      "fileBlob": "f415256fc8d8f62155b201befb705fa1c6e6b050"
+    },
+    {
+      "opId": "PF-PORTAL-REQUEST-AUTOPAY-POST",
+      "file": "src/app/api/private-financing/portal/route.js",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "AUTOPAY_BANK",
+      "actorCohort": "borrower",
+      "mutationTarget": "body.operation === \"request-autopay\" (lines ~407-449) — inserts a private_financing_autopay_enrollments row (status: setup_required, payment_method_type: us_bank_account)",
+      "ownershipEvidence": {
+        "symbol": "request-autopay",
+        "note": "assertActiveAutopayMembership(svc, borrower, accountId) gates the insert to the borrower's own active membership on the account."
+      },
+      "stepUpEvidence": {
+        "symbol": "request-autopay",
+        "note": "No requireSecurityAssurance / AAL2 check before starting bank-autopay enrollment."
+      },
+      "auditEvidence": {
+        "present": true,
+        "note": "The enrollment row's own status transitions are the audit trail."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNPROVED",
+      "classificationReason": "Examined; starts real bank-autopay enrollment with no step-up found.",
+      "fileBlob": "4b0fe8f722f826891f7063f525d8fbe24803f3b9"
+    },
+    {
+      "opId": "PF-PORTAL-CREATE-AUTOPAY-SETUP-POST",
+      "file": "src/app/api/private-financing/portal/route.js",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "AUTOPAY_BANK",
+      "actorCohort": "borrower",
+      "mutationTarget": "body.operation === \"create-autopay-setup\" (lines ~450-488) — creates the Stripe bank-account setup intent and updates the enrollment row",
+      "ownershipEvidence": {
+        "symbol": "create-autopay-setup",
+        "note": "Enrollment looked up by borrower.id + accountId before any Stripe/DB write."
+      },
+      "stepUpEvidence": {
+        "symbol": "create-autopay-setup",
+        "note": "No requireSecurityAssurance / AAL2 check before creating the bank-account setup intent."
+      },
+      "auditEvidence": {
+        "present": true,
+        "note": "Enrollment row update is the audit trail."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNPROVED",
+      "classificationReason": "Examined; starts a real bank-account setup intent with no step-up found.",
+      "fileBlob": "4b0fe8f722f826891f7063f525d8fbe24803f3b9"
+    },
+    {
+      "opId": "PF-PORTAL-COMPLETE-AUTOPAY-SETUP-POST",
+      "file": "src/app/api/private-financing/portal/route.js",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "AUTOPAY_BANK",
+      "actorCohort": "borrower",
+      "mutationTarget": "body.operation === \"complete-autopay-setup\" (lines ~489-530) — activates the bank-autopay enrollment (status -> active) once Stripe verifies the mandate",
+      "ownershipEvidence": {
+        "symbol": "complete-autopay-setup",
+        "note": "Enrollment + setup-session id cross-checked before activation."
+      },
+      "stepUpEvidence": {
+        "symbol": "complete-autopay-setup",
+        "note": "No requireSecurityAssurance / AAL2 check before activating recurring bank-debit authority."
+      },
+      "auditEvidence": {
+        "present": true,
+        "note": "Enrollment row's status/activated-at fields are the audit trail."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNPROVED",
+      "classificationReason": "Examined; activates recurring bank-debit authority with no step-up found — the single highest-value row in this inventory.",
+      "fileBlob": "4b0fe8f722f826891f7063f525d8fbe24803f3b9"
+    },
+    {
+      "opId": "PF-PORTAL-CANCEL-AUTOPAY-POST",
+      "file": "src/app/api/private-financing/portal/route.js",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "AUTOPAY_BANK",
+      "actorCohort": "borrower",
+      "mutationTarget": "body.operation === \"cancel-autopay\" (lines ~531-552) — cancels an active bank-autopay enrollment",
+      "ownershipEvidence": {
+        "symbol": "cancel-autopay",
+        "note": "Enrollment looked up by borrower.id before cancellation."
+      },
+      "stepUpEvidence": {
+        "symbol": "cancel-autopay",
+        "note": "No requireSecurityAssurance / AAL2 check before cancellation (lower risk direction than enable, but still unproven)."
+      },
+      "auditEvidence": {
+        "present": true,
+        "note": "Enrollment row's cancelled-at field is the audit trail."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNPROVED",
+      "classificationReason": "Examined; cancels bank-autopay enrollment with no step-up found.",
+      "fileBlob": "4b0fe8f722f826891f7063f525d8fbe24803f3b9"
+    },
+    {
+      "opId": "PROPERTY-HVAC-INVOICE-PROPOSAL-POST",
+      "file": "src/app/api/property-hvac/invoice-proposal/route.js",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "owner",
+      "mutationTarget": "Computes an HVAC invoice proposal — confirmed no insert/update/upsert/rpc call in this file",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "Owner-scoped computation inputs."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "n/a — no persistence."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "providerCapabilityDependency": null,
+      "classification": "NOT_APPLICABLE",
+      "classificationReason": "Proposal/quote computation only — no insert/update/upsert/rpc call found in the file.",
+      "fileBlob": "6e62500faa3e1d05f15ebd582205722cdd993bb3"
+    },
+    {
+      "opId": "RENTAL-1099-EFILE-STATUS-GET",
+      "file": "src/app/api/rental/1099/efile-status/route.js",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "READ_ONLY",
+      "actorCohort": "owner_or_co_owner",
+      "mutationTarget": "Read-only listing/detail.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "effectiveOwnerId-scoped read."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "n/a — GET, no mutation."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "providerCapabilityDependency": null,
+      "classification": "NOT_APPLICABLE",
+      "classificationReason": "GET-only.",
+      "fileBlob": "511344682388cf0d4005f2d4175f1a69611d4f51"
+    },
+    {
+      "opId": "RENTAL-1099-EXPORT-GET",
+      "file": "src/app/api/rental/1099/export/route.js",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "READ_ONLY",
+      "actorCohort": "owner_or_co_owner",
+      "mutationTarget": "Read-only listing/detail.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "effectiveOwnerId-scoped read."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "n/a — GET, no mutation."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "providerCapabilityDependency": null,
+      "classification": "NOT_APPLICABLE",
+      "classificationReason": "GET-only (export).",
+      "fileBlob": "f3fa81e55477f254a69d06ac04664e947924d035"
+    },
+    {
+      "opId": "RENTAL-1099-SUMMARY-GET",
+      "file": "src/app/api/rental/1099/summary/route.js",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "READ_ONLY",
+      "actorCohort": "owner_or_co_owner",
+      "mutationTarget": "Read-only listing/detail.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "effectiveOwnerId-scoped read."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "n/a — GET, no mutation."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "providerCapabilityDependency": null,
+      "classification": "NOT_APPLICABLE",
+      "classificationReason": "GET-only.",
+      "fileBlob": "b35062d866c555404d45388d52fc6eec4f428c90"
+    },
+    {
+      "opId": "RENTAL-BANK-LEDGER-GET",
+      "file": "src/app/api/rental/bank-ledger/route.js",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "READ_ONLY",
+      "actorCohort": "owner_or_co_owner",
+      "mutationTarget": "Read-only listing/detail.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "effectiveOwnerId-scoped read."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "n/a — GET, no mutation."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "providerCapabilityDependency": null,
+      "classification": "NOT_APPLICABLE",
+      "classificationReason": "GET-only.",
+      "fileBlob": "fdc0246aba36e3d577470c3a9bef9f1fd12f6424"
+    },
+    {
+      "opId": "RENTAL-PROPERTY-LEDGER-GET",
+      "file": "src/app/api/rental/property-ledger/route.js",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "READ_ONLY",
+      "actorCohort": "owner_or_co_owner",
+      "mutationTarget": "Read-only listing/detail.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "effectiveOwnerId-scoped read."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "n/a — GET, no mutation."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "providerCapabilityDependency": null,
+      "classification": "NOT_APPLICABLE",
+      "classificationReason": "GET-only.",
+      "fileBlob": "5679eeca4faf4b161690c9ace19806e2e6ba3b70"
+    },
+    {
+      "opId": "RENTAL-TENANT-LEDGER-GET",
+      "file": "src/app/api/rental/tenant-ledger/route.js",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "READ_ONLY",
+      "actorCohort": "owner_or_co_owner",
+      "mutationTarget": "Read-only listing/detail.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "effectiveOwnerId-scoped read."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "n/a — GET, no mutation."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "providerCapabilityDependency": null,
+      "classification": "NOT_APPLICABLE",
+      "classificationReason": "GET-only.",
+      "fileBlob": "e4542e351ad0fc0b97e316b710da819dfb2e15fb"
+    },
+    {
+      "opId": "RENTAL-TENANT-PAYMENTS-ID-GET",
+      "file": "src/app/api/rental/tenant-payments/[id]/route.js",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "READ_ONLY",
+      "actorCohort": "owner_or_co_owner",
+      "mutationTarget": "Read-only listing/detail.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "effectiveOwnerId-scoped read."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "n/a — GET, no mutation."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "providerCapabilityDependency": null,
+      "classification": "NOT_APPLICABLE",
+      "classificationReason": "GET-only (the mutating correction path is /correct, classified separately).",
+      "fileBlob": "77e5e8acca9f9d1a0c8f5bf0df36325ab45fac52"
+    },
+    {
+      "opId": "RENTAL-1099-EFILE-SUBMIT-POST",
+      "file": "src/app/api/rental/1099/efile-submit/route.js",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "owner",
+      "mutationTarget": "Records filing-submission intent only — the file's own comment confirms this route NEVER contacts an e-file partner (stub awaiting Jason's partner/cost approval)",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "Owner-scoped."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "n/a — no partner contact, no funds move; per-filing cost requires a separate not-yet-built approval step."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "providerCapabilityDependency": null,
+      "classification": "NOT_APPLICABLE",
+      "classificationReason": "Stub route — the file's own comment confirms it never contacts a filing partner or spends money.",
+      "fileBlob": "6ff3737a700b1444091d083f327b2d33232b9c72"
+    },
+    {
+      "opId": "RENTAL-1099-FILING-STATUS-POST",
+      "file": "src/app/api/rental/1099/filing-status/route.js",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "owner",
+      "mutationTarget": "Updates filing-status metadata (not a bank/fund field)",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "Owner-scoped update."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "n/a — metadata only, no fund or bank-destination field."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "providerCapabilityDependency": null,
+      "classification": "NOT_APPLICABLE",
+      "classificationReason": "Filing-status metadata update — no bank/fund field involved.",
+      "fileBlob": "2d341fc726bb62e266753e2ac43c109c95d306d7"
+    },
+    {
+      "opId": "RENTAL-1099-PAYER-PROFILE-POST",
+      "file": "src/app/api/rental/1099/payer-profile/route.js",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "owner",
+      "mutationTarget": "Updates payer profile (EIN/business info) — confirmed no bank_account/routing/account_number field in this route",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "Owner-scoped update."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "n/a — no bank field present."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "providerCapabilityDependency": null,
+      "classification": "NOT_APPLICABLE",
+      "classificationReason": "Payer tax-profile update — grepped for bank/routing/account fields; none present.",
+      "fileBlob": "862552a0776667c081700c721eeb3ad28fd22c85"
+    },
+    {
+      "opId": "RENTAL-1099-PAYMENT-ENTRIES-ID-PATCH",
+      "file": "src/app/api/rental/1099/payment-entries/[id]/route.js",
+      "methods": [
+        "PATCH"
+      ],
+      "mutatingMethods": [
+        "PATCH"
+      ],
+      "category": "OTHER",
+      "actorCohort": "owner_or_co_owner",
+      "mutationTarget": "rental_1099_payment_entries — edits a recorded payment-to-vendor amount used for IRS 1099 reporting",
+      "ownershipEvidence": {
+        "symbol": "PATCH",
+        "note": "owner_id: effectiveOwnerId scoping on the update."
+      },
+      "stepUpEvidence": {
+        "symbol": "PATCH",
+        "note": "No requireSecurityAssurance / AAL2 check; only a read_only-role gate (getActiveWorkspaceRole)."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "No dedicated audit row observed for this edit."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNPROVED",
+      "classificationReason": "Examined; edits a tax-reported payment amount with no step-up found.",
+      "fileBlob": "2dd86c9ebff322caf1e10e7c65613fb34dbf6a88"
+    },
+    {
+      "opId": "RENTAL-1099-PAYMENT-ENTRIES-POST",
+      "file": "src/app/api/rental/1099/payment-entries/route.js",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "owner_or_co_owner",
+      "mutationTarget": "rental_1099_payment_entries — creates a recorded payment-to-vendor amount used for IRS 1099 reporting",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "owner_id: effectiveOwnerId on insert."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "No requireSecurityAssurance / AAL2 check; only a read_only-role gate."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNPROVED",
+      "classificationReason": "Examined; creates a tax-reported payment amount with no step-up found.",
+      "fileBlob": "35c95238f65b7088341fbdfce61841af99f48b13"
+    },
+    {
+      "opId": "RENTAL-1099-RECIPIENTS-PROPERTIES",
+      "file": "src/app/api/rental/1099/recipients/[id]/properties/route.js",
+      "methods": [
+        "GET",
+        "POST",
+        "DELETE"
+      ],
+      "mutatingMethods": [
+        "POST",
+        "DELETE"
+      ],
+      "category": "NOT_MONEY",
+      "actorCohort": "owner_or_co_owner",
+      "mutationTarget": "Links/unlinks a 1099 recipient to a property — no bank/fund field",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "owner_id-scoped join-row insert/delete."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "n/a — not money."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "providerCapabilityDependency": null,
+      "classification": "NOT_APPLICABLE",
+      "classificationReason": "Recipient-to-property association only — no bank/fund field.",
+      "fileBlob": "9ca42eb5f41f973d11def980fa68a9791204073e"
+    },
+    {
+      "opId": "RENTAL-1099-RECIPIENTS-ID",
+      "file": "src/app/api/rental/1099/recipients/[id]/route.js",
+      "methods": [
+        "GET",
+        "PATCH",
+        "DELETE"
+      ],
+      "mutatingMethods": [
+        "PATCH",
+        "DELETE"
+      ],
+      "category": "NOT_MONEY",
+      "actorCohort": "owner_or_co_owner",
+      "mutationTarget": "rental_1099_recipients — edits/deletes a payee's tax directory row (encrypted TIN, address); confirmed no bank_account/routing field in RECIPIENT_COLUMNS",
+      "ownershipEvidence": {
+        "symbol": "PATCH",
+        "note": "owner_id-scoped."
+      },
+      "stepUpEvidence": {
+        "symbol": "PATCH",
+        "note": "n/a — holds TIN ciphertext, not a bank/payout destination."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "providerCapabilityDependency": null,
+      "classification": "NOT_APPLICABLE",
+      "classificationReason": "Payee tax-directory edit — grepped RECIPIENT_COLUMNS; no bank/routing/account field present.",
+      "fileBlob": "1f769bf390dc2bdf4c668fee64b5472f9bd3e74d"
+    },
+    {
+      "opId": "RENTAL-1099-RECIPIENTS-POST",
+      "file": "src/app/api/rental/1099/recipients/route.js",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "NOT_MONEY",
+      "actorCohort": "owner_or_co_owner",
+      "mutationTarget": "rental_1099_recipients — creates a payee's tax directory row; confirmed no bank field",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "owner_id-scoped insert."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "n/a — not a bank/fund record."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "providerCapabilityDependency": null,
+      "classification": "NOT_APPLICABLE",
+      "classificationReason": "Payee tax-directory creation — no bank field present.",
+      "fileBlob": "87eab7badfe6cba6c6c32255952e6168c3e782ba"
+    },
+    {
+      "opId": "RENTAL-ADMIN-REVOKE-POST",
+      "file": "src/app/api/rental/admin/revoke/route.js",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "PERMISSION",
+      "actorCohort": "owner_role_manager",
+      "mutationTarget": "rental_revoke_role RPC — revokes a teammate's rental role, not a fund",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "requireRentalRolesManager gate + p_owner_id: effectiveOwnerId."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "No requireSecurityAssurance / AAL2 check before revoking a role."
+      },
+      "auditEvidence": {
+        "present": true,
+        "note": "rental_revoke_role RPC records requestId."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "providerCapabilityDependency": null,
+      "classification": "NOT_APPLICABLE",
+      "classificationReason": "Role revocation — not a money action by this inventory's categories.",
+      "fileBlob": "d6ba37ff67da3d3d58b953c482a0d1f19fac4944"
+    },
+    {
+      "opId": "RENTAL-AUTOPAY-EXECUTE-POST",
+      "file": "src/app/api/rental/autopay/execute/route.js",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "SYSTEM_TRIGGER",
+      "actorCohort": "system_shared_secret",
+      "mutationTarget": "executeAutopayAttempt — executes one scheduled tenant-autopay charge attempt",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "Gated by `Bearer ${RENTAL_AUTOPAY_EXECUTION_SECRET}`, not a user session."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "Step-up is a user-session concept; this route is secret-authenticated with no session to step up."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Delegates to executeAutopayAttempt, not re-verified here."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "providerCapabilityDependency": null,
+      "classification": "NOT_APPLICABLE",
+      "classificationReason": "Shared-secret system trigger — no FORGE user session exists to step up.",
+      "fileBlob": "cc8846a7c02c1f2051d661b30f98433e3afe95f6"
+    },
+    {
+      "opId": "RENTAL-BANK-ACCOUNTS-POST",
+      "file": "src/app/api/rental/bank-accounts/route.js",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "PAYOUT_BANK",
+      "actorCohort": "owner_or_co_owner",
+      "mutationTarget": "financial_accounts + account_balances insert — creates a manual bank-type ledger account for the owner's bank ledger",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "owner_id: effectiveOwnerId on both inserts."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "No requireSecurityAssurance / AAL2 check before creating the bank-type account."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNPROVED",
+      "classificationReason": "Examined; creates a bank-type ledger account with no step-up found.",
+      "fileBlob": "b124a1f86a6d01af0e256f883a5d4fa2a6617e2f"
+    },
+    {
+      "opId": "RENTAL-BANK-DEPOSITS-ID-PATCH",
+      "file": "src/app/api/rental/bank-deposits/[id]/route.js",
+      "methods": [
+        "GET",
+        "PATCH"
+      ],
+      "mutatingMethods": [
+        "PATCH"
+      ],
+      "category": "OTHER",
+      "actorCohort": "owner_or_co_owner",
+      "mutationTarget": "void_bank_deposit RPC — voids a recorded bank deposit",
+      "ownershipEvidence": {
+        "symbol": "PATCH",
+        "note": "p_owner_id: effectiveOwnerId; read_only-role gate via getActiveWorkspaceRole."
+      },
+      "stepUpEvidence": {
+        "symbol": "PATCH",
+        "note": "No requireSecurityAssurance / AAL2 check before voiding the deposit."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNPROVED",
+      "classificationReason": "Examined; voids a bank deposit record with no step-up found.",
+      "fileBlob": "e07f1aa40984b48101eb16c995c9e177acb9a4d7"
+    },
+    {
+      "opId": "RENTAL-BANK-DEPOSITS-POST",
+      "file": "src/app/api/rental/bank-deposits/route.js",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "owner_or_co_owner",
+      "mutationTarget": "record_bank_deposit RPC — records a bank deposit batch from undeposited receipts",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "p_owner_id: effectiveOwnerId; read_only-role gate."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "No requireSecurityAssurance / AAL2 check before the deposit is recorded."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNPROVED",
+      "classificationReason": "Examined; records a real bank deposit with no step-up found.",
+      "fileBlob": "cca9148ad24c3261c86a981026aebcaee3a38aec"
+    },
+    {
+      "opId": "RENTAL-BANK-RECONCILIATIONS-POST",
+      "file": "src/app/api/rental/bank-reconciliations/route.js",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "owner_or_co_owner",
+      "mutationTarget": "Records a bank-reconciliation for the account ledger",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "ownerId: a.effectiveOwnerId; read_only-role gate."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "No requireSecurityAssurance / AAL2 check before the reconciliation is recorded."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNPROVED",
+      "classificationReason": "Examined; records a bank reconciliation with no step-up found.",
+      "fileBlob": "762f31e706a6f15101787cd41b450f9c61ef7c49"
+    },
+    {
+      "opId": "RENTAL-CRON-AUTOPAY-SWEEP-WATCHDOG-GET",
+      "file": "src/app/api/rental/cron/autopay-sweep-watchdog/route.js",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [
+        "GET"
+      ],
+      "category": "SYSTEM_TRIGGER",
+      "actorCohort": "system_shared_secret",
+      "mutationTarget": "Scheduled rental job (autopay sweep watchdog) — charges, fees, or notifications run on a schedule",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Gated by `Bearer ${CRON_SECRET}` header, not a user session."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Step-up is a user-session concept; this route is a scheduler-triggered job authenticated by shared secret."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not independently re-verified this pass."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "providerCapabilityDependency": null,
+      "classification": "NOT_APPLICABLE",
+      "classificationReason": "CRON_SECRET-gated scheduler job — no FORGE user session exists to step up.",
+      "fileBlob": "060597509daa5bb784e1b036709b902dd2eeabe4"
+    },
+    {
+      "opId": "RENTAL-CRON-AUTOPAY-SWEEP-GET",
+      "file": "src/app/api/rental/cron/autopay-sweep/route.js",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [
+        "GET"
+      ],
+      "category": "SYSTEM_TRIGGER",
+      "actorCohort": "system_shared_secret",
+      "mutationTarget": "Scheduled rental job (autopay sweep) — charges, fees, or notifications run on a schedule",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Gated by `Bearer ${CRON_SECRET}` header, not a user session."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Step-up is a user-session concept; this route is a scheduler-triggered job authenticated by shared secret."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not independently re-verified this pass."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "providerCapabilityDependency": null,
+      "classification": "NOT_APPLICABLE",
+      "classificationReason": "CRON_SECRET-gated scheduler job — no FORGE user session exists to step up.",
+      "fileBlob": "9171a52607044255f59866c9b89f489c87e8b9f2"
+    },
+    {
+      "opId": "RENTAL-CRON-GENERATE-CHARGES-GET",
+      "file": "src/app/api/rental/cron/generate-charges/route.js",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [
+        "GET"
+      ],
+      "category": "SYSTEM_TRIGGER",
+      "actorCohort": "system_shared_secret",
+      "mutationTarget": "Scheduled rental job (generate charges) — charges, fees, or notifications run on a schedule",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Gated by `Bearer ${CRON_SECRET}` header, not a user session."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Step-up is a user-session concept; this route is a scheduler-triggered job authenticated by shared secret."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not independently re-verified this pass."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "providerCapabilityDependency": null,
+      "classification": "NOT_APPLICABLE",
+      "classificationReason": "CRON_SECRET-gated scheduler job — no FORGE user session exists to step up.",
+      "fileBlob": "c411c9add833061774cf7d05f04c0d875a1a0b1d"
+    },
+    {
+      "opId": "RENTAL-CRON-LATE-FEE-POSTING-GET",
+      "file": "src/app/api/rental/cron/late-fee-posting/route.js",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [
+        "GET"
+      ],
+      "category": "SYSTEM_TRIGGER",
+      "actorCohort": "system_shared_secret",
+      "mutationTarget": "Scheduled rental job (late fee posting) — charges, fees, or notifications run on a schedule",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Gated by `Bearer ${CRON_SECRET}` header, not a user session."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Step-up is a user-session concept; this route is a scheduler-triggered job authenticated by shared secret."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not independently re-verified this pass."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "providerCapabilityDependency": null,
+      "classification": "NOT_APPLICABLE",
+      "classificationReason": "CRON_SECRET-gated scheduler job — no FORGE user session exists to step up.",
+      "fileBlob": "afa33c72ca31661883c20e445d59bb36f840c3b3"
+    },
+    {
+      "opId": "RENTAL-CRON-OWNER-PAYMENT-NOTIFICATIONS-GET",
+      "file": "src/app/api/rental/cron/owner-payment-notifications/route.js",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [
+        "GET"
+      ],
+      "category": "SYSTEM_TRIGGER",
+      "actorCohort": "system_shared_secret",
+      "mutationTarget": "Scheduled rental job (owner payment notifications) — charges, fees, or notifications run on a schedule",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Gated by `Bearer ${CRON_SECRET}` header, not a user session."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Step-up is a user-session concept; this route is a scheduler-triggered job authenticated by shared secret."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not independently re-verified this pass."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "notificationEvidence": {
+        "present": true,
+        "note": "This route's purpose includes sending notifications/receipts."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "NOT_APPLICABLE",
+      "classificationReason": "CRON_SECRET-gated scheduler job — no FORGE user session exists to step up.",
+      "fileBlob": "7f025b6163777056920aefa2590edd30f66657ef"
+    },
+    {
+      "opId": "RENTAL-CRON-RECEIPT-LEDGER-WATCHDOG-GET",
+      "file": "src/app/api/rental/cron/receipt-ledger-watchdog/route.js",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [
+        "GET"
+      ],
+      "category": "SYSTEM_TRIGGER",
+      "actorCohort": "system_shared_secret",
+      "mutationTarget": "Scheduled rental job (receipt ledger watchdog) — charges, fees, or notifications run on a schedule",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Gated by `Bearer ${CRON_SECRET}` header, not a user session."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Step-up is a user-session concept; this route is a scheduler-triggered job authenticated by shared secret."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not independently re-verified this pass."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "notificationEvidence": {
+        "present": true,
+        "note": "This route's purpose includes sending notifications/receipts."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "NOT_APPLICABLE",
+      "classificationReason": "CRON_SECRET-gated scheduler job — no FORGE user session exists to step up.",
+      "fileBlob": "b635d24836baa914e5c4d4775d5d9c5ac296cec4"
+    },
+    {
+      "opId": "RENTAL-CRON-TENANT-PAYMENT-RECEIPTS-GET",
+      "file": "src/app/api/rental/cron/tenant-payment-receipts/route.js",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [
+        "GET"
+      ],
+      "category": "SYSTEM_TRIGGER",
+      "actorCohort": "system_shared_secret",
+      "mutationTarget": "Scheduled rental job (tenant payment receipts) — charges, fees, or notifications run on a schedule",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Gated by `Bearer ${CRON_SECRET}` header, not a user session."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Step-up is a user-session concept; this route is a scheduler-triggered job authenticated by shared secret."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not independently re-verified this pass."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "notificationEvidence": {
+        "present": true,
+        "note": "This route's purpose includes sending notifications/receipts."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "NOT_APPLICABLE",
+      "classificationReason": "CRON_SECRET-gated scheduler job — no FORGE user session exists to step up.",
+      "fileBlob": "6beefb1bcee1080e57eb4c367f225ed5255d80a2"
+    },
+    {
+      "opId": "RENTAL-INSURANCE-DEPOSIT-CHOICE-POST",
+      "file": "src/app/api/rental/insurance/deposit-choice/route.js",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "owner_or_co_owner",
+      "mutationTarget": "Records a lease's security-deposit handling choice (cash deposit vs. deposit-insurance product)",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "owner_id: authenticated.effectiveOwnerId; lease ownership checked before insert."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "No requireSecurityAssurance / AAL2 check before the deposit-handling choice is recorded."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNPROVED",
+      "classificationReason": "Examined; changes how a real security deposit is handled with no step-up found.",
+      "fileBlob": "6857734dc0332877afa5ebb16b1e045570e582d2"
+    },
+    {
+      "opId": "RENTAL-INSURANCE-PET-DEPOSITS-POST",
+      "file": "src/app/api/rental/insurance/pet-deposits/route.js",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "owner_or_co_owner",
+      "mutationTarget": "Records a pet-deposit fee record for a lease",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "owner_id: authenticated.effectiveOwnerId."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "No requireSecurityAssurance / AAL2 check before the fee record is created."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNPROVED",
+      "classificationReason": "Examined; creates a real deposit-fee record with no step-up found.",
+      "fileBlob": "3e975ded80b81e9f75c1056b0f78226869d6e2f3"
+    },
+    {
+      "opId": "RENTAL-PORTAL-PAYMENT-SESSION-RESUME-POST",
+      "file": "src/app/api/rental/portal/payment-session/resume/route.js",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "EXTERNAL_PAYMENT",
+      "actorCohort": "tenant",
+      "mutationTarget": "Resumes a tenant Stripe Checkout rent-payment session",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "Tenant portal session validated before resume."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "No requireSecurityAssurance / AAL2 check before resuming the payment session."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNPROVED",
+      "classificationReason": "Examined; resumes a real tenant rent-payment session with no step-up found.",
+      "fileBlob": "7c71300d09a4c7c39345fd61babadae4267aa74b"
+    },
+    {
+      "opId": "RENTAL-PORTAL-PAYMENT-SESSION-POST",
+      "file": "src/app/api/rental/portal/payment-session/route.js",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "EXTERNAL_PAYMENT",
+      "actorCohort": "tenant",
+      "mutationTarget": "Creates a tenant Stripe Checkout rent-payment session",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "Tenant portal session validated before session creation."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "No requireSecurityAssurance / AAL2 check before creating the payment session."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "notificationEvidence": {
+        "present": true,
+        "note": "Payment-session flow sends a receipt notification downstream (cron/tenant-payment-receipts)."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNPROVED",
+      "classificationReason": "Examined; creates a real tenant rent-payment session with no step-up found.",
+      "fileBlob": "7ad80d17e18260d70910eb9b4d0da22dc5345527"
+    },
+    {
+      "opId": "RENTAL-RENTEC-PAYMENT-IMPORT-APPROVE-POST",
+      "file": "src/app/api/rental/rentec-payment-import-approve/route.js",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "VENDOR_PAYMENT",
+      "actorCohort": "owner_or_co_owner",
+      "mutationTarget": "Approves a bulk Rentec-migration payment-import batch, posting the imported payment rows to the ledger",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "Owner-scoped."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "No requireSecurityAssurance / AAL2 check before the bulk import is approved and posted."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNPROVED",
+      "classificationReason": "Examined; posts a bulk batch of payment records with no step-up found.",
+      "fileBlob": "e98084177ea073866378c69e2d46836cbbfab0be"
+    },
+    {
+      "opId": "RENTAL-RENTEC-PAYMENT-IMPORT-PREVIEW-POST",
+      "file": "src/app/api/rental/rentec-payment-import-preview/route.js",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "owner_or_co_owner",
+      "mutationTarget": "Computes an import preview only (the mutating step is rentec-payment-import-approve, classified separately)",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "Owner-scoped preview computation."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "n/a — preview only."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "providerCapabilityDependency": null,
+      "classification": "NOT_APPLICABLE",
+      "classificationReason": "Preview-only route paired with rentec-payment-import-approve.",
+      "fileBlob": "01aa75e23548e3cc8184128b935c94bbf543a32f"
+    },
+    {
+      "opId": "RENTAL-STRIPE-ACCOUNT-WEBHOOK-POST",
+      "file": "src/app/api/rental/stripe-account-webhook/route.js",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "SYSTEM_TRIGGER",
+      "actorCohort": "stripe_provider",
+      "mutationTarget": "Stripe Connect account webhook — syncs landlord_payment_accounts status from provider-signed events",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "Verified via `stripe-signature` header + webhook secret, not a FORGE user session."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "No FORGE user session exists on a provider webhook; the control is Stripe signature verification, a different plane than session step-up."
+      },
+      "auditEvidence": {
+        "present": true,
+        "note": "Account status sync is itself the record."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "notificationEvidence": {
+        "present": true,
+        "note": "Status changes can trigger owner notifications."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "NOT_APPLICABLE",
+      "classificationReason": "Provider-signed webhook, not a user-session action — step-up does not apply to this control plane.",
+      "fileBlob": "70fbc4ba02583c2f89738460e79afbe0dff217f7"
+    },
+    {
+      "opId": "RENTAL-STRIPE-ACCOUNT-POST",
+      "file": "src/app/api/rental/stripe-account/route.js",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "PAYOUT_BANK",
+      "actorCohort": "owner",
+      "mutationTarget": "landlord_payment_accounts upsert — creates/starts onboarding for the owner's Stripe Connect payout account (the owner's rent-collection payout destination)",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "owner_id: authenticated.user.id (createAuthenticatedForgeApplication) on the upsert."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "No requireSecurityAssurance / AAL2 check before starting/onboarding a new payout-destination Connect account."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "None observed beyond the account row's own status field."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNPROVED",
+      "classificationReason": "Examined; starts/changes the owner's payout-bank destination account with no step-up found — a high-priority row.",
+      "fileBlob": "73dafb2d06a9bf2226e31487c85c89d075cfb357"
+    },
+    {
+      "opId": "RENTAL-STRIPE-WEBHOOK-POST",
+      "file": "src/app/api/rental/stripe-webhook/route.js",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "SYSTEM_TRIGGER",
+      "actorCohort": "stripe_provider",
+      "mutationTarget": "Stripe payments webhook — posts payment-succeeded/failed events to the ledger from provider-signed events",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "Verified via `stripe-signature` header + webhook secret."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "No FORGE user session exists on a provider webhook — step-up does not apply to this control plane."
+      },
+      "auditEvidence": {
+        "present": true,
+        "note": "Ledger event rows are the record."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "notificationEvidence": {
+        "present": true,
+        "note": "Drives receipt/notification crons."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "NOT_APPLICABLE",
+      "classificationReason": "Provider-signed webhook, not a user-session action.",
+      "fileBlob": "f2912731fe58383269983a5d73884628172991e3"
+    },
+    {
+      "opId": "RENTAL-TENANT-CHARGES-PATCH",
+      "file": "src/app/api/rental/tenant-charges/route.js",
+      "methods": [
+        "GET",
+        "PATCH",
+        "POST"
+      ],
+      "mutatingMethods": [
+        "PATCH",
+        "POST"
+      ],
+      "category": "PAYMENT_CORRECTION",
+      "actorCohort": "owner_or_co_owner",
+      "mutationTarget": "rental_charges — creates/edits a tenant charge amount (drives what autopay/manual payment later collects)",
+      "ownershipEvidence": {
+        "symbol": "PATCH",
+        "note": "owner_id: authenticated.effectiveOwnerId; read_only-role gate."
+      },
+      "stepUpEvidence": {
+        "symbol": "PATCH",
+        "note": "No requireSecurityAssurance / AAL2 check before the charge amount is created/edited."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNPROVED",
+      "classificationReason": "Examined; changes a real charge amount with no step-up found.",
+      "fileBlob": "62f672d43fbcdcc0511408aabcb7891372523f34"
+    },
+    {
+      "opId": "RENTAL-TRANSACTION-ATTACHMENTS",
+      "file": "src/app/api/rental/transaction-attachments/route.js",
+      "methods": [
+        "GET",
+        "POST",
+        "DELETE"
+      ],
+      "mutatingMethods": [
+        "POST",
+        "DELETE"
+      ],
+      "category": "NOT_MONEY",
+      "actorCohort": "owner_or_co_owner",
+      "mutationTarget": "Uploads/removes a receipt/document attachment on a transaction — no amount or bank field",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "Owner-scoped."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "n/a — attachment metadata only."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "providerCapabilityDependency": null,
+      "classification": "NOT_APPLICABLE",
+      "classificationReason": "Attachment CRUD — no amount or bank-destination field.",
+      "fileBlob": "5b85604c6217ea4898a9d42aac0b0cae340915bf"
+    },
+    {
+      "opId": "RENTAL-TENANT-PAYMENTS-CORRECT-POST",
+      "file": "src/app/api/rental/tenant-payments/[id]/correct/route.js",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "PAYMENT_CORRECTION",
+      "actorCohort": "owner_or_co_owner",
+      "mutationTarget": "correct_rental_payment RPC — rewrites amount/date/method/charge fields on a recorded, succeeded tenant payment",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "requireOwnerOrCoOwner gate (getActiveWorkspaceRole); p_owner_id: effectiveOwnerId."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "No requireSecurityAssurance / AAL2 check before correcting a succeeded money fact."
+      },
+      "auditEvidence": {
+        "present": true,
+        "note": "rental_payment_corrections insert with before/after `changes`, corrected_by, reason — a genuine audit trail (role-gated but not step-up-gated)."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNPROVED",
+      "classificationReason": "Examined; strong audit trail and owner/co-owner role gate, but no step-up found — rewrites a posted money fact.",
+      "fileBlob": "11de0ef1616cde9f0654864be91f2dabeb7846e1"
+    },
+    {
+      "opId": "RENTAL-TRANSFERS-POST",
+      "file": "src/app/api/rental/transfers/route.js",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "owner_or_co_owner",
+      "mutationTarget": "create_fund_transfer RPC — moves money between two of the owner's own bank-ledger accounts (two linked financial_events legs)",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "requireTransferRecorder (transfers.record permission) gate; RPC re-validates both accounts are owned by the caller."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "No requireSecurityAssurance / AAL2 check before the transfer posts."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "None observed beyond the two financial_events legs themselves."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNPROVED",
+      "classificationReason": "Examined; moves real money between the owner's accounts with no step-up found.",
+      "fileBlob": "9015c26bc4dd8e1707645472336218c6b34696e0"
+    },
+    {
+      "opId": "RENTAL-VENDOR-BILLS-ID-PATCH",
+      "file": "src/app/api/rental/vendor-bills/[id]/route.js",
+      "methods": [
+        "GET",
+        "PATCH"
+      ],
+      "mutatingMethods": [
+        "PATCH"
+      ],
+      "category": "VENDOR_PAYMENT",
+      "actorCohort": "owner_or_co_owner",
+      "mutationTarget": "rental_vendor_bills — edits a vendor bill's amount_cents/status, which directly determines a future vendor payment amount",
+      "ownershipEvidence": {
+        "symbol": "PATCH",
+        "note": "requireRentalPermission(vendor_bills.manage) gate; owner_id-scoped."
+      },
+      "stepUpEvidence": {
+        "symbol": "PATCH",
+        "note": "No requireSecurityAssurance / AAL2 check before the bill amount is edited."
+      },
+      "auditEvidence": {
+        "present": true,
+        "note": "File extract shows an `audit` token hit; not independently re-verified this pass."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNPROVED",
+      "classificationReason": "Examined; edits a vendor-payable amount with no step-up found.",
+      "fileBlob": "6c6ec0ee747aed4c4e10cd83eefccbb5f65acb87"
+    },
+    {
+      "opId": "RENTAL-VENDOR-BILLS-POST",
+      "file": "src/app/api/rental/vendor-bills/route.js",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "VENDOR_PAYMENT",
+      "actorCohort": "owner_or_co_owner",
+      "mutationTarget": "rental_vendor_bills — creates a vendor bill (amount_cents owed to a vendor, drives future vendor payment)",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "requireRentalPermission(vendor_bills.manage) gate; owner_id-scoped insert."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "No requireSecurityAssurance / AAL2 check before the bill is created."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "None observed on create (PATCH path shows an audit hit)."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNPROVED",
+      "classificationReason": "Examined; creates a vendor-payable amount with no step-up found.",
+      "fileBlob": "e4d9c590cdaeb98e0b03f193c7639ef0fb56bc67"
+    },
+    {
+      "opId": "RENTAL-VENDOR-PAYMENTS-ID-PATCH",
+      "file": "src/app/api/rental/vendor-payments/[id]/route.js",
+      "methods": [
+        "GET",
+        "PATCH"
+      ],
+      "mutatingMethods": [
+        "PATCH"
+      ],
+      "category": "VENDOR_PAYMENT",
+      "actorCohort": "owner_or_co_owner",
+      "mutationTarget": "rental_vendor_payments — edits/voids a recorded vendor payment",
+      "ownershipEvidence": {
+        "symbol": "PATCH",
+        "note": "owner_id-scoped; writer-role check (extract shows `audit` hit too)."
+      },
+      "stepUpEvidence": {
+        "symbol": "PATCH",
+        "note": "No requireSecurityAssurance / AAL2 check before the vendor payment is edited/voided."
+      },
+      "auditEvidence": {
+        "present": true,
+        "note": "Extract shows an `audit` token hit in this file (likely rental_void_audits on void)."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNPROVED",
+      "classificationReason": "Examined; edits/voids a real vendor payment with no step-up found.",
+      "fileBlob": "92a6902fac2d283565ad0868f021f5702513a9f0"
+    },
+    {
+      "opId": "RENTAL-VENDOR-PAYMENTS-REISSUE-POST",
+      "file": "src/app/api/rental/vendor-payments/reissue/route.js",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "VENDOR_PAYMENT",
+      "actorCohort": "owner_or_co_owner",
+      "mutationTarget": "record_vendor_payment RPC (reissue path) — issues a NEW vendor payment linked to a voided original via reissued_from_payment_id; the named proposal category \"vendor payments/reissues\"",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "requireWriter (non-read_only) gate; owner_id-scoped; supersession guard against double-reissue."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "No requireSecurityAssurance / AAL2 check before the reissue payment is recorded."
+      },
+      "auditEvidence": {
+        "present": true,
+        "note": "rental_void_audits insert with action:\"reissue\", reason, actor_id — a genuine audit trail (role-gated, not step-up-gated)."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNPROVED",
+      "classificationReason": "Examined; the named \"vendor payments/reissues\" category — strong audit trail, no step-up.",
+      "fileBlob": "c98d535d41494dba93e8ff6f8cb8c359242b3dc1"
+    },
+    {
+      "opId": "RENTAL-VENDOR-PAYMENTS-POST",
+      "file": "src/app/api/rental/vendor-payments/route.js",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "VENDOR_PAYMENT",
+      "actorCohort": "owner_or_co_owner",
+      "mutationTarget": "record_vendor_payment RPC — records a new check/ACH vendor payment against bills (the named proposal category \"vendor payments\")",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "requireVendorPaymentRecorder (vendor_payments.record permission) gate; owner_id-scoped."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "No requireSecurityAssurance / AAL2 check before the vendor payment is recorded."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "No dedicated audit row on create (reissue/void paths do write rental_void_audits)."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNPROVED",
+      "classificationReason": "Examined; the named \"vendor payments\" category — no step-up found.",
+      "fileBlob": "f737fd5d5616f2626f9e80485b5b7387fe3ef580"
+    },
+    {
+      "opId": "RENTAL-VENDORS-ID",
+      "file": "src/app/api/rental/vendors/[id]/route.js",
+      "methods": [
+        "GET",
+        "DELETE",
+        "PATCH"
+      ],
+      "mutatingMethods": [
+        "DELETE",
+        "PATCH"
+      ],
+      "category": "NOT_MONEY",
+      "actorCohort": "owner_or_co_owner",
+      "mutationTarget": "rental_vendors — edits/deletes vendor directory row; confirmed VENDOR_COLUMNS has no bank_account/routing field (payments reference the OWNER's own bank_account_id, chosen per-payment, never vendor-held bank data)",
+      "ownershipEvidence": {
+        "symbol": "PATCH",
+        "note": "owner_id-scoped; checks bills/payments/receipts/1099-link dependents before delete."
+      },
+      "stepUpEvidence": {
+        "symbol": "PATCH",
+        "note": "n/a — no bank/fund field on the vendor record itself."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "providerCapabilityDependency": null,
+      "classification": "NOT_APPLICABLE",
+      "classificationReason": "Vendor directory CRUD — grepped VENDOR_COLUMNS twice; no bank field present in either list/detail route.",
+      "fileBlob": "ed953ebd388066263be304c973b0c63433f22b79"
+    },
+    {
+      "opId": "RENTAL-VENDORS-POST",
+      "file": "src/app/api/rental/vendors/route.js",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "NOT_MONEY",
+      "actorCohort": "owner_or_co_owner",
+      "mutationTarget": "rental_vendors — creates vendor directory row; no bank field",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "owner_id-scoped insert."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "n/a — no bank/fund field."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "providerCapabilityDependency": null,
+      "classification": "NOT_APPLICABLE",
+      "classificationReason": "Vendor directory creation — no bank field present.",
+      "fileBlob": "ad3904522635988beb158957b2e3e0b0774e8a3f"
+    },
+    {
+      "opId": "STRIPE-FC-COMPLETE-POST",
+      "file": "src/app/api/stripe/financial-connections/complete/route.ts",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "PAYOUT_BANK",
+      "actorCohort": "owner",
+      "mutationTarget": "persistenceService.persist + financialAccountImportService — durably persists a linked bank account (Stripe Financial Connections) and subscribes it for data refresh",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "completeFinancialConnectionsSession re-verifies the session belongs to this owner's own platform Stripe Customer server-side before any persistence — anti-spoofing boundary per the file's own comment."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "No requireSecurityAssurance / AAL2 check before persisting the new linked bank account."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "No execution-history row on complete (contrast: disconnect, in the same family, does write one)."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNPROVED",
+      "classificationReason": "Examined; links a real bank account to the owner's workspace with no step-up found.",
+      "fileBlob": "fffe7fb9a0d08f6eb3d5fc88fe6ed339697e7a20"
+    },
+    {
+      "opId": "STRIPE-FC-DISCONNECT-POST",
+      "file": "src/app/api/stripe/financial-connections/disconnect/route.ts",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "PAYOUT_BANK",
+      "actorCohort": "owner",
+      "mutationTarget": "connectionRepository.save (status -> disconnected) + connectionExecutionHistoryRepository.save — disconnects a linked bank account",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "RLS (has_workspace_access) scopes connectionRepository.getById; explicit provider-type check as defense-in-depth."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "No requireSecurityAssurance / AAL2 check before disconnecting the linked bank account."
+      },
+      "auditEvidence": {
+        "present": true,
+        "note": "connectionExecutionHistoryRepository.save records actorUserId separately from ownerId — a genuine audit trail."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "None observed."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNPROVED",
+      "classificationReason": "Examined; has a real audit trail but no step-up — disconnects a linked bank account.",
+      "fileBlob": "d0c34d9b239b1608562c021a752d1da3b25a572a"
+    },
+    {
+      "opId": "STRIPE-FC-SESSION-POST",
+      "file": "src/app/api/stripe/financial-connections/session/route.ts",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "owner",
+      "mutationTarget": "Starts a Stripe Financial Connections hosted session only — no financial_accounts/connection row is persisted until /complete runs",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "Owner-scoped session start."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "n/a — no persistence; the mutating step is /complete, classified separately."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "providerCapabilityDependency": null,
+      "classification": "NOT_APPLICABLE",
+      "classificationReason": "Session-start precursor with no persistence; the actual bank-link mutation is /complete, classified separately.",
+      "fileBlob": "2a9fc1412176991dae66535b0f1f8a54af30ff8d"
+    },
+    {
+      "opId": "STRIPE-FC-WEBHOOK-POST",
+      "file": "src/app/api/stripe/financial-connections/webhook/route.js",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "SYSTEM_TRIGGER",
+      "actorCohort": "stripe_provider",
+      "mutationTarget": "Stripe Financial Connections webhook — syncs linked-account status from provider-signed events",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "Verified via `stripe-signature` header + webhook secret."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "No FORGE user session exists on a provider webhook — step-up does not apply to this control plane."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not independently re-verified this pass."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "providerCapabilityDependency": null,
+      "classification": "NOT_APPLICABLE",
+      "classificationReason": "Provider-signed webhook, not a user-session action.",
+      "fileBlob": "cd0d7147887bc24fe4258f9b6762e170199a933d"
+    },
+    {
+      "opId": "WORK-PACKAGES-FIELD-REDLINE-RECONCILE-POST",
+      "file": "src/app/api/work-packages/[packageId]/drawings/[drawingId]/field-redlines/[fieldRedlineId]/reconcile/route.js",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "NOT_MONEY",
+      "actorCohort": "work_package_member",
+      "mutationTarget": "reconcileFieldRedline — reconciles an industrial-planner drawing field-redline; unrelated to money (matched the discovery keyword list only via the word \"reconcile\")",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "requirePackageScope(auth, packageId) gate; workAuth session."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "n/a — not a money action."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "n/a"
+      },
+      "providerCapabilityDependency": null,
+      "classification": "NOT_APPLICABLE",
+      "classificationReason": "Industrial-planner drawing field-redline reconciliation — no financial consequence; only matched the discovery keyword \"reconcile\".",
+      "fileBlob": "8b49a7d8bc3f16a15fb6c6bca046fe989136ef99"
+    }
+  ]
+}

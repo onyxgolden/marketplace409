@@ -23,6 +23,7 @@
     "forge:self-heal": "node scripts/engineering-brain/patch/runSelfHealCli.mjs",
     "forge:self-heal:nightly": "node scripts/engineering-brain/patch/runNightlySelfHealCli.mjs",
     "security:collect-status": "node scripts/forge-security/collectMachineStatus.mjs",
+    "security:surface-inventory": "node tools/security-surface-inventory/check.mjs",
     "forge:docs:drift": "node scripts/engineering-brain/docs/runDocDriftCli.mjs",
     "forge:docs:drift:nightly": "node scripts/engineering-brain/docs/runNightlyDocDriftCli.mjs",
     "forge:brain:validate-manifest": "node scripts/engineering-brain/validateProductionManifest.mjs",
