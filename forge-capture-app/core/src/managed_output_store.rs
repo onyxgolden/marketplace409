@@ -2522,6 +2522,142 @@ pub fn preview_output_path_with_timeouts(
     Ok(path)
 }
 
+// Test-only hook fired by `read_verified_output_bytes_with_timeouts`
+// at the exact point between the access gate succeeding and this
+// function's own `std::fs::read` of the destination — the window fix
+// round 32 (P1) closes. Lets a test deterministically simulate a
+// replacement/mutation landing in that window without real threads.
+#[cfg(test)]
+thread_local! {
+    static READ_VERIFIED_OUTPUT_BYTES_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+fn set_read_verified_output_bytes_test_hook(hook: impl FnOnce() + 'static) {
+    READ_VERIFIED_OUTPUT_BYTES_TEST_HOOK.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+}
+
+/// Read a managed output's bytes under the SAME presenter+registry
+/// locks that gate access, with the actual read performed INSIDE that
+/// lock scope and the bytes just read re-hashed against the row's
+/// authorized content hash before they are returned.
+///
+/// Fix round 32 (P1, FR31 review): [`preview_output_path`] does every
+/// gate check — including its own live `sha256_file_hex` of the
+/// destination — under the presenter+registry locks, then returns a
+/// bare `PathBuf` after those locks are dropped at function return. A
+/// caller that then does its own separate `std::fs::read(&path)` (as
+/// `read_narration_take_from_store` did) reads with NO lock held and
+/// no further verification: a replacement or mutation of the
+/// destination landing in that window is served as if it were the
+/// authorized bytes. This function closes that window by never
+/// releasing the gate's locks before the read happens, and by binding
+/// the RETURNED bytes themselves to the authorized hash — not a
+/// second, separate disk read/hash of the path, which would just move
+/// the race rather than close it — so even a mutation this function
+/// cannot itself prevent (a writer that does not honor the lock) is
+/// still caught and refused rather than silently served.
+pub fn read_verified_output_bytes(root: &Path, kind: &str, row_id: &str) -> Result<Vec<u8>, String> {
+    read_verified_output_bytes_with_timeouts(
+        root,
+        kind,
+        row_id,
+        std::time::Duration::from_secs(crate::narration::PRESENTER_LOCK_TIMEOUT_SECS),
+        REGISTRY_LOCK_TIMEOUT,
+    )
+}
+
+/// The timeout-parameterized core of [`read_verified_output_bytes`]:
+/// production callers use the defaults; tests prove the fail-closed
+/// contention with short timeouts instead of waiting them out.
+pub fn read_verified_output_bytes_with_timeouts(
+    root: &Path,
+    kind: &str,
+    row_id: &str,
+    presenter_timeout: std::time::Duration,
+    registry_timeout: std::time::Duration,
+) -> Result<Vec<u8>, String> {
+    if kind != "job" && kind != "pptx" {
+        return Err(format!("unknown kind {kind:?}"));
+    }
+    // Hint read (unlocked): learn which presenter lock to take. Never
+    // trusted for the decision — everything below re-reads and
+    // revalidates under both locks, exactly as preview_output_path does.
+    let hint_doc = read_registry(root)?;
+    let hint_row = find_row(&hint_doc, kind, row_id)
+        .ok_or_else(|| format!("no registry row for ({kind}, {row_id})"))?;
+    let presenter_id = hint_row
+        .get("presenter_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if presenter_id.is_empty() {
+        return Err(format!(
+            "registry row for ({kind}, {row_id}) has no presenter — refusing read"
+        ));
+    }
+    let _plock = crate::narration::acquire_presenter_lock_with_timeout(
+        root,
+        presenter_id,
+        presenter_timeout,
+    )?;
+    let _rlock = acquire_registry_lock_with_timeout(root, registry_timeout)?;
+    let (allowed, reason) = check_access_locked(root, kind, row_id);
+    if !allowed {
+        return Err(format!(
+            "managed-output access denied for ({kind}, {row_id}): {reason}"
+        ));
+    }
+    let doc = read_registry(root)?;
+    let row = find_row(&doc, kind, row_id)
+        .ok_or_else(|| format!("no registry row for ({kind}, {row_id})"))?;
+    if row.get("presenter_id").and_then(|v| v.as_str()) != Some(presenter_id) {
+        return Err(format!(
+            "registry row presenter changed during the read gate for ({kind}, {row_id}) — refusing read"
+        ));
+    }
+    let version = doc
+        .get("version")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(REGISTRY_SCHEMA_VERSION);
+    let expected_hash = row_content_hash(row, version);
+    let destination = row
+        .get("destination")
+        .or_else(|| row.get("output_file"))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| format!("registry row for ({kind}, {row_id}) has no destination"))?;
+    let path = validate_owned_destination(
+        root,
+        destination,
+        kind,
+        row_id,
+        row.get("project_id").and_then(|v| v.as_str()),
+    )?;
+    if !path.is_file() {
+        return Err(format!(
+            "managed output for ({kind}, {row_id}) is not a live file: {}",
+            path.display()
+        ));
+    }
+    #[cfg(test)]
+    READ_VERIFIED_OUTPUT_BYTES_TEST_HOOK.with(|h| {
+        if let Some(hook) = h.borrow_mut().take() {
+            hook();
+        }
+    });
+    // The read happens HERE, still inside the lock scope held by
+    // `_plock`/`_rlock` above: nothing in this function drops them
+    // before the bytes are in hand.
+    let bytes = std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let live_hash = sha256_hex(&bytes);
+    if Some(live_hash.as_str()) != expected_hash.as_deref() {
+        return Err(format!(
+            "managed output for ({kind}, {row_id}) bytes changed during the read gate — refusing to serve"
+        ));
+    }
+    Ok(bytes)
+}
+
 /// Whether a registered output may be accessed. Allowed ONLY when the
 /// registry row is active; the row's transaction names a COMMITTED
 /// intent whose EVERY identity field matches the row (kind/id/
@@ -6940,6 +7076,85 @@ mod tests {
         write_registry(&root, &doc).unwrap();
         let err = preview_output_path(&root, "job", "job-a").unwrap_err();
         assert!(err.contains("denied"), "unpublished row must deny, got {err}");
+    }
+
+    // --- FR32: P1 read_verified_output_bytes binds returned bytes to the
+    // authorized hash, with the read performed inside the gate's own lock
+    // scope (TOCTOU between preview_output_path's gate and a caller's own
+    // separate std::fs::read) --------------------------------------------
+
+    #[test]
+    fn fr32_read_verified_output_bytes_returns_the_committed_bytes() {
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        committed_pptx_as(&root, "take-ok", "tyler-welch", &auth);
+        let wav = root
+            .join("PptxVideos")
+            .join("proj-a")
+            .join("takes")
+            .join("take-ok.wav");
+        let expected = fs::read(&wav).unwrap();
+        let got = read_verified_output_bytes(&root, "pptx", "take-ok").unwrap();
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn fr32_read_verified_output_bytes_denies_same_as_preview_output_path() {
+        // Same gate, same denial — an unpublished row is refused
+        // identically whether the caller asks for the path or the bytes.
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        committed_job_as(&root, "job-a", "tyler-welch", &auth);
+        let mut doc = read_registry(&root).unwrap();
+        for r in doc["outputs"].as_array_mut().unwrap().iter_mut() {
+            if r.get("id").and_then(|v| v.as_str()) == Some("job-a") {
+                r["status"] = serde_json::Value::String("consent_revoked".to_string());
+            }
+        }
+        write_registry(&root, &doc).unwrap();
+        assert!(preview_output_path(&root, "job", "job-a").is_err());
+        let err = read_verified_output_bytes(&root, "job", "job-a").unwrap_err();
+        assert!(err.contains("denied"), "unpublished row must deny, got {err}");
+    }
+
+    #[test]
+    fn fr32_read_verified_output_bytes_rejects_post_gate_replacement() {
+        // The exact FR31-review counterexample: a replacement/mutation of
+        // the destination landing AFTER the access gate's own live-hash
+        // check has already passed, but BEFORE the bytes are actually
+        // read, must not be served as the authorized content. The test
+        // hook fires at that precise point (deterministically, no real
+        // threads needed) -- this is the window `preview_output_path` +
+        // a caller's separate `std::fs::read` left open, which this
+        // function must not reopen.
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        committed_pptx_as(&root, "take-race", "tyler-welch", &auth);
+        let wav = root
+            .join("PptxVideos")
+            .join("proj-a")
+            .join("takes")
+            .join("take-race.wav");
+        set_read_verified_output_bytes_test_hook(move || {
+            fs::write(&wav, b"attacker-controlled replacement bytes").unwrap();
+        });
+        let err = read_verified_output_bytes(&root, "pptx", "take-race").unwrap_err();
+        assert!(
+            err.contains("changed"),
+            "post-gate replacement must be refused, got {err}"
+        );
+    }
+
+    #[test]
+    fn fr32_read_verified_output_bytes_unmutated_path_still_succeeds_after_hook_cleared() {
+        // The hook is a one-shot (`take()`): confirm a prior test's hook
+        // registration cannot leak into an unrelated read and that a
+        // normal, unmutated read still succeeds through the same
+        // function the race test exercises.
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        committed_pptx_as(&root, "take-clean", "tyler-welch", &auth);
+        assert!(read_verified_output_bytes(&root, "pptx", "take-clean").is_ok());
     }
 
     // --- FR3: P1.1 acceptance audit binds the actual decision ----------

@@ -353,6 +353,135 @@ describe("errors and natural end", () => {
   });
 });
 
+describe("FR32 P1-1: view-exit stop() invalidates in-flight playback", () => {
+  // The Back/view-exit handler calls stop() while the PROJECT stays
+  // open (isProjectStillOpen keeps returning true) -- only the
+  // generation guard can invalidate a request already in flight when
+  // that happens. Before the fix, stop() touched only `current`, never
+  // `generation`, so a pending IPC read or a pending audio.play() that
+  // started before the exit could still complete, pass isCurrent(),
+  // and install/play audio after the view was gone.
+
+  it("stop() during a pending IPC read: the later response is ignored-stale, never creates an Audio, never caches", async () => {
+    const h = makeHarness();
+    const e = events();
+    const p = h.controller.playOrPause({
+      projectId: "p1", stepId: "s1", attemptId: "a1", isProjectStillOpen: alwaysOpen, ...e,
+    });
+    await flush();
+    expect(h.invokeCalls).toHaveLength(1);
+
+    h.controller.stop(); // simulated view-exit; project stays open
+
+    h.pending[0].resolve("blob:take-1");
+    const outcome = await p;
+    await flush();
+    expect(outcome).toBe("ignored-stale");
+    expect(h.audios).toHaveLength(0); // no audio ever becomes current/audible
+    expect(h.revoked).toContain("blob:take-1");
+    expect(e.calls.play).toBe(0);
+    expect(h.controller.isPlaying("p1", "s1", "a1")).toBe(false);
+  });
+
+  it("stop() during a pending audio.play(): the later resolution is paused and dropped, never audible", async () => {
+    const h = makeHarness();
+    const e = events();
+    const p = h.controller.playOrPause({
+      projectId: "p1", stepId: "s1", attemptId: "a1", isProjectStillOpen: alwaysOpen, ...e,
+    });
+    await flush();
+    h.pending[0].resolve("blob:take-1");
+    await flush(); // Audio created, audio.play() now pending
+
+    h.controller.stop(); // simulated view-exit; project stays open
+
+    h.audios[0].resolvePlay();
+    const outcome = await p;
+    await flush();
+    expect(outcome).toBe("ignored-stale");
+    expect(h.audios[0].paused).toBe(true); // never left audible
+    expect(e.calls.play).toBe(0);
+    expect(h.controller.isPlaying("p1", "s1", "a1")).toBe(false);
+  });
+});
+
+describe("FR32 P2: stale media events are gated on live audio identity", () => {
+  // play/pause/ended/error listeners must not mutate UI state for an
+  // Audio object that is no longer `current` -- a superseded or
+  // stopped player can still fire a delayed native event.
+
+  it("a delayed 'play' event from a superseded player must not fire onPlay", async () => {
+    const h = makeHarness();
+    const eOld = events();
+    const pOld = h.controller.playOrPause({
+      projectId: "p1", stepId: "s1", attemptId: "a1", isProjectStillOpen: alwaysOpen, ...eOld,
+    });
+    await flush();
+    h.pending[0].resolve("blob:take-1");
+    await flush();
+    h.audios[0].resolvePlay();
+    await pOld;
+
+    // Start a different take -- this pauses+drops the old player.
+    const pNew = h.controller.playOrPause({
+      projectId: "p1", stepId: "s2", attemptId: "a1", isProjectStillOpen: alwaysOpen, ...events(),
+    });
+    await flush();
+    h.pending[1].resolve("blob:take-2");
+    await flush();
+    h.audios[1].resolvePlay();
+    await pNew;
+
+    const oldPlayCountBefore = eOld.calls.play;
+    h.audios[0].fire("play"); // old, no-longer-current player fires a delayed native event
+    expect(eOld.calls.play).toBe(oldPlayCountBefore); // unchanged
+  });
+
+  it("a delayed 'error'/'ended' event after stop() must not fire the stale callbacks", async () => {
+    const h = makeHarness();
+    const e = events();
+    const p = h.controller.playOrPause({
+      projectId: "p1", stepId: "s1", attemptId: "a1", isProjectStillOpen: alwaysOpen, ...e,
+    });
+    await flush();
+    h.pending[0].resolve("blob:take-1");
+    await flush();
+    h.audios[0].resolvePlay();
+    await p;
+
+    h.controller.stop();
+    h.audios[0].fire("error");
+    h.audios[0].fire("ended");
+    expect(e.calls.error).toHaveLength(0);
+    expect(e.calls.ended).toBe(0);
+  });
+
+  it("a delayed 'ended' event after a newer request supersedes it must not fire the old onEnded", async () => {
+    const h = makeHarness();
+    const eOld = events();
+    const pOld = h.controller.playOrPause({
+      projectId: "p1", stepId: "s1", attemptId: "a1", isProjectStillOpen: alwaysOpen, ...eOld,
+    });
+    await flush();
+    h.pending[0].resolve("blob:take-1");
+    await flush();
+    h.audios[0].resolvePlay();
+    await pOld;
+
+    const pNew = h.controller.playOrPause({
+      projectId: "p1", stepId: "s2", attemptId: "a1", isProjectStillOpen: alwaysOpen, ...events(),
+    });
+    await flush();
+    h.pending[1].resolve("blob:take-2");
+    await flush();
+    h.audios[1].resolvePlay();
+    await pNew;
+
+    h.audios[0].fire("ended"); // the superseded player's own delayed natural end
+    expect(eOld.calls.ended).toBe(0);
+  });
+});
+
 describe("project-scoped cache keys and reset()/stop()", () => {
   it("the same stepId/attemptId under two different projects never collide", async () => {
     const h = makeHarness();

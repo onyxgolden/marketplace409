@@ -2593,14 +2593,25 @@ pub fn pptx_video_read_narration_take(
 /// the caller's claim exactly (never inferred, never a different row
 /// with the same attempt id under another project/step), then reads
 /// the bytes from the store's own validated, contained, live-hash- and
-/// authorization-verified path
-/// (`forge_capture_core::managed_output_store::preview_output_path`) --
-/// the same authority `check_access`/`preview_output_path` already hold
-/// every other managed-output read to. A caller cannot use this to read
-/// an unregistered file, a non-committed or revoked take, a take whose
-/// bytes or authorization no longer verify, or a path that escapes the
-/// project's owned PptxVideos tree via a reparse point at the final
-/// leaf.
+/// authorization-verified path, with the actual read itself performed
+/// under the SAME locks that gate access
+/// (`forge_capture_core::managed_output_store::read_verified_output_bytes`)
+/// -- the same authority `check_access`/`preview_output_path` already
+/// hold every other managed-output read to. A caller cannot use this to
+/// read an unregistered file, a non-committed or revoked take, a take
+/// whose bytes or authorization no longer verify, or a path that
+/// escapes the project's owned PptxVideos tree via a reparse point at
+/// the final leaf.
+///
+/// Fix round 32 (P1, FR31 review): this used to call
+/// `preview_output_path` (gate + live hash check under the presenter
+/// and registry locks), drop those locks at that call's return, and
+/// only THEN do its own separate `std::fs::read(&path)` with no lock
+/// held and no further verification -- a replacement/mutation of the
+/// destination landing in that window was served as if it were the
+/// authorized bytes. `read_verified_output_bytes` never releases the
+/// gate's locks before reading, and re-hashes the exact bytes it
+/// returns against the row's authorized content hash.
 fn read_narration_take_from_store(
     narration_root: &Path,
     project_id: &str,
@@ -2621,10 +2632,12 @@ fn read_narration_take_from_store(
             "narration take is not registered under the requested project/step".to_string(),
         );
     }
-    let path =
-        forge_capture_core::managed_output_store::preview_output_path(narration_root, "pptx", &attempt_id)
-            .map_err(|e| format!("cannot verify narration take: {e}"))?;
-    std::fs::read(&path).map_err(|e| format!("cannot read the staged narration take: {e}"))
+    forge_capture_core::managed_output_store::read_verified_output_bytes(
+        narration_root,
+        "pptx",
+        &attempt_id,
+    )
+    .map_err(|e| format!("cannot verify narration take: {e}"))
 }
 
 /// Consent-aware voice picker (brief §Slice 3): lists every enrolled

@@ -19,23 +19,46 @@
 //   `audio.play()` itself, so navigating away WHILE playback was
 //   starting left a stale take audible.
 //
+// Fix round 32 (P1/P2, FR31 review): two gaps in that generation guard
+// itself:
+// - `stop()` only paused/dropped `current` -- it never bumped
+//   `generation`. The Back/view-exit handler calls `stop()` while the
+//   PROJECT stays open (`isProjectStillOpen()` keeps returning true),
+//   so a pending IPC read or a pending `audio.play()` that started
+//   before the exit could still pass `isCurrent()` after it and
+//   install/play audio on a surface the user had already left. `stop()`
+//   now bumps `generation` too, so every in-flight request started
+//   before it is invalidated exactly like a project close -- the
+//   cached URL map is untouched, per the design rule below.
+// - The `play`/`pause`/`ended`/`error` listeners called their UI
+//   callback unconditionally, keyed only to the closure that created
+//   them -- a superseded or stopped Audio object delivering one of
+//   these natively (often asynchronously) after a newer request or a
+//   stop() could still mutate live UI state. Every listener now checks
+//   that its own Audio instance is still `current` before calling its
+//   callback.
+//
 // Design rules (mirrors preview-controller.js):
 // - Every `playOrPause` call captures a generation AND the owning
 //   project id (via `isProjectStillOpen`) at start, and re-checks BOTH
 //   after every await. A stale completion is dropped silently -- never
 //   cached, never installed as the current player.
-// - `stop()` pauses and drops the current player without touching the
-//   cache (leaving the narration view, switching steps within the same
-//   project).
+// - `stop()` pauses and drops the current player AND invalidates every
+//   in-flight generation, without touching the cache (leaving the
+//   narration view, switching steps within the same project).
 // - `reset()` stops, revokes every cached take URL, and bumps the
-//   generation (project close/switch) -- a stale resolve from before
-//   reset can never reinsert bytes into the map a new project now uses.
+//   generation again (project close/switch) -- a stale resolve from
+//   before reset can never reinsert bytes into the map a new project
+//   now uses.
 // - Cache keys carry the owning project id, never just step+attempt,
 //   so two different projects can never collide under the same key.
 // - Cached bytes are never served without first going through the
 //   injected `invoke` at least once per key -- this controller adds no
 //   second access path around the IPC command's own take-access
 //   authority (`pptx_video_read_narration_take`).
+// - A media event listener only acts while its Audio is still
+//   identically `current` -- a delayed/superseded native event can
+//   never reach the UI callbacks.
 
 /**
  * @param {object} deps
@@ -59,10 +82,14 @@ export function createTakePlaybackController({ invoke, createAudio, revokeObject
     return `${projectId}\u0000${stepId}\u0000${attemptId}`;
   }
 
-  /** Pause and drop the current player, if any. Never touches the
-   * cache -- safe to call on every step switch within the same
-   * project. */
+  /** Pause and drop the current player, if any, and invalidate every
+   * in-flight generation (fix round 32, P1: a pending IPC read or a
+   * pending audio.play() started before this call must never
+   * complete into "current" after it). Never touches the cache --
+   * safe to call on every step switch, or on view-exit, within the
+   * same project. */
   function stop() {
+    generation++;
     if (current) {
       try {
         current.audio.pause();
@@ -148,10 +175,17 @@ export function createTakePlaybackController({ invoke, createAudio, revokeObject
     }
 
     const audio = createAudio(url);
-    audio.addEventListener("play", () => onPlay && onPlay(audio));
-    audio.addEventListener("pause", () => onPause && onPause(audio));
-    audio.addEventListener("ended", () => onEnded && onEnded(audio));
-    audio.addEventListener("error", () => onError && onError(audio));
+    // Fix round 32 (P2, FR31 review): gate every native media event on
+    // this exact Audio instance still being the live `current` player
+    // -- a superseded (new request started) or stopped (stop()/reset()
+    // called) player can still deliver one of these, often
+    // asynchronously, and must never be allowed to mutate UI state it
+    // no longer owns.
+    const isLive = () => !!current && current.audio === audio;
+    audio.addEventListener("play", () => isLive() && onPlay && onPlay(audio));
+    audio.addEventListener("pause", () => isLive() && onPause && onPause(audio));
+    audio.addEventListener("ended", () => isLive() && onEnded && onEnded(audio));
+    audio.addEventListener("error", () => isLive() && onError && onError(audio));
     current = { audio, key };
     try {
       await audio.play();
