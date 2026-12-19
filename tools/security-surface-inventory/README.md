@@ -9,10 +9,13 @@ Fixed for three P1s from the 2026-12-18 ChatGPT review
 see "What changed in the 2026-12-18 fix round" below — then for the one remaining P1
 ("keyword-boundary completeness") from that fix round's own re-review
 (`results/chatgpt/row164-security-surface-inventory-fixround1-rereview-2026-12-18.md`) — see
-"What changed in the fix-round-2 pass" below — and then for three further completeness P1s from
+"What changed in the fix-round-2 pass" below — then for three further completeness P1s from
 fix-round-2's own re-review
 (`results/chatgpt/row164-security-surface-inventory-fixround2-review-2026-12-19.md`) — see
-"What changed in the fix-round-3 pass" below.
+"What changed in the fix-round-3 pass" below — and then for two further P1s plus an evidence-
+fidelity correction from fix-round-3's own re-review
+(`results/chatgpt/row164-security-surface-inventory-fixround3-review-2026-12-19.md`) — see
+"What changed in the fix-round-4 pass" below.
 
 This tool **never** changes auth policy, sessions, bank data, migrations, schedulers, hooks,
 queues, deployments, or production. It only reads git objects and `registry.json`/`capabilities.json`,
@@ -105,13 +108,20 @@ Muse's three 2026-12-11 conditions in `AGENT-PROPOSALS.md` row 164.
 
 `check.mjs` enumerates **every** `route.js`/`route.ts` file under `src/app/api` at the subject
 commit (`totalRouteFilesAtSubject` in the receipt — 466 at this pin) — that is the reproducible
-full denominator row164 P1-1 required. A file is **sensitive** (and therefore must have at least
-one registry row, or a future reviewed exclusion) when either:
+full denominator row164 P1-1 required. **As of fix-round-4, EVERY one of those 466 files requires
+an explicit registry row** (`UNKNOWN` always acceptable) — `discoverRouteSurface`'s
+`allRouteFiles` is wired directly into `checkDiscoveryCoverage`'s `discovered` set (see "GET-only
+is not proof of read-only" below for why `sensitive`/the two structural signals stopped being
+sufficient gates on their own). `sensitive` is still computed and still means exactly what it did
+before — a file is sensitive when either:
 
 - its **path** contains a discovery-keyword stem, or
 - one of its **tokens** does — a token is a call name (`.someMethod(`) or a single-identifier
   quoted string (an RPC name, a table/column name, an `operation`-discriminant string), never
   free-form prose/comments/human-readable error-message text.
+
+— but it is now purely informational triage metadata, reported per-file and rolled up in the
+receipt (`sensitiveRouteFileCount`), rather than deciding which files are REQUIRED to have a row.
 
 Path-only matching is what the first review round shipped, and it missed real money operations
 whose file name doesn't name the money concept even though the code inside does: a tenant-portal
@@ -196,7 +206,29 @@ an unreviewed finding into a default `NOT_APPLICABLE`:
    needed one row per discriminant, same as the existing operation-granularity rule). Fix-round-3
    added 141 more files via the broadened `stateChangingSignal` boundary (141 rows — none of the
    141 needed discriminant-splitting). All 233 total rows from both rounds are classified
-   `UNKNOWN` ("not yet examined" — never a manufactured `NOT_APPLICABLE`).
+   `UNKNOWN` ("not yet examined" — never a manufactured `NOT_APPLICABLE`). **As of fix-round-4,
+   neither signal is the inclusion gate any more** — see the next item.
+
+1b. **GET-only is not proof of read-only (fix-round-4).** Fix-round-3's own re-review
+    (2026-12-19) found `stateChangingSignal` still not conservative enough to be the thing that
+    GATES inclusion: `src/app/api/forge/scheduling/[projectId]/cost-rollup/route.js` (and four
+    sibling GET routes under the same prefix — `evm-dcma`, `export/project-xml`, `export/xer`,
+    `level-resources`) export only `GET`, contain no `.insert(`/`.update(`/etc. call of their own,
+    and still perform a real write: they call `computeAndPersistCpm`, an IMPORTED helper
+    (`scheduleProjectAssembly.js`) whose own source runs
+    `schedule_blocks.update(...).eq("owner_id", ...).eq("id", ...)`. Neither `mutationSignal` nor
+    `stateChangingSignal` can ever see this — both look only at the route FILE's own text, and
+    this write lives entirely in an imported module. No per-file heuristic signal can be made
+    conservative enough to rule this out in general (a write can always be one import away). The
+    fix accordingly stops trying to heuristically GATE the requirement at all:
+    `discoverRouteSurface`'s `allRouteFiles` (the full, unconditional route-file denominator — see
+    "Discovery" above) is wired directly into `checkDiscoveryCoverage`, so every one of the 466
+    route files requires an explicit disposition regardless of `sensitive`/`mutationSignal`/
+    `stateChangingSignal`. This fix round added the remaining 69 files that were outside every
+    prior coverage requirement — all 69 are GET-only — as `UNKNOWN` rows (511 total route rows, up
+    from 442; none needed discriminant-splitting). `checkMutationCoverage` is kept for its more
+    specific error message on the structural-signal subset, but is now strictly redundant with the
+    broader rule.
 
 2. **Directly-callable relevant RPC entry points** (`lib/discoverRpc.mjs`). Supabase/PostgREST
    exposes every SQL function with EXECUTE reachable by `anon`/`authenticated` at
@@ -237,27 +269,67 @@ an unreviewed finding into a default `NOT_APPLICABLE`:
      confidently `"revoked"`; `"unknown"` or `"granted"` for either keeps it included —
      over-inclusion is the safe failure mode, never the reverse.
 
-   101 functions now require disposition (up from 41): 60 new rows this round (34 of them
-   previously excluded only by route usage; 26 of them have no explicit grant/revoke naming
-   `anon`/`authenticated` at all and are included solely because that state is unresolved). The
-   remainder needs an `rpc-registry.json` row — `checkRpcCoverage` fails closed if one is missing,
-   symmetrically with `checkDiscoveryCoverage`'s reverse check. All rows remain classified
-   `UNKNOWN`.
+   Fix-round-3's own re-review (2026-12-19) found this effective-reachability model itself unsound
+   on three independent grounds, all fixed as of fix-round-4:
+   - **PUBLIC vs. direct-role conflation.** The fix-round-3 model projected a `GRANT ... TO public`
+     directly into `anon`/`authenticated`'s own tracked state, then let a LATER, direct
+     `REVOKE ... FROM anon, authenticated` silently overwrite that same state — even though a
+     role-specific revoke never touches that role's separate PUBLIC-level access.
+     `record_owner_disbursement` (`GRANT ... TO PUBLIC` then `REVOKE ... FROM anon, authenticated`)
+     produced `effectiveState={anon:"revoked",authenticated:"revoked"}` and an empty
+     `requiresDisposition` — a direct false pass. `discoverSqlFunctions` now walks THREE fully
+     independent per-function histories — `public`, `anon`, `authenticated`, each updated only by
+     an action explicitly naming that exact role — and combines PUBLIC with a direct role's own
+     state in exactly one place, at the very end (`combineRoleState`): confidently `"revoked"` only
+     when BOTH paths are confidently revoked; `"granted"` when either path is; `"unknown"`
+     otherwise.
+   - **Bare-name keying reuses stale revokes across a changed function identity.** History is keyed
+     by bare function NAME, not schema+signature. An overload (`CREATE FUNCTION foo(...)` with a
+     different parameter list) or a `DROP FUNCTION` + `CREATE FUNCTION` recreation can change a
+     function's identity with no new explicit GRANT/REVOKE action naming the new definition — a
+     stale revoke recorded against the earlier definition is not evidence about the later, distinct
+     one. This codebase's actual DROP/CREATE migrations
+     (`20260821000100_add_provider_mode_to_stripe_rpcs.sql`,
+     `20261014060000_mfa_recovery_completion_fencing.sql`) do re-establish explicit revokes after
+     recreation — this is a soundness gap in the tool's own exclusion proof, not a confirmed live
+     exposure in this codebase's actual migrations.
+   - **Static-regex grammar gap.** `GRANT_OR_REVOKE_RE` required at least one whitespace character
+     between the closing signature parenthesis and `TO`/`FROM`, but this codebase's own migrations
+     write it compact too — `20260813003400_add_rental_contractor_tax_ledger.sql:7`
+     (`...text)to authenticated;`) and
+     `20260926120000_rental_payment_deposit_state.sql:314`
+     (`...text)from public,anon,authenticated;grant...text)to service_role;`). A missed compact
+     re-GRANT left an old revoke trusted as current. Fixed (`\)\s*TO`/`\)\s*FROM`).
+
+   Rather than build a fully sound, schema/signature-aware, lifecycle-invalidating privilege model
+   to make a bare-name-keyed EXCLUSION safe against all three defects, fix-round-4 takes the
+   re-review's explicitly offered "bounded inclusion option" instead: **`requiresDisposition` no
+   longer excludes any keyword-relevant function by privilege state at all.** It is now exactly
+   `relevantFunctions` — every function whose bare NAME matches a discovery keyword, unconditionally.
+   `effectiveState`/`directlyCallableFunctions` are fixed (the PUBLIC/direct-role model above, the
+   regex gap closed) and kept as informational diagnostics in the receipt/registry, but nothing
+   reads them to decide which functions need a row any more.
+
+   **130 functions now require disposition** (up from 101; all previously-excluded 29 are
+   included), all classified `UNKNOWN`. This count is **by unique bare function name**, not by
+   schema+signature — `discoverSqlFunctions` dedups on `name` via the "last `CREATE (OR REPLACE)
+   FUNCTION`-wins" rule, consistent with the bare-name-keying caveat above; a `name` appearing with
+   more than one live signature is reported, and requires disposition, exactly once.
 
 `rpc-registry.json` mirrors `registry.json`'s citation-integrity discipline at a schema sized for
 an RPC entry point (no HTTP methods/body discriminants of its own): `rpcId`, `name`,
 `migrationFile` + `migrationFileBlob` (checked against the subject commit the same way `file` +
 `fileBlob` are — `checkRpcCitationsAndBlobs`), `grantedRoles`, `classification`,
 `classificationReason`. `validateRpcRegistry` enforces its shape and `checkDuplicateRpcIds` its
-`rpcId` uniqueness, the same way the route registry is enforced. As of fix-round-3, `grantedRoles`
-on a row either lists the actual explicit grant(s) found (when at least one exists), or — for a
-row included solely because its privilege state is unresolved — the `anon`/`authenticated` role(s)
-this conservative model is NOT confidently excluding; `classificationReason` always states which
-case applies.
+`rpcId` uniqueness, the same way the route registry is enforced. `grantedRoles` on a row either
+lists the actual explicit grant(s) found (when at least one exists), or — for a row included
+solely because of fix-round-4's bounded inclusion (no privilege-state exclusion at all) or because
+its privilege state is unresolved — the role(s) relevant to why it is in scope;
+`classificationReason` always states which case applies.
 
 `checkDiscoveryCoverage`'s own reverse check (a registry row citing a file outside the "allowed"
-set) now accepts the UNION of the keyword-sensitive set and the mutation-flagged set — a row that
-exists because of `checkMutationCoverage`, not a keyword match, is not an error there.
+set) is, as of fix-round-4, wired against the full route-file denominator (`allRouteFiles`) on both
+sides — see "GET-only is not proof of read-only" above.
 
 ## COVERED enforcement
 
@@ -296,10 +368,12 @@ PASS proves the citation is honest, not that the code is secure).
 3. **Unreadable or internally inconsistent subject pin** — `pinnedAt.head` isn't a real, readable
    commit, or `pinnedAt.tree` doesn't match that commit's actual tree.
 4. **Unclassified additions** — the live discovery scan, run against the SUBJECT commit's git
-   objects, finds a sensitive route file with no registry row citing it, or a registry row citing
-   a file the live scan no longer finds in the sensitive-or-mutation-flagged allowed set.
-5. **Unclassified operations** — a sensitive file exports an HTTP method, or contains a body-
-   discriminant branch, that no registry row for that file accounts for.
+   objects, finds a route file (as of fix-round-4: ANY route file, not just a sensitive one — see
+   "GET-only is not proof of read-only" above) with no registry row citing it, or a registry row
+   citing a file the live scan no longer finds among the route files it discovers.
+5. **Unclassified operations** — a route file (any one, since every route file now requires a row)
+   exports an HTTP method, or contains a body-discriminant branch, that no registry row for that
+   file accounts for.
 6. **Missing cited files/symbols, stale source citations, renamed/deleted routes** — a cited
    file is unreadable at the subject commit, its blob there no longer matches the row's pinned
    `fileBlob`, or a cited symbol/operation-literal is not present in that commit's text.
@@ -315,13 +389,15 @@ PASS proves the citation is honest, not that the code is secure).
 11. **Unreviewed mutation outside keyword scope** (fix-round-2, broadened fix-round-3) — a route
     file with a structural write signal — a named mutation call, OR (fix-round-3) any exported
     HTTP method other than `GET` — that isn't already keyword-sensitive, and has no registry row.
-12. **Unclassified or stale directly-callable RPC** (fix-round-2, broadened fix-round-3) — a
-    money-relevant Postgres function whose effective `anon`/`authenticated` privilege state is not
-    confidently excluded (directly callable, OR unresolved under this project's ambient
-    default-privilege grant — fix-round-3), regardless of whether a route also calls it
-    (fix-round-3), with no `rpc-registry.json` row, a row for a function the live
-    scan no longer requires, or a row whose citation (migration file/blob/function name) doesn't
-    hold at the subject commit.
+    As of fix-round-4 this is strictly redundant with rule 4 above (every route file requires a
+    row regardless), kept only for its more specific error message.
+12. **Unclassified or stale directly-callable RPC** (fix-round-2, broadened fix-round-3,
+    fix-round-4) — a money-relevant Postgres function (matched by bare NAME against the discovery
+    keyword list) with no `rpc-registry.json` row, a row for a function the live scan no longer
+    requires, or a row whose citation (migration file/blob/function name) doesn't hold at the
+    subject commit. As of fix-round-4 this is every keyword-relevant function unconditionally
+    (the "bounded inclusion" option — see "Keyword-boundary completeness" above for why the
+    privilege-state exclusion fix-round-3 added was dropped rather than repaired in place).
 
 Every one of these is proven in `__tests__/check.test.mjs` by first breaking it on a fixture
 (asserting the checker actually fails) and then correcting the same fixture (asserting it then
@@ -333,15 +409,20 @@ passes) — fixture-fidelity, not just a happy-path test.
   `exec` is an injectable git command runner (see `lib/git.mjs`), so nothing here needs a real
   git checkout to be tested.
 - `lib/discover.mjs` — pure, injected discovery (`listFiles`/`readText` callbacks; no fs/git of
-  its own): the full route-file denominator, sensitivity (path/token keyword match), the
-  structural `mutationSignal` scan (triage-only as of fix-round-3) and `stateChangingSignal` scan
-  (fix-round-3's actual gate), exported HTTP methods, body-discriminant extraction, and the
-  `sliceOperationRegion` text-boundary slice `checkCoveredEnforcement` uses.
-- `lib/discoverRpc.mjs` — pure, injected discovery of directly-callable (or unresolved-therefore-
-  included, fix-round-3), money-relevant Postgres RPC entry points from
-  `supabase/migrations/*.sql`, including the per-role effective-reachability model and the dynamic
-  `do $$ ... foreach ... execute format(...)` grant/revoke grammar (fix-round-2/3; see
-  "Keyword-boundary completeness" above).
+  its own): the full route-file denominator (`allRouteFiles` — the set actually required to carry
+  a disposition as of fix-round-4), sensitivity (path/token keyword match, informational only as
+  of fix-round-4), the structural `mutationSignal` and `stateChangingSignal` scans (both
+  informational-only triage signals as of fix-round-4 — see "GET-only is not proof of read-only"
+  above), exported HTTP methods, body-discriminant extraction, and the `sliceOperationRegion`
+  text-boundary slice `checkCoveredEnforcement` uses.
+- `lib/discoverRpc.mjs` — pure, injected discovery of money-relevant Postgres RPC entry points
+  from `supabase/migrations/*.sql`, matched by bare function NAME against the discovery keyword
+  list. `requiresDisposition` is, as of fix-round-4, every keyword-relevant function
+  unconditionally (the "bounded inclusion" option); the per-role effective-reachability model
+  (independent PUBLIC/`anon`/`authenticated` tracking, fix-round-4) and the dynamic
+  `do $$ ... foreach ... execute format(...)` grant/revoke grammar are kept as informational
+  diagnostics only (`effectiveState`/`directlyCallableFunctions`; see "Keyword-boundary
+  completeness" above).
 - `lib/git.mjs` — thin, injectable wrapper around the git reads this tool needs: commit-pinned
   file listing/text/blob reads (`listFilesAtCommit`/`readTextAtCommit`/`readBlobAtCommit`),
   `commitExists`, `readTreeAt`, `workingTreeStatus`, `diffPaths`.
@@ -431,15 +512,70 @@ boundary completeness" above for each:
 
 101 total directly-callable-or-unresolved RPC functions now require disposition (up from 41); 442
 total route rows (up from 301). All new rows classified `UNKNOWN`. Negative controls added per the
-re-review's own wording: the exact `property-valuations` counterexample (installed verbatim from
-the real pinned-subject source, not a synthetic abstraction) plus a second, distinct neutral
-custom-repository-method write; an authenticated-granted RPC called by a classified route but
-omitted from `rpc-registry.json`; and the effective-reachability matrix (no explicit grant/revoke,
-`PUBLIC`/default grant, explicit role revoke, quoted/multi-role grants, the dynamic grant/revoke
-grammar, and the route-called case) — see `__tests__/check.test.mjs`.
+re-review's own wording: a `property-valuations`-derived counterexample fixture (NOT verbatim from
+the real pinned-subject source, despite that claim appearing in this round's own request/report/
+README/test comments at the time — see "What changed in the fix-round-4 pass" below for the
+correction) plus a second, distinct neutral custom-repository-method write; an
+authenticated-granted RPC called by a classified route but omitted from `rpc-registry.json`; and
+the effective-reachability matrix (no explicit grant/revoke, `PUBLIC`/default grant, explicit role
+revoke, quoted/multi-role grants, the dynamic grant/revoke grammar, and the route-called case) —
+see `__tests__/check.test.mjs`.
 
 The subject commit stayed pinned at `51ae8e703590eed5c18623a996bd67465cff0d34` for the same reason
 as both prior fix rounds: this pass touches only `tools/security-surface-inventory/` — never
+`src/app/api/**` or `supabase/migrations/**` — so the pinned subject's source is provably unchanged
+and current-checkout-consistency passes with zero relevant-path drift.
+
+## What changed in the fix-round-4 pass
+
+ChatGPT's re-review of fix-round-3
+(`results/chatgpt/row164-security-surface-inventory-fixround3-review-2026-12-19.md`) found two
+further P1s plus an evidence-fidelity defect, all fixed in this pass:
+
+1. **GET-only is not proof of read-only.** See "GET-only is not proof of read-only (fix-round-4)"
+   above. `allRouteFiles` (the full, unconditional route-file denominator) now gates
+   `checkDiscoveryCoverage`, closing the exact `cost-rollup`/`computeAndPersistCpm` gap the
+   re-review proved with a failing-first negative control against the real pinned source: the
+   omission passed with zero errors under the fix-round-3 wiring and fails under this one, with an
+   explicit `UNKNOWN` row passing again. 69 more route files added as `UNKNOWN` rows (511 total,
+   up from 442) — the remaining files that were outside every prior coverage requirement; all 69
+   are GET-only and none needed discriminant-splitting.
+2. **RPC exclusion conflated distinct privilege sources and function identities.** See the
+   "Directly-callable relevant RPC entry points" fix-round-4 writeup above for all three defects
+   (PUBLIC/direct-role conflation, bare-name lifecycle reuse, the compact-syntax regex gap) and why
+   this pass took the "bounded inclusion option" — dropping privilege-state exclusion from
+   `requiresDisposition` entirely — rather than building the fully sound, signature/lifecycle-aware
+   model the alternative would have required. 29 more RPC rows added as `UNKNOWN` (130 total, up
+   from 101) — every function the prior round's exclusion rule had wrongly ruled out, including the
+   exact `record_owner_disbursement` PUBLIC-grant/direct-revoke false-pass the re-review proved
+   with a failing-first negative control (empty `requiresDisposition` under fix-round-3's wiring;
+   includes the function, with the correct non-"revoked" `effectiveState`, under this one).
+3. **Evidence-fidelity correction.** Fix-round-3's request/build-report/README/test comments
+   claimed the `property-valuations` negative fixture (`__tests__/check.test.mjs`) was installed
+   "verbatim" from the real pinned-subject source and that a pinned-blob-hash verification proved
+   it. That claim was false: the test literal is 2,627 characters against the real pinned source's
+   4,576 (blob `cdcfa9f177a1494a0ee22de4cd5fad2fb6b46d4f`) — real error handling, validation
+   branches, and helper calls were replaced/dropped for readability. The causally relevant
+   conclusion was never wrong (the real source, scanned with the real keyword list, independently
+   reproduces `mutationSignal:false`/`sensitive:false`/methods `GET`/`POST`/`DELETE`, and the
+   registry cites it `UNKNOWN`) — only the "verbatim" claim about the fixture itself was. Fixed by
+   adding a dedicated test that reads the REAL pinned bytes via git (`lib/git.mjs`'s
+   `readTextAtCommit`/`readBlobAtCommit`, the same primitives `check.mjs` itself uses), asserts the
+   fetched blob hash equals the pinned one, and independently re-derives the same discovery result
+   from those real bytes — see `__tests__/check.test.mjs`. The pre-existing reduced fixture is kept
+   (it is still useful, readable coverage of the same call-shape gap) but is no longer described as
+   verbatim anywhere in this tree; the fix-round-3 "verbatim" wording is left uncorrected in the
+   immutable `results/`/`commands/` filings from that round (and in this file's own fix-round-3
+   section just above, left as an honest record of what was claimed at the time) — only the live
+   tool tree (README, test comments) was fixed, per this round's own correction requirement.
+
+All three negative controls were proven failing-first: each reproduces the wrong (pre-fix-round-4)
+result against the unmodified fix-round-3 code/fixture, then the corrected result against the
+fix-round-4 code — see `results/claude/row164-security-surface-inventory-fixround4-dec19.md` in
+`forge-ai-drop` for the exact before/after runs.
+
+The subject commit stayed pinned at `51ae8e703590eed5c18623a996bd67465cff0d34` for the same reason
+as every prior fix round: this pass touches only `tools/security-surface-inventory/` — never
 `src/app/api/**` or `supabase/migrations/**` — so the pinned subject's source is provably unchanged
 and current-checkout-consistency passes with zero relevant-path drift.
 

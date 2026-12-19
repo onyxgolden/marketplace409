@@ -16618,6 +16618,2421 @@
       "providerCapabilityDependency": null,
       "classification": "UNKNOWN",
       "classificationReason": "Newly in scope after row164's fix-round-3 (2026-12-19) re-review P1 fix (\"mutation fallback not conservative enough\"): found by the broadened structural write-presence scan in lib/discover.mjs (hasStateChangingHttpMethod -- any exported HTTP method other than GET is presumed state-changing and therefore requires a disposition, since the prior naming-based mutation-call-shape scan could be dodged by a domain/repository method name outside its fixed list, exactly as src/app/api/property-valuations/route.js's application.remove/recordManual/importSpreadsheetRows demonstrated) rather than by a path/token keyword match or a named mutation call. Not yet individually examined for step-up enforcement this round -- classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "BUDGETING-SUGGESTIONS-GET-PENDING-REVIEW",
+      "file": "src/app/api/budgeting/suggestions/route.js",
+      "fileBlob": "cfdd01fc04f207463b5fbbb54f38caa91e6915e3",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "CAPTURE-CONFIG-GET-PENDING-REVIEW",
+      "file": "src/app/api/capture/config/route.js",
+      "fileBlob": "08d543bf91b4a2433e26805db4968cb8084429d9",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "CAPTURE-LIBRARY-GET-PENDING-REVIEW",
+      "file": "src/app/api/capture/library/route.js",
+      "fileBlob": "676938f75740126a9b1e76d8bf5b5952f64d5c19",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "CONNECTION-EXECUTION-HISTORY-GET-PENDING-REVIEW",
+      "file": "src/app/api/connection/execution-history/route.ts",
+      "fileBlob": "96476954940d0e030b879e5e7194622b8444ab53",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "CONNECTION-READ-MODELS-GET-PENDING-REVIEW",
+      "file": "src/app/api/connection/read-models/route.ts",
+      "fileBlob": "4e8e16db39cc7ba54585de584f755f238571fb98",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "DOC-OVERVIEW-ARTIFACTS-ARTIFACTID-AUDIO-GET-PENDING-REVIEW",
+      "file": "src/app/api/doc-overview/artifacts/[artifactId]/audio/route.js",
+      "fileBlob": "627798dc5b2e5f8650ca10e59c6a59134d0efd5c",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "DOC-OVERVIEW-ARTIFACTS-ARTIFACTID-EXPORT-GET-PENDING-REVIEW",
+      "file": "src/app/api/doc-overview/artifacts/[artifactId]/export/route.js",
+      "fileBlob": "cde3d2d2a95a9a32b3011556b70a0ef383d0a966",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "DOC-OVERVIEW-ARTIFACTS-ARTIFACTID-GET-PENDING-REVIEW",
+      "file": "src/app/api/doc-overview/artifacts/[artifactId]/route.js",
+      "fileBlob": "82152744e2f6e0d3cc3eb2321b7989397986c9fd",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "DSCR-LENDERS-ADMIN-QUEUE-GET-PENDING-REVIEW",
+      "file": "src/app/api/dscr-lenders/admin/queue/route.js",
+      "fileBlob": "e4d283ae24b7e155f310690de0d1bb81e236946b",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "FORGE-AUTH-ACCESS-GET-PENDING-REVIEW",
+      "file": "src/app/api/forge/auth/access/route.js",
+      "fileBlob": "228aab187a77cef386e87cb84fe21a0f1b8c8b5a",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "FORGE-DESIGNER-HOUSE-PLANS-JURISDICTION-GET-PENDING-REVIEW",
+      "file": "src/app/api/forge/designer/house-plans/jurisdiction/route.js",
+      "fileBlob": "6323c654ef8d5689bfa96fb904eb9238dea6d3e9",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "FORGE-DESIGNER-HOUSE-PLANS-REFERENCES-GET-PENDING-REVIEW",
+      "file": "src/app/api/forge/designer/house-plans/references/route.js",
+      "fileBlob": "e2d93ef71bed0da94531817de528001851df9063",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "FORGE-DEVELOPER-COMMANDS-CLOSEOUT-PROPOSAL-GET-PENDING-REVIEW",
+      "file": "src/app/api/forge/developer/commands/closeout-proposal/route.js",
+      "fileBlob": "ba2f4ccfefa2559f3448f287d86c964acb060882",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "FORGE-ENGINEERING-BRAIN-HEALTH-GET-PENDING-REVIEW",
+      "file": "src/app/api/forge/engineering-brain/health/route.js",
+      "fileBlob": "f618371e36c26dea020217ce46c9b904332d1ecb",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "FORGE-ENGINEERING-BRAIN-QUERY-GET-PENDING-REVIEW",
+      "file": "src/app/api/forge/engineering-brain/query/route.js",
+      "fileBlob": "61d6fdecbdfd87cc5e7dd740eb222cf215fcfd38",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "FORGE-SCHEDULING-PROJECTID-BASELINES-BASELINEID-VARIANCE-GET-PENDING-REVIEW",
+      "file": "src/app/api/forge/scheduling/[projectId]/baselines/[baselineId]/variance/route.js",
+      "fileBlob": "7e1e7b0a196e511977d232ab837bbb038a6d3483",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "FORGE-SCHEDULING-PROJECTID-COST-ROLLUP-GET-PENDING-REVIEW",
+      "file": "src/app/api/forge/scheduling/[projectId]/cost-rollup/route.js",
+      "fileBlob": "812aa9721e27618ba8cf7d0d8cbc648b3da1ec17",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "FORGE-SCHEDULING-PROJECTID-DRIFT-GET-PENDING-REVIEW",
+      "file": "src/app/api/forge/scheduling/[projectId]/drift/route.js",
+      "fileBlob": "e8d35a3e6a91a486eddc35448dfb6651c5af3583",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "FORGE-SCHEDULING-PROJECTID-EVM-DCMA-GET-PENDING-REVIEW",
+      "file": "src/app/api/forge/scheduling/[projectId]/evm-dcma/route.js",
+      "fileBlob": "dd41ea3c6bfb8ca696aaf2a06e1c61c2ca0ce846",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "FORGE-SCHEDULING-PROJECTID-EXPORT-PROJECT-XML-GET-PENDING-REVIEW",
+      "file": "src/app/api/forge/scheduling/[projectId]/export/project-xml/route.js",
+      "fileBlob": "5cc670c4a84d64641b6093bf9af6214431bc6bdc",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "FORGE-SCHEDULING-PROJECTID-EXPORT-XER-GET-PENDING-REVIEW",
+      "file": "src/app/api/forge/scheduling/[projectId]/export/xer/route.js",
+      "fileBlob": "969b1e773f893802301450ca0ab09b345613a578",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "FORGE-SCHEDULING-PROJECTID-LEVEL-RESOURCES-GET-PENDING-REVIEW",
+      "file": "src/app/api/forge/scheduling/[projectId]/level-resources/route.js",
+      "fileBlob": "c617112b116ebdfd8c14ace95d37c942288b4498",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "FORGE-SCHEDULING-ADMIN-AUDIT-GET-PENDING-REVIEW",
+      "file": "src/app/api/forge/scheduling/admin/audit/route.js",
+      "fileBlob": "f289b60cb6fc170657bd78ee5caf99cb07ffefc5",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "FORGE-SCHEDULING-ADMIN-STAFF-SEARCH-GET-PENDING-REVIEW",
+      "file": "src/app/api/forge/scheduling/admin/staff/search/route.js",
+      "fileBlob": "fdd307d7ec9b2063b201f3af6dc7d98abd3887e9",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "PROPERTY-EVIDENCE-GET-PENDING-REVIEW",
+      "file": "src/app/api/property-evidence/route.js",
+      "fileBlob": "1a7be06440aa6615ceda63a257ba630488497220",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "PUBLIC-RENTAL-LISTINGS-SLUG-PHOTO-GET-PENDING-REVIEW",
+      "file": "src/app/api/public/rental-listings/[slug]/photo/route.js",
+      "fileBlob": "c5e0bb99d4ff1e8403b5793168a0bc80b18aa02a",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "RENTAL-APPLICATIONS-ID-GET-PENDING-REVIEW",
+      "file": "src/app/api/rental/applications/[id]/route.js",
+      "fileBlob": "ee04cf572fc6fda996a9694066e8ed0ad96a7ade",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "RENTAL-DEPRECIATION-ASSETS-SCHEDULE-GET-PENDING-REVIEW",
+      "file": "src/app/api/rental/depreciation-assets/schedule/route.js",
+      "fileBlob": "ee84584001fdb37f7d45c880612cb2943ad4f25e",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "RENTAL-INSURANCE-PARTNER-STATUS-GET-PENDING-REVIEW",
+      "file": "src/app/api/rental/insurance/partner-status/route.js",
+      "fileBlob": "ec83ab4cffb468cd4b1df7c76b5a386e1ecf739d",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "RENTAL-MAILING-BATCHES-ID-GET-PENDING-REVIEW",
+      "file": "src/app/api/rental/mailing/batches/[id]/route.js",
+      "fileBlob": "f19cf0e03cdb77686f0d40c18e0e55a4660e205a",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "RENTAL-OWNER-MOVEMENT-EDITS-GET-PENDING-REVIEW",
+      "file": "src/app/api/rental/owner-movement-edits/route.js",
+      "fileBlob": "85ee7505a3b0f1508179225b40a068039f574744",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "RENTAL-OWNER-STATEMENT-GET-PENDING-REVIEW",
+      "file": "src/app/api/rental/owner-statement/route.js",
+      "fileBlob": "e19a9b3b8f1d2801391ce2568879d5f90e898850",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "RENTAL-PORTAL-STATEMENT-GET-PENDING-REVIEW",
+      "file": "src/app/api/rental/portal/statement/route.js",
+      "fileBlob": "c28f2cde95a7398fe84d5f0bb37341f47b1b0716",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "RENTAL-RECEPTIONIST-ALERTS-GET-PENDING-REVIEW",
+      "file": "src/app/api/rental/receptionist/alerts/route.js",
+      "fileBlob": "de428cd406a1f60df41611724cb8531dfe02883c",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "RENTAL-RECEPTIONIST-CALLS-CALLID-GET-PENDING-REVIEW",
+      "file": "src/app/api/rental/receptionist/calls/[callId]/route.js",
+      "fileBlob": "413cbe5a48a8416a4b0b1de954e86a4815d3b542",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "RENTAL-RECEPTIONIST-CALLS-GET-PENDING-REVIEW",
+      "file": "src/app/api/rental/receptionist/calls/route.js",
+      "fileBlob": "e5e31a375cf1e6c5f1e29ca7aaaaa00adf7f4e87",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "RENTAL-RECEPTIONIST-STATUS-GET-PENDING-REVIEW",
+      "file": "src/app/api/rental/receptionist/status/route.js",
+      "fileBlob": "ee6e69559945f002f0c968f42ca134cc78117a46",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "RENTAL-RENTEC-LINKED-PROPERTIES-GET-PENDING-REVIEW",
+      "file": "src/app/api/rental/rentec-linked-properties/route.js",
+      "fileBlob": "e795296578887069c576946e397d130ab72c2283",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "RENTAL-RESERVATIONS-DASHBOARD-GET-PENDING-REVIEW",
+      "file": "src/app/api/rental/reservations/dashboard/route.js",
+      "fileBlob": "5b75cb842f329a8cca9acabc657776b0b2f12679",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "RENTAL-TEAM-PERMISSIONS-GET-PENDING-REVIEW",
+      "file": "src/app/api/rental/team/permissions/route.js",
+      "fileBlob": "25410e0b9f0207b18d91d505d84b288c485a598a",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "RENTAL-TENANT-LEASES-GET-PENDING-REVIEW",
+      "file": "src/app/api/rental/tenant-leases/route.js",
+      "fileBlob": "266f0360e903cfd5a6f73513b5517fce15b1bcfa",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "RENTAL-WORK-PACKAGES-GET-PENDING-REVIEW",
+      "file": "src/app/api/rental/work-packages/route.js",
+      "fileBlob": "3467c6aa4cea54e871088d046597ccfd93307f6a",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "WORK-ASSETS-ASSETID-GET-PENDING-REVIEW",
+      "file": "src/app/api/work-assets/[assetId]/route.js",
+      "fileBlob": "71cc33a101f94dedb6b46f2293b1cc77f6f5a3b4",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "WORK-PACKAGES-PACKAGEID-BUSTS-BADGES-GET-PENDING-REVIEW",
+      "file": "src/app/api/work-packages/[packageId]/busts/badges/route.js",
+      "fileBlob": "29d657f3f70c42b6cd676ed82968df63f6595666",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "WORK-PACKAGES-PACKAGEID-BUSTS-CANDIDATES-GET-PENDING-REVIEW",
+      "file": "src/app/api/work-packages/[packageId]/busts/candidates/route.js",
+      "fileBlob": "cb40c0894fbef5b7ad0d986ee857f53969f95dfe",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "WORK-PACKAGES-PACKAGEID-CHANGE-ORDERS-CHANGEORDERID-REVISIONS-GET-PENDING-REVIEW",
+      "file": "src/app/api/work-packages/[packageId]/change-orders/[changeOrderId]/revisions/route.js",
+      "fileBlob": "67aeb3204cf1f58dbe156f9bd222054a3b848eed",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "WORK-PACKAGES-PACKAGEID-COST-SUMMARY-GET-PENDING-REVIEW",
+      "file": "src/app/api/work-packages/[packageId]/cost-summary/route.js",
+      "fileBlob": "5c8632cc284f1768640396ad58919d0a053a3474",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "WORK-PACKAGES-PACKAGEID-CRAFT-ASSIGNMENTS-ASSIGNMENTID-REVISIONS-GET-PENDING-REVIEW",
+      "file": "src/app/api/work-packages/[packageId]/craft-assignments/[assignmentId]/revisions/route.js",
+      "fileBlob": "4791f9bab1a7ec5a74012bde8a6f1e9e24a3bf3a",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "WORK-PACKAGES-PACKAGEID-DELETION-STATUS-GET-PENDING-REVIEW",
+      "file": "src/app/api/work-packages/[packageId]/deletion-status/route.js",
+      "fileBlob": "79f6277ffaac68c103a3e60b735d14abcdd92343",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "WORK-PACKAGES-PACKAGEID-DRAWINGS-DRAWINGID-ARTIFACTS-ARTIFACTID-PREVIEW-GET-PENDING-REVIEW",
+      "file": "src/app/api/work-packages/[packageId]/drawings/[drawingId]/artifacts/[artifactId]/preview/route.js",
+      "fileBlob": "21b6aa47171991bae42365819fcc5abec84fc516",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "WORK-PACKAGES-PACKAGEID-DRAWINGS-DRAWINGID-ARTIFACTS-GET-PENDING-REVIEW",
+      "file": "src/app/api/work-packages/[packageId]/drawings/[drawingId]/artifacts/route.js",
+      "fileBlob": "8871058ec7154f2b02b1f9044ed3d440971cf76f",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "WORK-PACKAGES-PACKAGEID-DRAWINGS-DRAWINGID-REVIEWS-REVIEWID-GET-PENDING-REVIEW",
+      "file": "src/app/api/work-packages/[packageId]/drawings/[drawingId]/reviews/[reviewId]/route.js",
+      "fileBlob": "a32292d92d4452da8b4dbb54c30b62c142dbc7c7",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "WORK-PACKAGES-PACKAGEID-DRAWINGS-DRAWINGID-SUMMARY-GET-PENDING-REVIEW",
+      "file": "src/app/api/work-packages/[packageId]/drawings/[drawingId]/summary/route.js",
+      "fileBlob": "74488a7dca07bccc505cd77f076a2d72c6d84e16",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "WORK-PACKAGES-PACKAGEID-DRAWINGS-READINESS-GET-PENDING-REVIEW",
+      "file": "src/app/api/work-packages/[packageId]/drawings/readiness/route.js",
+      "fileBlob": "109db5b1d9bf17affcfb41152b3adaab32d0101e",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "WORK-PACKAGES-PACKAGEID-FIELD-VERIFICATIONS-BADGES-GET-PENDING-REVIEW",
+      "file": "src/app/api/work-packages/[packageId]/field-verifications/badges/route.js",
+      "fileBlob": "e21ffbe755569b6385b30d0a3899f5283d46e4d4",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "WORK-PACKAGES-PACKAGEID-FIELD-VERIFICATIONS-SOURCES-GET-PENDING-REVIEW",
+      "file": "src/app/api/work-packages/[packageId]/field-verifications/sources/route.js",
+      "fileBlob": "4674b4357f2878b594bb5493b50febde1f7997a7",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "WORK-PACKAGES-PACKAGEID-MANPOWER-CURVE-GET-PENDING-REVIEW",
+      "file": "src/app/api/work-packages/[packageId]/manpower-curve/route.js",
+      "fileBlob": "8a0e23aeb25b663161c98e6be11102e170f7248d",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "WORK-PACKAGES-PACKAGEID-PERMIT-ANNOTATIONS-ANNOTATIONID-REVISIONS-GET-PENDING-REVIEW",
+      "file": "src/app/api/work-packages/[packageId]/permit-annotations/[annotationId]/revisions/route.js",
+      "fileBlob": "262c912f0407742057bd0239b82f22e6ba1ef8dd",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "WORK-PACKAGES-PACKAGEID-PLANNING-PROCESS-REVISIONS-GET-PENDING-REVIEW",
+      "file": "src/app/api/work-packages/[packageId]/planning-process/revisions/route.js",
+      "fileBlob": "a81a140446fe6c7f72c660b82f3e9097b3a3686b",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "WORK-PACKAGES-PACKAGEID-PROGRESS-ENTRYID-REVISIONS-GET-PENDING-REVIEW",
+      "file": "src/app/api/work-packages/[packageId]/progress/[entryId]/revisions/route.js",
+      "fileBlob": "242f9b7d7517bcd1cc9072c243ba23153d793dd0",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "WORK-PACKAGES-PACKAGEID-PROGRESS-DAILY-GET-PENDING-REVIEW",
+      "file": "src/app/api/work-packages/[packageId]/progress/daily/route.js",
+      "fileBlob": "b1c79b682a95327f6cf0eeeac2f5a48c036c13f3",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "WORK-PACKAGES-PACKAGEID-PROGRESS-SUMMARY-GET-PENDING-REVIEW",
+      "file": "src/app/api/work-packages/[packageId]/progress/summary/route.js",
+      "fileBlob": "63cf013da65b961046338297bc8dfeeb8127e505",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "WORK-PACKAGES-PACKAGEID-SCHEDULE-GET-PENDING-REVIEW",
+      "file": "src/app/api/work-packages/[packageId]/schedule/route.js",
+      "fileBlob": "e187898682108d8381b56fb9de2a9572aae4bedc",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "WORK-PACKAGES-PACKAGEID-WORK-STEPS-STEPID-DRAWINGS-LINKID-REVISIONS-GET-PENDING-REVIEW",
+      "file": "src/app/api/work-packages/[packageId]/work-steps/[stepId]/drawings/[linkId]/revisions/route.js",
+      "fileBlob": "ba24cd131086573a16f518771fd3034337eeeb36",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "WORK-PACKAGES-PACKAGEID-WORK-STEPS-STEPID-REVISIONS-GET-PENDING-REVIEW",
+      "file": "src/app/api/work-packages/[packageId]/work-steps/[stepId]/revisions/route.js",
+      "fileBlob": "050008ac399b967487a9a5aa33a001e7aa29f25f",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "WORK-PACKAGES-ADMIN-AUDIT-GET-PENDING-REVIEW",
+      "file": "src/app/api/work-packages/admin/audit/route.js",
+      "fileBlob": "b778e1d54ed4a9606249ca5a344666513a66d514",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "WORK-PACKAGES-ADMIN-STAFF-SEARCH-GET-PENDING-REVIEW",
+      "file": "src/app/api/work-packages/admin/staff/search/route.js",
+      "fileBlob": "9043122c2a6d0cb89606d10a2c91423d599eb81f",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "WORK-PACKAGES-IMPORT-TEMPLATE-GET-PENDING-REVIEW",
+      "file": "src/app/api/work-packages/import/template/route.js",
+      "fileBlob": "6103098746c14d394b334c3d2d4ae18730fb714c",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "opId": "WORK-PACKAGES-PROPERTY-OPTIONS-GET-PENDING-REVIEW",
+      "file": "src/app/api/work-packages/property-options/route.js",
+      "fileBlob": "65017c9fb52104abbf16988c0a50600dc816f608",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after the row164 fix-round-4 P1-1 discovery-completeness fix (2026-12-19): the prior keyword+mutation-signal+state-changing-HTTP-method gate still left a file out of scope entirely when it was neither keyword-sensitive nor itself exported a non-GET method nor contained a structural write call — a GET-only (or otherwise neutral) route can still perform a write through an imported domain helper the route file's own text never names (the exact cost-rollup/computeAndPersistCpm class ChatGPT's fixround3 re-review cited). The corrected rule requires every route file at the pinned subject to carry an explicit disposition; this file had none before. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
     }
   ],
   "migrationsRoot": "supabase/migrations"

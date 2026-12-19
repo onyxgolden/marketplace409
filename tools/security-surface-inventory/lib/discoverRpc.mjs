@@ -54,6 +54,73 @@
 // "over-inclusion acceptable, under-inclusion is not". See "Effective
 // reachability model" below for the exact rule.
 //
+// Three further P1s, all from row164 fix-round-3's RE-RE-review
+// (2026-12-19, fixed in fix-round-4), all in the exact "Effective
+// reachability model" the fix-round-3 pass above introduced:
+//
+// P1 (fixround4) — "PUBLIC grant conflated into direct-role state, in only
+// one direction": fix-round-3 projected a `GRANT ... TO public` directly
+// into `anon`/`authenticated`'s OWN tracked state (`granted`), but then let
+// a LATER, direct `REVOKE ... FROM anon, authenticated` silently overwrite
+// that same tracked state to `revoked` — even though PostgreSQL EXECUTE via
+// the PUBLIC role is entirely independent of any direct per-role grant, and
+// revoking a direct grant from a role never revokes that role's separate
+// PUBLIC-level access. A `GRANT ... TO PUBLIC` followed by
+// `REVOKE ... FROM anon, authenticated` (never from `public` itself) still
+// leaves the PUBLIC path open — the fixture
+// `record_owner_disbursement`/owner-movements re-review cited is exactly
+// this: `grantedRoles=["public"]`, `effectiveState` came out
+// `{anon:"revoked",authenticated:"revoked"}`, a direct false-pass negative
+// control. `discoverSqlFunctions` below now tracks THREE fully independent
+// per-function state variables — `public`, `anon`, `authenticated` — each
+// updated ONLY by an action that explicitly names that exact role; the
+// PUBLIC-grant-implies-direct-access expansion happens exactly once, at the
+// very end, when the three are combined into the publicly returned
+// `effectiveState.{anon,authenticated}` (see `combineRoleState`) — never
+// mid-scan, and never in a way a later direct-role action can overwrite.
+//
+// P1 (fixround4) — "bare-name keying reuses stale revokes across a changed
+// function identity": `discoverSqlFunctions` keys all history by the bare
+// function NAME, not schema+signature, and a function's identity can change
+// without any new explicit GRANT/REVOKE action naming the new definition —
+// an overload (a second `CREATE FUNCTION foo(...)` with a different
+// parameter list) or a `DROP FUNCTION` followed by `CREATE FUNCTION` with
+// the same name. A stale revoke recorded against an earlier definition of
+// the name is not evidence about a later, distinct definition's own grant
+// state. This codebase's actual DROP/CREATE migrations
+// (20260821000100_add_provider_mode_to_stripe_rpcs.sql,
+// 20261014060000_mfa_recovery_completion_fencing.sql) do re-establish
+// explicit revokes after recreation — this is a soundness gap in the
+// TOOL'S exclusion proof, not a confirmed live exposure in this codebase's
+// actual migrations.
+//
+// P1 (fixround4) — "static grant/revoke regex misses this codebase's own
+// compact syntax": `GRANT_OR_REVOKE_RE` required at least one whitespace
+// character between the closing signature parenthesis and `TO`/`FROM`, but
+// real pinned migrations write it compact — e.g.
+// `20260813003400_add_rental_contractor_tax_ledger.sql:7`
+// (`...text)to authenticated;`) and
+// `20260926120000_rental_payment_deposit_state.sql:314`
+// (`...text)from public,anon,authenticated;grant...text)to service_role;`).
+// A missed compact re-GRANT after an earlier explicit revoke leaves that old
+// revoke trusted as still current. Fixed below (`\)\s*TO`/`\)\s*FROM`
+// instead of `\)\s+TO`/`\)\s+FROM`).
+//
+// Rather than build a fully sound, schema/signature-aware, lifecycle-
+// invalidating privilege model to make bare-name-keyed EXCLUSION safe
+// against all three of the above (the re-review's alternative, more
+// expensive option), this module takes the re-review's other, explicitly
+// offered "bounded inclusion option": `requiresDisposition` no longer
+// excludes ANY keyword-relevant function by privilege state at all — see
+// `discoverDirectRpcSurface` below. `effectiveState`/`directlyCallableFunctions`
+// are fixed (PUBLIC-vs-direct is now modeled soundly, the regex gap is
+// closed) and kept as informational diagnostics, but they no longer decide
+// which functions require a disposition — every keyword-relevant function
+// does, `UNKNOWN` always acceptable, with no bare-name-identity or grammar
+// gap able to exclude one by accident ever again. Discovery is still keyed
+// by bare NAME, not per-signature — see the README for why ("Clarify ...
+// whether counts are by unique name or by signature").
+//
 // Pure and injectable, exactly like discover.mjs: no I/O of its own.
 import { DISCOVERY_KEYWORDS } from "./discover.mjs";
 
@@ -65,9 +132,12 @@ const FUNCTION_DEF_RE = /CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+(?:public\.|IF\
 // this codebase; "last explicit action wins" below depends on true
 // source-position order, not "all grants, then all revokes").
 // REVOKE accepts both `ALL` / `ALL PRIVILEGES` and `EXECUTE` (both forms are
-// used across this codebase's migrations).
+// used across this codebase's migrations). Fix-round-4: the closing
+// signature parenthesis is followed by `\s*`, not `\s+`, before TO/FROM —
+// this codebase's own migrations write both `) TO authenticated` and the
+// compact `)to authenticated` with no space at all (see module header).
 const GRANT_OR_REVOKE_RE =
-  /\bGRANT\s+EXECUTE\s+ON\s+FUNCTION\s+(?:public\.)?["`]?([a-zA-Z_][a-zA-Z0-9_]*)["`]?\s*\([^)]*\)\s+TO\s+([^;]+);|\bREVOKE\s+(?:ALL(?:\s+PRIVILEGES)?|EXECUTE)\s+ON\s+FUNCTION\s+(?:public\.)?["`]?([a-zA-Z_][a-zA-Z0-9_]*)["`]?\s*\([^)]*\)\s+FROM\s+([^;]+);/gi;
+  /\bGRANT\s+EXECUTE\s+ON\s+FUNCTION\s+(?:public\.)?["`]?([a-zA-Z_][a-zA-Z0-9_]*)["`]?\s*\([^)]*\)\s*TO\s+([^;]+);|\bREVOKE\s+(?:ALL(?:\s+PRIVILEGES)?|EXECUTE)\s+ON\s+FUNCTION\s+(?:public\.)?["`]?([a-zA-Z_][a-zA-Z0-9_]*)["`]?\s*\([^)]*\)\s*FROM\s+([^;]+);/gi;
 
 // The dynamic grammar this codebase actually uses in two migrations
 // (supabase/migrations/20261013225000_auth_rate_limit_buckets.sql,
@@ -174,32 +244,56 @@ export function extractFunctionGrantActions(text) {
 }
 
 /**
+ * Combines a function's independently-tracked PUBLIC state and one direct
+ * role's own state (each "unknown" | "granted" | "revoked", see
+ * `discoverSqlFunctions`) into that role's single publicly-reported
+ * `effectiveState` value — the ONLY place the PUBLIC-grants-everyone
+ * expansion happens, and it is one-way by construction: a direct role's own
+ * REVOKE can never read as "revoked" here while its PUBLIC path is still
+ * "granted" (the fix-round-4 defect — see module header), and a PUBLIC
+ * REVOKE never by itself grants or revokes a role's own separate direct
+ * state (the asymmetry this codebase's migrations document).
+ *   - both the PUBLIC path and the role's own direct path are confidently
+ *     "revoked" -> "revoked" (the only way to be confidently excluded);
+ *   - either path is affirmatively "granted" -> "granted";
+ *   - otherwise (at least one of the two was never mentioned at all) ->
+ *     "unknown" — the ambient default-privilege grant this project's
+ *     production carries is not expressed in any migration file, so an
+ *     unresolved path proves nothing either way.
+ */
+function combineRoleState(publicState, directState) {
+  if (publicState === "revoked" && directState === "revoked") return "revoked";
+  if (publicState === "granted" || directState === "granted") return "granted";
+  return "unknown";
+}
+
+/**
  * Every Postgres function CREATEd across the migration history: the
  * migration file where it was LAST (re)defined (a later `CREATE OR REPLACE
  * FUNCTION` overwrites an earlier one — this reflects current behavior,
  * not history), `grantedRoles` (every role that EVER received an explicit
  * GRANT, for any role, informational/back-compat — NOT the inclusion
- * decision), and `effectiveState` — the row164 fix-round-3 effective-
- * reachability model for `anon`/`authenticated` specifically:
+ * decision), and `effectiveState` — the row164 fix-round-3/4
+ * effective-reachability model for `anon`/`authenticated` specifically.
  *
- * For each of those two roles, walk every GRANT/REVOKE action across the
- * full migration history in true chronological + in-file source order
+ * Internally this walks THREE fully independent per-function role
+ * histories — `public`, `anon`, `authenticated` — each updated ONLY by an
+ * action that explicitly names that exact role, across the full migration
+ * history in true chronological + in-file source order
  * (`extractFunctionGrantActions`, combined across files in filename order,
  * which is chronological for this project's timestamp-prefixed migration
- * names). The role's state is the LAST action that explicitly names it:
- *   - no action ever named it -> "unknown" (the ambient default-privilege
- *     grant this project's production carries is not expressed in any
- *     migration file, so its absence here proves nothing either way);
- *   - last action naming it was GRANT -> "granted";
- *   - last action naming it was REVOKE -> "revoked".
- * A `GRANT ... TO public` is treated as ALSO granting `anon` and
- * `authenticated` directly (a PUBLIC-granted privilege is available to
- * EVERY role, unconditionally) — but `REVOKE ... FROM public` is NOT
- * expanded the same way, matching this codebase's own documented asymmetry
- * (see module header): revoking the PUBLIC-level grant does not touch
- * anon/authenticated's own separate ambient default grant, so only a
- * revoke that EXPLICITLY NAMES anon/authenticated can move either role to
- * "revoked".
+ * names). Each role's own history resolves to the LAST action that
+ * explicitly names it: no action ever named it -> "unknown"; last action
+ * naming it was GRANT -> "granted"; last action naming it was REVOKE ->
+ * "revoked". These three raw histories are kept FULLY SEPARATE through the
+ * whole scan — no cross-role projection happens mid-scan at all (fix-round-4:
+ * fix-round-3 projected a PUBLIC grant into anon/authenticated's own tracked
+ * state immediately, which a LATER direct revoke on anon/authenticated could
+ * then silently overwrite, even though a direct revoke never touches a
+ * role's separate PUBLIC-level access — see module header). The PUBLIC/
+ * direct-role combination into the two publicly reported
+ * `effectiveState.{anon,authenticated}` values happens exactly once, at the
+ * very end, via `combineRoleState`.
  */
 export function discoverSqlFunctions({ listFiles, readText, migrationsRoot }) {
   const files = listMigrationFiles({ listFiles, migrationsRoot });
@@ -208,7 +302,7 @@ export function discoverSqlFunctions({ listFiles, readText, migrationsRoot }) {
   const roleState = new Map();
 
   function ensureState(name) {
-    if (!roleState.has(name)) roleState.set(name, { anon: "unknown", authenticated: "unknown" });
+    if (!roleState.has(name)) roleState.set(name, { public: "unknown", anon: "unknown", authenticated: "unknown" });
     return roleState.get(name);
   }
 
@@ -226,10 +320,13 @@ export function discoverSqlFunctions({ listFiles, readText, migrationsRoot }) {
         set.add(role);
         grantedRolesHistory.set(name, set);
       }
-      const affectedRoles = action === "grant" && role === "public" ? DIRECT_CALLER_ROLES : [role];
-      for (const r of affectedRoles) {
-        if (!DIRECT_CALLER_ROLES.includes(r)) continue;
-        ensureState(name)[r] = action === "grant" ? "granted" : "revoked";
+      // Only "public" and the two direct-caller roles have a tracked state
+      // at all, and each is updated ONLY on an action naming that exact
+      // role — no expansion across roles happens here. See
+      // `combineRoleState` for the one place PUBLIC and a direct role's own
+      // state are ever combined.
+      if (role === "public" || DIRECT_CALLER_ROLES.includes(role)) {
+        ensureState(name)[role] = action === "grant" ? "granted" : "revoked";
       }
     }
   }
@@ -237,12 +334,15 @@ export function discoverSqlFunctions({ listFiles, readText, migrationsRoot }) {
   return [...lastDefFile.keys()]
     .sort()
     .map((name) => {
-      const state = roleState.get(name) ?? { anon: "unknown", authenticated: "unknown" };
+      const state = roleState.get(name) ?? { public: "unknown", anon: "unknown", authenticated: "unknown" };
       return {
         name,
         migrationFile: lastDefFile.get(name),
         grantedRoles: [...(grantedRolesHistory.get(name) ?? [])].sort(),
-        effectiveState: { ...state },
+        effectiveState: {
+          anon: combineRoleState(state.public, state.anon),
+          authenticated: combineRoleState(state.public, state.authenticated),
+        },
       };
     });
 }
@@ -260,32 +360,44 @@ export function discoverRouteRpcCalls({ routeFiles, readText }) {
 }
 
 /**
- * The directly-callable (or unresolved-therefore-included), money-relevant
- * RPC surface. `routeFiles` should be the full route-file denominator (every
- * `route.js`/`route.ts` under apiRoot, sensitive or not) — `calledByRoute`
- * is reported per function purely as informational metadata (row164
- * fix-round-3 P1: a route calling a function is NOT grounds to subtract it
- * from `requiresDisposition` — the route's own classification never
- * establishes the RPC entry point's independent authorization contract).
+ * The money-relevant RPC surface. `routeFiles` should be the full
+ * route-file denominator (every `route.js`/`route.ts` under apiRoot,
+ * sensitive or not) — `calledByRoute` is reported per function purely as
+ * informational metadata (row164 fix-round-3 P1: a route calling a function
+ * is NOT grounds to subtract it from `requiresDisposition` — the route's
+ * own classification never establishes the RPC entry point's independent
+ * authorization contract).
  *
- * A relevant function is EXCLUDED from `directlyCallableFunctions` /
- * `requiresDisposition` only when BOTH `anon` and `authenticated` are
- * confidently `"revoked"` in `effectiveState` (see `discoverSqlFunctions`).
- * `"unknown"` or `"granted"` for either role keeps it included — the
- * fix-round-3 fix for GRANT-only undercounting: over-inclusion is the safe
- * failure mode here, never the reverse.
+ * `requiresDisposition` is, as of fix-round-4, the FULL keyword-relevant
+ * set (`relevantFunctions`) — unconditionally, regardless of
+ * `effectiveState`. The fix-round-3 version excluded a function from this
+ * set when BOTH `anon` and `authenticated` were confidently `"revoked"`;
+ * the fix-round-3 re-re-review (2026-12-19) found that exclusion unsound on
+ * three independent grounds (PUBLIC/direct-role conflation, bare-name
+ * identity reuse across an overload/DROP-and-recreate, a static-regex
+ * grammar gap — see module header for all three), all of which attack the
+ * same bare-name-keyed exclusion proof. Rather than build the fully
+ * sound, schema/signature-aware, lifecycle-invalidating model that would
+ * take to make that exclusion safe, this takes the re-review's "bounded
+ * inclusion option": drop the exclusion entirely. `directlyCallableFunctions`
+ * (same effectiveState-based filter as fix-round-3, now computed from the
+ * corrected PUBLIC/direct-role model) is KEPT as an informational diagnostic
+ * only — it is not `requiresDisposition` any more, and nothing reads it to
+ * decide which functions need a registry row.
  */
 export function discoverDirectRpcSurface({ listFiles, readText, migrationsRoot, routeFiles, keywords = DISCOVERY_KEYWORDS }) {
   const allFunctions = discoverSqlFunctions({ listFiles, readText, migrationsRoot });
   const calledFromRoutes = discoverRouteRpcCalls({ routeFiles, readText });
   const relevantFunctions = allFunctions.filter((fn) => matchesKeyword(fn.name.toLowerCase(), keywords));
-  const directlyCallableFunctions = relevantFunctions
-    .filter((fn) => fn.effectiveState.anon !== "revoked" || fn.effectiveState.authenticated !== "revoked")
-    .map((fn) => ({ ...fn, calledByRoute: calledFromRoutes.has(fn.name) }));
-  // row164 fix-round-3 P1: requiresDisposition is the FULL directly-callable-
-  // or-unresolved set, regardless of whether a route also calls the same
-  // function — see module header.
-  const requiresDisposition = directlyCallableFunctions;
+  const withRouteMetadata = relevantFunctions.map((fn) => ({ ...fn, calledByRoute: calledFromRoutes.has(fn.name) }));
+  const directlyCallableFunctions = withRouteMetadata.filter(
+    (fn) => fn.effectiveState.anon !== "revoked" || fn.effectiveState.authenticated !== "revoked"
+  );
+  // row164 fix-round-4 (2026-12-19 re-re-review) P1: bounded inclusion — see
+  // this function's own docstring and the module header. Every
+  // keyword-relevant function requires a disposition, full stop; UNKNOWN is
+  // always acceptable, a silent omission never is.
+  const requiresDisposition = withRouteMetadata;
   return {
     totalFunctions: allFunctions.length,
     relevantFunctions,

@@ -1137,6 +1137,331 @@
       ],
       "classification": "UNKNOWN",
       "classificationReason": "Newly in scope after row164's fix-round-3 (2026-12-19) re-review. A classified Next.js route's own .rpc(\"void_vendor_payment\") call already surfaces this name, but fix-round-3's P1 fix (\"direct RPC entry points removed when a route also calls them\") no longer treats that as grounds to omit this independent RPC entry point: the route's classification never establishes this function's own authorization contract, since a client can call it directly via PostgREST, bypassing the route entirely. Effective privilege state: anon=revoked, authenticated=granted. Not yet individually examined for step-up enforcement this round -- classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "rpcId": "RPC-ACTIVATE-RENTAL-AUTOPAY-FROM-PAYMENT",
+      "name": "activate_rental_autopay_from_payment",
+      "migrationFile": "supabase/migrations/20260821000100_add_provider_mode_to_stripe_rpcs.sql",
+      "migrationFileBlob": "497d3596c2147f64aa545fff2239847d50235f7e",
+      "grantedRoles": [
+        "service_role"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's fix-round-4 (2026-12-19 re-re-review) P1 fix (\"bounded inclusion option\"): this Postgres function's name matches a discovery keyword but was excluded from the prior round's privilege-state model (effectiveState anon=revoked, authenticated=revoked — confidently excluded by that model's own bare-name-keyed GRANT/REVOKE history). The re-review found that exclusion unsound (PUBLIC-vs-direct-role conflation, bare-name identity reuse across an overload/DROP-and-recreate, a compact-syntax regex gap) and fix-round-4 took the bounded inclusion option instead: every keyword-relevant function requires its own disposition regardless of privilege state. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "rpcId": "RPC-BEGIN-PUBLIC-RESERVATION-PAYMENT-ATTEMPT",
+      "name": "begin_public_reservation_payment_attempt",
+      "migrationFile": "supabase/migrations/20260913050000_add_reservation_payment_initiation.sql",
+      "migrationFileBlob": "1f6d2e745d5cd2976fd9ac563f4b33dd1aa0270d",
+      "grantedRoles": [
+        "service_role"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's fix-round-4 (2026-12-19 re-re-review) P1 fix (\"bounded inclusion option\"): this Postgres function's name matches a discovery keyword but was excluded from the prior round's privilege-state model (effectiveState anon=revoked, authenticated=revoked — confidently excluded by that model's own bare-name-keyed GRANT/REVOKE history). The re-review found that exclusion unsound (PUBLIC-vs-direct-role conflation, bare-name identity reuse across an overload/DROP-and-recreate, a compact-syntax regex gap) and fix-round-4 took the bounded inclusion option instead: every keyword-relevant function requires its own disposition regardless of privilege state. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "rpcId": "RPC-COMPLETE-PRIVATE-FINANCING-STRIPE-PAYMENT",
+      "name": "complete_private_financing_stripe_payment",
+      "migrationFile": "supabase/migrations/20260831000200_add_private_financing_stripe_payments.sql",
+      "migrationFileBlob": "268c4a8992b1711ed6d97f6b774dd2cc209157fc",
+      "grantedRoles": [
+        "service_role"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's fix-round-4 (2026-12-19 re-re-review) P1 fix (\"bounded inclusion option\"): this Postgres function's name matches a discovery keyword but was excluded from the prior round's privilege-state model (effectiveState anon=revoked, authenticated=revoked — confidently excluded by that model's own bare-name-keyed GRANT/REVOKE history). The re-review found that exclusion unsound (PUBLIC-vs-direct-role conflation, bare-name identity reuse across an overload/DROP-and-recreate, a compact-syntax regex gap) and fix-round-4 took the bounded inclusion option instead: every keyword-relevant function requires its own disposition regardless of privilege state. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "rpcId": "RPC-CREDIT-PRIVATE-FINANCING-STRIPE-FEE",
+      "name": "credit_private_financing_stripe_fee",
+      "migrationFile": "supabase/migrations/20260831000200_add_private_financing_stripe_payments.sql",
+      "migrationFileBlob": "268c4a8992b1711ed6d97f6b774dd2cc209157fc",
+      "grantedRoles": [
+        "service_role"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's fix-round-4 (2026-12-19 re-re-review) P1 fix (\"bounded inclusion option\"): this Postgres function's name matches a discovery keyword but was excluded from the prior round's privilege-state model (effectiveState anon=revoked, authenticated=revoked — confidently excluded by that model's own bare-name-keyed GRANT/REVOKE history). The re-review found that exclusion unsound (PUBLIC-vs-direct-role conflation, bare-name identity reuse across an overload/DROP-and-recreate, a compact-syntax regex gap) and fix-round-4 took the bounded inclusion option instead: every keyword-relevant function requires its own disposition regardless of privilege state. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "rpcId": "RPC-ENFORCE-RESERVATION-PAYMENT-STATE-TRANSITION",
+      "name": "enforce_reservation_payment_state_transition",
+      "migrationFile": "supabase/migrations/20260913050000_add_reservation_payment_initiation.sql",
+      "migrationFileBlob": "1f6d2e745d5cd2976fd9ac563f4b33dd1aa0270d",
+      "grantedRoles": [
+        "anon",
+        "authenticated"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's fix-round-4 (2026-12-19 re-re-review) P1 fix (\"bounded inclusion option\"): this Postgres function's name matches a discovery keyword but was excluded from the prior round's privilege-state model (effectiveState anon=revoked, authenticated=revoked — confidently excluded by that model's own bare-name-keyed GRANT/REVOKE history). The re-review found that exclusion unsound (PUBLIC-vs-direct-role conflation, bare-name identity reuse across an overload/DROP-and-recreate, a compact-syntax regex gap) and fix-round-4 took the bounded inclusion option instead: every keyword-relevant function requires its own disposition regardless of privilege state. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "rpcId": "RPC-FAIL-PUBLIC-RESERVATION-PAYMENT-ATTEMPT",
+      "name": "fail_public_reservation_payment_attempt",
+      "migrationFile": "supabase/migrations/20260913050000_add_reservation_payment_initiation.sql",
+      "migrationFileBlob": "1f6d2e745d5cd2976fd9ac563f4b33dd1aa0270d",
+      "grantedRoles": [
+        "service_role"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's fix-round-4 (2026-12-19 re-re-review) P1 fix (\"bounded inclusion option\"): this Postgres function's name matches a discovery keyword but was excluded from the prior round's privilege-state model (effectiveState anon=revoked, authenticated=revoked — confidently excluded by that model's own bare-name-keyed GRANT/REVOKE history). The re-review found that exclusion unsound (PUBLIC-vs-direct-role conflation, bare-name identity reuse across an overload/DROP-and-recreate, a compact-syntax regex gap) and fix-round-4 took the bounded inclusion option instead: every keyword-relevant function requires its own disposition regardless of privilege state. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "rpcId": "RPC-GET-PUBLIC-RESERVATION-FINANCIAL-SUMMARY",
+      "name": "get_public_reservation_financial_summary",
+      "migrationFile": "supabase/migrations/20260914010000_add_reservation_finance_reconciliation.sql",
+      "migrationFileBlob": "eb1b611a1f4f38da36753874c7d20cb072ee289f",
+      "grantedRoles": [
+        "service_role"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's fix-round-4 (2026-12-19 re-re-review) P1 fix (\"bounded inclusion option\"): this Postgres function's name matches a discovery keyword but was excluded from the prior round's privilege-state model (effectiveState anon=revoked, authenticated=revoked — confidently excluded by that model's own bare-name-keyed GRANT/REVOKE history). The re-review found that exclusion unsound (PUBLIC-vs-direct-role conflation, bare-name identity reuse across an overload/DROP-and-recreate, a compact-syntax regex gap) and fix-round-4 took the bounded inclusion option instead: every keyword-relevant function requires its own disposition regardless of privilege state. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "rpcId": "RPC-INITIALIZE-RESERVATION-FINANCIAL-CONTRACT",
+      "name": "initialize_reservation_financial_contract",
+      "migrationFile": "supabase/migrations/20260913040000_add_reservation_financial_contract.sql",
+      "migrationFileBlob": "d181bd48e00764b903378fa39d5a23f283e98433",
+      "grantedRoles": [
+        "anon",
+        "authenticated"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's fix-round-4 (2026-12-19 re-re-review) P1 fix (\"bounded inclusion option\"): this Postgres function's name matches a discovery keyword but was excluded from the prior round's privilege-state model (effectiveState anon=revoked, authenticated=revoked — confidently excluded by that model's own bare-name-keyed GRANT/REVOKE history). The re-review found that exclusion unsound (PUBLIC-vs-direct-role conflation, bare-name identity reuse across an overload/DROP-and-recreate, a compact-syntax regex gap) and fix-round-4 took the bounded inclusion option instead: every keyword-relevant function requires its own disposition regardless of privilege state. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "rpcId": "RPC-MARK-STRIPE-RENTAL-SETTLEMENTS-PAID-OUT",
+      "name": "mark_stripe_rental_settlements_paid_out",
+      "migrationFile": "supabase/migrations/20260926120000_rental_payment_deposit_state.sql",
+      "migrationFileBlob": "9509f5547411763d1256607ebe327aa671f6381d",
+      "grantedRoles": [
+        "service_role"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's fix-round-4 (2026-12-19 re-re-review) P1 fix (\"bounded inclusion option\"): this Postgres function's name matches a discovery keyword but was excluded from the prior round's privilege-state model (effectiveState anon=revoked, authenticated=revoked — confidently excluded by that model's own bare-name-keyed GRANT/REVOKE history). The re-review found that exclusion unsound (PUBLIC-vs-direct-role conflation, bare-name identity reuse across an overload/DROP-and-recreate, a compact-syntax regex gap) and fix-round-4 took the bounded inclusion option instead: every keyword-relevant function requires its own disposition regardless of privilege state. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "rpcId": "RPC-MFA-ASSERT-RECOVERY-LATCH",
+      "name": "mfa_assert_recovery_latch",
+      "migrationFile": "supabase/migrations/20261013225100_mfa_recovery_and_latch.sql",
+      "migrationFileBlob": "f7ca862e2a5fdd897ece05533d11709df7a2c60a",
+      "grantedRoles": [
+        "service_role"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's fix-round-4 (2026-12-19 re-re-review) P1 fix (\"bounded inclusion option\"): this Postgres function's name matches a discovery keyword but was excluded from the prior round's privilege-state model (effectiveState anon=revoked, authenticated=revoked — confidently excluded by that model's own bare-name-keyed GRANT/REVOKE history). The re-review found that exclusion unsound (PUBLIC-vs-direct-role conflation, bare-name identity reuse across an overload/DROP-and-recreate, a compact-syntax regex gap) and fix-round-4 took the bounded inclusion option instead: every keyword-relevant function requires its own disposition regardless of privilege state. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "rpcId": "RPC-MFA-CONSUME-RECOVERY-CODE",
+      "name": "mfa_consume_recovery_code",
+      "migrationFile": "supabase/migrations/20261013225100_mfa_recovery_and_latch.sql",
+      "migrationFileBlob": "f7ca862e2a5fdd897ece05533d11709df7a2c60a",
+      "grantedRoles": [
+        "service_role"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's fix-round-4 (2026-12-19 re-re-review) P1 fix (\"bounded inclusion option\"): this Postgres function's name matches a discovery keyword but was excluded from the prior round's privilege-state model (effectiveState anon=revoked, authenticated=revoked — confidently excluded by that model's own bare-name-keyed GRANT/REVOKE history). The re-review found that exclusion unsound (PUBLIC-vs-direct-role conflation, bare-name identity reuse across an overload/DROP-and-recreate, a compact-syntax regex gap) and fix-round-4 took the bounded inclusion option instead: every keyword-relevant function requires its own disposition regardless of privilege state. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "rpcId": "RPC-MFA-RECOVERY-BEGIN-COMPLETION",
+      "name": "mfa_recovery_begin_completion",
+      "migrationFile": "supabase/migrations/20261014060000_mfa_recovery_completion_fencing.sql",
+      "migrationFileBlob": "1cd3951f78c78eb1d88da5ade7975f8821a3ec66",
+      "grantedRoles": [
+        "service_role"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's fix-round-4 (2026-12-19 re-re-review) P1 fix (\"bounded inclusion option\"): this Postgres function's name matches a discovery keyword but was excluded from the prior round's privilege-state model (effectiveState anon=revoked, authenticated=revoked — confidently excluded by that model's own bare-name-keyed GRANT/REVOKE history). The re-review found that exclusion unsound (PUBLIC-vs-direct-role conflation, bare-name identity reuse across an overload/DROP-and-recreate, a compact-syntax regex gap) and fix-round-4 took the bounded inclusion option instead: every keyword-relevant function requires its own disposition regardless of privilege state. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "rpcId": "RPC-MFA-RECOVERY-FINALIZE",
+      "name": "mfa_recovery_finalize",
+      "migrationFile": "supabase/migrations/20261014060000_mfa_recovery_completion_fencing.sql",
+      "migrationFileBlob": "1cd3951f78c78eb1d88da5ade7975f8821a3ec66",
+      "grantedRoles": [
+        "service_role"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's fix-round-4 (2026-12-19 re-re-review) P1 fix (\"bounded inclusion option\"): this Postgres function's name matches a discovery keyword but was excluded from the prior round's privilege-state model (effectiveState anon=revoked, authenticated=revoked — confidently excluded by that model's own bare-name-keyed GRANT/REVOKE history). The re-review found that exclusion unsound (PUBLIC-vs-direct-role conflation, bare-name identity reuse across an overload/DROP-and-recreate, a compact-syntax regex gap) and fix-round-4 took the bounded inclusion option instead: every keyword-relevant function requires its own disposition regardless of privilege state. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "rpcId": "RPC-MFA-RECOVERY-MARK-FACTORS-REMOVED",
+      "name": "mfa_recovery_mark_factors_removed",
+      "migrationFile": "supabase/migrations/20261014060000_mfa_recovery_completion_fencing.sql",
+      "migrationFileBlob": "1cd3951f78c78eb1d88da5ade7975f8821a3ec66",
+      "grantedRoles": [
+        "service_role"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's fix-round-4 (2026-12-19 re-re-review) P1 fix (\"bounded inclusion option\"): this Postgres function's name matches a discovery keyword but was excluded from the prior round's privilege-state model (effectiveState anon=revoked, authenticated=revoked — confidently excluded by that model's own bare-name-keyed GRANT/REVOKE history). The re-review found that exclusion unsound (PUBLIC-vs-direct-role conflation, bare-name identity reuse across an overload/DROP-and-recreate, a compact-syntax regex gap) and fix-round-4 took the bounded inclusion option instead: every keyword-relevant function requires its own disposition regardless of privilege state. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "rpcId": "RPC-MFA-RECOVERY-RELEASE-COMPLETION",
+      "name": "mfa_recovery_release_completion",
+      "migrationFile": "supabase/migrations/20261014060000_mfa_recovery_completion_fencing.sql",
+      "migrationFileBlob": "1cd3951f78c78eb1d88da5ade7975f8821a3ec66",
+      "grantedRoles": [
+        "service_role"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's fix-round-4 (2026-12-19 re-re-review) P1 fix (\"bounded inclusion option\"): this Postgres function's name matches a discovery keyword but was excluded from the prior round's privilege-state model (effectiveState anon=revoked, authenticated=revoked — confidently excluded by that model's own bare-name-keyed GRANT/REVOKE history). The re-review found that exclusion unsound (PUBLIC-vs-direct-role conflation, bare-name identity reuse across an overload/DROP-and-recreate, a compact-syntax regex gap) and fix-round-4 took the bounded inclusion option instead: every keyword-relevant function requires its own disposition regardless of privilege state. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "rpcId": "RPC-MFA-REPLACE-RECOVERY-GENERATION",
+      "name": "mfa_replace_recovery_generation",
+      "migrationFile": "supabase/migrations/20261013225100_mfa_recovery_and_latch.sql",
+      "migrationFileBlob": "f7ca862e2a5fdd897ece05533d11709df7a2c60a",
+      "grantedRoles": [
+        "service_role"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's fix-round-4 (2026-12-19 re-re-review) P1 fix (\"bounded inclusion option\"): this Postgres function's name matches a discovery keyword but was excluded from the prior round's privilege-state model (effectiveState anon=revoked, authenticated=revoked — confidently excluded by that model's own bare-name-keyed GRANT/REVOKE history). The re-review found that exclusion unsound (PUBLIC-vs-direct-role conflation, bare-name identity reuse across an overload/DROP-and-recreate, a compact-syntax regex gap) and fix-round-4 took the bounded inclusion option instead: every keyword-relevant function requires its own disposition regardless of privilege state. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "rpcId": "RPC-POST-SUCCEEDED-RENTAL-PAYMENT-TO-FINANCIAL-EVENT",
+      "name": "post_succeeded_rental_payment_to_financial_event",
+      "migrationFile": "supabase/migrations/20261001030000_rental_convenience_fees.sql",
+      "migrationFileBlob": "0069c41a217df01b3e8c20d728cdf387b793e58d",
+      "grantedRoles": [
+        "anon",
+        "authenticated"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's fix-round-4 (2026-12-19 re-re-review) P1 fix (\"bounded inclusion option\"): this Postgres function's name matches a discovery keyword but was excluded from the prior round's privilege-state model (effectiveState anon=revoked, authenticated=revoked — confidently excluded by that model's own bare-name-keyed GRANT/REVOKE history). The re-review found that exclusion unsound (PUBLIC-vs-direct-role conflation, bare-name identity reuse across an overload/DROP-and-recreate, a compact-syntax regex gap) and fix-round-4 took the bounded inclusion option instead: every keyword-relevant function requires its own disposition regardless of privilege state. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "rpcId": "RPC-PREVENT-RESERVATION-FINANCIAL-SNAPSHOT-REWRITE",
+      "name": "prevent_reservation_financial_snapshot_rewrite",
+      "migrationFile": "supabase/migrations/20260913040000_add_reservation_financial_contract.sql",
+      "migrationFileBlob": "d181bd48e00764b903378fa39d5a23f283e98433",
+      "grantedRoles": [
+        "anon",
+        "authenticated"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's fix-round-4 (2026-12-19 re-re-review) P1 fix (\"bounded inclusion option\"): this Postgres function's name matches a discovery keyword but was excluded from the prior round's privilege-state model (effectiveState anon=revoked, authenticated=revoked — confidently excluded by that model's own bare-name-keyed GRANT/REVOKE history). The re-review found that exclusion unsound (PUBLIC-vs-direct-role conflation, bare-name identity reuse across an overload/DROP-and-recreate, a compact-syntax regex gap) and fix-round-4 took the bounded inclusion option instead: every keyword-relevant function requires its own disposition regardless of privilege state. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "rpcId": "RPC-PREVENT-RESERVATION-PAYMENT-EVENT-MUTATION",
+      "name": "prevent_reservation_payment_event_mutation",
+      "migrationFile": "supabase/migrations/20260913040000_add_reservation_financial_contract.sql",
+      "migrationFileBlob": "d181bd48e00764b903378fa39d5a23f283e98433",
+      "grantedRoles": [
+        "anon",
+        "authenticated"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's fix-round-4 (2026-12-19 re-re-review) P1 fix (\"bounded inclusion option\"): this Postgres function's name matches a discovery keyword but was excluded from the prior round's privilege-state model (effectiveState anon=revoked, authenticated=revoked — confidently excluded by that model's own bare-name-keyed GRANT/REVOKE history). The re-review found that exclusion unsound (PUBLIC-vs-direct-role conflation, bare-name identity reuse across an overload/DROP-and-recreate, a compact-syntax regex gap) and fix-round-4 took the bounded inclusion option instead: every keyword-relevant function requires its own disposition regardless of privilege state. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "rpcId": "RPC-PROCESS-STRIPE-RENTAL-PAYMENT-EVENT",
+      "name": "process_stripe_rental_payment_event",
+      "migrationFile": "supabase/migrations/20261002020000_rental_payments_initiated_at.sql",
+      "migrationFileBlob": "0a8c441478d9aad4e8be9ef9d05fc1742713dc7b",
+      "grantedRoles": [
+        "service_role"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's fix-round-4 (2026-12-19 re-re-review) P1 fix (\"bounded inclusion option\"): this Postgres function's name matches a discovery keyword but was excluded from the prior round's privilege-state model (effectiveState anon=revoked, authenticated=revoked — confidently excluded by that model's own bare-name-keyed GRANT/REVOKE history). The re-review found that exclusion unsound (PUBLIC-vs-direct-role conflation, bare-name identity reuse across an overload/DROP-and-recreate, a compact-syntax regex gap) and fix-round-4 took the bounded inclusion option instead: every keyword-relevant function requires its own disposition regardless of privilege state. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "rpcId": "RPC-PROCESS-STRIPE-RENTAL-REFUND-EVENT",
+      "name": "process_stripe_rental_refund_event",
+      "migrationFile": "supabase/migrations/20260821000100_add_provider_mode_to_stripe_rpcs.sql",
+      "migrationFileBlob": "497d3596c2147f64aa545fff2239847d50235f7e",
+      "grantedRoles": [
+        "service_role"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's fix-round-4 (2026-12-19 re-re-review) P1 fix (\"bounded inclusion option\"): this Postgres function's name matches a discovery keyword but was excluded from the prior round's privilege-state model (effectiveState anon=revoked, authenticated=revoked — confidently excluded by that model's own bare-name-keyed GRANT/REVOKE history). The re-review found that exclusion unsound (PUBLIC-vs-direct-role conflation, bare-name identity reuse across an overload/DROP-and-recreate, a compact-syntax regex gap) and fix-round-4 took the bounded inclusion option instead: every keyword-relevant function requires its own disposition regardless of privilege state. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "rpcId": "RPC-PROCESS-STRIPE-RESERVATION-PAYMENT-EVENT",
+      "name": "process_stripe_reservation_payment_event",
+      "migrationFile": "supabase/migrations/20260913060000_add_reservation_payment_application.sql",
+      "migrationFileBlob": "df44585e6ee71da922327b455deaf3785d49eab1",
+      "grantedRoles": [
+        "service_role"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's fix-round-4 (2026-12-19 re-re-review) P1 fix (\"bounded inclusion option\"): this Postgres function's name matches a discovery keyword but was excluded from the prior round's privilege-state model (effectiveState anon=revoked, authenticated=revoked — confidently excluded by that model's own bare-name-keyed GRANT/REVOKE history). The re-review found that exclusion unsound (PUBLIC-vs-direct-role conflation, bare-name identity reuse across an overload/DROP-and-recreate, a compact-syntax regex gap) and fix-round-4 took the bounded inclusion option instead: every keyword-relevant function requires its own disposition regardless of privilege state. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "rpcId": "RPC-RECONCILE-RENTAL-PAYMENT-REVERSAL",
+      "name": "reconcile_rental_payment_reversal",
+      "migrationFile": "supabase/migrations/20260813003000_reconcile_rental_payment_reversals.sql",
+      "migrationFileBlob": "406348b9c29d634b7a32a112db974380e5bc2f1c",
+      "grantedRoles": [
+        "anon",
+        "authenticated"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's fix-round-4 (2026-12-19 re-re-review) P1 fix (\"bounded inclusion option\"): this Postgres function's name matches a discovery keyword but was excluded from the prior round's privilege-state model (effectiveState anon=revoked, authenticated=revoked — confidently excluded by that model's own bare-name-keyed GRANT/REVOKE history). The re-review found that exclusion unsound (PUBLIC-vs-direct-role conflation, bare-name identity reuse across an overload/DROP-and-recreate, a compact-syntax regex gap) and fix-round-4 took the bounded inclusion option instead: every keyword-relevant function requires its own disposition regardless of privilege state. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "rpcId": "RPC-RECORD-PUBLIC-RESERVATION-PAYMENT-INTENT",
+      "name": "record_public_reservation_payment_intent",
+      "migrationFile": "supabase/migrations/20260913050000_add_reservation_payment_initiation.sql",
+      "migrationFileBlob": "1f6d2e745d5cd2976fd9ac563f4b33dd1aa0270d",
+      "grantedRoles": [
+        "service_role"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's fix-round-4 (2026-12-19 re-re-review) P1 fix (\"bounded inclusion option\"): this Postgres function's name matches a discovery keyword but was excluded from the prior round's privilege-state model (effectiveState anon=revoked, authenticated=revoked — confidently excluded by that model's own bare-name-keyed GRANT/REVOKE history). The re-review found that exclusion unsound (PUBLIC-vs-direct-role conflation, bare-name identity reuse across an overload/DROP-and-recreate, a compact-syntax regex gap) and fix-round-4 took the bounded inclusion option instead: every keyword-relevant function requires its own disposition regardless of privilege state. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "rpcId": "RPC-RECORD-RESERVATION-FINANCE-EVENT",
+      "name": "record_reservation_finance_event",
+      "migrationFile": "supabase/migrations/20260914010000_add_reservation_finance_reconciliation.sql",
+      "migrationFileBlob": "eb1b611a1f4f38da36753874c7d20cb072ee289f",
+      "grantedRoles": [
+        "service_role"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's fix-round-4 (2026-12-19 re-re-review) P1 fix (\"bounded inclusion option\"): this Postgres function's name matches a discovery keyword but was excluded from the prior round's privilege-state model (effectiveState anon=revoked, authenticated=revoked — confidently excluded by that model's own bare-name-keyed GRANT/REVOKE history). The re-review found that exclusion unsound (PUBLIC-vs-direct-role conflation, bare-name identity reuse across an overload/DROP-and-recreate, a compact-syntax regex gap) and fix-round-4 took the bounded inclusion option instead: every keyword-relevant function requires its own disposition regardless of privilege state. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "rpcId": "RPC-RECORD-STRIPE-RENTAL-SETTLEMENT",
+      "name": "record_stripe_rental_settlement",
+      "migrationFile": "supabase/migrations/20260821000100_add_provider_mode_to_stripe_rpcs.sql",
+      "migrationFileBlob": "497d3596c2147f64aa545fff2239847d50235f7e",
+      "grantedRoles": [
+        "service_role"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's fix-round-4 (2026-12-19 re-re-review) P1 fix (\"bounded inclusion option\"): this Postgres function's name matches a discovery keyword but was excluded from the prior round's privilege-state model (effectiveState anon=revoked, authenticated=revoked — confidently excluded by that model's own bare-name-keyed GRANT/REVOKE history). The re-review found that exclusion unsound (PUBLIC-vs-direct-role conflation, bare-name identity reuse across an overload/DROP-and-recreate, a compact-syntax regex gap) and fix-round-4 took the bounded inclusion option instead: every keyword-relevant function requires its own disposition regardless of privilege state. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "rpcId": "RPC-RESOLVE-RESERVATION-FINANCE-ATTEMPTS",
+      "name": "resolve_reservation_finance_attempts",
+      "migrationFile": "supabase/migrations/20260914010000_add_reservation_finance_reconciliation.sql",
+      "migrationFileBlob": "eb1b611a1f4f38da36753874c7d20cb072ee289f",
+      "grantedRoles": [
+        "service_role"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's fix-round-4 (2026-12-19 re-re-review) P1 fix (\"bounded inclusion option\"): this Postgres function's name matches a discovery keyword but was excluded from the prior round's privilege-state model (effectiveState anon=revoked, authenticated=revoked — confidently excluded by that model's own bare-name-keyed GRANT/REVOKE history). The re-review found that exclusion unsound (PUBLIC-vs-direct-role conflation, bare-name identity reuse across an overload/DROP-and-recreate, a compact-syntax regex gap) and fix-round-4 took the bounded inclusion option instead: every keyword-relevant function requires its own disposition regardless of privilege state. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "rpcId": "RPC-REVERSE-PRIVATE-FINANCING-STRIPE-PAYMENT",
+      "name": "reverse_private_financing_stripe_payment",
+      "migrationFile": "supabase/migrations/20260831000200_add_private_financing_stripe_payments.sql",
+      "migrationFileBlob": "268c4a8992b1711ed6d97f6b774dd2cc209157fc",
+      "grantedRoles": [
+        "service_role"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's fix-round-4 (2026-12-19 re-re-review) P1 fix (\"bounded inclusion option\"): this Postgres function's name matches a discovery keyword but was excluded from the prior round's privilege-state model (effectiveState anon=revoked, authenticated=revoked — confidently excluded by that model's own bare-name-keyed GRANT/REVOKE history). The re-review found that exclusion unsound (PUBLIC-vs-direct-role conflation, bare-name identity reuse across an overload/DROP-and-recreate, a compact-syntax regex gap) and fix-round-4 took the bounded inclusion option instead: every keyword-relevant function requires its own disposition regardless of privilege state. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+    },
+    {
+      "rpcId": "RPC-UPDATE-PRIVATE-FINANCING-STRIPE-PAYMENT-STATUS",
+      "name": "update_private_financing_stripe_payment_status",
+      "migrationFile": "supabase/migrations/20260831000200_add_private_financing_stripe_payments.sql",
+      "migrationFileBlob": "268c4a8992b1711ed6d97f6b774dd2cc209157fc",
+      "grantedRoles": [
+        "service_role"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's fix-round-4 (2026-12-19 re-re-review) P1 fix (\"bounded inclusion option\"): this Postgres function's name matches a discovery keyword but was excluded from the prior round's privilege-state model (effectiveState anon=revoked, authenticated=revoked — confidently excluded by that model's own bare-name-keyed GRANT/REVOKE history). The re-review found that exclusion unsound (PUBLIC-vs-direct-role conflation, bare-name identity reuse across an overload/DROP-and-recreate, a compact-syntax regex gap) and fix-round-4 took the bounded inclusion option instead: every keyword-relevant function requires its own disposition regardless of privilege state. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
     }
   ],
   "note": "schemaVersion 2 (row164 2026-12-19 fix-round-3, two of the three P1s from results/chatgpt/row164-security-surface-inventory-fixround2-review-2026-12-19.md): (1) requiresDisposition no longer subtracts a function just because a classified route also calls it -- 34 of the 60 rows added this round were already GRANTed and route-called, but a route row never establishes the independently-callable RPC entry point's own authorization contract; (2) lib/discoverRpc.mjs now computes a conservative effective-reachability model per anon/authenticated role (last explicit GRANT/REVOKE action wins, including this codebase's dynamic do-$$-foreach-format(...) grant/revoke grammar and PUBLIC-grant expansion) instead of a naive GRANT-only union -- 26 of the 60 rows added this round have NO explicit grant or revoke naming anon/authenticated at all (unresolved under this project's ambient Supabase default-privilege configuration) and are included for exactly that reason, never excluded. 101 total directly-callable-or-unresolved relevant functions now require disposition (up from 41); all 60 new rows classified UNKNOWN. schemaVersion 1 note (row164 2026-12-18 fix-round-2): initial directly-callable-RPC registry, 41 rows, all UNKNOWN."

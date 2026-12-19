@@ -210,24 +210,28 @@ export function checkCitationsAndBlobs({ rows, readBlob, readText }) {
 }
 
 /**
- * Fails closed on unclassified additions (a SENSITIVE discovered route file
- * — its path, or one of its source tokens, matches a discovery keyword —
- * with no registry row citing it) and on registry rows for files the live
- * discovery scan no longer finds among the ALLOWED set (handled primarily by
+ * Fails closed on unclassified additions (a discovered file with no
+ * registry row citing it) and on registry rows for files the live discovery
+ * scan no longer finds among the ALLOWED set (handled primarily by
  * checkCitationsAndBlobs, but a file that still exists while having fallen
  * out of the allowed set is also an error here, since the registry would
  * then be citing a file outside the explicit discovery allowlist).
  *
- * Non-sensitive files are NOT required to have a row by THIS rule:
- * `discovered` here is `discoverRouteSurface(...).sensitiveFiles`, not the
- * full route-file denominator — see README for why that split is the
- * reviewed, reproducible inclusion/exclusion rationale (and
- * `totalRouteFiles` in the receipt for the honest denominator count).
- * `allowed` (default: same as `discovered`) is the set a registry row is
- * PERMITTED to cite without tripping the reverse check — it is broader
- * than `discovered` once a file has a mutation-signal-driven row required
- * by `checkMutationCoverage` instead of a keyword match (that file is
- * legitimately registered, just not for a reason this rule itself checks).
+ * `discovered`/`allowed` are generic parameters — this rule itself has no
+ * opinion on what set check.mjs wires in. Through fix-round-3, check.mjs
+ * wired `discovered` to `discoverRouteSurface(...).sensitiveFiles` only (a
+ * KEYWORD-matched subset), leaving every non-sensitive, non-mutation-
+ * flagged route file — including a GET-only route that writes only through
+ * an imported helper, like `.../scheduling/[projectId]/cost-rollup/route.js`
+ * calling `computeAndPersistCpm` — outside the required set entirely (row164
+ * fix-round-3 re-re-review P1, 2026-12-19). As of fix-round-4, check.mjs
+ * wires `discovered` (and `allowed`) to
+ * `discoverRouteSurface(...).allRouteFiles` instead — the FULL,
+ * unconditional route-file denominator — so every discovered route file
+ * requires an explicit registry row regardless of any heuristic signal;
+ * `UNKNOWN` is always an acceptable disposition, a silent omission never is.
+ * See lib/discover.mjs's `allRouteFiles` docstring and the README for the
+ * full rationale.
  */
 export function checkDiscoveryCoverage({ rows, discovered, allowed = discovered }) {
   const errors = [];
@@ -267,6 +271,15 @@ export function checkDiscoveryCoverage({ rows, discovered, allowed = discovered 
  * needs a registry row — `UNKNOWN` ("not yet examined") is always an
  * acceptable disposition, a silent omission never is, and this rule never
  * manufactures a default `NOT_APPLICABLE`.
+ *
+ * As of fix-round-4, `checkDiscoveryCoverage` (wired against the FULL
+ * route-file denominator — see its docstring) already requires a row for
+ * every file this rule would flag; `unreviewedMutatingFiles` is a subset of
+ * that full set. This rule is kept anyway: strictly redundant for catching
+ * the omission, but it gives a more specific, triage-labeled error message
+ * ("unreviewed mutation outside keyword scope") than the generic
+ * "unclassified addition" message `checkDiscoveryCoverage` would otherwise
+ * produce for the same file.
  */
 export function checkMutationCoverage({ rows, unreviewedMutatingFiles }) {
   const errors = [];

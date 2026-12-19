@@ -118,11 +118,20 @@ export function runCheck({ repoRoot, exec = defaultGitExec, now = () => new Date
     apiRoot,
     keywords: registry.discoveryKeywords,
   });
+  // row164 fix-round-4 (2026-12-19 re-re-review) P1: wire the FULL,
+  // unconditional route-file denominator here, not just the keyword-
+  // sensitive subset — a GET-only route with no keyword/mutation/state-
+  // changing signal on its own text can still write through an imported
+  // helper (the cost-rollup/computeAndPersistCpm class). Every discovered
+  // route file now requires an explicit registry row; UNKNOWN is always
+  // acceptable, a silent omission never is. See lib/discover.mjs's
+  // `allRouteFiles` and lib/validate.mjs's `checkDiscoveryCoverage`
+  // docstrings.
   errors.push(
     ...checkDiscoveryCoverage({
       rows: registry.rows,
-      discovered: surface.sensitiveFiles,
-      allowed: [...surface.sensitiveFiles, ...surface.unreviewedMutatingFiles],
+      discovered: surface.allRouteFiles,
+      allowed: surface.allRouteFiles,
     })
   );
   errors.push(...checkMutationCoverage({ rows: registry.rows, unreviewedMutatingFiles: surface.unreviewedMutatingFiles }));

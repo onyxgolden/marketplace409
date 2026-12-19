@@ -93,13 +93,23 @@ function matchesKeyword(haystackLower, keywords) {
 // `mutationSignal` are KEPT below as a triage/diagnostic signal only (per
 // the re-review's own wording) — they no longer decide, by themselves,
 // which files need a disposition. See `stateChangingSignal` /
-// `hasStateChangingHttpMethod` immediately below for the boundary that now
-// actually gates `unreviewedMutatingFiles` / `checkMutationCoverage`: ANY
-// exported non-GET HTTP method is presumed state-changing — and therefore
-// requires a reviewed disposition — unless a human reviewer examines it and
-// records otherwise (NOT_APPLICABLE with a reason, e.g. "proven read-only").
-// This cannot be dodged by a domain method's name, because it does not look
-// at call names at all; it looks at which HTTP verbs the file exports.
+// `hasStateChangingHttpMethod` immediately below for a SECOND, likewise
+// triage-only signal: ANY exported non-GET HTTP method is presumed
+// state-changing. This still cannot be dodged by a domain method's name,
+// because it does not look at call names at all — but row164's fix-round-3
+// RE-RE-review (2026-12-19) found that GET-only is not proof of read-only
+// either: `src/app/api/forge/scheduling/[projectId]/cost-rollup/route.js`
+// (and four sibling GET routes under the same prefix) call
+// `computeAndPersistCpm`, an IMPORTED helper whose own source performs
+// `schedule_blocks.update(...)` — a real write the GET route's own text
+// never names at all, so neither signal in this file can ever see it. As of
+// fix-round-4, neither `mutationSignal` nor `stateChangingSignal` is what
+// gates the disposition requirement any more — see `discoverRouteSurface`'s
+// `allRouteFiles` below and its wiring in check.mjs: EVERY discovered route
+// file, with no exception, now requires an explicit registry disposition
+// (`UNKNOWN` always acceptable). Both signals are kept as triage/diagnostic
+// metadata only — informative about WHY a file needs a closer look, never
+// about WHETHER it needs one.
 const MUTATION_CALL_RE = /\.(insert|update|upsert|delete|create|save|destroy)\s*\(|\.rpc\s*\(/;
 
 /** True when `text` contains a structural (naming-independent) write-call shape. Triage-only signal — see module header. */
@@ -189,18 +199,29 @@ export function extractOperationDiscriminants(text) {
  *
  * `sensitive` keeps its original keyword-only meaning (used for the
  * detailed per-operation classification requirement and the README's
- * documented inclusion rationale). `mutationSignal` (triage-only, see above)
- * and `stateChangingSignal` (the actual gate — any exported non-GET HTTP
- * method) are each SEPARATE, broader signals: a file can have either true
- * and `sensitive: false` — a real write whose path/tokens never name a
- * money concept. The union of every file that is NOT already `sensitive`
- * but IS `mutationSignal` or `stateChangingSignal` is exactly what
- * `checkMutationCoverage` in lib/validate.mjs requires a disposition for;
- * it is reported here as `unreviewedMutatingFiles` so check.mjs never has
- * to re-derive it. (The field name is kept from the fix-round-2 pass that
- * introduced it; its definition was broadened in fix-round-3 — see
- * `hasStateChangingHttpMethod` above for why `mutationSignal` alone was not
- * conservative enough to gate this on its own.)
+ * documented inclusion rationale). `mutationSignal` and `stateChangingSignal`
+ * are each SEPARATE, broader triage signals: a file can have either true and
+ * `sensitive: false` — a real write whose path/tokens never name a money
+ * concept. `unreviewedMutatingFiles` is the union of every file that is NOT
+ * already `sensitive` but IS `mutationSignal` or `stateChangingSignal`; it is
+ * kept (fix-round-2/3) for `checkMutationCoverage` in lib/validate.mjs, which
+ * gives a more specific "unreviewed mutation outside keyword scope" error for
+ * exactly that subset.
+ *
+ * As of fix-round-4 (2026-12-19 re-re-review), NONE of `sensitive`,
+ * `mutationSignal`, or `stateChangingSignal` is what actually GATES the
+ * disposition requirement any more — all three are naming/call-shape/HTTP-
+ * verb heuristics over a file's OWN text, and the cost-rollup counterexample
+ * (see module header) proved a file can fail every one of them while still
+ * performing a real write through an imported helper. `allRouteFiles` below
+ * is the full, unconditional route-file denominator (every entry in `files`,
+ * same order) — check.mjs wires THIS, not `sensitiveFiles`, into
+ * `checkDiscoveryCoverage`'s `discovered` set, so every route file requires
+ * an explicit registry row (`UNKNOWN` always acceptable) regardless of what
+ * any heuristic signal says about it. `sensitive`/`mutationSignal`/
+ * `stateChangingSignal` remain exactly as before: informative triage
+ * metadata, reported per-file and rolled up for the receipt, no longer any
+ * part of the inclusion decision itself.
  */
 export function discoverRouteSurface({ listFiles, readText, apiRoot, keywords = DISCOVERY_KEYWORDS }) {
   const allRouteFiles = listRouteFiles({ listFiles, apiRoot });
@@ -224,6 +245,12 @@ export function discoverRouteSurface({ listFiles, readText, apiRoot, keywords = 
   return {
     totalRouteFiles: allRouteFiles.length,
     files,
+    // The full, unconditional denominator — every discovered route file,
+    // regardless of `sensitive`/`mutationSignal`/`stateChangingSignal`. See
+    // the docstring above: this is what fix-round-4 wires into
+    // `checkDiscoveryCoverage` as `discovered`, closing the GET-only/
+    // imported-helper-write gap no per-file heuristic signal can see.
+    allRouteFiles: files.map((f) => f.file).sort(),
     sensitiveFiles: files.filter((f) => f.sensitive).map((f) => f.file).sort(),
     unreviewedMutatingFiles: files
       .filter((f) => (f.mutationSignal || f.stateChangingSignal) && !f.sensitive)

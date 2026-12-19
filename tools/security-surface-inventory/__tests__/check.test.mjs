@@ -6,6 +6,7 @@ import { describe, expect, it, afterEach } from "vitest";
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 import {
   discoverMoneyAdjacentRoutes,
@@ -17,6 +18,7 @@ import {
   sliceOperationRegion,
 } from "../lib/discover.mjs";
 import { discoverSqlFunctions, discoverRouteRpcCalls, discoverDirectRpcSurface } from "../lib/discoverRpc.mjs";
+import { defaultGitExec, readTextAtCommit, readBlobAtCommit } from "../lib/git.mjs";
 import {
   validateSchema,
   validateCapabilitiesManifest,
@@ -37,6 +39,17 @@ import {
   buildVerdictCore,
 } from "../lib/validate.mjs";
 import { runCheck } from "../check.mjs";
+
+// The row164 pinned subject commit (registry.json's `pinnedAt.head`) and
+// this repo's root — used ONLY by the handful of tests below that
+// deliberately read the REAL pinned git objects (never a reduced/synthetic
+// stand-in) to prove a fixture is byte-identical to what was actually
+// classified, per the fix-round-4 evidence-fidelity correction. Every other
+// test in this file reads exclusively from injected in-memory fakes, per
+// this module's own "pure, injected discovery" design.
+const __testDirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__testDirname, "../../..");
+const SUBJECT = "51ae8e703590eed5c18623a996bd67465cff0d34";
 
 function baseRow(overrides = {}) {
   return {
@@ -678,20 +691,38 @@ if (body.operation !== "cancel-autopay") {}
       expect(hasStateChangingHttpMethod([])).toBe(false);
     });
 
-    // Causally sensitive negative fixture, installed verbatim from the real
-    // tree: the EXACT file and lines the re-review cited
-    // (src/app/api/property-valuations/route.js @ the row164 pinned subject
+    // Causally sensitive negative fixture, MODELED ON the real tree —
+    // src/app/api/property-valuations/route.js @ the row164 pinned subject
     // commit 51ae8e703590eed5c18623a996bd67465cff0d34, blob
-    // cdcfa9f177a1494a0ee22de4cd5fad2fb6b46d4f) — not a synthetic
-    // abstraction. Its DELETE handler calls `application.remove(...)` and
-    // its POST handler dispatches `record-manual` to
-    // `application.recordManual(...)` and `import-spreadsheet` to
-    // `application.importSpreadsheetRows(...)` — none of those three call
-    // names appear in MUTATION_CALL_RE's fixed list, so `mutationSignal` is
-    // false for this exact file; only the broadened `stateChangingSignal`
-    // (POST + DELETE are exported) catches it. This is the exact seam the
-    // fix-round-2 fixture (a synthetic `.insert(`-calling "widgets" route)
-    // never exercised.
+    // cdcfa9f177a1494a0ee22de4cd5fad2fb6b46d4f. Fix-round-4 evidence-fidelity
+    // correction (2026-12-19 re-re-review): fix-round-3's own request/
+    // report/README/this-comment previously claimed this literal was
+    // installed VERBATIM from that file and that the blob hash cited above
+    // proved it. That claim was false — the real pinned file is 4,576 bytes;
+    // the literal below is 2,627 — real error handling (`error: "x"` stands
+    // in for the actual error messages), validation branches, and a third
+    // switch case (`preview-spreadsheet`) were simplified/dropped for
+    // readability. Blob identity of the REAL file at that commit is not
+    // equality of this reduced literal, and citing the hash without the
+    // literal actually matching it is exactly the defect the re-review
+    // caught. This reduced fixture is kept — it is still useful, readable
+    // coverage of the same call-shape gap below — but is no longer claimed
+    // to be the real bytes; see the dedicated test right after this
+    // describe block's fixture-fidelity tests, which reads the REAL pinned
+    // bytes via git and independently reproduces the same result from them,
+    // with an explicit blob-hash equality assertion proving it really is
+    // byte-identical to the pinned source (the fix-round-4 standard this
+    // fixture itself failed to meet).
+    //
+    // What this reduced literal still correctly preserves: its DELETE
+    // handler calls `application.remove(...)` and its POST handler
+    // dispatches `record-manual` to `application.recordManual(...)` and
+    // `import-spreadsheet` to `application.importSpreadsheetRows(...)` —
+    // none of those three call names appear in MUTATION_CALL_RE's fixed
+    // list, so `mutationSignal` is false for this exact shape; only the
+    // broadened `stateChangingSignal` (POST + DELETE are exported) catches
+    // it. This is the exact seam the fix-round-2 fixture (a synthetic
+    // `.insert(`-calling "widgets" route) never exercised.
     const PROPERTY_VALUATIONS_ROUTE_SOURCE = `import {
   NextResponse,
 } from "next/server";
@@ -830,6 +861,45 @@ export async function POST(request) {
       expect(errors).toEqual([]);
     });
 
+    it("fix-round-4 evidence-fidelity correction: reads the REAL pinned property-valuations bytes via git (not the reduced literal above), proves byte-identity with a blob-hash equality assertion, and independently reproduces the same mutationSignal:false/stateChangingSignal:true/sensitive:false result from those real bytes", () => {
+      const REAL_FILE = "src/app/api/property-valuations/route.js";
+      const readTextAtSubject = (relFile) => readTextAtCommit({ cwd: REPO_ROOT, exec: defaultGitExec, commit: SUBJECT, relFile });
+      const readBlobAtSubject = (relFile) => readBlobAtCommit({ cwd: REPO_ROOT, exec: defaultGitExec, commit: SUBJECT, relFile });
+      const realBlob = readBlobAtSubject(REAL_FILE);
+      // The pinned blob hash the fix-round-3 request/report/README/comment
+      // all cited — proven here to actually BE what the pinned source hashes
+      // to, rather than merely asserted.
+      expect(realBlob).toBe("cdcfa9f177a1494a0ee22de4cd5fad2fb6b46d4f");
+      // Raw blob size (`git cat-file -s`, no trimming) — the figure the
+      // re-review's "2,627 vs 4,576 characters" comparison is actually
+      // about. `readTextAtCommit` below trims trailing whitespace for the
+      // discovery scan (same as check.mjs's own reads always do), so it is
+      // deliberately NOT used for this specific byte-count assertion.
+      const rawBlobSize = Number(
+        defaultGitExec(["cat-file", "-s", `${SUBJECT}:${REAL_FILE}`], REPO_ROOT)
+      );
+      expect(rawBlobSize).toBe(4576);
+      const realText = readTextAtSubject(REAL_FILE);
+      // Proves the reduced literal above really was reduced (the exact gap
+      // the re-review found): the real pinned source is NOT the same length
+      // as the fixture literal.
+      expect(realText.length).not.toBe(PROPERTY_VALUATIONS_ROUTE_SOURCE.length);
+      expect(realText).toContain("application.remove(");
+      expect(realText).toContain("application.recordManual(");
+      expect(realText).toContain("application.importSpreadsheetRows(");
+
+      const api = { apiRoot: "src/app/api", listFiles: () => [REAL_FILE], readText: (f) => (f === REAL_FILE ? realText : "") };
+      const surface = discoverRouteSurface({ listFiles: api.listFiles, readText: api.readText, apiRoot: api.apiRoot, keywords: ["bank", "disburs", "autopay"] });
+      const file = surface.files.find((f) => f.file === REAL_FILE);
+      // Same result the reduced fixture already demonstrated — now proven
+      // against the actual pinned bytes, not a stand-in for them.
+      expect(file.sensitive).toBe(false);
+      expect(file.mutationSignal).toBe(false);
+      expect(file.stateChangingSignal).toBe(true);
+      expect(file.httpMethods.sort()).toEqual(["DELETE", "GET", "POST"]);
+      expect(surface.unreviewedMutatingFiles).toEqual([REAL_FILE]);
+    });
+
     it("a second, distinct neutral custom repository-method write (not .insert/.update/etc, not GET) is also caught — proves this isn't a one-off fix for a single named file", () => {
       const api = fakeApi({
         "src/app/api/widgets/route.js": 'export async function PATCH(request) {\n  const body = await request.json();\n  return repository.applyAdjustment(body);\n}',
@@ -841,10 +911,69 @@ export async function POST(request) {
       expect(surface.unreviewedMutatingFiles).toEqual(["src/app/api/widgets/route.js"]);
     });
 
-    it("still never flags a GET-only file with no write call and no non-GET method (read-only files remain excluded)", () => {
+    it("still never flags a GET-only file with no write call and no non-GET method (read-only files remain excluded) — from unreviewedMutatingFiles specifically; see the fix-round-4 describe block below for the SEPARATE, broader allRouteFiles requirement that now catches this class of file anyway", () => {
       const api = fakeApi({ "src/app/api/widgets/route.js": "export async function GET() { return listWidgets(); }" });
       const surface = discoverRouteSurface({ listFiles: api.listFiles, readText: api.readText, apiRoot: api.apiRoot, keywords: ["bank", "disburs", "autopay"] });
       expect(surface.unreviewedMutatingFiles).toEqual([]);
+    });
+  });
+
+  describe("row164 fix-round-4 P1-1 (2026-12-19 re-re-review): GET-only is not proof of read-only — allRouteFiles requires EVERY route file to carry a disposition, regardless of sensitive/mutationSignal/stateChangingSignal", () => {
+    it("allRouteFiles is the full, unconditional denominator — includes a GET-only, non-sensitive, no-structural-signal file that checkDiscoveryCoverage must now require a row for", () => {
+      const api = fakeApi({
+        "src/app/api/widgets/route.js": "export async function GET() { return listWidgets(); }",
+        "src/app/api/bank-accounts/route.js": "export async function GET() { return listAccounts(); }",
+      });
+      const surface = discoverRouteSurface({ listFiles: api.listFiles, readText: api.readText, apiRoot: api.apiRoot, keywords: ["bank"] });
+      expect(surface.allRouteFiles.sort()).toEqual(["src/app/api/bank-accounts/route.js", "src/app/api/widgets/route.js"]);
+      // sensitive/mutationSignal/stateChangingSignal/unreviewedMutatingFiles
+      // all still exist and are unchanged — see the two describe blocks
+      // above — but none of them is the thing check.mjs now wires into
+      // checkDiscoveryCoverage. Confirm the neutral widgets file really has
+      // every one of those signals false:
+      const widgets = surface.files.find((f) => f.file === "src/app/api/widgets/route.js");
+      expect(widgets.sensitive).toBe(false);
+      expect(widgets.mutationSignal).toBe(false);
+      expect(widgets.stateChangingSignal).toBe(false);
+      expect(surface.unreviewedMutatingFiles).toEqual([]);
+      expect(surface.sensitiveFiles).toEqual(["src/app/api/bank-accounts/route.js"]);
+    });
+
+    it("causally sensitive negative fixture, read from the REAL pinned subject commit via git (not a reduced/synthetic stand-in): the real src/app/api/forge/scheduling/[projectId]/cost-rollup/route.js is GET-only and calls computeAndPersistCpm (an imported helper that performs a real schedule_blocks.update write the route's own text never names) — sensitive, mutationSignal, AND stateChangingSignal are all false, exactly ChatGPT's fixround3 re-re-review finding; checkDiscoveryCoverage wired against sensitiveFiles alone (the fix-round-3 wiring) lets the omission pass, wired against allRouteFiles (fix-round-4) it fails, and an explicit UNKNOWN row makes it pass again", () => {
+      const COST_ROLLUP_FILE = "src/app/api/forge/scheduling/[projectId]/cost-rollup/route.js";
+      const readTextAtSubject = (relFile) => readTextAtCommit({ cwd: REPO_ROOT, exec: defaultGitExec, commit: SUBJECT, relFile });
+      const readBlobAtSubject = (relFile) => readBlobAtCommit({ cwd: REPO_ROOT, exec: defaultGitExec, commit: SUBJECT, relFile });
+      const text = readTextAtSubject(COST_ROLLUP_FILE);
+      // Prove this is really the pinned byte content, not a transcription —
+      // the fix-round-4 evidence-fidelity correction's own standard applied
+      // to this new fixture too.
+      expect(readBlobAtSubject(COST_ROLLUP_FILE)).toBe("812aa9721e27618ba8cf7d0d8cbc648b3da1ec17");
+      expect(text).toContain("computeAndPersistCpm");
+
+      const api = { apiRoot: "src/app/api", listFiles: () => [COST_ROLLUP_FILE], readText: (f) => (f === COST_ROLLUP_FILE ? text : "") };
+      const surface = discoverRouteSurface({ listFiles: api.listFiles, readText: api.readText, apiRoot: api.apiRoot });
+      const file = surface.files.find((f) => f.file === COST_ROLLUP_FILE);
+      expect(file.sensitive).toBe(false);
+      expect(file.mutationSignal).toBe(false);
+      expect(file.stateChangingSignal).toBe(false);
+      expect(surface.unreviewedMutatingFiles).toEqual([]);
+
+      // Broken-fixture half (fix-round-3 wiring): omission passes with no
+      // error at all against either coverage rule.
+      const omittedErrorsOld = [
+        ...checkDiscoveryCoverage({ rows: [], discovered: surface.sensitiveFiles, allowed: surface.sensitiveFiles }),
+        ...checkMutationCoverage({ rows: [], unreviewedMutatingFiles: surface.unreviewedMutatingFiles }),
+      ];
+      expect(omittedErrorsOld).toEqual([]);
+
+      // Corrected (fix-round-4) wiring: omission fails closed...
+      const omittedErrorsNew = checkDiscoveryCoverage({ rows: [], discovered: surface.allRouteFiles, allowed: surface.allRouteFiles });
+      expect(omittedErrorsNew.some((e) => e.includes(COST_ROLLUP_FILE) && /unclassified addition/.test(e))).toBe(true);
+
+      // ...and an explicit UNKNOWN disposition passes, same as any other row.
+      const rows = [baseRow({ file: COST_ROLLUP_FILE, methods: ["GET"], mutatingMethods: [], classification: "UNKNOWN" })];
+      const dispositionedErrors = checkDiscoveryCoverage({ rows, discovered: surface.allRouteFiles, allowed: surface.allRouteFiles });
+      expect(dispositionedErrors).toEqual([]);
     });
   });
 });
@@ -944,7 +1073,7 @@ describe("lib/discoverRpc.mjs — directly-callable RPC discovery (row164 fix-ro
       expect(surface.requiresDisposition[0].effectiveState).toEqual({ anon: "granted", authenticated: "granted" });
     });
 
-    it("excludes a function only when an explicit REVOKE names BOTH anon and authenticated with no later grant to either (confidently excluded, not merely unresolved) — corrected-fixture half of the no-grant/revoke case above", () => {
+    it("confidently excludes a function from directlyCallableFunctions (informational only) when an explicit REVOKE names BOTH public and anon/authenticated with no later grant to either — but fix-round-4's bounded inclusion option still requires its own disposition regardless", () => {
       const m = fakeMigrations({
         "supabase/migrations/0001.sql":
           "CREATE FUNCTION record_owner_disbursement(amount numeric) RETURNS void AS $$ $$ LANGUAGE sql;\n" +
@@ -952,7 +1081,18 @@ describe("lib/discoverRpc.mjs — directly-callable RPC discovery (row164 fix-ro
           "GRANT EXECUTE ON FUNCTION record_owner_disbursement(numeric) TO service_role;",
       });
       const surface = discoverDirectRpcSurface({ listFiles: m.listFiles, readText: m.readText, migrationsRoot: m.migrationsRoot, routeFiles: [], keywords: ["disburs"] });
-      expect(surface.requiresDisposition).toEqual([]);
+      // Informational diagnostic: both public and direct paths are
+      // confidently revoked, so the fix-round-3 effectiveState-based filter
+      // (kept as `directlyCallableFunctions`, no longer the gate) still
+      // excludes it here.
+      expect(surface.directlyCallableFunctions).toEqual([]);
+      // Fix-round-4 bounded inclusion: requiresDisposition no longer excludes
+      // ANY keyword-relevant function by privilege state — see module header
+      // (a bare-name-keyed exclusion proof cannot soundly survive overload/
+      // DROP-recreate identity changes, so this round drops the exclusion
+      // rather than trying to make it signature/lifecycle-aware).
+      expect(surface.requiresDisposition.map((f) => f.name)).toEqual(["record_owner_disbursement"]);
+      expect(surface.requiresDisposition[0].effectiveState).toEqual({ anon: "revoked", authenticated: "revoked" });
     });
 
     it("a revoke naming only one of anon/authenticated leaves the other role's (unresolved or granted) state untouched — only revoking BOTH excludes the function", () => {
@@ -992,7 +1132,7 @@ describe("lib/discoverRpc.mjs — directly-callable RPC discovery (row164 fix-ro
       expect(fn.effectiveState).toEqual({ anon: "revoked", authenticated: "revoked" });
     });
 
-    it("parses the real dynamic foreach/format grammar this codebase uses (supabase/migrations/20261014060000_mfa_recovery_completion_fencing.sql's shape): revoke-from-anon-and-authenticated, grant-to-service_role-only across every signature in the array, correctly excludes all of them", () => {
+    it("parses the real dynamic foreach/format grammar this codebase uses (supabase/migrations/20261014060000_mfa_recovery_completion_fencing.sql's shape): revoke-from-public-anon-and-authenticated, grant-to-service_role-only across every signature in the array, confidently excludes all of them from directlyCallableFunctions (informational) but still requires disposition under fix-round-4's bounded inclusion", () => {
       const m = fakeMigrations({
         "supabase/migrations/0001.sql":
           "CREATE FUNCTION mfa_recovery_begin_completion(a uuid) RETURNS void AS $$ $$ LANGUAGE sql;\n" +
@@ -1020,7 +1160,8 @@ describe("lib/discoverRpc.mjs — directly-callable RPC discovery (row164 fix-ro
         expect(fn.grantedRoles).toEqual(["service_role"]);
       }
       const surface = discoverDirectRpcSurface({ listFiles: m.listFiles, readText: m.readText, migrationsRoot: m.migrationsRoot, routeFiles: [], keywords: ["mfa"] });
-      expect(surface.requiresDisposition).toEqual([]);
+      expect(surface.directlyCallableFunctions).toEqual([]);
+      expect(surface.requiresDisposition.map((f) => f.name).sort()).toEqual(["mfa_recovery_begin_completion", "mfa_recovery_finalize"]);
     });
   });
 
@@ -1030,6 +1171,114 @@ describe("lib/discoverRpc.mjs — directly-callable RPC discovery (row164 fix-ro
     });
     const surface = discoverDirectRpcSurface({ listFiles: m.listFiles, readText: m.readText, migrationsRoot: m.migrationsRoot, routeFiles: [], keywords: ["disburs"] });
     expect(surface.requiresDisposition).toEqual([]);
+  });
+
+  describe("row164 fix-round-4 P1 (2026-12-19 re-re-review): PUBLIC/direct-role conflation, bare-name lifecycle reuse, and the compact-syntax regex gap", () => {
+    it("causally sensitive negative fixture: a GRANT TO public followed by a direct REVOKE FROM anon/authenticated must NOT read as revoked — PUBLIC-level EXECUTE access is untouched by a role-specific revoke (the exact record_owner_disbursement false-pass the re-review proved)", () => {
+      const m = fakeMigrations({
+        "supabase/migrations/0001.sql":
+          "CREATE FUNCTION record_owner_disbursement(amount numeric) RETURNS void AS $$ $$ LANGUAGE sql;\n" +
+          "GRANT EXECUTE ON FUNCTION record_owner_disbursement(numeric) TO public;\n" +
+          "REVOKE EXECUTE ON FUNCTION record_owner_disbursement(numeric) FROM anon, authenticated;",
+      });
+      const fns = discoverSqlFunctions({ listFiles: m.listFiles, readText: m.readText, migrationsRoot: m.migrationsRoot });
+      const fn = fns.find((f) => f.name === "record_owner_disbursement");
+      // Broken-fixture behavior (pre-fix-round-4): this exact scenario
+      // produced effectiveState {anon:"revoked",authenticated:"revoked"} and
+      // requiresDisposition=[] — a direct false pass. The PUBLIC grant was
+      // projected into anon/authenticated's own state at grant time, then
+      // silently overwritten by the later direct revoke, even though a
+      // revoke naming only anon/authenticated never touches the function's
+      // separate PUBLIC-level grant.
+      expect(fn.effectiveState).toEqual({ anon: "granted", authenticated: "granted" });
+      const surface = discoverDirectRpcSurface({ listFiles: m.listFiles, readText: m.readText, migrationsRoot: m.migrationsRoot, routeFiles: [], keywords: ["disburs"] });
+      expect(surface.directlyCallableFunctions.map((f) => f.name)).toEqual(["record_owner_disbursement"]);
+      expect(surface.requiresDisposition.map((f) => f.name)).toEqual(["record_owner_disbursement"]);
+    });
+
+    it("the reverse direction still holds: a REVOKE FROM public never erases an explicit direct GRANT to anon/authenticated", () => {
+      const m = fakeMigrations({
+        "supabase/migrations/0001.sql":
+          "CREATE FUNCTION record_owner_disbursement(amount numeric) RETURNS void AS $$ $$ LANGUAGE sql;\n" +
+          "GRANT EXECUTE ON FUNCTION record_owner_disbursement(numeric) TO authenticated;\n" +
+          "REVOKE EXECUTE ON FUNCTION record_owner_disbursement(numeric) FROM public;",
+      });
+      const fns = discoverSqlFunctions({ listFiles: m.listFiles, readText: m.readText, migrationsRoot: m.migrationsRoot });
+      const fn = fns.find((f) => f.name === "record_owner_disbursement");
+      expect(fn.effectiveState).toEqual({ anon: "unknown", authenticated: "granted" });
+    });
+
+    it("causally sensitive negative fixture: an overload / DROP-and-recreate that changes a function's identity with no new explicit grant/revoke action reuses a stale revoke recorded against the earlier definition — bare-name keying cannot soundly exclude this, so fix-round-4's bounded inclusion still requires its own disposition", () => {
+      const m = fakeMigrations({
+        "supabase/migrations/0001.sql":
+          "CREATE FUNCTION disburse_adjustment(a numeric) RETURNS void AS $$ $$ LANGUAGE sql;\n" +
+          "GRANT EXECUTE ON FUNCTION disburse_adjustment(numeric) TO authenticated;\n" +
+          "REVOKE ALL ON FUNCTION disburse_adjustment(numeric) FROM public, anon, authenticated;\n" +
+          "DROP FUNCTION disburse_adjustment(numeric);\n" +
+          // A distinct overload/signature, recreated with no new explicit
+          // grant/revoke action naming IT — the tool has no way to know this
+          // is a different identity than the dropped one above, because
+          // history is keyed by bare name only.
+          "CREATE FUNCTION disburse_adjustment(a numeric, note text) RETURNS void AS $$ $$ LANGUAGE sql;",
+      });
+      const fns = discoverSqlFunctions({ listFiles: m.listFiles, readText: m.readText, migrationsRoot: m.migrationsRoot });
+      const fn = fns.find((f) => f.name === "disburse_adjustment");
+      // The stale revoke is still what gets reported — this is the
+      // unsoundness itself, documented here rather than hidden: the
+      // informational effectiveState below is NOT a trustworthy claim about
+      // the recreated disburse_adjustment(numeric, text)'s own privilege
+      // state.
+      expect(fn.effectiveState).toEqual({ anon: "revoked", authenticated: "revoked" });
+      expect(fn.migrationFile).toBe("supabase/migrations/0001.sql");
+      const surface = discoverDirectRpcSurface({ listFiles: m.listFiles, readText: m.readText, migrationsRoot: m.migrationsRoot, routeFiles: [], keywords: ["disburs"] });
+      // directlyCallableFunctions (informational, privilege-state-filtered)
+      // excludes it, same unsoundness as above — but requiresDisposition,
+      // under the bounded inclusion option, does not depend on that filter
+      // at all, so the recreated function still gets its own required row.
+      expect(surface.directlyCallableFunctions).toEqual([]);
+      expect(surface.requiresDisposition.map((f) => f.name)).toEqual(["disburse_adjustment"]);
+    });
+
+    it("causally sensitive negative fixture: this codebase's actual compact GRANT syntax (no whitespace before TO, e.g. '...)to authenticated;') is no longer missed by the static regex — a missed compact re-grant must not leave an old revoke trusted", () => {
+      const m = fakeMigrations({
+        "supabase/migrations/0001.sql":
+          "CREATE FUNCTION bar_disbursement(amount numeric) RETURNS void AS $$ $$ LANGUAGE sql;\n" +
+          "REVOKE EXECUTE ON FUNCTION bar_disbursement(numeric) FROM authenticated;\n" +
+          // Real pinned-migration shape (see module header for the two cited
+          // migrations): zero whitespace between the closing paren and TO.
+          "GRANT EXECUTE ON FUNCTION bar_disbursement(numeric)to authenticated;",
+      });
+      const fns = discoverSqlFunctions({ listFiles: m.listFiles, readText: m.readText, migrationsRoot: m.migrationsRoot });
+      const fn = fns.find((f) => f.name === "bar_disbursement");
+      // Broken-fixture behavior (pre-fix-round-4): the compact GRANT was
+      // invisible to the whitespace-requiring regex, so only the earlier
+      // REVOKE was ever recorded and authenticated stayed "revoked" — a
+      // missed re-grant leaving a stale revoke trusted as current.
+      expect(fn.effectiveState.authenticated).toBe("granted");
+    });
+
+    it("causally sensitive negative fixture: this codebase's actual compact REVOKE syntax (no whitespace before FROM, e.g. '...)from authenticated;') is no longer missed by the static regex", () => {
+      const m = fakeMigrations({
+        "supabase/migrations/0001.sql":
+          "CREATE FUNCTION baz_disbursement(amount numeric) RETURNS void AS $$ $$ LANGUAGE sql;\n" +
+          "GRANT EXECUTE ON FUNCTION baz_disbursement(numeric) TO authenticated;\n" +
+          "REVOKE EXECUTE ON FUNCTION baz_disbursement(numeric)from authenticated;",
+      });
+      const fns = discoverSqlFunctions({ listFiles: m.listFiles, readText: m.readText, migrationsRoot: m.migrationsRoot });
+      const fn = fns.find((f) => f.name === "baz_disbursement");
+      // Broken-fixture behavior (pre-fix-round-4): the compact REVOKE was
+      // invisible to the regex, so the earlier GRANT stood unrevoked and
+      // effectiveState.authenticated read "granted". Fixed behavior: the
+      // direct revoke is now seen, moving authenticated's own direct state
+      // to "revoked" — and since `public` was never mentioned at all here
+      // (still "unknown", not confidently excluded either), the correctly
+      // conservative combined result is "unknown" (no longer the wrongly
+      // confident "granted"), per `combineRoleState`'s rule that a direct
+      // revoke alone, with no information about the PUBLIC path, can prove
+      // access is no longer confidently OPEN without yet proving it is
+      // confidently CLOSED.
+      expect(fn.effectiveState.authenticated).toBe("unknown");
+    });
   });
 });
 
