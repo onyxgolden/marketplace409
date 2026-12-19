@@ -1,9 +1,11 @@
 // Pure, injectable validation rules for the security-surface-inventory
 // registry. Every rule returns a list of plain-English error strings (empty
-// = passed). No rule here ever mutates anything — fs/git access is read-only
-// and always passed in by the caller so fixture tests can swap in fakes.
-import { readFileSync, existsSync } from "node:fs";
-import path from "node:path";
+// = passed). No rule here ever does I/O itself — every byte it reads is
+// passed in by the caller (check.mjs, which reads git objects at the
+// registry's pinned SUBJECT commit; or a fixture test, which reads neither
+// fs nor git) — so a rule's behavior can never depend on anything this
+// module did not receive as an argument.
+import { sliceOperationRegion } from "./discover.mjs";
 
 export const ALLOWED_CLASSIFICATIONS = Object.freeze([
   "COVERED",
@@ -12,7 +14,7 @@ export const ALLOWED_CLASSIFICATIONS = Object.freeze([
   "UNKNOWN",
 ]);
 
-const HTTP_METHOD_RE = /^(GET|POST|PUT|PATCH|DELETE)$/;
+export const HTTP_METHOD_RE = /^(GET|POST|PUT|PATCH|DELETE)$/;
 
 function isNonEmptyString(v) {
   return typeof v === "string" && v.trim().length > 0;
@@ -30,7 +32,14 @@ function evidenceShapeErrors(fieldName, evidence, opId) {
   return errors;
 }
 
-/** Schema + required-field validation. Catches malformed rows before anything else runs. */
+/**
+ * Schema + required-field validation. Catches malformed rows before anything
+ * else runs. A `COVERED` row carries a strictly stronger shape requirement
+ * than any other classification (see `stepUpEvidence.symbol`/`.guardSymbol`
+ * below) — COVERED is a claim of actual enforcement, not just an examined
+ * absence of it, so it is the one classification this function cannot take
+ * on the registry author's word alone.
+ */
 export function validateSchema(registry) {
   const errors = [];
   if (!registry || typeof registry !== "object") {
@@ -73,6 +82,55 @@ export function validateSchema(registry) {
     if (!isNonEmptyString(row?.classificationReason)) {
       errors.push(`${opId}: classificationReason must be a non-empty string`);
     }
+    // Strict COVERED shape: a claim of actual enforcement must name BOTH the
+    // operation it covers (stepUpEvidence.symbol — already required above by
+    // evidenceShapeErrors only requiring .note; COVERED requires .symbol too)
+    // AND the literal guard call expected to appear inside that operation's
+    // own code (stepUpEvidence.guardSymbol). Without the second field, a
+    // COVERED row could never be distinguished at the citation-integrity
+    // layer from an UNPROVED row that just asserts "no step-up" in prose —
+    // see checkCoveredEnforcement, which is the ONLY place that proves
+    // guardSymbol is actually reachable from the cited operation.
+    if (row?.classification === "COVERED") {
+      if (!isNonEmptyString(row?.stepUpEvidence?.symbol)) {
+        errors.push(`${opId}: classification is COVERED but stepUpEvidence.symbol is missing — a COVERED row must name the exact method/discriminant it covers`);
+      }
+      if (!isNonEmptyString(row?.stepUpEvidence?.guardSymbol)) {
+        errors.push(`${opId}: classification is COVERED but stepUpEvidence.guardSymbol is missing — a COVERED row must name the literal enforcing call/identifier expected inside that operation's own code`);
+      }
+    }
+  }
+  return errors;
+}
+
+/**
+ * Schema validation for `capabilities.json`. A capability marked
+ * `supported: true` must be tied to an actual dependency and version — a
+ * free-text note alone ("the SDK supports this") is not evidence a
+ * COVERED row's capability dependency is real; it must name what, at what
+ * pinned version, so a future dependency bump/downgrade is a visible diff
+ * against this file instead of a silent invalidation of every COVERED row
+ * that depends on it.
+ */
+export function validateCapabilitiesManifest(manifest) {
+  const errors = [];
+  const capabilities = manifest?.capabilities;
+  if (!capabilities || typeof capabilities !== "object") {
+    return ["capabilities.json: capabilities must be an object"];
+  }
+  for (const [id, entry] of Object.entries(capabilities)) {
+    if (!entry || typeof entry !== "object" || typeof entry.supported !== "boolean") {
+      errors.push(`capabilities.json: "${id}".supported must be a boolean`);
+      continue;
+    }
+    if (entry.supported === true) {
+      if (!isNonEmptyString(entry.dependency)) {
+        errors.push(`capabilities.json: "${id}" is supported:true but has no non-empty "dependency" (the package/module this capability actually comes from)`);
+      }
+      if (!isNonEmptyString(entry.version)) {
+        errors.push(`capabilities.json: "${id}" is supported:true but has no non-empty "version" (the pinned dependency version this was verified against)`);
+      }
+    }
   }
   return errors;
 }
@@ -97,6 +155,8 @@ function symbolExistsInText(symbol, text) {
     return (
       text.includes(`export async function ${symbol}(`) ||
       text.includes(`export async function ${symbol} (`) ||
+      text.includes(`export function ${symbol}(`) ||
+      text.includes(`export function ${symbol} (`) ||
       new RegExp(`export\\s+const\\s+${symbol}\\s*=`).test(text)
     );
   }
@@ -104,38 +164,40 @@ function symbolExistsInText(symbol, text) {
 }
 
 /**
- * Fails closed on: the cited file missing entirely (renamed/deleted route),
- * the file's current blob not matching the row's pinned `fileBlob` (stale
- * source citation — content changed since classification, re-review
- * required), or a cited symbol/operation literal no longer present in the
- * file's current text.
+ * Fails closed on: the cited file missing entirely at the pinned subject
+ * commit (renamed/deleted route), the file's blob there not matching the
+ * row's pinned `fileBlob` (stale source citation — content changed since
+ * classification, re-review required), or a cited symbol/operation literal
+ * not present in the file's text AT THAT COMMIT.
  *
- * `readBlob(relFile)` and `readText(relFile)` are injected so fixtures can
- * run against an in-memory or temp-dir tree without a real git checkout.
+ * `readBlob(relFile)` and `readText(relFile)` are injected (git-object
+ * reads at the subject commit in production; in-memory fakes in fixtures)
+ * so this rule never depends on what happens to be on disk right now.
  */
-export function checkCitationsAndBlobs({ rows, repoRoot, readBlob, readText }) {
+export function checkCitationsAndBlobs({ rows, readBlob, readText }) {
   const errors = [];
   for (const row of rows) {
     const opId = row?.opId ?? "<unknown>";
-    const absFile = path.join(repoRoot, row.file ?? "");
-    if (!row.file || !existsSync(absFile)) {
-      errors.push(`${opId}: cited file "${row.file}" does not exist at the current tree (renamed or deleted route)`);
-      continue;
-    }
     let liveBlob;
     try {
       liveBlob = readBlob(row.file);
     } catch (error) {
-      errors.push(`${opId}: could not read current blob for "${row.file}" (${error.message})`);
+      errors.push(`${opId}: cited file "${row.file}" is not readable at the pinned subject commit (renamed, deleted, or unreadable: ${error.message})`);
       continue;
     }
     if (liveBlob !== row.fileBlob) {
       errors.push(
-        `${opId}: stale source citation — "${row.file}" blob changed (pinned ${row.fileBlob}, current ${liveBlob}); re-review before trusting this row`
+        `${opId}: stale source citation — "${row.file}" blob changed (pinned ${row.fileBlob}, subject commit has ${liveBlob}); re-review before trusting this row`
       );
       continue;
     }
-    const text = readText(row.file);
+    let text;
+    try {
+      text = readText(row.file);
+    } catch (error) {
+      errors.push(`${opId}: could not read text for "${row.file}" at the pinned subject commit (${error.message})`);
+      continue;
+    }
     for (const evidenceField of ["ownershipEvidence", "stepUpEvidence"]) {
       const symbol = row[evidenceField]?.symbol;
       if (!symbol) continue;
@@ -148,12 +210,19 @@ export function checkCitationsAndBlobs({ rows, repoRoot, readBlob, readText }) {
 }
 
 /**
- * Fails closed on unclassified additions (a discovered route file with no
- * registry row) and on registry rows for files the live discovery scan no
- * longer finds (handled primarily by checkCitationsAndBlobs, but a file that
- * still exists while having fallen out of the keyword scan is also an error
- * here, since the registry would then be citing a file outside the explicit
- * discovery allowlist).
+ * Fails closed on unclassified additions (a SENSITIVE discovered route file
+ * — its path, or one of its source tokens, matches a discovery keyword —
+ * with no registry row citing it) and on registry rows for files the live
+ * discovery scan no longer finds among the sensitive set (handled primarily by
+ * checkCitationsAndBlobs, but a file that still exists while having fallen
+ * out of the sensitive set is also an error here, since the registry would
+ * then be citing a file outside the explicit discovery allowlist).
+ *
+ * Non-sensitive files are NOT required to have a row: `discovered` here is
+ * `discoverRouteSurface(...).sensitiveFiles`, not the full route-file
+ * denominator — see README for why that split is the reviewed, reproducible
+ * inclusion/exclusion rationale (and `totalRouteFiles` in the receipt for
+ * the honest denominator count).
  */
 export function checkDiscoveryCoverage({ rows, discovered }) {
   const errors = [];
@@ -166,7 +235,53 @@ export function checkDiscoveryCoverage({ rows, discovered }) {
   }
   for (const file of registryFiles) {
     if (!discoveredSet.has(file)) {
-      errors.push(`registry row cites "${file}", which the live discovery scan no longer finds (outside the explicit discovery allowlist)`);
+      errors.push(`registry row cites "${file}", which the live discovery scan no longer finds in the sensitive set (outside the explicit discovery allowlist)`);
+    }
+  }
+  return errors;
+}
+
+/**
+ * Fails closed when a sensitive route file exports an HTTP method, or
+ * contains a body-discriminant branch (`operation === "..."`), that no
+ * registry row for that file accounts for — "an operation inside a matched
+ * route is unclassified" (row164 P1-1, the `rental/stripe-account` GET
+ * status-sync-vs-POST-destination-change gap). A file's operations are
+ * covered by the UNION, across every registry row citing that file, of:
+ * the row's `methods` array, and any evidence `symbol` (an HTTP method name
+ * is folded into the method set; anything else is treated as a
+ * discriminant).
+ */
+export function checkOperationCoverage({ rows, fileOperations }) {
+  const errors = [];
+  const rowsByFile = new Map();
+  for (const row of rows) {
+    if (!rowsByFile.has(row.file)) rowsByFile.set(row.file, []);
+    rowsByFile.get(row.file).push(row);
+  }
+  for (const { file, httpMethods, operationDiscriminants } of fileOperations) {
+    const fileRows = rowsByFile.get(file);
+    if (!fileRows || fileRows.length === 0) continue; // an unclassified FILE is checkDiscoveryCoverage's job.
+    const citedMethods = new Set();
+    const citedDiscriminants = new Set();
+    for (const row of fileRows) {
+      for (const m of row.methods ?? []) citedMethods.add(m);
+      for (const ev of [row.ownershipEvidence, row.stepUpEvidence]) {
+        const symbol = ev?.symbol;
+        if (!symbol) continue;
+        if (HTTP_METHOD_RE.test(symbol)) citedMethods.add(symbol);
+        else citedDiscriminants.add(symbol);
+      }
+    }
+    for (const method of httpMethods ?? []) {
+      if (!citedMethods.has(method)) {
+        errors.push(`${file}: exported HTTP method "${method}" is not cited by any registry row's methods/evidence for this file — operation inside a matched route is unclassified`);
+      }
+    }
+    for (const discriminant of operationDiscriminants ?? []) {
+      if (!citedDiscriminants.has(discriminant) && !citedMethods.has(discriminant)) {
+        errors.push(`${file}: operation discriminant "${discriminant}" is not cited by any registry row's evidence symbol for this file — operation inside a matched route is unclassified`);
+      }
     }
   }
   return errors;
@@ -174,8 +289,9 @@ export function checkDiscoveryCoverage({ rows, discovered }) {
 
 /**
  * Fails closed when a COVERED row depends on a provider capability the
- * capability manifest does not mark supported — prevents claiming a
- * revocation/step-up capability the locked SDK doesn't actually have.
+ * capability manifest does not mark supported, references an unknown
+ * capability id, or references a capability missing the
+ * dependency/version tie required by `validateCapabilitiesManifest`.
  */
 export function checkCapabilities({ rows, capabilities }) {
   const errors = [];
@@ -187,31 +303,121 @@ export function checkCapabilities({ rows, capabilities }) {
       errors.push(`${row.opId}: providerCapabilityDependency references unknown capability "${pcd.capabilityId}"`);
       continue;
     }
-    if (row.classification === "COVERED" && entry.supported !== true) {
+    if (row.classification !== "COVERED") continue;
+    if (entry.supported !== true) {
       errors.push(
         `${row.opId}: classified COVERED but depends on capability "${pcd.capabilityId}" which capabilities.json marks unsupported (${entry.note ?? "no note"})`
+      );
+      continue;
+    }
+    if (!isNonEmptyString(entry.dependency) || !isNonEmptyString(entry.version)) {
+      errors.push(
+        `${row.opId}: classified COVERED and depends on capability "${pcd.capabilityId}", but that capability is not tied to an actual dependency+version in capabilities.json`
       );
     }
   }
   return errors;
 }
 
-/** Fails closed when the registry's pinned head/tree no longer match the live repo. */
-export function checkPinnedHead({ registry, liveHead, liveTree }) {
+/**
+ * Fails closed when a COVERED row's cited guard call is not actually
+ * reachable from the operation it claims to cover. This is the mechanical
+ * citation-integrity half of row164 P1-3: it proves `guardSymbol` is a
+ * substring of the TEXTUAL REGION covering `stepUpEvidence.symbol` (see
+ * `sliceOperationRegion` — a heuristic text-boundary slice, not an AST scope
+ * analysis). It does NOT prove the guard call actually enforces anything at
+ * runtime; that is still the human classification half, recorded in
+ * `classificationReason` and re-reviewed by a second party. A row whose
+ * guard call exists elsewhere in the file (a different handler, a comment, a
+ * sibling discriminant branch) but not inside the cited operation's own
+ * region fails here — this is the fixture-fidelity fix for the empty
+ * `export async function POST() {}` fake-COVERED fixture row164's first
+ * review round caught.
+ */
+export function checkCoveredEnforcement({ rows, readText }) {
   const errors = [];
-  if (registry.pinnedAt.head !== liveHead) {
-    errors.push(`stale HEAD — registry pinned to ${registry.pinnedAt.head}, current HEAD is ${liveHead}; re-run discovery/classification before trusting this registry`);
-  }
-  if (registry.pinnedAt.tree !== liveTree) {
-    errors.push(`stale tree — registry pinned to tree ${registry.pinnedAt.tree}, current tree is ${liveTree}`);
+  for (const row of rows) {
+    if (row.classification !== "COVERED") continue;
+    const opId = row.opId ?? "<unknown>";
+    const symbol = row.stepUpEvidence?.symbol;
+    const guardSymbol = row.stepUpEvidence?.guardSymbol;
+    if (!symbol || !guardSymbol) continue; // reported by validateSchema already.
+    let text;
+    try {
+      text = readText(row.file);
+    } catch (error) {
+      errors.push(`${opId}: could not read "${row.file}" to verify COVERED enforcement scope (${error.message})`);
+      continue;
+    }
+    const region = sliceOperationRegion(text, symbol);
+    if (region === null) {
+      errors.push(`${opId}: COVERED but operation "${symbol}" could not be located in "${row.file}" to verify the guard call's scope`);
+      continue;
+    }
+    if (!region.includes(guardSymbol)) {
+      errors.push(
+        `${opId}: COVERED but guard call "${guardSymbol}" does not appear within operation "${symbol}"'s own code in "${row.file}" — it may exist elsewhere in the file, which is not enforcement of this operation`
+      );
+    }
   }
   return errors;
 }
 
-/** Fails closed when HEAD moved between the start and end of this run. */
+/**
+ * Fails closed when the registry's pin is internally inconsistent — its
+ * declared `pinnedAt.tree` does not match the ACTUAL tree of its own
+ * `pinnedAt.head` commit (both computed from git, never trusted from the
+ * registry's own text) — or when that subject commit is not a real,
+ * readable commit object at all. This replaces the old "pin vs. live HEAD"
+ * rule: the subject commit a registry cites is a specific, immutable
+ * historical commit, not necessarily whatever is checked out right now —
+ * see `checkCurrentCheckoutConsistency` for the rule that DOES compare
+ * against the live checkout.
+ */
+export function checkPinSelfConsistency({ registry, subjectCommitExists, subjectTreeAtPin }) {
+  const errors = [];
+  if (!subjectCommitExists) {
+    errors.push(`unreadable subject commit — registry.pinnedAt.head "${registry.pinnedAt?.head}" is not a readable commit in this repository`);
+    return errors;
+  }
+  if (registry.pinnedAt.tree !== subjectTreeAtPin) {
+    errors.push(
+      `inconsistent pin — registry.pinnedAt.tree "${registry.pinnedAt.tree}" does not match the actual tree of pinnedAt.head "${registry.pinnedAt.head}" ("${subjectTreeAtPin}")`
+    );
+  }
+  return errors;
+}
+
+/**
+ * Fails closed on subject-source drift between the pinned subject commit and
+ * the live checkout this run is actually executing against: an uncommitted
+ * (dirty) working tree, or — when the live tool/delivery HEAD differs from
+ * the pinned subject commit — any committed change on a relevant path
+ * (`relevantPathDiff`, a `git diff --name-only` restricted to apiRoot plus
+ * every non-route source file any row's evidence cites) between the two.
+ * This is what makes "the subject commit and the tool/delivery commit can
+ * legitimately differ" SAFE: it proves nothing that matters moved between
+ * them, rather than trusting that by assumption.
+ */
+export function checkCurrentCheckoutConsistency({ subjectHead, toolRevisionHead, workingTreeStatus, relevantPathDiff }) {
+  const errors = [];
+  if (workingTreeStatus !== "") {
+    errors.push(
+      "dirty working tree — cannot verify the live checkout against the pinned subject commit with uncommitted changes present; commit or stash before trusting this run"
+    );
+  }
+  if (subjectHead !== toolRevisionHead && relevantPathDiff.length > 0) {
+    errors.push(
+      `current-mode drift — relevant source changed between the pinned subject commit ${subjectHead} and the current tool/delivery HEAD ${toolRevisionHead}: ${relevantPathDiff.sort().join(", ")}`
+    );
+  }
+  return errors;
+}
+
+/** Fails closed when the tool/delivery HEAD moved between the start and end of this run. */
 export function checkConcurrentMovement({ headAtStart, headAtEnd }) {
   if (headAtStart !== headAtEnd) {
-    return [`concurrent movement — HEAD was ${headAtStart} at the start of this run and ${headAtEnd} at the end; re-run on a quiescent tree`];
+    return [`concurrent movement — tool/delivery HEAD was ${headAtStart} at the start of this run and ${headAtEnd} at the end; re-run on a quiescent tree`];
   }
   return [];
 }

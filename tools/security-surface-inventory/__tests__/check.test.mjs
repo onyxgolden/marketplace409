@@ -3,18 +3,28 @@
 // then proven to pass on the corresponding corrected fixture. A rule this
 // suite doesn't break-then-fix isn't trusted.
 import { describe, expect, it, afterEach } from "vitest";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync as readFileSyncFs } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { discoverMoneyAdjacentRoutes } from "../lib/discover.mjs";
+import {
+  discoverMoneyAdjacentRoutes,
+  discoverRouteSurface,
+  extractExportedMethods,
+  extractOperationDiscriminants,
+  sliceOperationRegion,
+} from "../lib/discover.mjs";
 import {
   validateSchema,
+  validateCapabilitiesManifest,
   checkDuplicateOpIds,
   checkCitationsAndBlobs,
   checkDiscoveryCoverage,
+  checkOperationCoverage,
   checkCapabilities,
-  checkPinnedHead,
+  checkCoveredEnforcement,
+  checkPinSelfConsistency,
+  checkCurrentCheckoutConsistency,
   checkConcurrentMovement,
   buildVerdictCore,
 } from "../lib/validate.mjs";
@@ -70,6 +80,53 @@ describe("validateSchema — malformed rows", () => {
     const errors = validateSchema(broken);
     expect(errors.some((e) => e.includes("classification must be one of"))).toBe(true);
   });
+
+  it("fails closed on a COVERED row missing stepUpEvidence.guardSymbol (broken fixture)", () => {
+    const broken = baseRegistry([
+      baseRow({ classification: "COVERED", stepUpEvidence: { symbol: "POST", note: "enforced" } }),
+    ]);
+    const errors = validateSchema(broken);
+    expect(errors.some((e) => /guardSymbol is missing/.test(e))).toBe(true);
+  });
+
+  it("fails closed on a COVERED row missing stepUpEvidence.symbol (broken fixture)", () => {
+    const broken = baseRegistry([
+      baseRow({ classification: "COVERED", stepUpEvidence: { note: "enforced", guardSymbol: "requireGuard" } }),
+    ]);
+    const errors = validateSchema(broken);
+    expect(errors.some((e) => /symbol is missing/.test(e))).toBe(true);
+  });
+
+  it("passes a COVERED row that carries both symbol and guardSymbol (corrected fixture)", () => {
+    const good = baseRegistry([
+      baseRow({ classification: "COVERED", stepUpEvidence: { symbol: "POST", note: "enforced", guardSymbol: "requireGuard" } }),
+    ]);
+    expect(validateSchema(good)).toEqual([]);
+  });
+});
+
+describe("validateCapabilitiesManifest", () => {
+  it("fails closed when a supported capability has no dependency/version (broken fixture)", () => {
+    const errors = validateCapabilitiesManifest({
+      capabilities: { "cap-a": { supported: true, note: "trust me" } },
+    });
+    expect(errors.some((e) => /no non-empty "dependency"/.test(e))).toBe(true);
+    expect(errors.some((e) => /no non-empty "version"/.test(e))).toBe(true);
+  });
+
+  it("passes when a supported capability names its dependency and version (corrected fixture)", () => {
+    const errors = validateCapabilitiesManifest({
+      capabilities: { "cap-a": { supported: true, dependency: "some-sdk", version: "1.2.3", note: "ok" } },
+    });
+    expect(errors).toEqual([]);
+  });
+
+  it("does not require dependency/version for an unsupported capability", () => {
+    const errors = validateCapabilitiesManifest({
+      capabilities: { "cap-a": { supported: false, note: "not supported" } },
+    });
+    expect(errors).toEqual([]);
+  });
 });
 
 describe("checkDuplicateOpIds", () => {
@@ -86,79 +143,59 @@ describe("checkDuplicateOpIds", () => {
   });
 });
 
-describe("checkCitationsAndBlobs", () => {
-  const repoRoot = "/fake/repo";
-
-  it("fails closed when the cited file no longer exists on disk — renamed/deleted route (broken fixture)", () => {
+describe("checkCitationsAndBlobs — reads are fully injected (subject-commit git objects, never the live filesystem)", () => {
+  it("fails closed when the cited file is unreadable at the pinned subject commit — renamed/deleted route (broken fixture)", () => {
     const rows = [baseRow({ file: "src/app/api/does-not-exist/route.js" })];
-    const errors = checkCitationsAndBlobs({ rows, repoRoot, readBlob: () => "x", readText: () => "" });
-    expect(errors.some((e) => /renamed or deleted/.test(e))).toBe(true);
+    const errors = checkCitationsAndBlobs({
+      rows,
+      readBlob: () => {
+        throw new Error("fatal: Path does not exist");
+      },
+      readText: () => "",
+    });
+    expect(errors.some((e) => /renamed, deleted, or unreadable/.test(e))).toBe(true);
   });
 
-  it("fails closed when the file's current blob no longer matches the pinned fileBlob — stale source citation (broken fixture)", () => {
-    const tmp = mkdtempSync(path.join(os.tmpdir(), "ssi-blob-"));
-    mkdirSync(path.join(tmp, "src/app/api/test"), { recursive: true });
-    writeFileSync(path.join(tmp, "src/app/api/test/route.js"), "export async function POST() {}");
-    try {
-      const rows = [baseRow({ file: "src/app/api/test/route.js", fileBlob: "expected-old-blob" })];
-      const errors = checkCitationsAndBlobs({
-        rows,
-        repoRoot: tmp,
-        readBlob: () => "different-current-blob",
-        readText: (f) => readFileSyncFs(path.join(tmp, f), "utf8"),
-      });
-      expect(errors.some((e) => /stale source citation/.test(e))).toBe(true);
-    } finally {
-      rmSync(tmp, { recursive: true, force: true });
-    }
+  it("fails closed when the subject commit's blob no longer matches the pinned fileBlob — stale source citation (broken fixture)", () => {
+    const rows = [baseRow({ file: "src/app/api/test/route.js", fileBlob: "expected-old-blob" })];
+    const errors = checkCitationsAndBlobs({
+      rows,
+      readBlob: () => "different-current-blob",
+      readText: () => "export async function POST() {}",
+    });
+    expect(errors.some((e) => /stale source citation/.test(e))).toBe(true);
   });
 
-  it("fails closed when a cited symbol is not present in the file's current text (broken fixture)", () => {
-    const tmp = mkdtempSync(path.join(os.tmpdir(), "ssi-symbol-"));
-    mkdirSync(path.join(tmp, "src/app/api/test"), { recursive: true });
-    writeFileSync(path.join(tmp, "src/app/api/test/route.js"), "export async function GET() {}");
-    try {
-      const rows = [baseRow({ file: "src/app/api/test/route.js", fileBlob: "b1", stepUpEvidence: { symbol: "POST", note: "x" } })];
-      const errors = checkCitationsAndBlobs({
-        rows,
-        repoRoot: tmp,
-        readBlob: () => "b1",
-        readText: (f) => readFileSyncFs(path.join(tmp, f), "utf8"),
-      });
-      expect(errors.some((e) => /cites symbol "POST" which is not present/.test(e))).toBe(true);
-    } finally {
-      rmSync(tmp, { recursive: true, force: true });
-    }
+  it("fails closed when a cited symbol is not present in the subject commit's text (broken fixture)", () => {
+    const rows = [baseRow({ file: "src/app/api/test/route.js", fileBlob: "b1", stepUpEvidence: { symbol: "POST", note: "x" } })];
+    const errors = checkCitationsAndBlobs({
+      rows,
+      readBlob: () => "b1",
+      readText: () => "export async function GET() {}",
+    });
+    expect(errors.some((e) => /cites symbol "POST" which is not present/.test(e))).toBe(true);
   });
 
-  it("passes when the file exists, the blob matches, and every cited symbol is present (corrected fixture)", () => {
-    const tmp = mkdtempSync(path.join(os.tmpdir(), "ssi-good-"));
-    mkdirSync(path.join(tmp, "src/app/api/test"), { recursive: true });
-    writeFileSync(path.join(tmp, "src/app/api/test/route.js"), "export async function POST() {}");
-    try {
-      const rows = [baseRow({ file: "src/app/api/test/route.js", fileBlob: "b1" })];
-      const errors = checkCitationsAndBlobs({
-        rows,
-        repoRoot: tmp,
-        readBlob: () => "b1",
-        readText: (f) => readFileSyncFs(path.join(tmp, f), "utf8"),
-      });
-      expect(errors).toEqual([]);
-    } finally {
-      rmSync(tmp, { recursive: true, force: true });
-    }
+  it("passes when the blob matches and every cited symbol is present (corrected fixture)", () => {
+    const rows = [baseRow({ file: "src/app/api/test/route.js", fileBlob: "b1" })];
+    const errors = checkCitationsAndBlobs({
+      rows,
+      readBlob: () => "b1",
+      readText: () => "export async function POST() {}",
+    });
+    expect(errors).toEqual([]);
   });
 });
 
 describe("checkDiscoveryCoverage", () => {
-  it("fails closed on an unclassified addition — a discovered route with no registry row (broken fixture)", () => {
+  it("fails closed on an unclassified addition — a discovered sensitive route with no registry row (broken fixture)", () => {
     const rows = [baseRow({ file: "src/app/api/known/route.js" })];
     const discovered = ["src/app/api/known/route.js", "src/app/api/new-surprise/route.js"];
     const errors = checkDiscoveryCoverage({ rows, discovered });
     expect(errors.some((e) => /unclassified addition.*new-surprise/.test(e))).toBe(true);
   });
 
-  it("fails closed when a registry row cites a file outside the live discovery scan", () => {
+  it("fails closed when a registry row cites a file outside the live sensitive-discovery scan", () => {
     const rows = [baseRow({ file: "src/app/api/known/route.js" }), baseRow({ opId: "OTHER", file: "src/app/api/ghost/route.js" })];
     const discovered = ["src/app/api/known/route.js"];
     const errors = checkDiscoveryCoverage({ rows, discovered });
@@ -170,18 +207,65 @@ describe("checkDiscoveryCoverage", () => {
     const discovered = ["src/app/api/known/route.js"];
     expect(checkDiscoveryCoverage({ rows, discovered })).toEqual([]);
   });
+
+  it("never requires a row for a non-sensitive route (a file discovery never flags is simply not in `discovered`)", () => {
+    const rows = [baseRow({ file: "src/app/api/known/route.js" })];
+    const discovered = ["src/app/api/known/route.js"]; // "src/app/api/unrelated/route.js" never appears — no row needed.
+    expect(checkDiscoveryCoverage({ rows, discovered })).toEqual([]);
+  });
 });
 
-describe("checkCapabilities — unsupported revocation capability", () => {
+describe("checkOperationCoverage — method/discriminant-level completeness (row164 P1-1: stripe-account GET-vs-POST gap)", () => {
+  it("fails closed when a sensitive file exports an HTTP method no row cites (broken fixture)", () => {
+    const rows = [baseRow({ file: "src/app/api/stripe-account/route.js", methods: ["POST"], ownershipEvidence: { symbol: "POST", note: "x" }, stepUpEvidence: { symbol: "POST", note: "x" } })];
+    const fileOperations = [{ file: "src/app/api/stripe-account/route.js", httpMethods: ["GET", "POST"], operationDiscriminants: [] }];
+    const errors = checkOperationCoverage({ rows, fileOperations });
+    expect(errors.some((e) => /exported HTTP method "GET" is not cited/.test(e))).toBe(true);
+  });
+
+  it("passes once a second row cites the previously-uncited GET (corrected fixture)", () => {
+    const rows = [
+      baseRow({ opId: "A", file: "src/app/api/stripe-account/route.js", methods: ["POST"] }),
+      baseRow({ opId: "B", file: "src/app/api/stripe-account/route.js", methods: ["GET"], ownershipEvidence: { symbol: "GET", note: "x" }, stepUpEvidence: { symbol: "GET", note: "x" } }),
+    ];
+    const fileOperations = [{ file: "src/app/api/stripe-account/route.js", httpMethods: ["GET", "POST"], operationDiscriminants: [] }];
+    expect(checkOperationCoverage({ rows, fileOperations })).toEqual([]);
+  });
+
+  it("fails closed when a sensitive file has a body-discriminant branch no row's evidence symbol cites (broken fixture)", () => {
+    const rows = [baseRow({ file: "src/app/api/portal/route.js", methods: ["POST"], ownershipEvidence: { symbol: "request-autopay", note: "x" }, stepUpEvidence: { symbol: "request-autopay", note: "x" } })];
+    const fileOperations = [{ file: "src/app/api/portal/route.js", httpMethods: ["POST"], operationDiscriminants: ["request-autopay", "cancel-autopay"] }];
+    const errors = checkOperationCoverage({ rows, fileOperations });
+    expect(errors.some((e) => /operation discriminant "cancel-autopay" is not cited/.test(e))).toBe(true);
+  });
+
+  it("passes once every discriminant is cited by some row's evidence symbol (corrected fixture)", () => {
+    const rows = [
+      baseRow({ opId: "A", file: "src/app/api/portal/route.js", methods: ["POST"], ownershipEvidence: { symbol: "request-autopay", note: "x" }, stepUpEvidence: { symbol: "request-autopay", note: "x" } }),
+      baseRow({ opId: "B", file: "src/app/api/portal/route.js", methods: ["POST"], ownershipEvidence: { symbol: "cancel-autopay", note: "x" }, stepUpEvidence: { symbol: "cancel-autopay", note: "x" } }),
+    ];
+    const fileOperations = [{ file: "src/app/api/portal/route.js", httpMethods: ["POST"], operationDiscriminants: ["request-autopay", "cancel-autopay"] }];
+    expect(checkOperationCoverage({ rows, fileOperations })).toEqual([]);
+  });
+
+  it("skips a file with no registry rows at all (that's checkDiscoveryCoverage's job, not this rule's)", () => {
+    const fileOperations = [{ file: "src/app/api/nobody-cites-this/route.js", httpMethods: ["GET"], operationDiscriminants: [] }];
+    expect(checkOperationCoverage({ rows: [], fileOperations })).toEqual([]);
+  });
+});
+
+describe("checkCapabilities — unsupported/untied revocation capability", () => {
   const capabilities = {
     "revoke-by-user-id": { supported: false, note: "not supported by the locked SDK" },
-    "list-factors": { supported: true, note: "supported" },
+    "list-factors": { supported: true, dependency: "some-sdk", version: "1.0.0", note: "supported" },
+    "untied-cap": { supported: true, note: "supported, but no dependency/version recorded" },
   };
 
   it("fails closed when a COVERED row depends on a capability marked unsupported (broken fixture)", () => {
     const rows = [
       baseRow({
         classification: "COVERED",
+        stepUpEvidence: { symbol: "POST", note: "enforced", guardSymbol: "requireGuard" },
         providerCapabilityDependency: { capabilityId: "revoke-by-user-id", note: "claims revocation works" },
       }),
     ];
@@ -195,10 +279,23 @@ describe("checkCapabilities — unsupported revocation capability", () => {
     expect(errors.some((e) => /unknown capability/.test(e))).toBe(true);
   });
 
-  it("passes when a COVERED row depends on a capability the manifest marks supported (corrected fixture)", () => {
+  it("fails closed when a COVERED row depends on a supported capability that is not tied to an actual dependency/version (broken fixture)", () => {
     const rows = [
       baseRow({
         classification: "COVERED",
+        stepUpEvidence: { symbol: "POST", note: "enforced", guardSymbol: "requireGuard" },
+        providerCapabilityDependency: { capabilityId: "untied-cap", note: "x" },
+      }),
+    ];
+    const errors = checkCapabilities({ rows, capabilities });
+    expect(errors.some((e) => /not tied to an actual dependency\+version/.test(e))).toBe(true);
+  });
+
+  it("passes when a COVERED row depends on a capability tied to a real dependency+version (corrected fixture)", () => {
+    const rows = [
+      baseRow({
+        classification: "COVERED",
+        stepUpEvidence: { symbol: "POST", note: "enforced", guardSymbol: "requireGuard" },
         providerCapabilityDependency: { capabilityId: "list-factors", note: "supported path" },
       }),
     ];
@@ -216,22 +313,129 @@ describe("checkCapabilities — unsupported revocation capability", () => {
   });
 });
 
-describe("checkPinnedHead — stale HEAD/tree", () => {
-  it("fails closed when the registry's pinned head/tree no longer match the live repo (broken fixture)", () => {
-    const registry = baseRegistry([]);
-    const errors = checkPinnedHead({ registry, liveHead: "HEAD2", liveTree: "TREE2" });
-    expect(errors.some((e) => /stale HEAD/.test(e))).toBe(true);
-    expect(errors.some((e) => /stale tree/.test(e))).toBe(true);
+describe("checkCoveredEnforcement — row164 P1-3: a COVERED claim must cite a guard call actually reachable from the operation it covers", () => {
+  const FIXTURE_TEXT = `
+export async function GET() {
+  // GET has no guard at all — unrelated handler.
+  return respondOk();
+}
+
+export async function POST() {
+  await requireSecurityAssuranceFixture();
+  return recordMoneyAction();
+}
+`;
+
+  it("REJECTS the known row164 fake fixture — an empty handler with a guardSymbol that isn't actually present anywhere (broken fixture)", () => {
+    const rows = [
+      baseRow({
+        classification: "COVERED",
+        stepUpEvidence: { symbol: "POST", note: "requireSecurityAssurance enforced", guardSymbol: "requireSecurityAssuranceFixture" },
+      }),
+    ];
+    const errors = checkCoveredEnforcement({ rows, readText: () => "export async function POST() {}" });
+    expect(errors.some((e) => /does not appear within operation "POST"/.test(e))).toBe(true);
   });
 
-  it("passes when the pin matches the live repo (corrected fixture)", () => {
+  it("REJECTS a bypass fixture — the guard call exists in the file but only inside a DIFFERENT handler (negative control)", () => {
+    const bypassText = `
+export async function GET() {
+  await requireSecurityAssuranceFixture();
+  return respondOk();
+}
+
+export async function POST() {
+  return recordMoneyAction();
+}
+`;
+    const rows = [
+      baseRow({
+        classification: "COVERED",
+        stepUpEvidence: { symbol: "POST", note: "claims enforcement", guardSymbol: "requireSecurityAssuranceFixture" },
+      }),
+    ];
+    const errors = checkCoveredEnforcement({ rows, readText: () => bypassText });
+    expect(errors.some((e) => /does not appear within operation "POST"/.test(e))).toBe(true);
+  });
+
+  it("ACCEPTS a real enforcing fixture — the guard call is inside the cited operation's own body (corrected fixture)", () => {
+    const rows = [
+      baseRow({
+        classification: "COVERED",
+        stepUpEvidence: { symbol: "POST", note: "requireSecurityAssurance enforced", guardSymbol: "requireSecurityAssuranceFixture" },
+      }),
+    ];
+    const errors = checkCoveredEnforcement({ rows, readText: () => FIXTURE_TEXT });
+    expect(errors).toEqual([]);
+  });
+
+  it("is a no-op for non-COVERED rows regardless of guard presence", () => {
+    const rows = [baseRow({ classification: "UNPROVED" })];
+    const errors = checkCoveredEnforcement({ rows, readText: () => "export async function POST() {}" });
+    expect(errors).toEqual([]);
+  });
+
+  it("fails closed when the cited operation symbol can't be located at all", () => {
+    const rows = [
+      baseRow({
+        classification: "COVERED",
+        stepUpEvidence: { symbol: "PATCH", note: "x", guardSymbol: "requireSecurityAssuranceFixture" },
+      }),
+    ];
+    const errors = checkCoveredEnforcement({ rows, readText: () => FIXTURE_TEXT });
+    expect(errors.some((e) => /could not be located/.test(e))).toBe(true);
+  });
+});
+
+describe("checkPinSelfConsistency — subject commit must be real and internally consistent (row164 P1-2)", () => {
+  it("fails closed when the subject commit is not readable (broken fixture)", () => {
     const registry = baseRegistry([]);
-    expect(checkPinnedHead({ registry, liveHead: "HEAD1", liveTree: "TREE1" })).toEqual([]);
+    const errors = checkPinSelfConsistency({ registry, subjectCommitExists: false, subjectTreeAtPin: null });
+    expect(errors.some((e) => /unreadable subject commit/.test(e))).toBe(true);
+  });
+
+  it("fails closed when pinnedAt.tree does not match the actual tree of pinnedAt.head (broken fixture)", () => {
+    const registry = baseRegistry([]);
+    const errors = checkPinSelfConsistency({ registry, subjectCommitExists: true, subjectTreeAtPin: "SOME-OTHER-TREE" });
+    expect(errors.some((e) => /inconsistent pin/.test(e))).toBe(true);
+  });
+
+  it("passes when the subject commit is readable and its tree matches (corrected fixture)", () => {
+    const registry = baseRegistry([]);
+    expect(checkPinSelfConsistency({ registry, subjectCommitExists: true, subjectTreeAtPin: "TREE1" })).toEqual([]);
+  });
+});
+
+describe("checkCurrentCheckoutConsistency — dirty tree / subject-vs-tool-revision drift (row164 P1-2)", () => {
+  it("fails closed on a dirty working tree (broken fixture)", () => {
+    const errors = checkCurrentCheckoutConsistency({
+      subjectHead: "SUBJECT", toolRevisionHead: "SUBJECT", workingTreeStatus: " M some/file.js\n", relevantPathDiff: [],
+    });
+    expect(errors.some((e) => /dirty working tree/.test(e))).toBe(true);
+  });
+
+  it("fails closed when the tool revision differs from the subject and a relevant path changed between them (broken fixture)", () => {
+    const errors = checkCurrentCheckoutConsistency({
+      subjectHead: "SUBJECT", toolRevisionHead: "TOOL", workingTreeStatus: "", relevantPathDiff: ["src/app/api/rental/route.js"],
+    });
+    expect(errors.some((e) => /current-mode drift/.test(e))).toBe(true);
+  });
+
+  it("passes when the subject and tool revision are the same commit (trivially no drift)", () => {
+    expect(
+      checkCurrentCheckoutConsistency({ subjectHead: "SAME", toolRevisionHead: "SAME", workingTreeStatus: "", relevantPathDiff: [] })
+    ).toEqual([]);
+  });
+
+  it("passes when the tool revision is a clean descendant of the subject with zero relevant-path drift (corrected fixture)", () => {
+    expect(
+      checkCurrentCheckoutConsistency({ subjectHead: "SUBJECT", toolRevisionHead: "TOOL", workingTreeStatus: "", relevantPathDiff: [] })
+    ).toEqual([]);
   });
 });
 
 describe("checkConcurrentMovement", () => {
-  it("fails closed when HEAD moved between the start and end of the run (broken fixture)", () => {
+  it("fails closed when the tool/delivery HEAD moved between the start and end of the run (broken fixture)", () => {
     const errors = checkConcurrentMovement({ headAtStart: "HEAD1", headAtEnd: "HEAD2" });
     expect(errors.length).toBe(1);
     expect(errors[0]).toMatch(/concurrent movement/);
@@ -245,7 +449,7 @@ describe("checkConcurrentMovement", () => {
 describe("buildVerdictCore — deterministic output", () => {
   it("produces byte-identical counts/lists across two runs on the same input", () => {
     const registry = baseRegistry([
-      baseRow({ opId: "A", classification: "COVERED" }),
+      baseRow({ opId: "A", classification: "COVERED", stepUpEvidence: { symbol: "POST", note: "x", guardSymbol: "g" } }),
       baseRow({ opId: "B", classification: "UNPROVED" }),
       baseRow({ opId: "C", classification: "NOT_APPLICABLE" }),
     ]);
@@ -256,46 +460,90 @@ describe("buildVerdictCore — deterministic output", () => {
   });
 });
 
-describe("discoverMoneyAdjacentRoutes — deterministic discovery", () => {
-  let tmp;
-  afterEach(() => {
-    if (tmp) rmSync(tmp, { recursive: true, force: true });
+describe("discover.mjs — pure, injected discovery (no fs/git of its own)", () => {
+  function fakeApi(filesByPath) {
+    const apiRoot = "src/app/api";
+    return {
+      apiRoot,
+      listFiles: () => Object.keys(filesByPath),
+      readText: (file) => filesByPath[file],
+    };
+  }
+
+  it("extractExportedMethods finds every exported HTTP method handler shape", () => {
+    const text = `
+export async function GET() {}
+export function POST() {}
+export const PATCH = async () => {};
+`;
+    expect(extractExportedMethods(text).sort()).toEqual(["GET", "PATCH", "POST"]);
   });
 
-  it("finds only route.js/route.ts files whose path matches a keyword, and is deterministic", () => {
-    tmp = mkdtempSync(path.join(os.tmpdir(), "ssi-discover-"));
-    const apiRoot = path.join(tmp, "src/app/api");
-    mkdirSync(path.join(apiRoot, "bank-accounts"), { recursive: true });
-    mkdirSync(path.join(apiRoot, "unrelated-feature"), { recursive: true });
-    writeFileSync(path.join(apiRoot, "bank-accounts/route.js"), "export async function POST() {}");
-    writeFileSync(path.join(apiRoot, "unrelated-feature/route.js"), "export async function GET() {}");
-    writeFileSync(path.join(apiRoot, "bank-accounts/route.test.js"), "// not a route file");
+  it("extractOperationDiscriminants finds body.operation===/!== branches and excludes typeof-result literals", () => {
+    const text = `
+if (typeof body.operation === "string") {}
+if (body?.operation === "request-autopay") {}
+if (body.operation !== "cancel-autopay") {}
+`;
+    expect(extractOperationDiscriminants(text).sort()).toEqual(["cancel-autopay", "request-autopay"]);
+  });
 
-    const first = discoverMoneyAdjacentRoutes({ repoRoot: tmp, apiRoot, keywords: ["bank"] });
-    const second = discoverMoneyAdjacentRoutes({ repoRoot: tmp, apiRoot, keywords: ["bank"] });
+  it("sliceOperationRegion bounds a method/discriminant region at the next top-level export", () => {
+    const text = `export async function GET() {\n  await guardInGet();\n}\n\nexport async function POST() {\n  await guardInPost();\n}\n`;
+    const postRegion = sliceOperationRegion(text, "POST");
+    expect(postRegion).toContain("guardInPost");
+    expect(postRegion).not.toContain("guardInGet");
+  });
+
+  it("sliceOperationRegion returns null when the symbol isn't present", () => {
+    expect(sliceOperationRegion("export async function GET() {}", "POST")).toBeNull();
+  });
+
+  it("discoverRouteSurface reports the full route-file denominator and marks a file sensitive by PATH OR by a source TOKEN (row164 P1-1 fix)", () => {
+    const api = fakeApi({
+      "src/app/api/bank-accounts/route.js": "export async function POST() {}",
+      "src/app/api/owner-movements/route.js": 'export async function POST() {\n  await db.rpc("record_owner_disbursement", {});\n}',
+      "src/app/api/unrelated-feature/route.js": "export async function GET() {}",
+    });
+    const surface = discoverRouteSurface({ listFiles: api.listFiles, readText: api.readText, apiRoot: api.apiRoot, keywords: ["bank", "disburs"] });
+    expect(surface.totalRouteFiles).toBe(3);
+    expect(surface.sensitiveFiles).toEqual(["src/app/api/bank-accounts/route.js", "src/app/api/owner-movements/route.js"]);
+  });
+
+  it("discoverMoneyAdjacentRoutes is deterministic and path-keyword-only still works for simple cases", () => {
+    const api = fakeApi({
+      "src/app/api/bank-accounts/route.js": "export async function POST() {}",
+      "src/app/api/unrelated-feature/route.js": "export async function GET() {}",
+    });
+    const first = discoverMoneyAdjacentRoutes({ listFiles: api.listFiles, readText: api.readText, apiRoot: api.apiRoot, keywords: ["bank"] });
+    const second = discoverMoneyAdjacentRoutes({ listFiles: api.listFiles, readText: api.readText, apiRoot: api.apiRoot, keywords: ["bank"] });
     expect(first).toEqual(second);
     expect(first).toEqual(["src/app/api/bank-accounts/route.js"]);
   });
+
+  it("negative fixture: a non-keyword route with no money-text content is never flagged sensitive", () => {
+    const api = fakeApi({ "src/app/api/widgets/route.js": "export async function GET() { return listWidgets(); }" });
+    const surface = discoverRouteSurface({ listFiles: api.listFiles, readText: api.readText, apiRoot: api.apiRoot, keywords: ["bank", "disburs", "autopay"] });
+    expect(surface.sensitiveFiles).toEqual([]);
+  });
 });
 
-describe("runCheck — end-to-end integration", () => {
+describe("runCheck — end-to-end integration against a fully-faked git object store", () => {
   let tmp;
   afterEach(() => {
     if (tmp) rmSync(tmp, { recursive: true, force: true });
   });
 
-  function buildFixtureRepo({ registryOverrides = {}, rows, removeRouteFile = false } = {}) {
+  // Only registry.json/capabilities.json are real files on disk — every
+  // route-source read goes through the fake `exec`, proving the checker
+  // never touches the live filesystem for subject-commit content.
+  function buildFixtureRepo({ registryOverrides = {}, rows, capabilitiesOverrides = {} } = {}) {
     tmp = mkdtempSync(path.join(os.tmpdir(), "ssi-e2e-"));
-    const apiRoot = path.join(tmp, "src/app/api/bank-accounts");
-    mkdirSync(apiRoot, { recursive: true });
-    const routeSource = "export async function POST() {}\n";
-    if (!removeRouteFile) writeFileSync(path.join(apiRoot, "route.js"), routeSource);
-
     const toolRoot = path.join(tmp, "tools/security-surface-inventory");
     mkdirSync(toolRoot, { recursive: true });
     writeFileSync(
       path.join(toolRoot, "capabilities.json"),
-      JSON.stringify({ capabilities: { "list-factors": { supported: true } } })
+      JSON.stringify({ capabilities: { "list-factors": { supported: true, dependency: "some-sdk", version: "1.0.0" } }, ...capabilitiesOverrides })
     );
 
     const defaultRows = rows ?? [
@@ -307,7 +555,7 @@ describe("runCheck — end-to-end integration", () => {
     ];
     const registry = {
       schemaVersion: 1,
-      pinnedAt: { head: "FIXED-HEAD", tree: "FIXED-TREE" },
+      pinnedAt: { head: "SUBJECT-HEAD", tree: "SUBJECT-TREE" },
       discoveryKeywords: ["bank"],
       apiRoot: "src/app/api",
       rows: defaultRows,
@@ -317,22 +565,33 @@ describe("runCheck — end-to-end integration", () => {
     return tmp;
   }
 
+  const ROUTE_SOURCE = "export async function POST() {}\n";
+
   function steadyExec(args) {
-    if (args[0] === "rev-parse" && args[1] === "HEAD") return "FIXED-HEAD";
-    if (args[0] === "rev-parse" && args[1] === "HEAD^{tree}") return "FIXED-TREE";
-    if (args[0] === "rev-parse" && args[1] === "HEAD:src/app/api/bank-accounts/route.js") return "FIXED-BLOB";
-    throw new Error(`unexpected git args in fixture: ${args.join(" ")}`);
+    const joined = args.join(" ");
+    if (joined === "rev-parse HEAD") return "SUBJECT-HEAD";
+    if (joined === "cat-file -e SUBJECT-HEAD^{commit}") return "";
+    if (joined === "rev-parse SUBJECT-HEAD^{tree}") return "SUBJECT-TREE";
+    if (args[0] === "ls-tree") return "src/app/api/bank-accounts/route.js\0";
+    if (joined === "show SUBJECT-HEAD:src/app/api/bank-accounts/route.js") return ROUTE_SOURCE;
+    if (joined === "rev-parse SUBJECT-HEAD:src/app/api/bank-accounts/route.js") return "FIXED-BLOB";
+    if (joined === "status --porcelain") return "";
+    throw new Error(`unexpected git args in fixture: ${joined}`);
   }
 
-  it("PASSES on a correctly-pinned, fully-cited, matching-discovery fixture (the known protected action, step 2 of the known-protected-action pair)", () => {
+  it("PASSES on a correctly-pinned, fully-cited, matching-discovery fixture", () => {
     const repoRoot = buildFixtureRepo();
     const receipt = runCheck({ repoRoot, exec: steadyExec });
     expect(receipt.pass).toBe(true);
     expect(receipt.errors).toEqual([]);
     expect(receipt.counts.UNPROVED).toBe(1);
+    expect(receipt.subjectHead).toBe("SUBJECT-HEAD");
+    expect(receipt.toolRevisionHead).toBe("SUBJECT-HEAD");
+    expect(receipt.totalRouteFilesAtSubject).toBe(1);
   });
 
-  it("reports a COVERED row as COVERED when its citations and capability are intact (known protected action)", () => {
+  it("reports a COVERED row as COVERED when its citations, capability, and guard scope are all intact", () => {
+    const coveredSource = "export async function POST() {\n  await requireSecurityAssuranceFixture();\n}\n";
     const repoRoot = buildFixtureRepo({
       rows: [
         baseRow({
@@ -340,43 +599,137 @@ describe("runCheck — end-to-end integration", () => {
           file: "src/app/api/bank-accounts/route.js",
           fileBlob: "FIXED-BLOB",
           classification: "COVERED",
-          stepUpEvidence: { symbol: "POST", note: "requireSecurityAssurance enforced" },
+          stepUpEvidence: { symbol: "POST", note: "requireSecurityAssurance enforced", guardSymbol: "requireSecurityAssuranceFixture" },
           providerCapabilityDependency: { capabilityId: "list-factors", note: "uses supported factor listing" },
         }),
       ],
     });
-    const receipt = runCheck({ repoRoot, exec: steadyExec });
+    const exec = (args) => {
+      const joined = args.join(" ");
+      if (joined === "show SUBJECT-HEAD:src/app/api/bank-accounts/route.js") return coveredSource;
+      return steadyExec(args);
+    };
+    const receipt = runCheck({ repoRoot, exec });
     expect(receipt.pass).toBe(true);
     expect(receipt.counts.COVERED).toBe(1);
   });
 
-  it("FAILS closed when the registry's pin is stale relative to the live repo (step 1 of the stale-HEAD pair)", () => {
-    const repoRoot = buildFixtureRepo({ registryOverrides: { pinnedAt: { head: "OLD-HEAD", tree: "OLD-TREE" } } });
-    const receipt = runCheck({ repoRoot, exec: steadyExec });
+  it("FAILS closed when a COVERED row's guard call is not actually inside the cited operation (the row164 fake-fixture bug)", () => {
+    const fakeCoveredSource = "export async function POST() {}\n"; // empty — the exact bug row164's first round shipped.
+    const repoRoot = buildFixtureRepo({
+      rows: [
+        baseRow({
+          opId: "BANK-ACCOUNTS-POST",
+          file: "src/app/api/bank-accounts/route.js",
+          fileBlob: "FIXED-BLOB",
+          classification: "COVERED",
+          stepUpEvidence: { symbol: "POST", note: "requireSecurityAssurance enforced", guardSymbol: "requireSecurityAssuranceFixture" },
+          providerCapabilityDependency: { capabilityId: "list-factors", note: "uses supported factor listing" },
+        }),
+      ],
+    });
+    const exec = (args) => {
+      const joined = args.join(" ");
+      if (joined === "show SUBJECT-HEAD:src/app/api/bank-accounts/route.js") return fakeCoveredSource;
+      return steadyExec(args);
+    };
+    const receipt = runCheck({ repoRoot, exec });
     expect(receipt.pass).toBe(false);
-    expect(receipt.errors.some((e) => /stale HEAD/.test(e))).toBe(true);
+    expect(receipt.errors.some((e) => /does not appear within operation "POST"/.test(e))).toBe(true);
   });
 
-  it("FAILS closed on concurrent HEAD movement during the run", () => {
+  it("FAILS closed when the registry's pin is internally inconsistent (tree doesn't match its own head)", () => {
+    const repoRoot = buildFixtureRepo({ registryOverrides: { pinnedAt: { head: "SUBJECT-HEAD", tree: "WRONG-TREE" } } });
+    const receipt = runCheck({ repoRoot, exec: steadyExec });
+    expect(receipt.pass).toBe(false);
+    expect(receipt.errors.some((e) => /inconsistent pin/.test(e))).toBe(true);
+  });
+
+  it("FAILS closed when the subject commit is not readable at all", () => {
+    const repoRoot = buildFixtureRepo({ registryOverrides: { pinnedAt: { head: "GHOST-SHA", tree: "SUBJECT-TREE" } } });
+    const exec = (args) => {
+      if (args.join(" ") === "cat-file -e GHOST-SHA^{commit}") throw new Error("fatal: Not a valid object name");
+      return steadyExec(args);
+    };
+    const receipt = runCheck({ repoRoot, exec });
+    expect(receipt.pass).toBe(false);
+    expect(receipt.errors.some((e) => /unreadable subject commit/.test(e))).toBe(true);
+  });
+
+  it("FAILS closed on a dirty working tree even when the subject pin itself is fine", () => {
+    const repoRoot = buildFixtureRepo();
+    const exec = (args) => (args.join(" ") === "status --porcelain" ? " M some/file.js\n" : steadyExec(args));
+    const receipt = runCheck({ repoRoot, exec });
+    expect(receipt.pass).toBe(false);
+    expect(receipt.errors.some((e) => /dirty working tree/.test(e))).toBe(true);
+  });
+
+  it("PASSES when the tool/delivery HEAD is a clean descendant of the subject with zero drift on relevant paths (fix-round shape: tool-only commit on top of an unmoved subject)", () => {
+    const repoRoot = buildFixtureRepo();
+    const exec = (args) => {
+      const joined = args.join(" ");
+      if (joined === "rev-parse HEAD") return "TOOL-REVISION-HEAD"; // descendant of the pinned subject.
+      if (joined === "diff --name-only -z SUBJECT-HEAD TOOL-REVISION-HEAD -- src/app/api") return "";
+      return steadyExec(args);
+    };
+    const receipt = runCheck({ repoRoot, exec });
+    expect(receipt.pass).toBe(true);
+    expect(receipt.subjectHead).toBe("SUBJECT-HEAD");
+    expect(receipt.toolRevisionHead).toBe("TOOL-REVISION-HEAD");
+  });
+
+  it("FAILS closed when the tool/delivery HEAD has drifted from the subject on a relevant path", () => {
+    const repoRoot = buildFixtureRepo();
+    const exec = (args) => {
+      const joined = args.join(" ");
+      if (joined === "rev-parse HEAD") return "TOOL-REVISION-HEAD";
+      if (joined === "diff --name-only -z SUBJECT-HEAD TOOL-REVISION-HEAD -- src/app/api") return "src/app/api/bank-accounts/route.js\0";
+      return steadyExec(args);
+    };
+    const receipt = runCheck({ repoRoot, exec });
+    expect(receipt.pass).toBe(false);
+    expect(receipt.errors.some((e) => /current-mode drift/.test(e))).toBe(true);
+  });
+
+  it("FAILS closed when discovery finds an unclassified sensitive route (unclassified addition)", () => {
+    const repoRoot = buildFixtureRepo();
+    const exec = (args) => {
+      if (args[0] === "ls-tree") return "src/app/api/bank-accounts/route.js\0src/app/api/bank-transfers/route.js\0";
+      if (args.join(" ") === "show SUBJECT-HEAD:src/app/api/bank-transfers/route.js") return "export async function POST() {}\n";
+      return steadyExec(args);
+    };
+    const receipt = runCheck({ repoRoot, exec });
+    expect(receipt.pass).toBe(false);
+    expect(receipt.errors.some((e) => /unclassified addition.*bank-transfers/.test(e))).toBe(true);
+  });
+
+  it("FAILS closed when a sensitive file's exported method is missing an operation-level citation", () => {
+    const repoRoot = buildFixtureRepo();
+    const exec = (args) => {
+      const joined = args.join(" ");
+      if (joined === "show SUBJECT-HEAD:src/app/api/bank-accounts/route.js") return "export async function GET() {}\nexport async function POST() {}\n";
+      return steadyExec(args);
+    };
+    const receipt = runCheck({ repoRoot, exec });
+    expect(receipt.pass).toBe(false);
+    expect(receipt.errors.some((e) => /exported HTTP method "GET" is not cited/.test(e))).toBe(true);
+  });
+
+  it("FAILS closed on concurrent tool/delivery HEAD movement during the run", () => {
     const repoRoot = buildFixtureRepo();
     let call = 0;
     const movingExec = (args) => {
-      if (args[0] === "rev-parse" && args[1] === "HEAD") {
+      const joined = args.join(" ");
+      if (joined === "rev-parse HEAD") {
         call += 1;
-        return call === 1 ? "FIXED-HEAD" : "MOVED-HEAD";
+        return call === 1 ? "SUBJECT-HEAD" : "MOVED-HEAD";
       }
+      if (joined === "diff --name-only -z SUBJECT-HEAD MOVED-HEAD -- src/app/api") return "";
       return steadyExec(args);
     };
     const receipt = runCheck({ repoRoot, exec: movingExec });
     expect(receipt.pass).toBe(false);
     expect(receipt.errors.some((e) => /concurrent movement/.test(e))).toBe(true);
-  });
-
-  it("FAILS closed when the registered route file has been renamed/deleted out from under the registry", () => {
-    const repoRoot = buildFixtureRepo({ removeRouteFile: true });
-    const receipt = runCheck({ repoRoot, exec: steadyExec });
-    expect(receipt.pass).toBe(false);
-    expect(receipt.errors.some((e) => /renamed or deleted/.test(e))).toBe(true);
   });
 
   it("FAILS closed on a duplicate opId across two rows for different files", () => {

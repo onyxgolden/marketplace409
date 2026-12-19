@@ -1,62 +1,210 @@
-// Deterministic discovery of the money-adjacent API route surface.
+// Deterministic discovery of the money-adjacent API route surface, and of
+// the per-file operations (HTTP methods + body-discriminant branches) the
+// registry must account for.
 //
-// This is the ONLY place the keyword list and walk order live — both the
-// registry author (scripts/buildRegistry, run by hand when the tree changes)
-// and the checker (check.mjs) import this module, so they can never drift
-// against each other. Discovery never reads git state and never follows
-// symlinks outside apiRoot; it only lists `route.js`/`route.ts` files.
-import { readdirSync } from "node:fs";
-import path from "node:path";
-
+// Pure and injectable: this module does no I/O of its own. Callers pass
+// `listFiles(root) -> string[]` (repo-relative, posix paths) and
+// `readText(file) -> string`. check.mjs wires these to git-object reads at
+// the registry's pinned SUBJECT commit (see lib/git.mjs); fixtures in
+// __tests__ wire them to in-memory fakes. This is the ONLY place the
+// keyword list and route-file pattern live — the registry author
+// (scripts/buildRegistry, run by hand when the tree changes) and the
+// checker (check.mjs) both import this module, so they can never drift
+// against each other.
+//
+// Why a file can need a registry row (either one makes it "sensitive" and
+// therefore subject to the discovery-coverage fail-closed rule in
+// lib/validate.mjs):
+//   - its PATH contains a keyword stem (case-insensitive substring), or
+//   - one of its TOKENS does — a token is a call name (`.someMethod(`) or a
+//     single-identifier-shaped quoted string (an RPC name, an `operation`/
+//     table/column discriminant: `"record_owner_disbursement"`,
+//     `"request-autopay"`) — never free-form prose/comments/error-message
+//     text, which is exactly what makes this precise enough to run against
+//     the whole API surface without drowning in false positives from a
+//     word like "receipt" appearing in an unrelated sentence.
+// Path-only matching is what row164's first review round shipped, and it
+// missed real money operations whose FILE NAME doesn't name the money
+// concept even though the code inside unmistakably does (a tenant-portal
+// autopay/Stripe-setup-intent file named "portal", an owner-disbursement
+// RPC called from a file named "owner-movements", a ledger-posting RPC
+// called from a file named "batch"). Token-scanning the source against the
+// same keyword list — not a second, separate heuristic — closes that gap
+// reproducibly: every one of row164's named counterexamples is caught by
+// one of the two scans once the keyword stems below are correct (see
+// README "Discovery keyword stems" for the specific fixes and why each one
+// was needed). An earlier draft of this fix scanned raw full file text
+// (including comments and human-readable strings) instead of tokens; it
+// caught the same counterexamples but also flagged roughly 170 files whose
+// only "match" was an unrelated English sentence (e.g. "receipt of the
+// call" in a call-center feature) or a generic cross-cutting table name
+// used far outside any money-action context — noise that would have forced
+// hundreds of individually-unreviewable placeholder rows. Token-scanning
+// keeps the same two-scan design while actually bounding it to code that
+// NAMES a money-adjacent operation.
 export const DISCOVERY_KEYWORDS = Object.freeze([
   "bank", "payout", "autopay", "refund", "payment", "vendor", "invoice", "charge", "ach",
   "stripe", "plaid", "reissue", "wire", "transfer", "billing", "withdraw", "deposit",
-  "disburs", "mfa", "passkey", "webauthn", "session", "revoke", "factor", "reconcile",
-  "financing", "1099", "payee", "ledger", "escrow", "fee",
+  "disburs", "mfa", "passkey", "webauthn", "session", "revoke", "factor", "reconcil",
+  "financ", "1099", "payee", "ledger", "escrow", "fee", "receipt", "transaction",
+  "settl", "mandate",
 ]);
 
+const HTTP_METHODS = Object.freeze(["GET", "POST", "PUT", "PATCH", "DELETE"]);
+
 function toPosix(p) {
-  return p.split(path.sep).join("/");
+  return p.split("\\").join("/");
 }
 
-/** Depth-first walk collecting every `route.js`/`route.ts` under `apiRoot`. Skips node_modules. */
-export function walkRouteFiles(apiRoot) {
-  const results = [];
-  const stack = [apiRoot];
-  while (stack.length) {
-    const dir = stack.pop();
-    let entries;
-    try {
-      entries = readdirSync(dir, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    // Sort for determinism: readdirSync order is platform-dependent.
-    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-    for (const entry of entries) {
-      if (entry.name === "node_modules") continue;
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        stack.push(full);
-        continue;
-      }
-      if (/^route\.(js|ts)$/.test(entry.name)) results.push(full);
-    }
-  }
-  return results;
+/** Repo-relative, posix-separated `route.js`/`route.ts` paths under `apiRoot`, sorted for determinism. */
+export function listRouteFiles({ listFiles, apiRoot }) {
+  const all = listFiles(apiRoot).map(toPosix);
+  const routeFiles = all.filter((f) => /\/route\.(js|ts)$/.test(f) || /^route\.(js|ts)$/.test(f));
+  return [...routeFiles].sort();
+}
+
+function matchesKeyword(haystackLower, keywords) {
+  return keywords.some((k) => haystackLower.includes(k));
 }
 
 /**
- * Returns the sorted list of repo-relative, posix-separated route file paths
- * whose path contains one of `keywords` (case-insensitive substring match).
+ * Identifier-shaped tokens in `text` that can plausibly name an operation:
+ * every `.callName(` method/function call, and every single-word (no
+ * whitespace) quoted string literal — RPC names (`.rpc("record_owner_disbursement", ...)`),
+ * table/column names, and `operation`-style discriminant strings. Deliberately
+ * excludes multi-word quoted strings (human-readable messages/comments),
+ * which is what keeps this precise enough to scan the whole API surface
+ * without the false-positive explosion of a raw substring scan over all
+ * prose (see the module header).
  */
-export function discoverMoneyAdjacentRoutes({ repoRoot, apiRoot, keywords = DISCOVERY_KEYWORDS }) {
-  const resolvedApiRoot = apiRoot ?? path.join(repoRoot, "src/app/api");
-  const all = walkRouteFiles(resolvedApiRoot);
-  const rel = all.map((f) => toPosix(path.relative(repoRoot, f)));
-  const candidates = rel.filter((r) => {
-    const lower = r.toLowerCase();
-    return keywords.some((k) => lower.includes(k));
+export function extractTokens(text) {
+  const tokens = new Set();
+  let m;
+  const stringRe = /["'`]([a-zA-Z][a-zA-Z0-9_]*)["'`]/g;
+  while ((m = stringRe.exec(text))) tokens.add(m[1]);
+  const callRe = /\.([a-zA-Z_][a-zA-Z0-9_]*)\s*\(/g;
+  while ((m = callRe.exec(text))) tokens.add(m[1]);
+  return tokens;
+}
+
+/** HTTP method names the file exports a handler for. */
+export function extractExportedMethods(text) {
+  const found = new Set();
+  for (const method of HTTP_METHODS) {
+    const fnRe = new RegExp(`export\\s+async\\s+function\\s+${method}\\s*\\(`);
+    const fnSyncRe = new RegExp(`export\\s+function\\s+${method}\\s*\\(`);
+    const constRe = new RegExp(`export\\s+const\\s+${method}\\s*=`);
+    if (fnRe.test(text) || fnSyncRe.test(text) || constRe.test(text)) found.add(method);
+  }
+  return [...found];
+}
+
+/**
+ * Body-discriminant branch literals this codebase's multiplexed route files
+ * use — `body.operation === "x"` / `body?.operation === "x"` (and the `!==`
+ * guard-clause form) — in either quote style. A route that dispatches many
+ * logical operations behind one HTTP method (the private-financing and
+ * rental tenant-portal routes both do this) names every branch this way, so
+ * this is a reproducible, codebase-grounded enumeration of "operations
+ * inside a matched route" at the same granularity the registry's existing
+ * `stepUpEvidence.symbol` rows already cite (e.g. `"request-autopay"`).
+ */
+// `typeof x.operation === "string"` is a type guard, not a dispatch branch —
+// exclude JS typeof result literals so a validation guard is never
+// mistaken for an operation this route actually dispatches.
+const TYPEOF_RESULTS = new Set(["string", "number", "boolean", "object", "undefined", "function", "symbol", "bigint"]);
+
+export function extractOperationDiscriminants(text) {
+  const found = new Set();
+  const re = /\boperation\s*(?:===|!==)\s*["'`]([A-Za-z0-9_-]+)["'`]/g;
+  let match;
+  while ((match = re.exec(text))) {
+    if (TYPEOF_RESULTS.has(match[1])) continue;
+    found.add(match[1]);
+  }
+  return [...found];
+}
+
+/**
+ * Discovers the full route-file denominator under `apiRoot`, and for each
+ * file: whether it is "sensitive" (its path, or one of its source tokens,
+ * matches a discovery keyword) and its enumerated operations (exported HTTP
+ * methods + body discriminants). Every read is injected, so this never
+ * touches the live filesystem or a mutable working tree directly.
+ */
+export function discoverRouteSurface({ listFiles, readText, apiRoot, keywords = DISCOVERY_KEYWORDS }) {
+  const allRouteFiles = listRouteFiles({ listFiles, apiRoot });
+  const files = allRouteFiles.map((file) => {
+    const pathMatch = matchesKeyword(file.toLowerCase(), keywords);
+    const text = readText(file);
+    const tokens = [...extractTokens(text)].map((t) => t.toLowerCase());
+    const tokenMatch = tokens.some((t) => matchesKeyword(t, keywords));
+    return {
+      file,
+      sensitive: pathMatch || tokenMatch,
+      matchedVia: pathMatch && tokenMatch ? "path+token" : pathMatch ? "path" : tokenMatch ? "token" : "none",
+      httpMethods: extractExportedMethods(text),
+      operationDiscriminants: extractOperationDiscriminants(text),
+    };
   });
-  return candidates.sort();
+  return {
+    totalRouteFiles: allRouteFiles.length,
+    files,
+    sensitiveFiles: files.filter((f) => f.sensitive).map((f) => f.file).sort(),
+  };
+}
+
+/** Back-compat convenience: just the sorted list of sensitive (keyword-matched) route files. */
+export function discoverMoneyAdjacentRoutes({ listFiles, readText, apiRoot, keywords = DISCOVERY_KEYWORDS }) {
+  return discoverRouteSurface({ listFiles, readText, apiRoot, keywords }).sensitiveFiles;
+}
+
+// Top-level boundaries a sliced operation region never crosses — the start
+// of the next export, or the next sibling discriminant check. This is a
+// textual heuristic (no AST), deliberately conservative: it only needs to
+// stop a COVERED claim from citing a guard call that lives in a DIFFERENT
+// handler/branch than the one being classified, not to parse JavaScript.
+const NEXT_BOUNDARY_RE = /\n\s*export\s+(async\s+)?(function|const)\s+[A-Za-z_$]/g;
+
+function startOfMethodRegion(text, method) {
+  const patterns = [
+    new RegExp(`export\\s+async\\s+function\\s+${method}\\s*\\(`),
+    new RegExp(`export\\s+function\\s+${method}\\s*\\(`),
+    new RegExp(`export\\s+const\\s+${method}\\s*=`),
+  ];
+  for (const re of patterns) {
+    const m = re.exec(text);
+    if (m) return m.index;
+  }
+  return -1;
+}
+
+function startOfDiscriminantRegion(text, discriminant) {
+  const re = new RegExp(`\\boperation\\s*(?:===|!==)\\s*["'\`]${discriminant.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}["'\`]`);
+  const m = re.exec(text);
+  return m ? m.index : -1;
+}
+
+/**
+ * The substring of `text` covering the named HTTP-method handler or
+ * body-discriminant branch identified by `symbol` — from its own start to
+ * the next top-level export boundary or EOF. Returns `null` when `symbol`
+ * isn't found at all (the caller should already have failed citation
+ * integrity in that case).
+ */
+export function sliceOperationRegion(text, symbol) {
+  const start = HTTP_METHODS.includes(symbol)
+    ? startOfMethodRegion(text, symbol)
+    : startOfDiscriminantRegion(text, symbol);
+  if (start < 0) return null;
+  NEXT_BOUNDARY_RE.lastIndex = 0;
+  let end = text.length;
+  let match;
+  while ((match = NEXT_BOUNDARY_RE.exec(text))) {
+    if (match.index > start) {
+      end = match.index;
+      break;
+    }
+  }
+  return text.slice(start, end);
 }

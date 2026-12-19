@@ -1,20 +1,26 @@
 {
-  "schemaVersion": 1,
-  "note": "Provider/SDK capability manifest. A COVERED registry row that depends on a capability listed here as unsupported fails the checker closed — this stops a future row from claiming step-up/revocation coverage the locked SDK cannot actually perform.",
+  "schemaVersion": 2,
+  "note": "Provider/SDK capability manifest. A COVERED registry row that depends on a capability listed here as unsupported fails the checker closed — this stops a future row from claiming step-up/revocation coverage the locked SDK cannot actually perform. Every capability marked supported:true must also name the actual `dependency` + pinned `version` it was verified against (schemaVersion 2, row164 P1-3 fix round): a free-text note is not itself evidence; a dependency bump/downgrade is now a visible diff against this file instead of a silent invalidation of every COVERED row that relies on it. `validateCapabilitiesManifest` in lib/validate.mjs enforces this shape.",
   "capabilities": {
     "supabase-admin-list-factors-by-user-id": {
       "supported": true,
-      "note": "supabaseAdmin.auth.admin._listFactors({ userId }) is the only admin factor-listing method in the locked @supabase/auth-js 2.110.5 (public listFactors/deleteFactor do not exist there). See src/lib/auth/requireSecurityAssurance.js lines 68-76.",
+      "dependency": "@supabase/auth-js",
+      "version": "2.110.5",
+      "note": "supabaseAdmin.auth.admin._listFactors({ userId }) is the only admin factor-listing method in the locked @supabase/auth-js 2.110.5 (public listFactors/deleteFactor do not exist there; version confirmed via package-lock.json and node_modules/@supabase/auth-js/package.json at the pinned subject commit). See src/lib/auth/requireSecurityAssurance.js lines 68-76.",
       "sourceFile": "src/lib/auth/requireSecurityAssurance.js"
     },
     "supabase-admin-revoke-session-by-user-id": {
       "supported": false,
+      "dependency": "@supabase/auth-js",
+      "version": null,
       "note": "The pinned admin adapter cannot generally revoke sessions by user ID (per the Dec 2026 security review that motivated this inventory, FORGE-P-20261210-CHATGPT-MONEY-ACTION-STEPUP-INVENTORY). No row in registry.json currently claims this capability; recorded here so a future COVERED claim that depends on it fails closed until the SDK/provider actually supports it.",
       "sourceFile": null
     },
     "stripe-financial-connections-disconnect-idempotent": {
       "supported": true,
-      "note": "disconnect/route.ts retrieves current status and treats Stripe's 'has been disconnected' invalid_request_error as successful convergence rather than failure — confirmed by direct inspection of the real API response.",
+      "dependency": "stripe",
+      "version": "22.5.0",
+      "note": "disconnect/route.ts retrieves current status and treats Stripe's 'has been disconnected' invalid_request_error as successful convergence rather than failure — confirmed by direct inspection of the real API response, against the locked `stripe` 22.5.0 (package-lock.json / node_modules/stripe/package.json at the pinned subject commit).",
       "sourceFile": "src/app/api/stripe/financial-connections/disconnect/route.ts"
     }
   }
