@@ -213,20 +213,25 @@ export function checkCitationsAndBlobs({ rows, readBlob, readText }) {
  * Fails closed on unclassified additions (a SENSITIVE discovered route file
  * — its path, or one of its source tokens, matches a discovery keyword —
  * with no registry row citing it) and on registry rows for files the live
- * discovery scan no longer finds among the sensitive set (handled primarily by
+ * discovery scan no longer finds among the ALLOWED set (handled primarily by
  * checkCitationsAndBlobs, but a file that still exists while having fallen
- * out of the sensitive set is also an error here, since the registry would
+ * out of the allowed set is also an error here, since the registry would
  * then be citing a file outside the explicit discovery allowlist).
  *
- * Non-sensitive files are NOT required to have a row: `discovered` here is
- * `discoverRouteSurface(...).sensitiveFiles`, not the full route-file
- * denominator — see README for why that split is the reviewed, reproducible
- * inclusion/exclusion rationale (and `totalRouteFiles` in the receipt for
- * the honest denominator count).
+ * Non-sensitive files are NOT required to have a row by THIS rule:
+ * `discovered` here is `discoverRouteSurface(...).sensitiveFiles`, not the
+ * full route-file denominator — see README for why that split is the
+ * reviewed, reproducible inclusion/exclusion rationale (and
+ * `totalRouteFiles` in the receipt for the honest denominator count).
+ * `allowed` (default: same as `discovered`) is the set a registry row is
+ * PERMITTED to cite without tripping the reverse check — it is broader
+ * than `discovered` once a file has a mutation-signal-driven row required
+ * by `checkMutationCoverage` instead of a keyword match (that file is
+ * legitimately registered, just not for a reason this rule itself checks).
  */
-export function checkDiscoveryCoverage({ rows, discovered }) {
+export function checkDiscoveryCoverage({ rows, discovered, allowed = discovered }) {
   const errors = [];
-  const discoveredSet = new Set(discovered);
+  const allowedSet = new Set(allowed);
   const registryFiles = new Set(rows.map((r) => r.file));
   for (const file of discovered) {
     if (!registryFiles.has(file)) {
@@ -234,9 +239,35 @@ export function checkDiscoveryCoverage({ rows, discovered }) {
     }
   }
   for (const file of registryFiles) {
-    if (!discoveredSet.has(file)) {
+    if (!allowedSet.has(file)) {
       errors.push(`registry row cites "${file}", which the live discovery scan no longer finds in the sensitive set (outside the explicit discovery allowlist)`);
     }
+  }
+  return errors;
+}
+
+/**
+ * Fails closed on row164's remaining 2026-12-18 fix-round-1 re-review P1
+ * (keyword-boundary completeness, route-file half): a route file with a
+ * structural (naming-independent) write signal —
+ * `discoverRouteSurface`'s `mutationSignal`, a repository/provider/RPC
+ * write call independent of the money-keyword list — that is NOT already
+ * in the keyword-matched sensitive set and has no registry row citing it.
+ * The keyword scan (`checkDiscoveryCoverage`) can only require a row for a
+ * mutation that NAMES itself with a money word; a neutral path, neutral
+ * operation/call/table name performing a real write was invisible to it
+ * until now. A file this flags needs a registry row — `UNKNOWN` ("not yet
+ * examined") is always an acceptable disposition, a silent omission never
+ * is, and this rule never manufactures a default `NOT_APPLICABLE`.
+ */
+export function checkMutationCoverage({ rows, unreviewedMutatingFiles }) {
+  const errors = [];
+  const registryFiles = new Set(rows.map((r) => r.file));
+  for (const file of unreviewedMutatingFiles) {
+    if (registryFiles.has(file)) continue;
+    errors.push(
+      `unreviewed mutation outside keyword scope — "${file}" performs a repository/provider/RPC write (structural signal, independent of money-keyword naming) with no registry row classifying it`
+    );
   }
   return errors;
 }
@@ -364,6 +395,127 @@ export function checkCoveredEnforcement({ rows, readText }) {
 }
 
 /**
+ * Schema validation for `rpc-registry.json` — the directly-callable RPC
+ * half of row164's remaining 2026-12-18 fix-round-1 re-review P1. Lighter
+ * than the route registry's schema (an RPC entry point has no HTTP
+ * methods/body discriminants of its own), but `classification`/
+ * `classificationReason` are required on the same terms: `UNKNOWN` is
+ * always acceptable, a missing or malformed row never is.
+ */
+export function validateRpcRegistry(rpcRegistry) {
+  const errors = [];
+  if (!rpcRegistry || typeof rpcRegistry !== "object") {
+    return ["rpcRegistry must be an object"];
+  }
+  if (!Array.isArray(rpcRegistry.rows)) {
+    return ["rpcRegistry.rows must be an array"];
+  }
+  for (const row of rpcRegistry.rows) {
+    const rpcId = isNonEmptyString(row?.rpcId) ? row.rpcId : "<missing rpcId>";
+    if (!isNonEmptyString(row?.rpcId)) errors.push(`rpc row missing a non-empty rpcId (got ${JSON.stringify(row?.rpcId)})`);
+    if (!isNonEmptyString(row?.name)) errors.push(`${rpcId}: name must be a non-empty string`);
+    if (!isNonEmptyString(row?.migrationFile)) errors.push(`${rpcId}: migrationFile must be a non-empty string`);
+    if (!isNonEmptyString(row?.migrationFileBlob)) errors.push(`${rpcId}: migrationFileBlob must be a non-empty string`);
+    if (!Array.isArray(row?.grantedRoles) || row.grantedRoles.length === 0) {
+      errors.push(`${rpcId}: grantedRoles must be a non-empty array`);
+    }
+    if (!ALLOWED_CLASSIFICATIONS.includes(row?.classification)) {
+      errors.push(`${rpcId}: classification must be one of ${ALLOWED_CLASSIFICATIONS.join(", ")} (got ${JSON.stringify(row?.classification)})`);
+    }
+    if (!isNonEmptyString(row?.classificationReason)) {
+      errors.push(`${rpcId}: classificationReason must be a non-empty string`);
+    }
+  }
+  return errors;
+}
+
+/** Fails closed on duplicate rpcIds — a duplicate could silently shadow a real row. */
+export function checkDuplicateRpcIds(rows) {
+  const errors = [];
+  const seen = new Map();
+  for (const row of rows) {
+    if (!isNonEmptyString(row?.rpcId)) continue;
+    if (seen.has(row.rpcId)) {
+      errors.push(`duplicate rpcId "${row.rpcId}" (rows for ${seen.get(row.rpcId)} and ${row.name})`);
+    } else {
+      seen.set(row.rpcId, row.name);
+    }
+  }
+  return errors;
+}
+
+/**
+ * Fails closed on row164's remaining 2026-12-18 fix-round-1 re-review P1
+ * (keyword-boundary completeness, directly-callable-RPC half): a Postgres
+ * function whose name matches a discovery keyword, is GRANTed EXECUTE to
+ * `anon`/`authenticated` (directly callable via PostgREST, independent of
+ * any Next.js route), and that no discovered route file's own
+ * `.rpc("name")` call already surfaces, must have an `rpc-registry.json`
+ * row citing it — `UNKNOWN` is always acceptable, a silent omission never
+ * is. Symmetric with `checkDiscoveryCoverage`: a registry row for a name
+ * the live scan no longer finds in that required set is also an error, so
+ * the registry can never silently drift ahead of what discovery can prove.
+ */
+export function checkRpcCoverage({ rpcRows, requiresDisposition }) {
+  const errors = [];
+  const registryNames = new Set(rpcRows.map((r) => r.name));
+  const requiredNames = new Set(requiresDisposition.map((fn) => fn.name));
+  for (const fn of requiresDisposition) {
+    if (!registryNames.has(fn.name)) {
+      errors.push(
+        `unclassified directly-callable RPC — discovery found "${fn.name}" (granted EXECUTE to ${fn.grantedRoles.join("/")}, last defined in "${fn.migrationFile}") with no rpc-registry row citing it`
+      );
+    }
+  }
+  for (const row of rpcRows) {
+    if (!requiredNames.has(row.name)) {
+      errors.push(`rpc-registry row cites "${row.name}", which the live discovery scan no longer finds in the directly-callable relevant RPC set`);
+    }
+  }
+  return errors;
+}
+
+/**
+ * Fails closed on missing/stale RPC citations — the same citation-integrity
+ * rule `checkCitationsAndBlobs` applies to route rows, applied to
+ * `rpc-registry.json`: the cited migration file must be readable at the
+ * subject commit, its blob there must match the row's pinned
+ * `migrationFileBlob`, and the named function must still be defined in
+ * that file's text.
+ */
+export function checkRpcCitationsAndBlobs({ rpcRows, readBlob, readText }) {
+  const errors = [];
+  for (const row of rpcRows) {
+    const rpcId = row?.rpcId ?? "<unknown>";
+    let liveBlob;
+    try {
+      liveBlob = readBlob(row.migrationFile);
+    } catch (error) {
+      errors.push(`${rpcId}: cited migration file "${row.migrationFile}" is not readable at the pinned subject commit (${error.message})`);
+      continue;
+    }
+    if (liveBlob !== row.migrationFileBlob) {
+      errors.push(
+        `${rpcId}: stale source citation — "${row.migrationFile}" blob changed (pinned ${row.migrationFileBlob}, subject commit has ${liveBlob}); re-review before trusting this row`
+      );
+      continue;
+    }
+    let text;
+    try {
+      text = readText(row.migrationFile);
+    } catch (error) {
+      errors.push(`${rpcId}: could not read text for "${row.migrationFile}" at the pinned subject commit (${error.message})`);
+      continue;
+    }
+    const defRe = new RegExp(`CREATE\\s+(?:OR\\s+REPLACE\\s+)?FUNCTION\\s+(?:public\\.|IF\\s+NOT\\s+EXISTS\\s+)*["\`]?${row.name}["\`]?\\s*\\(`, "i");
+    if (!defRe.test(text)) {
+      errors.push(`${rpcId}: function "${row.name}" is not defined in "${row.migrationFile}" at the pinned subject commit`);
+    }
+  }
+  return errors;
+}
+
+/**
  * Fails closed when the registry's pin is internally inconsistent — its
  * declared `pinnedAt.tree` does not match the ACTUAL tree of its own
  * `pinnedAt.head` commit (both computed from git, never trusted from the
@@ -422,17 +574,27 @@ export function checkConcurrentMovement({ headAtStart, headAtEnd }) {
   return [];
 }
 
-/** Builds the deterministic verdict core (counts + per-classification op lists), no timestamp. */
-export function buildVerdictCore({ registry, errors }) {
+function classificationCounts(rows, idField) {
   const counts = { COVERED: 0, UNPROVED: 0, NOT_APPLICABLE: 0, UNKNOWN: 0 };
   const byClassification = { COVERED: [], UNPROVED: [], NOT_APPLICABLE: [], UNKNOWN: [] };
-  for (const row of registry.rows ?? []) {
+  for (const row of rows ?? []) {
     if (!ALLOWED_CLASSIFICATIONS.includes(row.classification)) continue;
     counts[row.classification] += 1;
-    byClassification[row.classification].push(row.opId);
+    byClassification[row.classification].push(row[idField]);
   }
   for (const key of Object.keys(byClassification)) byClassification[key].sort();
-  return {
+  return { counts, byClassification };
+}
+
+/**
+ * Builds the deterministic verdict core (counts + per-classification op
+ * lists), no timestamp. `rpcRegistry` is optional — omitting it (existing
+ * callers/fixtures that only know about the route registry) reports no RPC
+ * section at all, rather than a misleading all-zero one.
+ */
+export function buildVerdictCore({ registry, rpcRegistry, errors }) {
+  const { counts, byClassification } = classificationCounts(registry.rows ?? [], "opId");
+  const core = {
     pinnedAt: registry.pinnedAt,
     totalRows: (registry.rows ?? []).length,
     counts,
@@ -440,4 +602,11 @@ export function buildVerdictCore({ registry, errors }) {
     pass: errors.length === 0,
     errors: [...errors].sort(),
   };
+  if (rpcRegistry) {
+    const rpc = classificationCounts(rpcRegistry.rows ?? [], "rpcId");
+    core.totalRpcRows = (rpcRegistry.rows ?? []).length;
+    core.rpcCounts = rpc.counts;
+    core.rpcByClassification = rpc.byClassification;
+  }
+  return core;
 }

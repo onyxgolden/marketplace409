@@ -1,6 +1,6 @@
 {
-  "schemaVersion": 2,
-  "note": "schemaVersion 2 (row164 2026-12-18 fix round, three P1s from results/chatgpt/row164-security-surface-inventory-review-2026-12-18.md): discoveryKeywords stems fixed (financing->financ, reconcile->reconcil) and extended (receipt, transaction, settl, mandate); discovery now matches a file's PATH or its source TOKENS (identifiers/RPC-name string literals), not path alone — see tools/security-surface-inventory/README.md. pinnedAt.head is intentionally unchanged (this fix round touches only tools/security-surface-inventory/, never src/app/api, so the pinned subject's source is provably unmoved).",
+  "schemaVersion": 3,
+  "note": "schemaVersion 3 (row164 2026-12-18 fix-round-2, the one remaining P1 from results/chatgpt/row164-security-surface-inventory-fixround1-rereview-2026-12-18.md, 'keyword-boundary completeness'): added a structural, naming-independent mutation-signal scan (lib/discover.mjs hasMutationSignal) that requires a disposition for any route file performing a repository/provider/RPC write whose path/tokens never matched a money keyword — 92 such files (95 rows, discriminant-split) added as UNKNOWN; see rpc-registry.json for the companion directly-callable-RPC half of the same fix (lib/discoverRpc.mjs), and migrationsRoot below for its source root. schemaVersion 2 note (row164 2026-12-18 fix round, three P1s from results/chatgpt/row164-security-surface-inventory-review-2026-12-18.md): discoveryKeywords stems fixed (financing->financ, reconcile->reconcil) and extended (receipt, transaction, settl, mandate); discovery now matches a file's PATH or its source TOKENS (identifiers/RPC-name string literals), not path alone — see tools/security-surface-inventory/README.md. pinnedAt.head is intentionally unchanged across both fix rounds (neither touches src/app/api or supabase/migrations, so the pinned subject's source is provably unmoved).",
   "pinnedAt": {
     "head": "51ae8e703590eed5c18623a996bd67465cff0d34",
     "tree": "1d0046c0c1dfe6588cca3ff24a91acbec540e534"
@@ -7732,6 +7732,3617 @@
       "providerCapabilityDependency": null,
       "classification": "NOT_APPLICABLE",
       "classificationReason": "Read-only message fetch; no fund movement. Split out from RENTAL-PORTAL-WORK-ORDER-MESSAGES-POST, which covered the send discriminant but not this read discriminant."
+    },
+    {
+      "opId": "AUTH-RECORD-LOGIN-POST-PENDING-REVIEW",
+      "file": "src/app/api/auth/record-login/route.js",
+      "fileBlob": "426777fb793eea0175f6548f889401f0fed7e068",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "AUTH-VERIFY-LOCATION-GET-PENDING-REVIEW",
+      "file": "src/app/api/auth/verify-location/route.js",
+      "fileBlob": "476e4111067159f2b9348af3f2db5ab7972f81a8",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "BOOK-SLUG-PREVIEW",
+      "file": "src/app/api/book/[slug]/route.js",
+      "fileBlob": "30b6c3785bd660d1edefadf623a275441d52bc3f",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "preview",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "preview",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "BOOK-SLUG-CONFIRM",
+      "file": "src/app/api/book/[slug]/route.js",
+      "fileBlob": "30b6c3785bd660d1edefadf623a275441d52bc3f",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "confirm",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "confirm",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "BOOK-SLUG-PUBLIC-BOOKING",
+      "file": "src/app/api/book/[slug]/route.js",
+      "fileBlob": "30b6c3785bd660d1edefadf623a275441d52bc3f",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "public_booking",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "public_booking",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "BUDGETING-CATEGORIES-CATEGORYID-PATCH-DELETE-PENDING-REVIEW",
+      "file": "src/app/api/budgeting/categories/[categoryId]/route.js",
+      "fileBlob": "9319f67f96b87b34ebac22a84862d91998433ad4",
+      "methods": [
+        "PATCH",
+        "DELETE"
+      ],
+      "mutatingMethods": [
+        "PATCH",
+        "DELETE"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "PATCH",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "PATCH",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "BUDGETING-CATEGORIES-GET-POST-PENDING-REVIEW",
+      "file": "src/app/api/budgeting/categories/route.js",
+      "fileBlob": "6faf0a5c9164ca6e0d37c1925dca9d4b7c7b4220",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "BUDGETING-PLAN-GET-POST-PENDING-REVIEW",
+      "file": "src/app/api/budgeting/plan/route.js",
+      "fileBlob": "f76eef390153d243df10815105f5c65830d6fa36",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "CALL-SHIELD-CASES-ID-GET-PATCH-DELETE-PENDING-REVIEW",
+      "file": "src/app/api/call-shield/cases/[id]/route.js",
+      "fileBlob": "0e4111862ad3d6140ced846afa3482994f565c3a",
+      "methods": [
+        "GET",
+        "PATCH",
+        "DELETE"
+      ],
+      "mutatingMethods": [
+        "PATCH",
+        "DELETE"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "CALL-SHIELD-CASES-GET-POST-PENDING-REVIEW",
+      "file": "src/app/api/call-shield/cases/route.js",
+      "fileBlob": "141cd8385a79084d579cf0f5892e8cdc2c6c59fd",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "CALL-SHIELD-IMPORTS-ID-CONFIRM-POST-PENDING-REVIEW",
+      "file": "src/app/api/call-shield/imports/[id]/confirm/route.js",
+      "fileBlob": "3ed9f9bd6c7cccdb2e8c3c212a34c48b986b7e60",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "CALL-SHIELD-IMPORTS-ID-PATCH-DELETE-PENDING-REVIEW",
+      "file": "src/app/api/call-shield/imports/[id]/route.js",
+      "fileBlob": "c1744494e55326cfe4c50e2aa4813e8c3205b934",
+      "methods": [
+        "PATCH",
+        "DELETE"
+      ],
+      "mutatingMethods": [
+        "PATCH",
+        "DELETE"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "PATCH",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "PATCH",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "CALL-SHIELD-IMPORTS-GET-POST-PENDING-REVIEW",
+      "file": "src/app/api/call-shield/imports/route.js",
+      "fileBlob": "ceb06a1cc5d78f3e5ee6a690c83c4638e61209a1",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "CALL-SHIELD-LABELS-GET-POST-DELETE-PENDING-REVIEW",
+      "file": "src/app/api/call-shield/labels/route.js",
+      "fileBlob": "d9538d266bf8fe02ecc098bd1923945c30a8e82a",
+      "methods": [
+        "GET",
+        "POST",
+        "DELETE"
+      ],
+      "mutatingMethods": [
+        "POST",
+        "DELETE"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "CAPTURE-LIBRARY-ID-PATCH-DELETE-PENDING-REVIEW",
+      "file": "src/app/api/capture/library/[id]/route.js",
+      "fileBlob": "a3afde5f46066fda79882144c9d844a784c66654",
+      "methods": [
+        "PATCH",
+        "DELETE"
+      ],
+      "mutatingMethods": [
+        "PATCH",
+        "DELETE"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "PATCH",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "PATCH",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "CAPTURE-UPLOAD-POST-PENDING-REVIEW",
+      "file": "src/app/api/capture/upload/route.js",
+      "fileBlob": "02b7477261b142902ab9c1fc387a7b57b7a572ab",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "DSCR-LENDERS-ADMIN-REVIEW-POST-PENDING-REVIEW",
+      "file": "src/app/api/dscr-lenders/admin/review/route.js",
+      "fileBlob": "ab00bb581710d364bfe703856d066ee2211ee6b8",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "DSCR-LENDERS-EDIT-POST-PENDING-REVIEW",
+      "file": "src/app/api/dscr-lenders/edit/route.js",
+      "fileBlob": "e1e92799cc25e9a3d1395147e213417553708cf5",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "DSCR-LENDERS-REPORT-POST-PENDING-REVIEW",
+      "file": "src/app/api/dscr-lenders/report/route.js",
+      "fileBlob": "c3d74a649779c43ab10c79cf9fc1526b218719e6",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "DSCR-LENDERS-SUBMIT-POST-PENDING-REVIEW",
+      "file": "src/app/api/dscr-lenders/submit/route.js",
+      "fileBlob": "624004226e50ce3e007096d37bc97a6c950abad9",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "FORGE-DESIGNER-PROJECTID-GET-PUT-DELETE-PENDING-REVIEW",
+      "file": "src/app/api/forge/designer/[projectId]/route.js",
+      "fileBlob": "2145d144df2345e72f37f953023ddc8128eeac44",
+      "methods": [
+        "GET",
+        "PUT",
+        "DELETE"
+      ],
+      "mutatingMethods": [
+        "PUT",
+        "DELETE"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "FORGE-DESIGNER-HOUSE-PLANS-SNAPSHOTS-GET-POST-PENDING-REVIEW",
+      "file": "src/app/api/forge/designer/house-plans/snapshots/route.js",
+      "fileBlob": "ff32bb76e9a52d2c0a15beb53d4e944752ab4492",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "FORGE-DESIGNER-PRICE-BOOKS-GET-PUT-DELETE-PENDING-REVIEW",
+      "file": "src/app/api/forge/designer/price-books/route.js",
+      "fileBlob": "8322af3074f0f06b290feb247129010c1ba6f882",
+      "methods": [
+        "GET",
+        "PUT",
+        "DELETE"
+      ],
+      "mutatingMethods": [
+        "PUT",
+        "DELETE"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "FORGE-DESIGNER-GET-POST-PENDING-REVIEW",
+      "file": "src/app/api/forge/designer/route.js",
+      "fileBlob": "b72c7695ef777525d3d7a28f60ca2161a9338fb2",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "FORGE-PLATFORM-EXTERNAL-ACCOUNTS-ID-RESTORE-POST-PENDING-REVIEW",
+      "file": "src/app/api/forge/platform/external-accounts/[id]/restore/route.js",
+      "fileBlob": "1617d77d3bc79948b3edec8c2c4483fb53b31766",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "FORGE-PLATFORM-EXTERNAL-ACCOUNTS-ID-GET-PATCH-DELETE-PENDING-REVIEW",
+      "file": "src/app/api/forge/platform/external-accounts/[id]/route.js",
+      "fileBlob": "4924d129d024670c9207125ff83225c8b9a7d291",
+      "methods": [
+        "GET",
+        "PATCH",
+        "DELETE"
+      ],
+      "mutatingMethods": [
+        "PATCH",
+        "DELETE"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "FORGE-PLATFORM-EXTERNAL-ACCOUNTS-ID-THREADS-POST-PENDING-REVIEW",
+      "file": "src/app/api/forge/platform/external-accounts/[id]/threads/route.js",
+      "fileBlob": "6af1df922b1192b9b7da214b335f658cb9f94553",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "FORGE-PLATFORM-EXTERNAL-ACCOUNTS-GET-POST-PENDING-REVIEW",
+      "file": "src/app/api/forge/platform/external-accounts/route.js",
+      "fileBlob": "ce69dd33608ab85a223ac73330b745b9df6adebd",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "FORGE-PLATFORM-EXTERNAL-ACCOUNTS-SEED-POST-PENDING-REVIEW",
+      "file": "src/app/api/forge/platform/external-accounts/seed/route.js",
+      "fileBlob": "084c194772aef27dc507b5c65f7d480b1f0cf918",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "FORGE-PLATFORM-EXTERNAL-ACCOUNTS-THREADS-THREADID-PATCH-PENDING-REVIEW",
+      "file": "src/app/api/forge/platform/external-accounts/threads/[threadId]/route.js",
+      "fileBlob": "fd489950f93115614e5683cea688fe423a5b4a84",
+      "methods": [
+        "PATCH"
+      ],
+      "mutatingMethods": [
+        "PATCH"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "PATCH",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "PATCH",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "FORGE-PLATFORM-TRIALS-EXPIRE-GET-PENDING-REVIEW",
+      "file": "src/app/api/forge/platform/trials/expire/route.js",
+      "fileBlob": "8a51ccd6be10b73e19cac87d9fc121614669df43",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "FORGE-PLATFORM-TRIALS-GET-PENDING-REVIEW",
+      "file": "src/app/api/forge/platform/trials/route.js",
+      "fileBlob": "9d8443e5ac5d0c39918eaf4ae885d1d969972233",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "FORGE-SCHEDULING-PROJECTID-BASELINES-GET-POST-PENDING-REVIEW",
+      "file": "src/app/api/forge/scheduling/[projectId]/baselines/route.js",
+      "fileBlob": "ce5545ac5e4dd17274bf5c10bc76b4954c74a168",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "FORGE-SCHEDULING-PROJECTID-BLOCKS-TASKCODE-ASSIGNMENTS-ASSIGNMENTID-PATCH-DELETE-PENDING-REVIEW",
+      "file": "src/app/api/forge/scheduling/[projectId]/blocks/[taskCode]/assignments/[assignmentId]/route.js",
+      "fileBlob": "a2fe1610a299bf8155f727f4ee54ccdd164259c5",
+      "methods": [
+        "PATCH",
+        "DELETE"
+      ],
+      "mutatingMethods": [
+        "PATCH",
+        "DELETE"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "PATCH",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "PATCH",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "FORGE-SCHEDULING-PROJECTID-BLOCKS-TASKCODE-ASSIGNMENTS-GET-POST-PENDING-REVIEW",
+      "file": "src/app/api/forge/scheduling/[projectId]/blocks/[taskCode]/assignments/route.js",
+      "fileBlob": "275dac9f88cacda3407bc5e687e8223f4976dcea",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "FORGE-SCHEDULING-PROJECTID-BLOCKS-TASKCODE-EXPENSES-EXPENSEID-PATCH-DELETE-PENDING-REVIEW",
+      "file": "src/app/api/forge/scheduling/[projectId]/blocks/[taskCode]/expenses/[expenseId]/route.js",
+      "fileBlob": "bde016aee8f967a7bd3d4cc06ec551310d82420c",
+      "methods": [
+        "PATCH",
+        "DELETE"
+      ],
+      "mutatingMethods": [
+        "PATCH",
+        "DELETE"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "PATCH",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "PATCH",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "FORGE-SCHEDULING-PROJECTID-BLOCKS-TASKCODE-EXPENSES-GET-POST-PENDING-REVIEW",
+      "file": "src/app/api/forge/scheduling/[projectId]/blocks/[taskCode]/expenses/route.js",
+      "fileBlob": "cc21860cd1fcada822fb2e202639da48c0e4558a",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "FORGE-SCHEDULING-PROJECTID-BLOCKS-TASKCODE-PATCH-PENDING-REVIEW",
+      "file": "src/app/api/forge/scheduling/[projectId]/blocks/[taskCode]/route.js",
+      "fileBlob": "4bef05e8bbef141f9810373b26c361175981937e",
+      "methods": [
+        "PATCH"
+      ],
+      "mutatingMethods": [
+        "PATCH"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "PATCH",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "PATCH",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "FORGE-SCHEDULING-PROJECTID-LEVEL-RESOURCES-APPLY-POST-PENDING-REVIEW",
+      "file": "src/app/api/forge/scheduling/[projectId]/level-resources/apply/route.js",
+      "fileBlob": "21f2e0c4bcb29e5d9aae4e6f602dc8c77758b440",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "FORGE-SCHEDULING-PROJECTID-GET-PUT-DELETE-PENDING-REVIEW",
+      "file": "src/app/api/forge/scheduling/[projectId]/route.js",
+      "fileBlob": "4ff2cd21a0bff2b2c87840a073786141b1f70cdf",
+      "methods": [
+        "GET",
+        "PUT",
+        "DELETE"
+      ],
+      "mutatingMethods": [
+        "PUT",
+        "DELETE"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "FORGE-SCHEDULING-COST-ACCOUNTS-COSTACCOUNTID-PATCH-DELETE-PENDING-REVIEW",
+      "file": "src/app/api/forge/scheduling/cost-accounts/[costAccountId]/route.js",
+      "fileBlob": "b0c3e68ed15e0276148f6cd3b75c4434ee66e128",
+      "methods": [
+        "PATCH",
+        "DELETE"
+      ],
+      "mutatingMethods": [
+        "PATCH",
+        "DELETE"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "PATCH",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "PATCH",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "FORGE-SCHEDULING-COST-ACCOUNTS-GET-POST-PENDING-REVIEW",
+      "file": "src/app/api/forge/scheduling/cost-accounts/route.js",
+      "fileBlob": "9043e8c48589f822e2452675265af75aa06940a7",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "FORGE-SCHEDULING-RESOURCES-RESOURCEID-PATCH-DELETE-PENDING-REVIEW",
+      "file": "src/app/api/forge/scheduling/resources/[resourceId]/route.js",
+      "fileBlob": "6f65eb165a0aa228d567ace3d524fb9f019ab629",
+      "methods": [
+        "PATCH",
+        "DELETE"
+      ],
+      "mutatingMethods": [
+        "PATCH",
+        "DELETE"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "PATCH",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "PATCH",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "FORGE-SCHEDULING-RESOURCES-GET-POST-PENDING-REVIEW",
+      "file": "src/app/api/forge/scheduling/resources/route.js",
+      "fileBlob": "41a4329305ed0132aae451aabbc2d3f91bb93837",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "FORGE-SCHEDULING-GET-POST-PENDING-REVIEW",
+      "file": "src/app/api/forge/scheduling/route.js",
+      "fileBlob": "7fc621cc4180868bde20fd8251245ab84a0909e7",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "HEALTH-DOCUMENTS-PROPOSE-POST-PENDING-REVIEW",
+      "file": "src/app/api/health/documents/propose/route.js",
+      "fileBlob": "1998ce41da686fcce96418fdf77cb3664c1f415e",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "PREFERENCES-DASHBOARD-LAYOUT-LAYOUTKEY-GET-PUT-PENDING-REVIEW",
+      "file": "src/app/api/preferences/dashboard-layout/[layoutKey]/route.js",
+      "fileBlob": "c7c1f9dd4564c459f47c0275499c0e9ade750824",
+      "methods": [
+        "GET",
+        "PUT"
+      ],
+      "mutatingMethods": [
+        "PUT"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "PREFERENCES-FAVORITE-WORKSPACE-GET-PATCH-PENDING-REVIEW",
+      "file": "src/app/api/preferences/favorite-workspace/route.js",
+      "fileBlob": "9057e235d31660ac4ce9ccd6fac35478e960bb07",
+      "methods": [
+        "GET",
+        "PATCH"
+      ],
+      "mutatingMethods": [
+        "PATCH"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "PUBLIC-RENTAL-LISTINGS-SLUG-APPLY-POST-PENDING-REVIEW",
+      "file": "src/app/api/public/rental-listings/[slug]/apply/route.js",
+      "fileBlob": "9b7568f91b4846706014ce9a4bbb8d5013b140cd",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "PUBLIC-RENTAL-LISTINGS-SLUG-GET-PENDING-REVIEW",
+      "file": "src/app/api/public/rental-listings/[slug]/route.js",
+      "fileBlob": "442efe0e7bb96ad299ac761f31cf0dd48bed8393",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "RENTAL-ADMIN-ASSIGN-POST-PENDING-REVIEW",
+      "file": "src/app/api/rental/admin/assign/route.js",
+      "fileBlob": "d95d09c4433cf3b66f2a576f9845708a00fad52a",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "RENTAL-ADMIN-AUDIT-GET-PENDING-REVIEW",
+      "file": "src/app/api/rental/admin/audit/route.js",
+      "fileBlob": "b51e03b096014eff5904ee5b36417095d754f481",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "RENTAL-ADMIN-LOOKUP-POST-PENDING-REVIEW",
+      "file": "src/app/api/rental/admin/lookup/route.js",
+      "fileBlob": "300902bc6d6a242e71da8dbeda8112ecdf44d1f4",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "RENTAL-ADMIN-ROLES-ENSURE-POST-PENDING-REVIEW",
+      "file": "src/app/api/rental/admin/roles/ensure/route.js",
+      "fileBlob": "8eb9f63311ad7b665e07f240375d8ab3996d7493",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "RENTAL-ADMIN-ROLES-RETIRE-POST-PENDING-REVIEW",
+      "file": "src/app/api/rental/admin/roles/retire/route.js",
+      "fileBlob": "1880ea2f688562de6f672602f07f30ea9a7413a9",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "RENTAL-ADMIN-ROLES-GET-POST-PATCH-PENDING-REVIEW",
+      "file": "src/app/api/rental/admin/roles/route.js",
+      "fileBlob": "e47efcc19aa4350e1c9d22dd527a532b7f7b1bfb",
+      "methods": [
+        "GET",
+        "POST",
+        "PATCH"
+      ],
+      "mutatingMethods": [
+        "POST",
+        "PATCH"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "RENTAL-APPLICATION-FORMS-ID-GET-PUT-DELETE-PENDING-REVIEW",
+      "file": "src/app/api/rental/application-forms/[id]/route.js",
+      "fileBlob": "712418b624d7a09896666b1f3617e9836a731137",
+      "methods": [
+        "GET",
+        "PUT",
+        "DELETE"
+      ],
+      "mutatingMethods": [
+        "PUT",
+        "DELETE"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "RENTAL-APPLICATION-FORMS-GET-POST-PENDING-REVIEW",
+      "file": "src/app/api/rental/application-forms/route.js",
+      "fileBlob": "a30960ecde5bd784c531f1c369136c108158ba55",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "RENTAL-APPLICATIONS-ID-DECISION-POST-PENDING-REVIEW",
+      "file": "src/app/api/rental/applications/[id]/decision/route.js",
+      "fileBlob": "9e9c531fbf9158c865dcf7c6c7eed8be4895d660",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "RENTAL-APPLICATIONS-ID-MANAGE-POST-PENDING-REVIEW",
+      "file": "src/app/api/rental/applications/[id]/manage/route.js",
+      "fileBlob": "07830c398adad5c30377e86b69809cd3501f8833",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "RENTAL-APPLICATIONS-ID-SCREENING-GET-POST-PATCH-PENDING-REVIEW",
+      "file": "src/app/api/rental/applications/[id]/screening/route.js",
+      "fileBlob": "2d971e3772e3ef394f8a1a28ad520a1a2bea9570",
+      "methods": [
+        "GET",
+        "POST",
+        "PATCH"
+      ],
+      "mutatingMethods": [
+        "POST",
+        "PATCH"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "RENTAL-CONVERSATIONS-TENANTID-MESSAGES-GET-POST-PENDING-REVIEW",
+      "file": "src/app/api/rental/conversations/[tenantId]/messages/route.js",
+      "fileBlob": "32a9ea6911784e0efafa6b24797c68380a647411",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "RENTAL-CUSTOM-FIELD-VALUES-GET-POST-PENDING-REVIEW",
+      "file": "src/app/api/rental/custom-field-values/route.js",
+      "fileBlob": "0b11ad1495ad629d11bec5ad82d2625e0a54d8b6",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "RENTAL-CUSTOM-FIELDS-ID-GET-PUT-DELETE-PENDING-REVIEW",
+      "file": "src/app/api/rental/custom-fields/[id]/route.js",
+      "fileBlob": "1fcb53c3c5b695317144ab7584eb1981c006fb08",
+      "methods": [
+        "GET",
+        "PUT",
+        "DELETE"
+      ],
+      "mutatingMethods": [
+        "PUT",
+        "DELETE"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "RENTAL-CUSTOM-FIELDS-GET-POST-PENDING-REVIEW",
+      "file": "src/app/api/rental/custom-fields/route.js",
+      "fileBlob": "4147b3ac71680d436b31117ffc112d105b3c3f06",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "RENTAL-CUSTOM-FORMS-ID-GET-PUT-DELETE-PENDING-REVIEW",
+      "file": "src/app/api/rental/custom-forms/[id]/route.js",
+      "fileBlob": "7541a95c3f2263e9a5cd248d0619de7d3661d998",
+      "methods": [
+        "GET",
+        "PUT",
+        "DELETE"
+      ],
+      "mutatingMethods": [
+        "PUT",
+        "DELETE"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "RENTAL-CUSTOM-FORMS-GET-POST-PENDING-REVIEW",
+      "file": "src/app/api/rental/custom-forms/route.js",
+      "fileBlob": "a2e5f15c4f99ac74fc4c472c2d8f7ebc3c49cac5",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "RENTAL-DEPRECIATION-ASSETS-ID-GET-PUT-DELETE-PENDING-REVIEW",
+      "file": "src/app/api/rental/depreciation-assets/[id]/route.js",
+      "fileBlob": "a72018d58f1b5b18aeb609dd7c0eb60f9362af53",
+      "methods": [
+        "GET",
+        "PUT",
+        "DELETE"
+      ],
+      "mutatingMethods": [
+        "PUT",
+        "DELETE"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "RENTAL-DEPRECIATION-ASSETS-GET-POST-PENDING-REVIEW",
+      "file": "src/app/api/rental/depreciation-assets/route.js",
+      "fileBlob": "e06ede77c062cf6ad05ce345b9d5d7e1810811cc",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "RENTAL-EMAIL-SETTINGS-GET-POST-PENDING-REVIEW",
+      "file": "src/app/api/rental/email-settings/route.js",
+      "fileBlob": "1673e25b0dee9dfc352c5407627040f7b6d87891",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "RENTAL-INSURANCE-PET-RECORDS-PATCH-PENDING-REVIEW",
+      "file": "src/app/api/rental/insurance/pet-records/route.js",
+      "fileBlob": "ef0b20e9380e4ec69b09c873a727629c07ca8dcb",
+      "methods": [
+        "PATCH"
+      ],
+      "mutatingMethods": [
+        "PATCH"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "PATCH",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "PATCH",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "RENTAL-INSURANCE-PROPERTY-REQUIREMENTS-GET-POST-PENDING-REVIEW",
+      "file": "src/app/api/rental/insurance/property-requirements/route.js",
+      "fileBlob": "b8b340deef277b16ab5accef093983837da6ea0e",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "RENTAL-INSURANCE-GET-POST-PATCH-PENDING-REVIEW",
+      "file": "src/app/api/rental/insurance/route.js",
+      "fileBlob": "acf33365133c7a5d37fcbc102698a8d5414eb625",
+      "methods": [
+        "GET",
+        "POST",
+        "PATCH"
+      ],
+      "mutatingMethods": [
+        "POST",
+        "PATCH"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "RENTAL-LISTINGS-ID-GET-PUT-DELETE-PENDING-REVIEW",
+      "file": "src/app/api/rental/listings/[id]/route.js",
+      "fileBlob": "fb220a699d97e1d6c9b3ee5ba6f9d7bae202cd22",
+      "methods": [
+        "GET",
+        "PUT",
+        "DELETE"
+      ],
+      "mutatingMethods": [
+        "PUT",
+        "DELETE"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "RENTAL-LISTINGS-GET-POST-PENDING-REVIEW",
+      "file": "src/app/api/rental/listings/route.js",
+      "fileBlob": "5151bde11f7de26973bc8fced5349cba9940f915",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "RENTAL-MAILING-LETTERS-ID-GET-PATCH-DELETE-PENDING-REVIEW",
+      "file": "src/app/api/rental/mailing/letters/[id]/route.js",
+      "fileBlob": "61ba056b1214fd01f337dc57e95cfeed3b318be1",
+      "methods": [
+        "GET",
+        "PATCH",
+        "DELETE"
+      ],
+      "mutatingMethods": [
+        "PATCH",
+        "DELETE"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "RENTAL-MESSAGE-TEMPLATES-ID-GET-PUT-DELETE-PENDING-REVIEW",
+      "file": "src/app/api/rental/message-templates/[id]/route.js",
+      "fileBlob": "90b9bf8650c7125d1270569be04b00a606895f08",
+      "methods": [
+        "GET",
+        "PUT",
+        "DELETE"
+      ],
+      "mutatingMethods": [
+        "PUT",
+        "DELETE"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "RENTAL-MESSAGE-TEMPLATES-GET-POST-PENDING-REVIEW",
+      "file": "src/app/api/rental/message-templates/route.js",
+      "fileBlob": "9b13667c8af319a1c584450d44ed079e7da1f58a",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "RENTAL-NOTICES-GET-POST-PENDING-REVIEW",
+      "file": "src/app/api/rental/notices/route.js",
+      "fileBlob": "450b502f98bb1313fc8791e2a300667b684e48d5",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "RENTAL-NOTIFICATIONS-DELIVER-GET-POST-PENDING-REVIEW",
+      "file": "src/app/api/rental/notifications/deliver/route.js",
+      "fileBlob": "2a181ade1c5bfef27a38b89be2be87c60e0b413d",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "RENTAL-PHOTO-POST-DELETE-PENDING-REVIEW",
+      "file": "src/app/api/rental/photo/route.js",
+      "fileBlob": "cb078144ac9a3b3972497d5d0b90751be6a48290",
+      "methods": [
+        "POST",
+        "DELETE"
+      ],
+      "mutatingMethods": [
+        "POST",
+        "DELETE"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "RENTAL-RECEPTIONIST-DRAFTS-DRAFTID-REVIEW-POST-PENDING-REVIEW",
+      "file": "src/app/api/rental/receptionist/drafts/[draftId]/review/route.js",
+      "fileBlob": "48ca8e928b90b82cef6629ffbfb4c1c709ffb062",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "RENTAL-RECEPTIONIST-INGEST-POST-PENDING-REVIEW",
+      "file": "src/app/api/rental/receptionist/ingest/route.js",
+      "fileBlob": "1475819a8d6b98f42192797b79e8813c08603c69",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "RENTAL-RENTEC-COMMIT-POST-PENDING-REVIEW",
+      "file": "src/app/api/rental/rentec-commit/route.js",
+      "fileBlob": "cd86916cfdb673785d5f4724002adcd6f4f6b073",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "RENTAL-RESERVATIONS-INVENTORY-IMPORT-PREVIEW",
+      "file": "src/app/api/rental/reservations/inventory/import/route.js",
+      "fileBlob": "a44db9fd55a3038d05dcdc4799d2c9b6a0fb5d68",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "preview",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "preview",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "RENTAL-RESERVATIONS-INVENTORY-IMPORT-CONFIRM",
+      "file": "src/app/api/rental/reservations/inventory/import/route.js",
+      "fileBlob": "a44db9fd55a3038d05dcdc4799d2c9b6a0fb5d68",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "confirm",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "confirm",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "RENTAL-RESERVATIONS-INVENTORY-SAVE-INVENTORY",
+      "file": "src/app/api/rental/reservations/inventory/route.js",
+      "fileBlob": "6c89c85d7320b0a80a1f27e201d02b02a069ca06",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "save-inventory",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "save-inventory",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "RENTAL-SCREENING-PUBLIC-TOKEN-GET-POST-PENDING-REVIEW",
+      "file": "src/app/api/rental/screening-public/[token]/route.js",
+      "fileBlob": "a113156d42d6fe5924cd481e10989b7ec3997831",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "RENTAL-TEAM-AUDIT-GET-PENDING-REVIEW",
+      "file": "src/app/api/rental/team/audit/route.js",
+      "fileBlob": "3ca4a95a17ab43f31044fe2f23971bc7e9360d6d",
+      "methods": [
+        "GET"
+      ],
+      "mutatingMethods": [],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "RENTAL-TEAM-PREVIEW-GET-POST-DELETE-PENDING-REVIEW",
+      "file": "src/app/api/rental/team/preview/route.js",
+      "fileBlob": "55aee8133345ecc744b77636c9eb69db8d9a5fc7",
+      "methods": [
+        "GET",
+        "POST",
+        "DELETE"
+      ],
+      "mutatingMethods": [
+        "POST",
+        "DELETE"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "RENTAL-TEAM-GET-POST-PATCH-PENDING-REVIEW",
+      "file": "src/app/api/rental/team/route.js",
+      "fileBlob": "46208db4e93bd3f3b4b556b8d7b69276b077771f",
+      "methods": [
+        "GET",
+        "POST",
+        "PATCH"
+      ],
+      "mutatingMethods": [
+        "POST",
+        "PATCH"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "RENTAL-TERMINOLOGY-GET-POST-PENDING-REVIEW",
+      "file": "src/app/api/rental/terminology/route.js",
+      "fileBlob": "d0e491ee554a016c3471fa29c76d1f91e24d0502",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "RENTAL-WORK-ORDERS-WORKORDERID-MESSAGES-GET-POST-PENDING-REVIEW",
+      "file": "src/app/api/rental/work-orders/[workOrderId]/messages/route.js",
+      "fileBlob": "9a0359973db9c45075c50600ed94a6d8855d7dec",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "WORKSPACE-MEMBERS-ACCEPT-POST-PENDING-REVIEW",
+      "file": "src/app/api/workspace/members/accept/route.js",
+      "fileBlob": "a97fb203943a6fb75a0701706aae4921848bb721",
+      "methods": [
+        "POST"
+      ],
+      "mutatingMethods": [
+        "POST"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "POST",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "POST",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
+    },
+    {
+      "opId": "WORKSPACE-MEMBERS-GET-POST-PATCH-PENDING-REVIEW",
+      "file": "src/app/api/workspace/members/route.js",
+      "fileBlob": "3763666167296987291ad45a0c8c76cc25058250",
+      "methods": [
+        "GET",
+        "POST",
+        "PATCH"
+      ],
+      "mutatingMethods": [
+        "POST",
+        "PATCH"
+      ],
+      "category": "OTHER",
+      "actorCohort": "not_yet_examined",
+      "mutationTarget": "Not yet examined — see classificationReason.",
+      "ownershipEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round; symbol cited is the file's own exported method/discriminant so citation integrity holds mechanically."
+      },
+      "stepUpEvidence": {
+        "symbol": "GET",
+        "note": "Not yet examined this fix round."
+      },
+      "auditEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "coolingOffEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "notificationEvidence": {
+        "present": false,
+        "note": "Not yet examined."
+      },
+      "providerCapabilityDependency": null,
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): found by the new structural mutation-call scan in lib/discover.mjs (a repository/provider/RPC write call shape, independent of money-keyword naming) rather than by a path/token keyword match. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for a future classification pass."
     }
-  ]
+  ],
+  "migrationsRoot": "supabase/migrations"
 }

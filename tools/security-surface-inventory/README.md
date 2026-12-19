@@ -6,7 +6,10 @@ runs. Built for row 164 / `FORGE-P-20261210-CHATGPT-MONEY-ACTION-STEPUP-INVENTOR
 `AGENT-PROPOSALS.md` in `forge-ai-drop`, and Muse's 2026-12-11 conditions in that row's tail).
 Fixed for three P1s from the 2026-12-18 ChatGPT review
 (`results/chatgpt/row164-security-surface-inventory-review-2026-12-18.md` in `forge-ai-drop`) —
-see "What changed in the 2026-12-18 fix round" below.
+see "What changed in the 2026-12-18 fix round" below — and then for the one remaining P1
+("keyword-boundary completeness") from that fix round's own re-review
+(`results/chatgpt/row164-security-surface-inventory-fixround1-rereview-2026-12-18.md`) — see
+"What changed in the fix-round-2 pass" below.
 
 This tool **never** changes auth policy, sessions, bank data, migrations, schedulers, hooks,
 queues, deployments, or production. It only reads git objects and `registry.json`/`capabilities.json`,
@@ -151,6 +154,54 @@ found that were never examined before (the whole `financial/*` personal-finance 
 "not yet examined" is reported as `UNKNOWN`, never collapsed into a false `NOT_APPLICABLE` or
 omitted. They are tracked for a future classification pass, not claimed as reviewed.
 
+## Keyword-boundary completeness (fix-round-2): mutation-aware route scanning and directly-callable RPCs
+
+The 2026-12-18 fix-round-1 re-review found that path/token keyword matching, however broad the
+keyword list, can only ever find a mutation that NAMES itself with a money-ish word. A route with
+a neutral path, a neutral operation/call/table name, that still performs a real write is
+invisible to it — and a Postgres RPC callable directly via PostgREST (not through any Next.js
+route at all) was entirely outside the route-file-only inventory. Two independent, naming-
+agnostic scans close those gaps; neither replaces the keyword scan above, and neither collapses
+an unreviewed finding into a default `NOT_APPLICABLE`:
+
+1. **Structural mutation signal on route files** (`lib/discover.mjs`'s `hasMutationSignal` /
+   `discoverRouteSurface`'s `mutationSignal` field). Independent of the keyword list, this looks
+   at HOW the code acts: a Postgrest/Supabase write-method call (`.insert(`/`.update(`/`.upsert(`/
+   `.delete(`/`.create(`/`.save(`/`.destroy(`) or any `.rpc(` call, regardless of what it's named.
+   A route file that has this signal but is NOT already in the keyword-matched sensitive set
+   (`discoverRouteSurface`'s `unreviewedMutatingFiles`) must still have a registry row —
+   `checkMutationCoverage` fails closed if it doesn't. It is deliberately conservative in the
+   INCLUSIVE direction: an unrelated `.create(`/`.save(`/`.destroy(` call (e.g. `Object.create`)
+   is a false positive here, not a false negative — a wider net than strictly necessary is the
+   safe failure mode for a rule whose job is "never silently exclude a real write." This fix round
+   added 92 such files (95 rows — three files multiplex several operations behind one route and
+   needed one row per discriminant, same as the existing operation-granularity rule), all
+   classified `UNKNOWN` ("not yet examined" — never a manufactured `NOT_APPLICABLE`).
+
+2. **Directly-callable relevant RPC entry points** (`lib/discoverRpc.mjs`). Supabase/PostgREST
+   exposes every SQL function GRANTed `EXECUTE` to `anon`/`authenticated` at
+   `/rest/v1/rpc/<name>` to any client holding the project's API key, independent of any Next.js
+   route. `discoverDirectRpcSurface` enumerates every function `CREATE`d across
+   `supabase/migrations/*.sql` (at whichever migration file LAST (re)defined it), matches its
+   NAME against the same discovery keyword list, keeps only the ones actually GRANTed EXECUTE to
+   `anon`/`authenticated` (a function with no such grant isn't directly callable by any client),
+   and then subtracts whatever subset a discovered route file's own `.rpc("name")` call already
+   surfaces (that subset was already forced into `registry.json` by the existing token-match
+   mechanism). The remainder needs an `rpc-registry.json` row — `checkRpcCoverage` fails closed if
+   one is missing, symmetrically with `checkDiscoveryCoverage`'s reverse check. This fix round
+   found 41 such functions (see `rpc-registry.json`), all classified `UNKNOWN`.
+
+`rpc-registry.json` mirrors `registry.json`'s citation-integrity discipline at a schema sized for
+an RPC entry point (no HTTP methods/body discriminants of its own): `rpcId`, `name`,
+`migrationFile` + `migrationFileBlob` (checked against the subject commit the same way `file` +
+`fileBlob` are — `checkRpcCitationsAndBlobs`), `grantedRoles`, `classification`,
+`classificationReason`. `validateRpcRegistry` enforces its shape and `checkDuplicateRpcIds` its
+`rpcId` uniqueness, the same way the route registry is enforced.
+
+`checkDiscoveryCoverage`'s own reverse check (a registry row citing a file outside the "allowed"
+set) now accepts the UNION of the keyword-sensitive set and the mutation-flagged set — a row that
+exists because of `checkMutationCoverage`, not a keyword match, is not an error there.
+
 ## COVERED enforcement
 
 A `COVERED` row is a claim of **actual** enforcement, not just an examined absence of it. Three
@@ -189,7 +240,7 @@ PASS proves the citation is honest, not that the code is secure).
    commit, or `pinnedAt.tree` doesn't match that commit's actual tree.
 4. **Unclassified additions** — the live discovery scan, run against the SUBJECT commit's git
    objects, finds a sensitive route file with no registry row citing it, or a registry row citing
-   a file the live scan no longer finds in the sensitive set.
+   a file the live scan no longer finds in the sensitive-or-mutation-flagged allowed set.
 5. **Unclassified operations** — a sensitive file exports an HTTP method, or contains a body-
    discriminant branch, that no registry row for that file accounts for.
 6. **Missing cited files/symbols, stale source citations, renamed/deleted routes** — a cited
@@ -200,9 +251,16 @@ PASS proves the citation is honest, not that the code is secure).
 8. **COVERED enforcement scope** — a `COVERED` row's guard call isn't actually reachable from the
    operation it claims to cover.
 9. **Current-checkout drift** — a dirty working tree, or (when the live tool/delivery HEAD
-   differs from the pinned subject) a committed change to a relevant path between the two.
+   differs from the pinned subject) a committed change to a relevant path between the two
+   (`apiRoot` and `migrationsRoot` both count).
 10. **Concurrent movement** — the tool/delivery `HEAD` changed between the start and the end of
     the run.
+11. **Unreviewed mutation outside keyword scope** (fix-round-2) — a route file with a structural
+    write signal that isn't already keyword-sensitive, and has no registry row.
+12. **Unclassified or stale directly-callable RPC** (fix-round-2) — a money-relevant, directly-
+    callable Postgres function with no `rpc-registry.json` row, a row for a function the live
+    scan no longer requires, or a row whose citation (migration file/blob/function name) doesn't
+    hold at the subject commit.
 
 Every one of these is proven in `__tests__/check.test.mjs` by first breaking it on a fixture
 (asserting the checker actually fails) and then correcting the same fixture (asserting it then
@@ -214,14 +272,18 @@ passes) — fixture-fidelity, not just a happy-path test.
   `exec` is an injectable git command runner (see `lib/git.mjs`), so nothing here needs a real
   git checkout to be tested.
 - `lib/discover.mjs` — pure, injected discovery (`listFiles`/`readText` callbacks; no fs/git of
-  its own): the full route-file denominator, sensitivity (path/token keyword match), exported
-  HTTP methods, body-discriminant extraction, and the `sliceOperationRegion` text-boundary slice
-  `checkCoveredEnforcement` uses.
+  its own): the full route-file denominator, sensitivity (path/token keyword match), the
+  structural `mutationSignal` scan, exported HTTP methods, body-discriminant extraction, and the
+  `sliceOperationRegion` text-boundary slice `checkCoveredEnforcement` uses.
+- `lib/discoverRpc.mjs` — pure, injected discovery of directly-callable, money-relevant Postgres
+  RPC entry points from `supabase/migrations/*.sql` (fix-round-2; see "Keyword-boundary
+  completeness" above).
 - `lib/git.mjs` — thin, injectable wrapper around the git reads this tool needs: commit-pinned
   file listing/text/blob reads (`listFilesAtCommit`/`readTextAtCommit`/`readBlobAtCommit`),
   `commitExists`, `readTreeAt`, `workingTreeStatus`, `diffPaths`.
 - `lib/validate.mjs` — the pure fail-closed rules themselves (no I/O beyond what's passed in).
-- `registry.json` — the reviewed registry (see above).
+- `registry.json` — the reviewed route registry (see above).
+- `rpc-registry.json` — the reviewed directly-callable-RPC registry (fix-round-2).
 - `capabilities.json` — the provider/SDK capability manifest `COVERED` rows are checked against.
 - `__tests__/check.test.mjs` — fixture-fidelity tests (vitest).
 - `receipts/` — JSON receipts written by `--out` runs; not auto-generated on every invocation.
@@ -249,6 +311,32 @@ before the tool even existed) rather than moving to a new self-referential pin: 
 commit touches only `tools/security-surface-inventory/`, never `src/app/api/**`, so the pinned
 subject's route/auth source is provably unchanged and the current-checkout-consistency check
 passes with zero relevant-path drift.
+
+## What changed in the fix-round-2 pass
+
+ChatGPT's re-review of the first fix round
+(`results/chatgpt/row164-security-surface-inventory-fixround1-rereview-2026-12-18.md`) found the
+first round's three P1s resolved, but left one P1 open: "keyword-boundary completeness" — the
+path/token keyword scan can only ever find a mutation that NAMES itself with a money word, so 302
+of 466 route files sat outside every coverage requirement with no reviewed disposition, and
+discovery never looked past route files at all, so a directly-callable Postgres RPC was invisible
+regardless of its name. This pass added the two naming-independent scans described in "Keyword-
+boundary completeness" above (`hasMutationSignal`/`checkMutationCoverage` for route files;
+`lib/discoverRpc.mjs`/`checkRpcCoverage`/`rpc-registry.json` for directly-callable RPCs), classified
+every file/function either scan newly required as `UNKNOWN` (92 route files → 95 rows; 41 RPC
+functions), relaxed `checkDiscoveryCoverage`'s reverse check to allow a mutation-flagged file's
+row, and added the two negative fixtures the re-review named by number: a neutral-path, neutral-
+name route that performs a repository write with no registry row (must fail until classified or
+excluded with reviewed rationale), and a directly-callable relevant RPC omitted from
+`rpc-registry.json` (must fail the same way) — see `__tests__/check.test.mjs`.
+
+The subject commit stayed pinned at `51ae8e703590eed5c18623a996bd67465cff0d34` for the same
+reason as the first fix round: this pass touches only `tools/security-surface-inventory/`
+(`registry.json`, the new `rpc-registry.json`, `lib/discover.mjs`, the new `lib/discoverRpc.mjs`,
+`lib/validate.mjs`, `check.mjs`, this README, and the test suite) — never `src/app/api/**` or
+`supabase/migrations/**` — so the pinned subject's source is provably unchanged and
+current-checkout-consistency passes with zero relevant-path drift (the check now also covers
+`migrationsRoot`, since a directly-callable RPC can live only there).
 
 ## Re-running after the tree changes
 

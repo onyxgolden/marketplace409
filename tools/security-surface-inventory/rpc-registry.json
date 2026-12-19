@@ -1,0 +1,456 @@
+{
+  "schemaVersion": 1,
+  "rows": [
+    {
+      "rpcId": "RPC-ACTIVATE-FORGE-BILLING-COLLECTION",
+      "name": "activate_forge_billing_collection",
+      "migrationFile": "supabase/migrations/20260829000900_convert_rental_billing_rpcs_to_workspace_access.sql",
+      "migrationFileBlob": "6f9781c66368bbd2ef1fbda7a624e1480eafd225",
+      "grantedRoles": [
+        "authenticated"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): this Postgres function's name matches a discovery keyword and it is GRANTed EXECUTE to a role a client can call directly via PostgREST, but no discovered route file's own .rpc(\"name\") call ever surfaces it — a directly-callable RPC entry point the route-file-only inventory could not see. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions, tracked for a future classification pass."
+    },
+    {
+      "rpcId": "RPC-ADD-FINANCIAL-ACCOUNT-GROUP-MEMBER",
+      "name": "add_financial_account_group_member",
+      "migrationFile": "supabase/migrations/20260909080000_create_financial_account_groups.sql",
+      "migrationFileBlob": "7092d196d72d32551cde27dfe83ddcd0a99c3b4b",
+      "grantedRoles": [
+        "authenticated"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): this Postgres function's name matches a discovery keyword and it is GRANTed EXECUTE to a role a client can call directly via PostgREST, but no discovered route file's own .rpc(\"name\") call ever surfaces it — a directly-callable RPC entry point the route-file-only inventory could not see. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions, tracked for a future classification pass."
+    },
+    {
+      "rpcId": "RPC-ADVANCE-FINANCIAL-ACCOUNT-GROUP-COVERAGE-STATUS",
+      "name": "advance_financial_account_group_coverage_status",
+      "migrationFile": "supabase/migrations/20260909080000_create_financial_account_groups.sql",
+      "migrationFileBlob": "7092d196d72d32551cde27dfe83ddcd0a99c3b4b",
+      "grantedRoles": [
+        "authenticated"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): this Postgres function's name matches a discovery keyword and it is GRANTed EXECUTE to a role a client can call directly via PostgREST, but no discovered route file's own .rpc(\"name\") call ever surfaces it — a directly-callable RPC entry point the route-file-only inventory could not see. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions, tracked for a future classification pass."
+    },
+    {
+      "rpcId": "RPC-APPEND-PRIVATE-FINANCING-EVENT",
+      "name": "append_private_financing_event",
+      "migrationFile": "supabase/migrations/20260830000300_add_private_financing_v1_terms_generalization.sql",
+      "migrationFileBlob": "baa1ae91b5db7e37cc8125e4197b57a2127e51fb",
+      "grantedRoles": [
+        "authenticated"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): this Postgres function's name matches a discovery keyword and it is GRANTed EXECUTE to a role a client can call directly via PostgREST, but no discovered route file's own .rpc(\"name\") call ever surfaces it — a directly-callable RPC entry point the route-file-only inventory could not see. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions, tracked for a future classification pass."
+    },
+    {
+      "rpcId": "RPC-ASSESS-RENTAL-LATE-FEE",
+      "name": "assess_rental_late_fee",
+      "migrationFile": "supabase/migrations/20260829001100_convert_rental_insurance_animal_rpcs_to_workspace_access.sql",
+      "migrationFileBlob": "21cc0e340878af3813b4a48c8ada4b4281c49817",
+      "grantedRoles": [
+        "authenticated"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): this Postgres function's name matches a discovery keyword and it is GRANTed EXECUTE to a role a client can call directly via PostgREST, but no discovered route file's own .rpc(\"name\") call ever surfaces it — a directly-callable RPC entry point the route-file-only inventory could not see. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions, tracked for a future classification pass."
+    },
+    {
+      "rpcId": "RPC-CREATE-EXPENSE-WITH-TENANT-CHARGE",
+      "name": "create_expense_with_tenant_charge",
+      "migrationFile": "supabase/migrations/20260928100000_chart_of_accounts_race.sql",
+      "migrationFileBlob": "70c80bcd5c592e30ea00a96a47adcfb2b2291007",
+      "grantedRoles": [
+        "authenticated"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): this Postgres function's name matches a discovery keyword and it is GRANTed EXECUTE to a role a client can call directly via PostgREST, but no discovered route file's own .rpc(\"name\") call ever surfaces it — a directly-callable RPC entry point the route-file-only inventory could not see. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions, tracked for a future classification pass."
+    },
+    {
+      "rpcId": "RPC-CREATE-FINANCIAL-ACCOUNT-GROUP",
+      "name": "create_financial_account_group",
+      "migrationFile": "supabase/migrations/20260909080000_create_financial_account_groups.sql",
+      "migrationFileBlob": "7092d196d72d32551cde27dfe83ddcd0a99c3b4b",
+      "grantedRoles": [
+        "authenticated"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): this Postgres function's name matches a discovery keyword and it is GRANTed EXECUTE to a role a client can call directly via PostgREST, but no discovered route file's own .rpc(\"name\") call ever surfaces it — a directly-callable RPC entry point the route-file-only inventory could not see. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions, tracked for a future classification pass."
+    },
+    {
+      "rpcId": "RPC-CREATE-FUND-TRANSFER",
+      "name": "create_fund_transfer",
+      "migrationFile": "supabase/migrations/20260928090000_fund_transfer_invariants.sql",
+      "migrationFileBlob": "b1acfac77489b13b804e16fcae782bd663b5f86c",
+      "grantedRoles": [
+        "authenticated"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): this Postgres function's name matches a discovery keyword and it is GRANTed EXECUTE to a role a client can call directly via PostgREST, but no discovered route file's own .rpc(\"name\") call ever surfaces it — a directly-callable RPC entry point the route-file-only inventory could not see. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions, tracked for a future classification pass."
+    },
+    {
+      "rpcId": "RPC-FORGE-APP-ENTITLEMENT-REVOKE",
+      "name": "forge_app_entitlement_revoke",
+      "migrationFile": "supabase/migrations/20261113030000_saas_trial_30day.sql",
+      "migrationFileBlob": "f1bd1434f38789cd4fa54fd15a0e0dc9d34204a6",
+      "grantedRoles": [
+        "authenticated"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): this Postgres function's name matches a discovery keyword and it is GRANTed EXECUTE to a role a client can call directly via PostgREST, but no discovered route file's own .rpc(\"name\") call ever surfaces it — a directly-callable RPC entry point the route-file-only inventory could not see. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions, tracked for a future classification pass."
+    },
+    {
+      "rpcId": "RPC-FORGE-APP-ROLE-REVOKE",
+      "name": "forge_app_role_revoke",
+      "migrationFile": "supabase/migrations/20261113010000_saas_auth_pr1.sql",
+      "migrationFileBlob": "d4e1f7b919d608a35c5f99fcfa63817f33754543",
+      "grantedRoles": [
+        "authenticated"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): this Postgres function's name matches a discovery keyword and it is GRANTed EXECUTE to a role a client can call directly via PostgREST, but no discovered route file's own .rpc(\"name\") call ever surfaces it — a directly-callable RPC entry point the route-file-only inventory could not see. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions, tracked for a future classification pass."
+    },
+    {
+      "rpcId": "RPC-FORGE-DASHBOARD-FINANCIAL-SUMMARY-V1",
+      "name": "forge_dashboard_financial_summary_v1",
+      "migrationFile": "supabase/migrations/20261117100000_forge_dashboard_financial_summary_v1.sql",
+      "migrationFileBlob": "2cd6d49305001f66f22c22a9523598c85983c790",
+      "grantedRoles": [
+        "authenticated"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): this Postgres function's name matches a discovery keyword and it is GRANTed EXECUTE to a role a client can call directly via PostgREST, but no discovered route file's own .rpc(\"name\") call ever surfaces it — a directly-callable RPC entry point the route-file-only inventory could not see. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions, tracked for a future classification pass."
+    },
+    {
+      "rpcId": "RPC-FORGE-DASHBOARD-FINANCIAL-TRANSACTIONS-V1",
+      "name": "forge_dashboard_financial_transactions_v1",
+      "migrationFile": "supabase/migrations/20261117110000_forge_dashboard_financial_transactions_v1.sql",
+      "migrationFileBlob": "f2a49de3aebee0600e499de4a4c2e1099f95e274",
+      "grantedRoles": [
+        "authenticated"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): this Postgres function's name matches a discovery keyword and it is GRANTed EXECUTE to a role a client can call directly via PostgREST, but no discovered route file's own .rpc(\"name\") call ever surfaces it — a directly-callable RPC entry point the route-file-only inventory could not see. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions, tracked for a future classification pass."
+    },
+    {
+      "rpcId": "RPC-FORGE-PLANNER-ROLE-ASSIGNMENT-REVOKE",
+      "name": "forge_planner_role_assignment_revoke",
+      "migrationFile": "supabase/migrations/20261110000000_forge_planner_admin_permissions_slice1.sql",
+      "migrationFileBlob": "b4d999811a6a26af4b6bcbcd16928ac46765279d",
+      "grantedRoles": [
+        "authenticated"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): this Postgres function's name matches a discovery keyword and it is GRANTed EXECUTE to a role a client can call directly via PostgREST, but no discovered route file's own .rpc(\"name\") call ever surfaces it — a directly-callable RPC entry point the route-file-only inventory could not see. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions, tracked for a future classification pass."
+    },
+    {
+      "rpcId": "RPC-FORGE-PLATFORM-OPERATOR-REVOKE",
+      "name": "forge_platform_operator_revoke",
+      "migrationFile": "supabase/migrations/20261113010000_saas_auth_pr1.sql",
+      "migrationFileBlob": "d4e1f7b919d608a35c5f99fcfa63817f33754543",
+      "grantedRoles": [
+        "authenticated"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): this Postgres function's name matches a discovery keyword and it is GRANTed EXECUTE to a role a client can call directly via PostgREST, but no discovered route file's own .rpc(\"name\") call ever surfaces it — a directly-callable RPC entry point the route-file-only inventory could not see. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions, tracked for a future classification pass."
+    },
+    {
+      "rpcId": "RPC-FORGE-PROGRAMMER-REVOKE",
+      "name": "forge_programmer_revoke",
+      "migrationFile": "supabase/migrations/20261113010000_saas_auth_pr1.sql",
+      "migrationFileBlob": "d4e1f7b919d608a35c5f99fcfa63817f33754543",
+      "grantedRoles": [
+        "authenticated"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): this Postgres function's name matches a discovery keyword and it is GRANTed EXECUTE to a role a client can call directly via PostgREST, but no discovered route file's own .rpc(\"name\") call ever surfaces it — a directly-callable RPC entry point the route-file-only inventory could not see. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions, tracked for a future classification pass."
+    },
+    {
+      "rpcId": "RPC-FORGE-SCHEDULING-ROLE-ASSIGNMENT-REVOKE",
+      "name": "forge_scheduling_role_assignment_revoke",
+      "migrationFile": "supabase/migrations/20261111010000_scheduling_admin_permissions_authority_strip_repair.sql",
+      "migrationFileBlob": "883fc9bd2b07bf7f1c59feaf8036d31f052f8677",
+      "grantedRoles": [
+        "authenticated"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): this Postgres function's name matches a discovery keyword and it is GRANTed EXECUTE to a role a client can call directly via PostgREST, but no discovered route file's own .rpc(\"name\") call ever surfaces it — a directly-callable RPC entry point the route-file-only inventory could not see. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions, tracked for a future classification pass."
+    },
+    {
+      "rpcId": "RPC-FORGE-SUPPORT-CONTEXT-REVOKE",
+      "name": "forge_support_context_revoke",
+      "migrationFile": "supabase/migrations/20261113010000_saas_auth_pr1.sql",
+      "migrationFileBlob": "d4e1f7b919d608a35c5f99fcfa63817f33754543",
+      "grantedRoles": [
+        "authenticated"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): this Postgres function's name matches a discovery keyword and it is GRANTed EXECUTE to a role a client can call directly via PostgREST, but no discovered route file's own .rpc(\"name\") call ever surfaces it — a directly-callable RPC entry point the route-file-only inventory could not see. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions, tracked for a future classification pass."
+    },
+    {
+      "rpcId": "RPC-FORGE-WORKSPACE-INVITE-REVOKE",
+      "name": "forge_workspace_invite_revoke",
+      "migrationFile": "supabase/migrations/20261113010000_saas_auth_pr1.sql",
+      "migrationFileBlob": "d4e1f7b919d608a35c5f99fcfa63817f33754543",
+      "grantedRoles": [
+        "authenticated"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): this Postgres function's name matches a discovery keyword and it is GRANTed EXECUTE to a role a client can call directly via PostgREST, but no discovered route file's own .rpc(\"name\") call ever surfaces it — a directly-callable RPC entry point the route-file-only inventory could not see. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions, tracked for a future classification pass."
+    },
+    {
+      "rpcId": "RPC-FORGE-WORKSPACE-MEMBERSHIP-REVOKE",
+      "name": "forge_workspace_membership_revoke",
+      "migrationFile": "supabase/migrations/20261113010000_saas_auth_pr1.sql",
+      "migrationFileBlob": "d4e1f7b919d608a35c5f99fcfa63817f33754543",
+      "grantedRoles": [
+        "authenticated"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): this Postgres function's name matches a discovery keyword and it is GRANTed EXECUTE to a role a client can call directly via PostgREST, but no discovered route file's own .rpc(\"name\") call ever surfaces it — a directly-callable RPC entry point the route-file-only inventory could not see. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions, tracked for a future classification pass."
+    },
+    {
+      "rpcId": "RPC-FORGE-WP-DRAWING-FIELD-REDLINE-RECONCILE",
+      "name": "forge_wp_drawing_field_redline_reconcile",
+      "migrationFile": "supabase/migrations/20261107040000_forge_work_package_ifa_ifc_slice7.sql",
+      "migrationFileBlob": "7e3bd91a87ce88f441621a480b6b2ed4b9256fc3",
+      "grantedRoles": [
+        "authenticated"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): this Postgres function's name matches a discovery keyword and it is GRANTed EXECUTE to a role a client can call directly via PostgREST, but no discovered route file's own .rpc(\"name\") call ever surfaces it — a directly-callable RPC entry point the route-file-only inventory could not see. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions, tracked for a future classification pass."
+    },
+    {
+      "rpcId": "RPC-GENERATE-MONTHLY-RENT-CHARGE",
+      "name": "generate_monthly_rent_charge",
+      "migrationFile": "supabase/migrations/20261001041500_rental_payment_frequency_fix.sql",
+      "migrationFileBlob": "6e07a91e9ca75bbc05437ea577561fd7fd10e237",
+      "grantedRoles": [
+        "authenticated"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): this Postgres function's name matches a discovery keyword and it is GRANTed EXECUTE to a role a client can call directly via PostgREST, but no discovered route file's own .rpc(\"name\") call ever surfaces it — a directly-callable RPC entry point the route-file-only inventory could not see. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions, tracked for a future classification pass."
+    },
+    {
+      "rpcId": "RPC-HAS-PRIVATE-FINANCING-BORROWER-ACCOUNT-ACCESS",
+      "name": "has_private_financing_borrower_account_access",
+      "migrationFile": "supabase/migrations/20260830000600_fix_private_financing_borrower_rls_predicates.sql",
+      "migrationFileBlob": "0f8f5bbb85cfac8057b77e3899ffdd230520d533",
+      "grantedRoles": [
+        "authenticated"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): this Postgres function's name matches a discovery keyword and it is GRANTed EXECUTE to a role a client can call directly via PostgREST, but no discovered route file's own .rpc(\"name\") call ever surfaces it — a directly-callable RPC entry point the route-file-only inventory could not see. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions, tracked for a future classification pass."
+    },
+    {
+      "rpcId": "RPC-IS-PRIVATE-FINANCING-BORROWER-IDENTITY",
+      "name": "is_private_financing_borrower_identity",
+      "migrationFile": "supabase/migrations/20260830000600_fix_private_financing_borrower_rls_predicates.sql",
+      "migrationFileBlob": "0f8f5bbb85cfac8057b77e3899ffdd230520d533",
+      "grantedRoles": [
+        "authenticated"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): this Postgres function's name matches a discovery keyword and it is GRANTed EXECUTE to a role a client can call directly via PostgREST, but no discovered route file's own .rpc(\"name\") call ever surfaces it — a directly-callable RPC entry point the route-file-only inventory could not see. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions, tracked for a future classification pass."
+    },
+    {
+      "rpcId": "RPC-OPEN-PRIVATE-FINANCING-ACCOUNT",
+      "name": "open_private_financing_account",
+      "migrationFile": "supabase/migrations/20260830000300_add_private_financing_v1_terms_generalization.sql",
+      "migrationFileBlob": "baa1ae91b5db7e37cc8125e4197b57a2127e51fb",
+      "grantedRoles": [
+        "authenticated"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): this Postgres function's name matches a discovery keyword and it is GRANTed EXECUTE to a role a client can call directly via PostgREST, but no discovered route file's own .rpc(\"name\") call ever surfaces it — a directly-callable RPC entry point the route-file-only inventory could not see. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions, tracked for a future classification pass."
+    },
+    {
+      "rpcId": "RPC-RECONCILE-CREDIT-FOR-PAYMENT-CORRECTION",
+      "name": "reconcile_credit_for_payment_correction",
+      "migrationFile": "supabase/migrations/20261001080001_r18_payment_correction_credit_aware.sql",
+      "migrationFileBlob": "fdcaae0f3fb703caf37820e0d230128a18551a92",
+      "grantedRoles": [
+        "authenticated"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): this Postgres function's name matches a discovery keyword and it is GRANTed EXECUTE to a role a client can call directly via PostgREST, but no discovered route file's own .rpc(\"name\") call ever surfaces it — a directly-callable RPC entry point the route-file-only inventory could not see. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions, tracked for a future classification pass."
+    },
+    {
+      "rpcId": "RPC-RECORD-OFFLINE-RENTAL-PAYMENT",
+      "name": "record_offline_rental_payment",
+      "migrationFile": "supabase/migrations/20261101010000_rental_personal_check_payments.sql",
+      "migrationFileBlob": "26c4951d08d6887e2ba2842e9fb6d2e7e176e353",
+      "grantedRoles": [
+        "authenticated"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): this Postgres function's name matches a discovery keyword and it is GRANTed EXECUTE to a role a client can call directly via PostgREST, but no discovered route file's own .rpc(\"name\") call ever surfaces it — a directly-callable RPC entry point the route-file-only inventory could not see. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions, tracked for a future classification pass."
+    },
+    {
+      "rpcId": "RPC-RECORD-RENTAL-SECURITY-DEPOSIT-TRANSACTION",
+      "name": "record_rental_security_deposit_transaction",
+      "migrationFile": "supabase/migrations/20261031235900_rental_deposit_voids.sql",
+      "migrationFileBlob": "237c9fc44edfae7e72ef0f7c010e27eade982d0c",
+      "grantedRoles": [
+        "authenticated"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): this Postgres function's name matches a discovery keyword and it is GRANTed EXECUTE to a role a client can call directly via PostgREST, but no discovered route file's own .rpc(\"name\") call ever surfaces it — a directly-callable RPC entry point the route-file-only inventory could not see. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions, tracked for a future classification pass."
+    },
+    {
+      "rpcId": "RPC-REVOKE-FINANCIAL-ACCOUNT-GROUP",
+      "name": "revoke_financial_account_group",
+      "migrationFile": "supabase/migrations/20260909080000_create_financial_account_groups.sql",
+      "migrationFileBlob": "7092d196d72d32551cde27dfe83ddcd0a99c3b4b",
+      "grantedRoles": [
+        "authenticated"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): this Postgres function's name matches a discovery keyword and it is GRANTed EXECUTE to a role a client can call directly via PostgREST, but no discovered route file's own .rpc(\"name\") call ever surfaces it — a directly-callable RPC entry point the route-file-only inventory could not see. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions, tracked for a future classification pass."
+    },
+    {
+      "rpcId": "RPC-REVOKE-FINANCIAL-ACCOUNT-GROUP-MEMBER",
+      "name": "revoke_financial_account_group_member",
+      "migrationFile": "supabase/migrations/20260909080000_create_financial_account_groups.sql",
+      "migrationFileBlob": "7092d196d72d32551cde27dfe83ddcd0a99c3b4b",
+      "grantedRoles": [
+        "authenticated"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): this Postgres function's name matches a discovery keyword and it is GRANTed EXECUTE to a role a client can call directly via PostgREST, but no discovered route file's own .rpc(\"name\") call ever surfaces it — a directly-callable RPC entry point the route-file-only inventory could not see. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions, tracked for a future classification pass."
+    },
+    {
+      "rpcId": "RPC-SET-FINANCIAL-ACCOUNT-GROUP-BALANCE-AUTHORITY",
+      "name": "set_financial_account_group_balance_authority",
+      "migrationFile": "supabase/migrations/20260909080000_create_financial_account_groups.sql",
+      "migrationFileBlob": "7092d196d72d32551cde27dfe83ddcd0a99c3b4b",
+      "grantedRoles": [
+        "authenticated"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): this Postgres function's name matches a discovery keyword and it is GRANTed EXECUTE to a role a client can call directly via PostgREST, but no discovered route file's own .rpc(\"name\") call ever surfaces it — a directly-callable RPC entry point the route-file-only inventory could not see. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions, tracked for a future classification pass."
+    },
+    {
+      "rpcId": "RPC-SET-FINANCIAL-ACCOUNT-GROUP-TRANSACTION-AUTHORITY",
+      "name": "set_financial_account_group_transaction_authority",
+      "migrationFile": "supabase/migrations/20260909080000_create_financial_account_groups.sql",
+      "migrationFileBlob": "7092d196d72d32551cde27dfe83ddcd0a99c3b4b",
+      "grantedRoles": [
+        "authenticated"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): this Postgres function's name matches a discovery keyword and it is GRANTed EXECUTE to a role a client can call directly via PostgREST, but no discovered route file's own .rpc(\"name\") call ever surfaces it — a directly-callable RPC entry point the route-file-only inventory could not see. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions, tracked for a future classification pass."
+    },
+    {
+      "rpcId": "RPC-SET-FINANCIAL-ACCOUNT-GROUP-TRANSACTION-CUTOVER",
+      "name": "set_financial_account_group_transaction_cutover",
+      "migrationFile": "supabase/migrations/20260909080000_create_financial_account_groups.sql",
+      "migrationFileBlob": "7092d196d72d32551cde27dfe83ddcd0a99c3b4b",
+      "grantedRoles": [
+        "authenticated"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): this Postgres function's name matches a discovery keyword and it is GRANTed EXECUTE to a role a client can call directly via PostgREST, but no discovered route file's own .rpc(\"name\") call ever surfaces it — a directly-callable RPC entry point the route-file-only inventory could not see. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions, tracked for a future classification pass."
+    },
+    {
+      "rpcId": "RPC-SET-RENTAL-BILLING-ENABLED",
+      "name": "set_rental_billing_enabled",
+      "migrationFile": "supabase/migrations/20260829000900_convert_rental_billing_rpcs_to_workspace_access.sql",
+      "migrationFileBlob": "6f9781c66368bbd2ef1fbda7a624e1480eafd225",
+      "grantedRoles": [
+        "authenticated"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): this Postgres function's name matches a discovery keyword and it is GRANTed EXECUTE to a role a client can call directly via PostgREST, but no discovered route file's own .rpc(\"name\") call ever surfaces it — a directly-callable RPC entry point the route-file-only inventory could not see. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions, tracked for a future classification pass."
+    },
+    {
+      "rpcId": "RPC-SET-RENTAL-CARD-CONVENIENCE-FEE",
+      "name": "set_rental_card_convenience_fee",
+      "migrationFile": "supabase/migrations/20261001030000_rental_convenience_fees.sql",
+      "migrationFileBlob": "0069c41a217df01b3e8c20d728cdf387b793e58d",
+      "grantedRoles": [
+        "authenticated"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): this Postgres function's name matches a discovery keyword and it is GRANTed EXECUTE to a role a client can call directly via PostgREST, but no discovered route file's own .rpc(\"name\") call ever surfaces it — a directly-callable RPC entry point the route-file-only inventory could not see. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions, tracked for a future classification pass."
+    },
+    {
+      "rpcId": "RPC-SET-RENTAL-LATE-FEE-AUTO-SETTINGS",
+      "name": "set_rental_late_fee_auto_settings",
+      "migrationFile": "supabase/migrations/20260930230000_late_fee_auto_post.sql",
+      "migrationFileBlob": "27b7af2654b389bff6fed1ddb3e68ac8f11eb5bc",
+      "grantedRoles": [
+        "authenticated"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): this Postgres function's name matches a discovery keyword and it is GRANTed EXECUTE to a role a client can call directly via PostgREST, but no discovered route file's own .rpc(\"name\") call ever surfaces it — a directly-callable RPC entry point the route-file-only inventory could not see. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions, tracked for a future classification pass."
+    },
+    {
+      "rpcId": "RPC-SET-RENTAL-PAYMENT-DEPOSIT-STATE",
+      "name": "set_rental_payment_deposit_state",
+      "migrationFile": "supabase/migrations/20260926120000_rental_payment_deposit_state.sql",
+      "migrationFileBlob": "9509f5547411763d1256607ebe327aa671f6381d",
+      "grantedRoles": [
+        "authenticated"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): this Postgres function's name matches a discovery keyword and it is GRANTed EXECUTE to a role a client can call directly via PostgREST, but no discovered route file's own .rpc(\"name\") call ever surfaces it — a directly-callable RPC entry point the route-file-only inventory could not see. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions, tracked for a future classification pass."
+    },
+    {
+      "rpcId": "RPC-SET-RENTAL-PAYMENT-POLICY",
+      "name": "set_rental_payment_policy",
+      "migrationFile": "supabase/migrations/20261001021000_rental_payment_policies.sql",
+      "migrationFileBlob": "5bae792105e6271ce9a3994d533a58ec1d6a118c",
+      "grantedRoles": [
+        "authenticated"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): this Postgres function's name matches a discovery keyword and it is GRANTed EXECUTE to a role a client can call directly via PostgREST, but no discovered route file's own .rpc(\"name\") call ever surfaces it — a directly-callable RPC entry point the route-file-only inventory could not see. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions, tracked for a future classification pass."
+    },
+    {
+      "rpcId": "RPC-TRANSITION-PRIVATE-FINANCING-PAYOFF-OFFER-STATUS",
+      "name": "transition_private_financing_payoff_offer_status",
+      "migrationFile": "supabase/migrations/20260830000200_create_private_financing_foundation.sql",
+      "migrationFileBlob": "fa0e62d4099b904f4e963c8b612c5235aa67791c",
+      "grantedRoles": [
+        "authenticated"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): this Postgres function's name matches a discovery keyword and it is GRANTed EXECUTE to a role a client can call directly via PostgREST, but no discovered route file's own .rpc(\"name\") call ever surfaces it — a directly-callable RPC entry point the route-file-only inventory could not see. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions, tracked for a future classification pass."
+    },
+    {
+      "rpcId": "RPC-UPDATE-TRANSACTION-WITH-HISTORY",
+      "name": "update_transaction_with_history",
+      "migrationFile": "supabase/migrations/20260928100000_chart_of_accounts_race.sql",
+      "migrationFileBlob": "70c80bcd5c592e30ea00a96a47adcfb2b2291007",
+      "grantedRoles": [
+        "authenticated"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): this Postgres function's name matches a discovery keyword and it is GRANTed EXECUTE to a role a client can call directly via PostgREST, but no discovered route file's own .rpc(\"name\") call ever surfaces it — a directly-callable RPC entry point the route-file-only inventory could not see. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions, tracked for a future classification pass."
+    },
+    {
+      "rpcId": "RPC-UPDATE-TRANSFER-LEG-WITH-HISTORY",
+      "name": "update_transfer_leg_with_history",
+      "migrationFile": "supabase/migrations/20260928090000_fund_transfer_invariants.sql",
+      "migrationFileBlob": "b1acfac77489b13b804e16fcae782bd663b5f86c",
+      "grantedRoles": [
+        "authenticated"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): this Postgres function's name matches a discovery keyword and it is GRANTed EXECUTE to a role a client can call directly via PostgREST, but no discovered route file's own .rpc(\"name\") call ever surfaces it — a directly-callable RPC entry point the route-file-only inventory could not see. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions, tracked for a future classification pass."
+    },
+    {
+      "rpcId": "RPC-VOID-RENTAL-RENT-CHARGE",
+      "name": "void_rental_rent_charge",
+      "migrationFile": "supabase/migrations/20260829000900_convert_rental_billing_rpcs_to_workspace_access.sql",
+      "migrationFileBlob": "6f9781c66368bbd2ef1fbda7a624e1480eafd225",
+      "grantedRoles": [
+        "authenticated"
+      ],
+      "classification": "UNKNOWN",
+      "classificationReason": "Newly in scope after row164's 2026-12-18 fix-round-1 re-review P1 fix (\"keyword-boundary completeness\", fix-round-2): this Postgres function's name matches a discovery keyword and it is GRANTed EXECUTE to a role a client can call directly via PostgREST, but no discovered route file's own .rpc(\"name\") call ever surfaces it — a directly-callable RPC entry point the route-file-only inventory could not see. Not yet individually examined for step-up enforcement this round — classified UNKNOWN per Muse's 2026-12-11 conditions, tracked for a future classification pass."
+    }
+  ]
+}

@@ -12,17 +12,24 @@ import {
   discoverRouteSurface,
   extractExportedMethods,
   extractOperationDiscriminants,
+  hasMutationSignal,
   sliceOperationRegion,
 } from "../lib/discover.mjs";
+import { discoverSqlFunctions, discoverRouteRpcCalls, discoverDirectRpcSurface } from "../lib/discoverRpc.mjs";
 import {
   validateSchema,
   validateCapabilitiesManifest,
+  validateRpcRegistry,
   checkDuplicateOpIds,
+  checkDuplicateRpcIds,
   checkCitationsAndBlobs,
   checkDiscoveryCoverage,
+  checkMutationCoverage,
   checkOperationCoverage,
   checkCapabilities,
   checkCoveredEnforcement,
+  checkRpcCoverage,
+  checkRpcCitationsAndBlobs,
   checkPinSelfConsistency,
   checkCurrentCheckoutConsistency,
   checkConcurrentMovement,
@@ -251,6 +258,110 @@ describe("checkOperationCoverage — method/discriminant-level completeness (row
   it("skips a file with no registry rows at all (that's checkDiscoveryCoverage's job, not this rule's)", () => {
     const fileOperations = [{ file: "src/app/api/nobody-cites-this/route.js", httpMethods: ["GET"], operationDiscriminants: [] }];
     expect(checkOperationCoverage({ rows: [], fileOperations })).toEqual([]);
+  });
+});
+
+describe("checkMutationCoverage — row164 fix-round-2 P1 (keyword-boundary completeness, route-file half)", () => {
+  it("fails closed on a neutral-named route with a structural write signal and no registry row (causally sensitive negative fixture)", () => {
+    const rows = [baseRow({ file: "src/app/api/known/route.js" })];
+    const errors = checkMutationCoverage({ rows, unreviewedMutatingFiles: ["src/app/api/widgets/route.js"] });
+    expect(errors.some((e) => /unreviewed mutation outside keyword scope.*widgets/.test(e))).toBe(true);
+  });
+
+  it("passes once the flagged file has a registry row, even classified UNKNOWN (corrected fixture)", () => {
+    const rows = [baseRow({ file: "src/app/api/widgets/route.js", classification: "UNKNOWN" })];
+    const errors = checkMutationCoverage({ rows, unreviewedMutatingFiles: ["src/app/api/widgets/route.js"] });
+    expect(errors).toEqual([]);
+  });
+
+  it("never requires a row for a file with no mutation signal at all", () => {
+    const errors = checkMutationCoverage({ rows: [], unreviewedMutatingFiles: [] });
+    expect(errors).toEqual([]);
+  });
+});
+
+describe("validateRpcRegistry / checkDuplicateRpcIds — rpc-registry.json schema", () => {
+  function baseRpcRow(overrides = {}) {
+    return {
+      rpcId: "RPC-TEST",
+      name: "test_function",
+      migrationFile: "supabase/migrations/0001_test.sql",
+      migrationFileBlob: "blob-abc",
+      grantedRoles: ["authenticated"],
+      classification: "UNKNOWN",
+      classificationReason: "not yet examined",
+      ...overrides,
+    };
+  }
+
+  it("fails on a malformed rpc row missing required fields (broken fixture)", () => {
+    const errors = validateRpcRegistry({ rows: [{ rpcId: "RPC-TEST" }] });
+    expect(errors.some((e) => /name must be a non-empty string/.test(e))).toBe(true);
+    expect(errors.some((e) => /grantedRoles must be a non-empty array/.test(e))).toBe(true);
+  });
+
+  it("passes on a well-formed rpc row (corrected fixture)", () => {
+    expect(validateRpcRegistry({ rows: [baseRpcRow()] })).toEqual([]);
+  });
+
+  it("fails closed on a duplicate rpcId (broken fixture)", () => {
+    const rows = [baseRpcRow({ name: "a" }), baseRpcRow({ name: "b" })];
+    const errors = checkDuplicateRpcIds(rows);
+    expect(errors.some((e) => /duplicate rpcId/.test(e))).toBe(true);
+  });
+
+  it("passes when rpcIds are unique (corrected fixture)", () => {
+    const rows = [baseRpcRow({ rpcId: "RPC-A", name: "a" }), baseRpcRow({ rpcId: "RPC-B", name: "b" })];
+    expect(checkDuplicateRpcIds(rows)).toEqual([]);
+  });
+});
+
+describe("checkRpcCoverage — row164 fix-round-2 P1 (keyword-boundary completeness, directly-callable-RPC half)", () => {
+  it("fails closed on a directly-callable relevant RPC omitted from rpc-registry.json (causally sensitive negative fixture)", () => {
+    const requiresDisposition = [{ name: "record_owner_disbursement", grantedRoles: ["authenticated"], migrationFile: "supabase/migrations/0001.sql" }];
+    const errors = checkRpcCoverage({ rpcRows: [], requiresDisposition });
+    expect(errors.some((e) => /unclassified directly-callable RPC.*record_owner_disbursement/.test(e))).toBe(true);
+  });
+
+  it("passes once the RPC has a registry row, even classified UNKNOWN (corrected fixture)", () => {
+    const requiresDisposition = [{ name: "record_owner_disbursement", grantedRoles: ["authenticated"], migrationFile: "supabase/migrations/0001.sql" }];
+    const rpcRows = [{ name: "record_owner_disbursement", classification: "UNKNOWN" }];
+    expect(checkRpcCoverage({ rpcRows, requiresDisposition })).toEqual([]);
+  });
+
+  it("fails closed when an rpc-registry row cites a function the live scan no longer requires", () => {
+    const rpcRows = [{ name: "stale_function", classification: "UNKNOWN" }];
+    const errors = checkRpcCoverage({ rpcRows, requiresDisposition: [] });
+    expect(errors.some((e) => /no longer finds in the directly-callable relevant RPC set/.test(e))).toBe(true);
+  });
+});
+
+describe("checkRpcCitationsAndBlobs — rpc-registry.json citation integrity", () => {
+  const row = {
+    rpcId: "RPC-TEST",
+    name: "record_owner_disbursement",
+    migrationFile: "supabase/migrations/0001.sql",
+    migrationFileBlob: "FIXED-BLOB",
+  };
+
+  it("fails closed when the cited function is not actually defined in the cited migration file (broken fixture)", () => {
+    const readBlob = () => "FIXED-BLOB";
+    const readText = () => "CREATE OR REPLACE FUNCTION some_other_function() RETURNS void AS $$ $$;";
+    const errors = checkRpcCitationsAndBlobs({ rpcRows: [row], readBlob, readText });
+    expect(errors.some((e) => /is not defined in/.test(e))).toBe(true);
+  });
+
+  it("fails closed on a stale migration-file blob citation (broken fixture)", () => {
+    const readBlob = () => "DIFFERENT-BLOB";
+    const readText = () => "CREATE OR REPLACE FUNCTION record_owner_disbursement() RETURNS void AS $$ $$;";
+    const errors = checkRpcCitationsAndBlobs({ rpcRows: [row], readBlob, readText });
+    expect(errors.some((e) => /stale source citation/.test(e))).toBe(true);
+  });
+
+  it("passes when the function is defined in the cited, correctly-blobbed migration file (corrected fixture)", () => {
+    const readBlob = () => "FIXED-BLOB";
+    const readText = () => "CREATE OR REPLACE FUNCTION record_owner_disbursement() RETURNS void AS $$ $$;";
+    expect(checkRpcCitationsAndBlobs({ rpcRows: [row], readBlob, readText })).toEqual([]);
   });
 });
 
@@ -526,6 +637,116 @@ if (body.operation !== "cancel-autopay") {}
     const surface = discoverRouteSurface({ listFiles: api.listFiles, readText: api.readText, apiRoot: api.apiRoot, keywords: ["bank", "disburs", "autopay"] });
     expect(surface.sensitiveFiles).toEqual([]);
   });
+
+  describe("hasMutationSignal / discoverRouteSurface's mutationSignal — row164 fix-round-2 P1 (keyword-boundary completeness)", () => {
+    it("flags a structural write call even with neutral path/operation/call/table names (causally sensitive positive signal)", () => {
+      const text = 'export async function POST() {\n  await db.from("widgets").insert({ name: "x" });\n}';
+      expect(hasMutationSignal(text)).toBe(true);
+    });
+
+    it("does not flag a pure read with no write call at all", () => {
+      expect(hasMutationSignal("export async function GET() { return listWidgets(); }")).toBe(false);
+    });
+
+    it("discoverRouteSurface reports a neutral-named, neutral-content route with a real write as mutationSignal:true, sensitive:false, and surfaces it in unreviewedMutatingFiles", () => {
+      const api = fakeApi({
+        "src/app/api/widgets/route.js": 'export async function POST() {\n  await db.from("widgets").insert({ name: "x" });\n}',
+      });
+      const surface = discoverRouteSurface({ listFiles: api.listFiles, readText: api.readText, apiRoot: api.apiRoot, keywords: ["bank", "disburs", "autopay"] });
+      const widget = surface.files.find((f) => f.file === "src/app/api/widgets/route.js");
+      expect(widget.sensitive).toBe(false);
+      expect(widget.mutationSignal).toBe(true);
+      expect(surface.sensitiveFiles).toEqual([]);
+      expect(surface.unreviewedMutatingFiles).toEqual(["src/app/api/widgets/route.js"]);
+    });
+
+    it("never flags a route already sensitive by keyword as ALSO needing mutation-coverage disposition", () => {
+      const api = fakeApi({
+        "src/app/api/bank-accounts/route.js": 'export async function POST() {\n  await db.from("bank_accounts").insert({});\n}',
+      });
+      const surface = discoverRouteSurface({ listFiles: api.listFiles, readText: api.readText, apiRoot: api.apiRoot, keywords: ["bank"] });
+      expect(surface.unreviewedMutatingFiles).toEqual([]);
+    });
+  });
+});
+
+describe("lib/discoverRpc.mjs — directly-callable RPC discovery (row164 fix-round-2 P1, RPC half)", () => {
+  function fakeMigrations(filesByPath, routesByPath = {}) {
+    const migrationsRoot = "supabase/migrations";
+    const all = { ...filesByPath, ...routesByPath };
+    return {
+      migrationsRoot,
+      listFiles: (root) => Object.keys(all).filter((f) => f.startsWith(root)),
+      readText: (file) => all[file],
+      routeFiles: Object.keys(routesByPath),
+    };
+  }
+
+  it("discoverSqlFunctions finds every CREATE FUNCTION and its GRANTed roles, using the LAST definition across migration history", () => {
+    const m = fakeMigrations({
+      "supabase/migrations/0001_create.sql": "CREATE FUNCTION record_owner_disbursement(amount numeric) RETURNS void AS $$ $$ LANGUAGE sql;\nGRANT EXECUTE ON FUNCTION record_owner_disbursement(numeric) TO authenticated;",
+      "supabase/migrations/0002_replace.sql": "CREATE OR REPLACE FUNCTION record_owner_disbursement(amount numeric, note text) RETURNS void AS $$ $$ LANGUAGE sql;",
+    });
+    const fns = discoverSqlFunctions({ listFiles: m.listFiles, readText: m.readText, migrationsRoot: m.migrationsRoot });
+    const fn = fns.find((f) => f.name === "record_owner_disbursement");
+    expect(fn.migrationFile).toBe("supabase/migrations/0002_replace.sql");
+    expect(fn.grantedRoles).toEqual(["authenticated"]);
+  });
+
+  it("discoverRouteRpcCalls finds every .rpc(\"name\") target across route files", () => {
+    const m = fakeMigrations({}, { "src/app/api/owner-movements/route.js": 'await db.rpc("record_owner_disbursement", {});' });
+    const called = discoverRouteRpcCalls({ routeFiles: m.routeFiles, readText: m.readText });
+    expect(called.has("record_owner_disbursement")).toBe(true);
+  });
+
+  it("discoverDirectRpcSurface requires disposition for a directly-callable, relevant RPC no route file ever calls (causally sensitive negative fixture)", () => {
+    const m = fakeMigrations({
+      "supabase/migrations/0001.sql":
+        "CREATE FUNCTION record_owner_disbursement(amount numeric) RETURNS void AS $$ $$ LANGUAGE sql;\nGRANT EXECUTE ON FUNCTION record_owner_disbursement(numeric) TO authenticated;",
+    });
+    const surface = discoverDirectRpcSurface({
+      listFiles: m.listFiles,
+      readText: m.readText,
+      migrationsRoot: m.migrationsRoot,
+      routeFiles: [],
+      keywords: ["disburs"],
+    });
+    expect(surface.requiresDisposition.map((f) => f.name)).toEqual(["record_owner_disbursement"]);
+  });
+
+  it("discoverDirectRpcSurface excludes an RPC a discovered route file already calls (already surfaced by the existing token-match mechanism)", () => {
+    const m = fakeMigrations(
+      {
+        "supabase/migrations/0001.sql":
+          "CREATE FUNCTION record_owner_disbursement(amount numeric) RETURNS void AS $$ $$ LANGUAGE sql;\nGRANT EXECUTE ON FUNCTION record_owner_disbursement(numeric) TO authenticated;",
+      },
+      { "src/app/api/owner-movements/route.js": 'await db.rpc("record_owner_disbursement", {});' }
+    );
+    const surface = discoverDirectRpcSurface({
+      listFiles: m.listFiles,
+      readText: m.readText,
+      migrationsRoot: m.migrationsRoot,
+      routeFiles: m.routeFiles,
+      keywords: ["disburs"],
+    });
+    expect(surface.requiresDisposition).toEqual([]);
+  });
+
+  it("excludes a relevant function with no EXECUTE grant to anon/authenticated (not directly callable by any client)", () => {
+    const m = fakeMigrations({
+      "supabase/migrations/0001.sql": "CREATE FUNCTION record_owner_disbursement(amount numeric) RETURNS void AS $$ $$ LANGUAGE sql;\nGRANT EXECUTE ON FUNCTION record_owner_disbursement(numeric) TO service_role;",
+    });
+    const surface = discoverDirectRpcSurface({ listFiles: m.listFiles, readText: m.readText, migrationsRoot: m.migrationsRoot, routeFiles: [], keywords: ["disburs"] });
+    expect(surface.requiresDisposition).toEqual([]);
+  });
+
+  it("excludes a directly-callable function whose name matches no discovery keyword (not relevant)", () => {
+    const m = fakeMigrations({
+      "supabase/migrations/0001.sql": "CREATE FUNCTION list_widgets() RETURNS void AS $$ $$ LANGUAGE sql;\nGRANT EXECUTE ON FUNCTION list_widgets() TO authenticated;",
+    });
+    const surface = discoverDirectRpcSurface({ listFiles: m.listFiles, readText: m.readText, migrationsRoot: m.migrationsRoot, routeFiles: [], keywords: ["disburs"] });
+    expect(surface.requiresDisposition).toEqual([]);
+  });
 });
 
 describe("runCheck — end-to-end integration against a fully-faked git object store", () => {
@@ -537,7 +758,7 @@ describe("runCheck — end-to-end integration against a fully-faked git object s
   // Only registry.json/capabilities.json are real files on disk — every
   // route-source read goes through the fake `exec`, proving the checker
   // never touches the live filesystem for subject-commit content.
-  function buildFixtureRepo({ registryOverrides = {}, rows, capabilitiesOverrides = {} } = {}) {
+  function buildFixtureRepo({ registryOverrides = {}, rows, rpcRows, capabilitiesOverrides = {} } = {}) {
     tmp = mkdtempSync(path.join(os.tmpdir(), "ssi-e2e-"));
     const toolRoot = path.join(tmp, "tools/security-surface-inventory");
     mkdirSync(toolRoot, { recursive: true });
@@ -562,6 +783,7 @@ describe("runCheck — end-to-end integration against a fully-faked git object s
       ...registryOverrides,
     };
     writeFileSync(path.join(toolRoot, "registry.json"), JSON.stringify(registry));
+    writeFileSync(path.join(toolRoot, "rpc-registry.json"), JSON.stringify({ schemaVersion: 1, rows: rpcRows ?? [] }));
     return tmp;
   }
 
@@ -572,7 +794,8 @@ describe("runCheck — end-to-end integration against a fully-faked git object s
     if (joined === "rev-parse HEAD") return "SUBJECT-HEAD";
     if (joined === "cat-file -e SUBJECT-HEAD^{commit}") return "";
     if (joined === "rev-parse SUBJECT-HEAD^{tree}") return "SUBJECT-TREE";
-    if (args[0] === "ls-tree") return "src/app/api/bank-accounts/route.js\0";
+    if (args[0] === "ls-tree" && args[args.length - 1] === "src/app/api") return "src/app/api/bank-accounts/route.js\0";
+    if (args[0] === "ls-tree" && args[args.length - 1] === "supabase/migrations") return "";
     if (joined === "show SUBJECT-HEAD:src/app/api/bank-accounts/route.js") return ROUTE_SOURCE;
     if (joined === "rev-parse SUBJECT-HEAD:src/app/api/bank-accounts/route.js") return "FIXED-BLOB";
     if (joined === "status --porcelain") return "";
@@ -669,7 +892,7 @@ describe("runCheck — end-to-end integration against a fully-faked git object s
     const exec = (args) => {
       const joined = args.join(" ");
       if (joined === "rev-parse HEAD") return "TOOL-REVISION-HEAD"; // descendant of the pinned subject.
-      if (joined === "diff --name-only -z SUBJECT-HEAD TOOL-REVISION-HEAD -- src/app/api") return "";
+      if (joined === "diff --name-only -z SUBJECT-HEAD TOOL-REVISION-HEAD -- src/app/api supabase/migrations") return "";
       return steadyExec(args);
     };
     const receipt = runCheck({ repoRoot, exec });
@@ -683,7 +906,7 @@ describe("runCheck — end-to-end integration against a fully-faked git object s
     const exec = (args) => {
       const joined = args.join(" ");
       if (joined === "rev-parse HEAD") return "TOOL-REVISION-HEAD";
-      if (joined === "diff --name-only -z SUBJECT-HEAD TOOL-REVISION-HEAD -- src/app/api") return "src/app/api/bank-accounts/route.js\0";
+      if (joined === "diff --name-only -z SUBJECT-HEAD TOOL-REVISION-HEAD -- src/app/api supabase/migrations") return "src/app/api/bank-accounts/route.js\0";
       return steadyExec(args);
     };
     const receipt = runCheck({ repoRoot, exec });
@@ -724,7 +947,7 @@ describe("runCheck — end-to-end integration against a fully-faked git object s
         call += 1;
         return call === 1 ? "SUBJECT-HEAD" : "MOVED-HEAD";
       }
-      if (joined === "diff --name-only -z SUBJECT-HEAD MOVED-HEAD -- src/app/api") return "";
+      if (joined === "diff --name-only -z SUBJECT-HEAD MOVED-HEAD -- src/app/api supabase/migrations") return "";
       return steadyExec(args);
     };
     const receipt = runCheck({ repoRoot, exec: movingExec });
@@ -742,6 +965,94 @@ describe("runCheck — end-to-end integration against a fully-faked git object s
     const receipt = runCheck({ repoRoot, exec: steadyExec });
     expect(receipt.pass).toBe(false);
     expect(receipt.errors.some((e) => /duplicate opId/.test(e))).toBe(true);
+  });
+
+  it("FAILS closed on a neutral-path, neutral-operation/call/table-name route that performs a repository write with no registry row (row164 fix-round-2 causally sensitive negative fixture)", () => {
+    const repoRoot = buildFixtureRepo();
+    const widgetSource = 'export async function POST() {\n  await db.from("widgets").insert({ name: "x" });\n}\n';
+    const exec = (args) => {
+      if (args[0] === "ls-tree" && args[args.length - 1] === "src/app/api") {
+        return "src/app/api/bank-accounts/route.js\0src/app/api/widgets/route.js\0";
+      }
+      if (args.join(" ") === "show SUBJECT-HEAD:src/app/api/widgets/route.js") return widgetSource;
+      if (args.join(" ") === "rev-parse SUBJECT-HEAD:src/app/api/widgets/route.js") return "WIDGETS-BLOB";
+      return steadyExec(args);
+    };
+    const receipt = runCheck({ repoRoot, exec });
+    expect(receipt.pass).toBe(false);
+    expect(receipt.errors.some((e) => /unreviewed mutation outside keyword scope.*widgets/.test(e))).toBe(true);
+  });
+
+  it("PASSES once the neutral-but-mutating route has a registry row, even classified UNKNOWN (corrected fixture)", () => {
+    const widgetSource = 'export async function POST() {\n  await db.from("widgets").insert({ name: "x" });\n}\n';
+    const repoRoot = buildFixtureRepo({
+      rows: [
+        baseRow({ opId: "BANK-ACCOUNTS-POST", file: "src/app/api/bank-accounts/route.js", fileBlob: "FIXED-BLOB" }),
+        baseRow({
+          opId: "WIDGETS-POST-PENDING-REVIEW",
+          file: "src/app/api/widgets/route.js",
+          fileBlob: "WIDGETS-BLOB",
+          classification: "UNKNOWN",
+          classificationReason: "not yet examined",
+        }),
+      ],
+    });
+    const exec = (args) => {
+      if (args[0] === "ls-tree" && args[args.length - 1] === "src/app/api") {
+        return "src/app/api/bank-accounts/route.js\0src/app/api/widgets/route.js\0";
+      }
+      if (args.join(" ") === "show SUBJECT-HEAD:src/app/api/widgets/route.js") return widgetSource;
+      if (args.join(" ") === "rev-parse SUBJECT-HEAD:src/app/api/widgets/route.js") return "WIDGETS-BLOB";
+      return steadyExec(args);
+    };
+    const receipt = runCheck({ repoRoot, exec });
+    expect(receipt.pass).toBe(true);
+  });
+
+  it("FAILS closed on a directly-callable, money-relevant RPC no route file calls, omitted from rpc-registry.json (row164 fix-round-2 causally sensitive negative fixture)", () => {
+    const repoRoot = buildFixtureRepo({ registryOverrides: { discoveryKeywords: ["bank", "disburs"] } });
+    const migrationSource =
+      "CREATE FUNCTION record_owner_disbursement(amount numeric) RETURNS void AS $$ $$ LANGUAGE sql;\nGRANT EXECUTE ON FUNCTION record_owner_disbursement(numeric) TO authenticated;\n";
+    const exec = (args) => {
+      if (args[0] === "ls-tree" && args[args.length - 1] === "supabase/migrations") {
+        return "supabase/migrations/0001_disbursement.sql\0";
+      }
+      if (args.join(" ") === "show SUBJECT-HEAD:supabase/migrations/0001_disbursement.sql") return migrationSource;
+      if (args.join(" ") === "rev-parse SUBJECT-HEAD:supabase/migrations/0001_disbursement.sql") return "MIGRATION-BLOB";
+      return steadyExec(args);
+    };
+    const receipt = runCheck({ repoRoot, exec: (a) => exec(a) });
+    expect(receipt.pass).toBe(false);
+    expect(receipt.errors.some((e) => /unclassified directly-callable RPC.*record_owner_disbursement/.test(e))).toBe(true);
+  });
+
+  it("PASSES once the directly-callable RPC has an rpc-registry.json row, even classified UNKNOWN (corrected fixture)", () => {
+    const migrationSource =
+      "CREATE FUNCTION record_owner_disbursement(amount numeric) RETURNS void AS $$ $$ LANGUAGE sql;\nGRANT EXECUTE ON FUNCTION record_owner_disbursement(numeric) TO authenticated;\n";
+    const repoRoot = buildFixtureRepo({
+      registryOverrides: { discoveryKeywords: ["bank", "disburs"] },
+      rpcRows: [
+        {
+          rpcId: "RPC-RECORD-OWNER-DISBURSEMENT",
+          name: "record_owner_disbursement",
+          migrationFile: "supabase/migrations/0001_disbursement.sql",
+          migrationFileBlob: "MIGRATION-BLOB",
+          grantedRoles: ["authenticated"],
+          classification: "UNKNOWN",
+          classificationReason: "not yet examined",
+        },
+      ],
+    });
+    const exec = (args) => {
+      if (args[0] === "ls-tree" && args[args.length - 1] === "supabase/migrations") {
+        return "supabase/migrations/0001_disbursement.sql\0";
+      }
+      if (args.join(" ") === "show SUBJECT-HEAD:supabase/migrations/0001_disbursement.sql") return migrationSource;
+      if (args.join(" ") === "rev-parse SUBJECT-HEAD:supabase/migrations/0001_disbursement.sql") return "MIGRATION-BLOB";
+      return steadyExec(args);
+    };
+    const receipt = runCheck({ repoRoot, exec });
+    expect(receipt.pass).toBe(true);
   });
 
   it("is deterministic: running twice on the same untouched fixture yields the same verdict core", () => {

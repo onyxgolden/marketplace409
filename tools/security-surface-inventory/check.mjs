@@ -21,7 +21,8 @@ import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { discoverRouteSurface } from "./lib/discover.mjs";
+import { discoverRouteSurface, listRouteFiles } from "./lib/discover.mjs";
+import { discoverDirectRpcSurface } from "./lib/discoverRpc.mjs";
 import {
   defaultGitExec,
   readHead,
@@ -36,12 +37,17 @@ import {
 import {
   validateSchema,
   validateCapabilitiesManifest,
+  validateRpcRegistry,
   checkDuplicateOpIds,
+  checkDuplicateRpcIds,
   checkCitationsAndBlobs,
   checkDiscoveryCoverage,
+  checkMutationCoverage,
   checkOperationCoverage,
   checkCapabilities,
   checkCoveredEnforcement,
+  checkRpcCoverage,
+  checkRpcCitationsAndBlobs,
   checkPinSelfConsistency,
   checkCurrentCheckoutConsistency,
   checkConcurrentMovement,
@@ -54,18 +60,21 @@ export function runCheck({ repoRoot, exec = defaultGitExec, now = () => new Date
   const toolRoot = path.join(repoRoot, "tools/security-surface-inventory");
   const registry = JSON.parse(readFileSync(path.join(toolRoot, "registry.json"), "utf8"));
   const capabilitiesManifest = JSON.parse(readFileSync(path.join(toolRoot, "capabilities.json"), "utf8"));
+  const rpcRegistry = JSON.parse(readFileSync(path.join(toolRoot, "rpc-registry.json"), "utf8"));
 
   const errors = [];
 
   // 1. Malformed rows / schema / capability-manifest shape, before anything else.
   errors.push(...validateSchema(registry));
   errors.push(...validateCapabilitiesManifest(capabilitiesManifest));
+  errors.push(...validateRpcRegistry(rpcRegistry));
   if (errors.length > 0) {
-    return { ...buildVerdictCore({ registry, errors }), generatedAt: now() };
+    return { ...buildVerdictCore({ registry, rpcRegistry, errors }), generatedAt: now() };
   }
 
   // 2. Duplicate IDs.
   errors.push(...checkDuplicateOpIds(registry.rows));
+  errors.push(...checkDuplicateRpcIds(rpcRegistry.rows));
 
   // 3. Pin repo state at the START of the run (concurrent-movement guard on
   //    the TOOL/delivery HEAD — not the pinned subject, which never moves).
@@ -84,7 +93,7 @@ export function runCheck({ repoRoot, exec = defaultGitExec, now = () => new Date
     const headAtEnd = readHead({ cwd: repoRoot, exec });
     errors.push(...checkConcurrentMovement({ headAtStart: toolRevisionHeadAtStart, headAtEnd }));
     return {
-      ...buildVerdictCore({ registry, errors }),
+      ...buildVerdictCore({ registry, rpcRegistry, errors }),
       subjectHead,
       toolRevisionHead: toolRevisionHeadAtStart,
       generatedAt: now(),
@@ -92,6 +101,7 @@ export function runCheck({ repoRoot, exec = defaultGitExec, now = () => new Date
   }
 
   const apiRoot = registry.apiRoot ?? "src/app/api";
+  const migrationsRoot = registry.migrationsRoot ?? "supabase/migrations";
 
   // 5. Discovery, read entirely from the pinned subject commit's git
   //    objects — never the live filesystem. An unreadable subtree throws
@@ -108,8 +118,28 @@ export function runCheck({ repoRoot, exec = defaultGitExec, now = () => new Date
     apiRoot,
     keywords: registry.discoveryKeywords,
   });
-  errors.push(...checkDiscoveryCoverage({ rows: registry.rows, discovered: surface.sensitiveFiles }));
+  errors.push(
+    ...checkDiscoveryCoverage({
+      rows: registry.rows,
+      discovered: surface.sensitiveFiles,
+      allowed: [...surface.sensitiveFiles, ...surface.unreviewedMutatingFiles],
+    })
+  );
+  errors.push(...checkMutationCoverage({ rows: registry.rows, unreviewedMutatingFiles: surface.unreviewedMutatingFiles }));
   errors.push(...checkOperationCoverage({ rows: registry.rows, fileOperations: surface.files }));
+
+  // 5b. Directly-callable relevant RPC entry points — the part of
+  //     discovery that is not a route file at all (see lib/discoverRpc.mjs).
+  const allRouteFiles = listRouteFiles({ listFiles: listFilesAtSubject, apiRoot });
+  const rpcSurface = discoverDirectRpcSurface({
+    listFiles: listFilesAtSubject,
+    readText: readTextAtSubject,
+    migrationsRoot,
+    routeFiles: allRouteFiles,
+    keywords: registry.discoveryKeywords,
+  });
+  errors.push(...checkRpcCoverage({ rpcRows: rpcRegistry.rows, requiresDisposition: rpcSurface.requiresDisposition }));
+  errors.push(...checkRpcCitationsAndBlobs({ rpcRows: rpcRegistry.rows, readBlob: readBlobAtSubject, readText: readTextAtSubject }));
 
   // 6. Missing cited files/symbols, stale source citations, renamed/deleted
   //    routes — all read from the subject commit.
@@ -133,6 +163,7 @@ export function runCheck({ repoRoot, exec = defaultGitExec, now = () => new Date
   const status = workingTreeStatus({ cwd: repoRoot, exec });
   const relevantPaths = [
     apiRoot,
+    migrationsRoot,
     ...Object.values(capabilitiesManifest.capabilities ?? {})
       .map((c) => c?.sourceFile)
       .filter((f) => typeof f === "string" && f.trim() !== ""),
@@ -155,12 +186,15 @@ export function runCheck({ repoRoot, exec = defaultGitExec, now = () => new Date
   errors.push(...checkConcurrentMovement({ headAtStart: toolRevisionHeadAtStart, headAtEnd: toolRevisionHeadAtEnd }));
 
   return {
-    ...buildVerdictCore({ registry, errors }),
+    ...buildVerdictCore({ registry, rpcRegistry, errors }),
     subjectHead,
     subjectTree: subjectTreeAtPin,
     toolRevisionHead: toolRevisionHeadAtEnd,
     totalRouteFilesAtSubject: surface.totalRouteFiles,
     sensitiveRouteFileCount: surface.sensitiveFiles.length,
+    unreviewedMutatingFileCount: surface.unreviewedMutatingFiles.length,
+    totalSqlFunctionsAtSubject: rpcSurface.totalFunctions,
+    directRpcRequiringDispositionCount: rpcSurface.requiresDisposition.length,
     generatedAt: now(),
   };
 }

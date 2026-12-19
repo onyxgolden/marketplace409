@@ -67,6 +67,28 @@ function matchesKeyword(haystackLower, keywords) {
   return keywords.some((k) => haystackLower.includes(k));
 }
 
+// Naming-independent structural signal that a route performs a write,
+// regardless of whether its path/tokens ever name a money concept — the
+// remaining P1 from row164's 2026-12-18 fix-round-1 re-review ("keyword-
+// boundary completeness"): the keyword scan above can only find a mutation
+// that NAMES itself with a money-ish word. A route with a neutral path and
+// neutral operation/call/table names that still performs a real
+// repository/provider/RPC write is invisible to it. This scan looks at HOW
+// the code acts — a Postgrest/Supabase write-method call, or any `.rpc(`
+// call (regardless of the RPC's name) — rather than WHAT it is named, so it
+// catches exactly that gap. It is deliberately conservative in the
+// INCLUSIVE direction: a `.create(`/`.save(`/`.destroy(` call unrelated to
+// a database write (e.g. `Object.create`) is a false positive here, not a
+// false negative — see `checkMutationCoverage` in lib/validate.mjs, which
+// is the rule that actually requires a disposition for a file this flags,
+// and which never collapses that disposition into a default NOT_APPLICABLE.
+const MUTATION_CALL_RE = /\.(insert|update|upsert|delete|create|save|destroy)\s*\(|\.rpc\s*\(/;
+
+/** True when `text` contains a structural (naming-independent) write-call shape. */
+export function hasMutationSignal(text) {
+  return MUTATION_CALL_RE.test(text);
+}
+
 /**
  * Identifier-shaped tokens in `text` that can plausibly name an operation:
  * every `.callName(` method/function call, and every single-word (no
@@ -128,9 +150,20 @@ export function extractOperationDiscriminants(text) {
 /**
  * Discovers the full route-file denominator under `apiRoot`, and for each
  * file: whether it is "sensitive" (its path, or one of its source tokens,
- * matches a discovery keyword) and its enumerated operations (exported HTTP
- * methods + body discriminants). Every read is injected, so this never
+ * matches a discovery keyword), whether it carries a structural (naming-
+ * independent) mutation signal, and its enumerated operations (exported
+ * HTTP methods + body discriminants). Every read is injected, so this never
  * touches the live filesystem or a mutable working tree directly.
+ *
+ * `sensitive` keeps its original keyword-only meaning (used for the
+ * detailed per-operation classification requirement and the README's
+ * documented inclusion rationale). `mutationSignal` is a SEPARATE, broader
+ * signal: a file can have `mutationSignal: true` and `sensitive: false` —
+ * a real write whose path/tokens never name a money concept. That subset
+ * (`sensitiveFiles` minus `mutationSignal`-flagged files that aren't
+ * already sensitive) is exactly what `checkMutationCoverage` in
+ * lib/validate.mjs requires a disposition for; it is reported here as
+ * `unreviewedMutatingFiles` so check.mjs never has to re-derive it.
  */
 export function discoverRouteSurface({ listFiles, readText, apiRoot, keywords = DISCOVERY_KEYWORDS }) {
   const allRouteFiles = listRouteFiles({ listFiles, apiRoot });
@@ -139,9 +172,11 @@ export function discoverRouteSurface({ listFiles, readText, apiRoot, keywords = 
     const text = readText(file);
     const tokens = [...extractTokens(text)].map((t) => t.toLowerCase());
     const tokenMatch = tokens.some((t) => matchesKeyword(t, keywords));
+    const sensitive = pathMatch || tokenMatch;
     return {
       file,
-      sensitive: pathMatch || tokenMatch,
+      sensitive,
+      mutationSignal: hasMutationSignal(text),
       matchedVia: pathMatch && tokenMatch ? "path+token" : pathMatch ? "path" : tokenMatch ? "token" : "none",
       httpMethods: extractExportedMethods(text),
       operationDiscriminants: extractOperationDiscriminants(text),
@@ -151,6 +186,7 @@ export function discoverRouteSurface({ listFiles, readText, apiRoot, keywords = 
     totalRouteFiles: allRouteFiles.length,
     files,
     sensitiveFiles: files.filter((f) => f.sensitive).map((f) => f.file).sort(),
+    unreviewedMutatingFiles: files.filter((f) => f.mutationSignal && !f.sensitive).map((f) => f.file).sort(),
   };
 }
 
