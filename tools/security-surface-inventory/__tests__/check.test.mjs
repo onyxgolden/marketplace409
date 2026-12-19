@@ -13,6 +13,7 @@ import {
   extractExportedMethods,
   extractOperationDiscriminants,
   hasMutationSignal,
+  hasStateChangingHttpMethod,
   sliceOperationRegion,
 } from "../lib/discover.mjs";
 import { discoverSqlFunctions, discoverRouteRpcCalls, discoverDirectRpcSurface } from "../lib/discoverRpc.mjs";
@@ -668,6 +669,184 @@ if (body.operation !== "cancel-autopay") {}
       expect(surface.unreviewedMutatingFiles).toEqual([]);
     });
   });
+
+  describe("row164 fix-round-3 P1: the mutation-call-name signal alone is not a conservative enough gate — stateChangingSignal (any non-GET exported HTTP method) now also gates disposition", () => {
+    it("hasStateChangingHttpMethod presumes every HTTP method except GET is state-changing", () => {
+      expect(hasStateChangingHttpMethod(["GET"])).toBe(false);
+      expect(hasStateChangingHttpMethod(["GET", "POST"])).toBe(true);
+      expect(hasStateChangingHttpMethod(["DELETE"])).toBe(true);
+      expect(hasStateChangingHttpMethod([])).toBe(false);
+    });
+
+    // Causally sensitive negative fixture, installed verbatim from the real
+    // tree: the EXACT file and lines the re-review cited
+    // (src/app/api/property-valuations/route.js @ the row164 pinned subject
+    // commit 51ae8e703590eed5c18623a996bd67465cff0d34, blob
+    // cdcfa9f177a1494a0ee22de4cd5fad2fb6b46d4f) — not a synthetic
+    // abstraction. Its DELETE handler calls `application.remove(...)` and
+    // its POST handler dispatches `record-manual` to
+    // `application.recordManual(...)` and `import-spreadsheet` to
+    // `application.importSpreadsheetRows(...)` — none of those three call
+    // names appear in MUTATION_CALL_RE's fixed list, so `mutationSignal` is
+    // false for this exact file; only the broadened `stateChangingSignal`
+    // (POST + DELETE are exported) catches it. This is the exact seam the
+    // fix-round-2 fixture (a synthetic `.insert(`-calling "widgets" route)
+    // never exercised.
+    const PROPERTY_VALUATIONS_ROUTE_SOURCE = `import {
+  NextResponse,
+} from "next/server";
+
+import {
+  createAuthenticatedPropertyValuationApplication,
+} from "@/lib/supabase/createAuthenticatedPropertyValuationApplication";
+
+export async function GET() {
+  try {
+    const authenticatedApplication =
+      await createAuthenticatedPropertyValuationApplication();
+
+    if (authenticatedApplication.response) {
+      return authenticatedApplication.response;
+    }
+
+    const valuations =
+      await authenticatedApplication.application
+        .listLatest(
+          authenticatedApplication.user.id,
+        );
+
+    return NextResponse.json({
+      success: true,
+      valuations,
+    });
+  } catch (error) {
+    return NextResponse.json({ error: "x" }, { status: 500 });
+  }
+}
+
+export async function DELETE(request) {
+  try {
+    const authenticatedApplication =
+      await createAuthenticatedPropertyValuationApplication();
+
+    if (authenticatedApplication.response) {
+      return authenticatedApplication.response;
+    }
+
+    const body =
+      await request.json();
+
+    const valuation =
+      await authenticatedApplication
+        .application.remove(
+          body.valuationId,
+          authenticatedApplication.user.id,
+        );
+
+    return NextResponse.json({ success: true, valuation });
+  } catch (error) {
+    return NextResponse.json({ error: "x" }, { status: 500 });
+  }
+}
+
+export async function POST(request) {
+  try {
+    const authenticatedApplication =
+      await createAuthenticatedPropertyValuationApplication();
+
+    if (authenticatedApplication.response) {
+      return authenticatedApplication.response;
+    }
+
+    const body =
+      await request.json();
+
+    const {
+      application,
+      user,
+    } = authenticatedApplication;
+
+    switch (body?.operation) {
+      case "record-manual": {
+        const valuation =
+          await application.recordManual(
+            body.valuation,
+            user.id,
+          );
+
+        return NextResponse.json({ success: true, valuation });
+      }
+
+      case "preview-spreadsheet": {
+        const preview =
+          application.previewSpreadsheetRows(
+            body.rows,
+          );
+
+        return NextResponse.json({ success: true, preview });
+      }
+
+      case "import-spreadsheet": {
+        const result =
+          await application.importSpreadsheetRows(
+            body.rows,
+            user.id,
+          );
+
+        return NextResponse.json({ success: result.valid, result });
+      }
+
+      default:
+        return NextResponse.json({ error: "x" }, { status: 400 });
+    }
+  } catch (error) {
+    return NextResponse.json({ error: "x" }, { status: 500 });
+  }
+}
+`;
+
+    it("broken-fixture half: the real property-valuations route has mutationSignal:false (no call name in the fixed list) — proves the OLD gate would have missed it", () => {
+      expect(hasMutationSignal(PROPERTY_VALUATIONS_ROUTE_SOURCE)).toBe(false);
+    });
+
+    it("causally sensitive negative fixture: discoverRouteSurface flags the real property-valuations route via stateChangingSignal (not mutationSignal, not keyword) and checkMutationCoverage fails closed with no registry row", () => {
+      const api = fakeApi({ "src/app/api/property-valuations/route.js": PROPERTY_VALUATIONS_ROUTE_SOURCE });
+      const surface = discoverRouteSurface({ listFiles: api.listFiles, readText: api.readText, apiRoot: api.apiRoot, keywords: ["bank", "disburs", "autopay"] });
+      const file = surface.files.find((f) => f.file === "src/app/api/property-valuations/route.js");
+      expect(file.sensitive).toBe(false);
+      expect(file.mutationSignal).toBe(false);
+      expect(file.stateChangingSignal).toBe(true);
+      expect(surface.unreviewedMutatingFiles).toEqual(["src/app/api/property-valuations/route.js"]);
+
+      const errors = checkMutationCoverage({ rows: [], unreviewedMutatingFiles: surface.unreviewedMutatingFiles });
+      expect(errors.some((e) => /unreviewed mutation outside keyword scope.*property-valuations/.test(e))).toBe(true);
+    });
+
+    it("corrected fixture: passes once property-valuations has a registry row, even classified UNKNOWN", () => {
+      const api = fakeApi({ "src/app/api/property-valuations/route.js": PROPERTY_VALUATIONS_ROUTE_SOURCE });
+      const surface = discoverRouteSurface({ listFiles: api.listFiles, readText: api.readText, apiRoot: api.apiRoot, keywords: ["bank", "disburs", "autopay"] });
+      const rows = [baseRow({ file: "src/app/api/property-valuations/route.js", classification: "UNKNOWN" })];
+      const errors = checkMutationCoverage({ rows, unreviewedMutatingFiles: surface.unreviewedMutatingFiles });
+      expect(errors).toEqual([]);
+    });
+
+    it("a second, distinct neutral custom repository-method write (not .insert/.update/etc, not GET) is also caught — proves this isn't a one-off fix for a single named file", () => {
+      const api = fakeApi({
+        "src/app/api/widgets/route.js": 'export async function PATCH(request) {\n  const body = await request.json();\n  return repository.applyAdjustment(body);\n}',
+      });
+      const surface = discoverRouteSurface({ listFiles: api.listFiles, readText: api.readText, apiRoot: api.apiRoot, keywords: ["bank", "disburs", "autopay"] });
+      const file = surface.files.find((f) => f.file === "src/app/api/widgets/route.js");
+      expect(file.mutationSignal).toBe(false);
+      expect(file.stateChangingSignal).toBe(true);
+      expect(surface.unreviewedMutatingFiles).toEqual(["src/app/api/widgets/route.js"]);
+    });
+
+    it("still never flags a GET-only file with no write call and no non-GET method (read-only files remain excluded)", () => {
+      const api = fakeApi({ "src/app/api/widgets/route.js": "export async function GET() { return listWidgets(); }" });
+      const surface = discoverRouteSurface({ listFiles: api.listFiles, readText: api.readText, apiRoot: api.apiRoot, keywords: ["bank", "disburs", "autopay"] });
+      expect(surface.unreviewedMutatingFiles).toEqual([]);
+    });
+  });
 });
 
 describe("lib/discoverRpc.mjs — directly-callable RPC discovery (row164 fix-round-2 P1, RPC half)", () => {
@@ -714,7 +893,7 @@ describe("lib/discoverRpc.mjs — directly-callable RPC discovery (row164 fix-ro
     expect(surface.requiresDisposition.map((f) => f.name)).toEqual(["record_owner_disbursement"]);
   });
 
-  it("discoverDirectRpcSurface excludes an RPC a discovered route file already calls (already surfaced by the existing token-match mechanism)", () => {
+  it("row164 fix-round-3 P1 negative fixture: discoverDirectRpcSurface does NOT exclude an authenticated-granted money RPC just because a classified route also calls it (the route's classification never establishes the RPC's own authorization contract)", () => {
     const m = fakeMigrations(
       {
         "supabase/migrations/0001.sql":
@@ -729,15 +908,120 @@ describe("lib/discoverRpc.mjs — directly-callable RPC discovery (row164 fix-ro
       routeFiles: m.routeFiles,
       keywords: ["disburs"],
     });
-    expect(surface.requiresDisposition).toEqual([]);
+    // Broken-fixture half of this negative control: before the fix, this
+    // exact scenario (omitted from rpc-registry.json) silently passed with
+    // requiresDisposition === [] because the route call subtracted it.
+    expect(surface.requiresDisposition.map((f) => f.name)).toEqual(["record_owner_disbursement"]);
+    const fn = surface.requiresDisposition[0];
+    expect(fn.calledByRoute).toBe(true);
+    expect(fn.effectiveState.authenticated).toBe("granted");
+    // checkRpcCoverage must still fail closed on this function when
+    // rpc-registry.json omits it, exactly as if no route called it at all.
+    const errors = checkRpcCoverage({ rpcRows: [], requiresDisposition: surface.requiresDisposition });
+    expect(errors.some((e) => /unclassified directly-callable RPC.*record_owner_disbursement/.test(e))).toBe(true);
+    // Corrected-fixture half: passes once classified, same as any other row.
+    const rpcRows = [{ name: "record_owner_disbursement", classification: "UNKNOWN" }];
+    expect(checkRpcCoverage({ rpcRows, requiresDisposition: surface.requiresDisposition })).toEqual([]);
   });
 
-  it("excludes a relevant function with no EXECUTE grant to anon/authenticated (not directly callable by any client)", () => {
-    const m = fakeMigrations({
-      "supabase/migrations/0001.sql": "CREATE FUNCTION record_owner_disbursement(amount numeric) RETURNS void AS $$ $$ LANGUAGE sql;\nGRANT EXECUTE ON FUNCTION record_owner_disbursement(numeric) TO service_role;",
+  describe("row164 fix-round-3 P1: conservative effective-reachability model (no naive GRANT-only exclusion)", () => {
+    it("requires disposition for a relevant function with NO explicit grant/revoke naming anon/authenticated at all (ambient default-privilege state is unresolved, never excluded) — this is the broken-fixture half: the old GRANT-only model silently excluded this", () => {
+      const m = fakeMigrations({
+        "supabase/migrations/0001.sql":
+          "CREATE FUNCTION record_owner_disbursement(amount numeric) RETURNS void AS $$ $$ LANGUAGE sql;\nGRANT EXECUTE ON FUNCTION record_owner_disbursement(numeric) TO service_role;",
+      });
+      const surface = discoverDirectRpcSurface({ listFiles: m.listFiles, readText: m.readText, migrationsRoot: m.migrationsRoot, routeFiles: [], keywords: ["disburs"] });
+      expect(surface.requiresDisposition.map((f) => f.name)).toEqual(["record_owner_disbursement"]);
+      expect(surface.requiresDisposition[0].effectiveState).toEqual({ anon: "unknown", authenticated: "unknown" });
     });
-    const surface = discoverDirectRpcSurface({ listFiles: m.listFiles, readText: m.readText, migrationsRoot: m.migrationsRoot, routeFiles: [], keywords: ["disburs"] });
-    expect(surface.requiresDisposition).toEqual([]);
+
+    it("requires disposition for a function with an explicit PUBLIC/default grant — PUBLIC-granted EXECUTE is available to every role, including anon and authenticated directly", () => {
+      const m = fakeMigrations({
+        "supabase/migrations/0001.sql": "CREATE FUNCTION record_owner_disbursement(amount numeric) RETURNS void AS $$ $$ LANGUAGE sql;\nGRANT EXECUTE ON FUNCTION record_owner_disbursement(numeric) TO public;",
+      });
+      const surface = discoverDirectRpcSurface({ listFiles: m.listFiles, readText: m.readText, migrationsRoot: m.migrationsRoot, routeFiles: [], keywords: ["disburs"] });
+      expect(surface.requiresDisposition.map((f) => f.name)).toEqual(["record_owner_disbursement"]);
+      expect(surface.requiresDisposition[0].effectiveState).toEqual({ anon: "granted", authenticated: "granted" });
+    });
+
+    it("excludes a function only when an explicit REVOKE names BOTH anon and authenticated with no later grant to either (confidently excluded, not merely unresolved) — corrected-fixture half of the no-grant/revoke case above", () => {
+      const m = fakeMigrations({
+        "supabase/migrations/0001.sql":
+          "CREATE FUNCTION record_owner_disbursement(amount numeric) RETURNS void AS $$ $$ LANGUAGE sql;\n" +
+          "REVOKE ALL ON FUNCTION record_owner_disbursement(numeric) FROM public, anon, authenticated, service_role;\n" +
+          "GRANT EXECUTE ON FUNCTION record_owner_disbursement(numeric) TO service_role;",
+      });
+      const surface = discoverDirectRpcSurface({ listFiles: m.listFiles, readText: m.readText, migrationsRoot: m.migrationsRoot, routeFiles: [], keywords: ["disburs"] });
+      expect(surface.requiresDisposition).toEqual([]);
+    });
+
+    it("a revoke naming only one of anon/authenticated leaves the other role's (unresolved or granted) state untouched — only revoking BOTH excludes the function", () => {
+      const m = fakeMigrations({
+        "supabase/migrations/0001.sql":
+          "CREATE FUNCTION record_owner_disbursement(amount numeric) RETURNS void AS $$ $$ LANGUAGE sql;\n" +
+          "REVOKE ALL ON FUNCTION record_owner_disbursement(numeric) FROM public, anon, service_role;\n" +
+          "GRANT EXECUTE ON FUNCTION record_owner_disbursement(numeric) TO authenticated;",
+      });
+      const surface = discoverDirectRpcSurface({ listFiles: m.listFiles, readText: m.readText, migrationsRoot: m.migrationsRoot, routeFiles: [], keywords: ["disburs"] });
+      expect(surface.requiresDisposition.map((f) => f.name)).toEqual(["record_owner_disbursement"]);
+      expect(surface.requiresDisposition[0].effectiveState).toEqual({ anon: "revoked", authenticated: "granted" });
+    });
+
+    it("quoted and multi-role grant lists are parsed correctly (role list robustness)", () => {
+      const m = fakeMigrations({
+        "supabase/migrations/0001.sql":
+          'CREATE FUNCTION record_owner_disbursement(amount numeric) RETURNS void AS $$ $$ LANGUAGE sql;\nGRANT EXECUTE ON FUNCTION record_owner_disbursement(numeric) TO "anon", "authenticated", service_role;',
+      });
+      const fns = discoverSqlFunctions({ listFiles: m.listFiles, readText: m.readText, migrationsRoot: m.migrationsRoot });
+      const fn = fns.find((f) => f.name === "record_owner_disbursement");
+      expect(fn.grantedRoles).toEqual(["anon", "authenticated", "service_role"]);
+      expect(fn.effectiveState).toEqual({ anon: "granted", authenticated: "granted" });
+    });
+
+    it("the LAST explicit action naming a role wins, in true source order, regardless of grant/revoke statement order", () => {
+      const m = fakeMigrations({
+        "supabase/migrations/0001.sql":
+          "CREATE FUNCTION record_owner_disbursement(amount numeric) RETURNS void AS $$ $$ LANGUAGE sql;\n" +
+          "GRANT EXECUTE ON FUNCTION record_owner_disbursement(numeric) TO authenticated;\n" +
+          "REVOKE ALL ON FUNCTION record_owner_disbursement(numeric) FROM anon, authenticated, public, service_role;",
+      });
+      const fns = discoverSqlFunctions({ listFiles: m.listFiles, readText: m.readText, migrationsRoot: m.migrationsRoot });
+      const fn = fns.find((f) => f.name === "record_owner_disbursement");
+      // Grant came first, revoke came after -> authenticated ends up revoked
+      // (the opposite of the usual revoke-then-grant idiom in this codebase).
+      expect(fn.effectiveState).toEqual({ anon: "revoked", authenticated: "revoked" });
+    });
+
+    it("parses the real dynamic foreach/format grammar this codebase uses (supabase/migrations/20261014060000_mfa_recovery_completion_fencing.sql's shape): revoke-from-anon-and-authenticated, grant-to-service_role-only across every signature in the array, correctly excludes all of them", () => {
+      const m = fakeMigrations({
+        "supabase/migrations/0001.sql":
+          "CREATE FUNCTION mfa_recovery_begin_completion(a uuid) RETURNS void AS $$ $$ LANGUAGE sql;\n" +
+          "CREATE FUNCTION mfa_recovery_finalize(a uuid) RETURNS void AS $$ $$ LANGUAGE sql;\n" +
+          "do $$\n" +
+          "declare\n" +
+          "  sig text;\n" +
+          "begin\n" +
+          "  foreach sig in array array[\n" +
+          "    'public.mfa_recovery_begin_completion(uuid)',\n" +
+          "    'public.mfa_recovery_finalize(uuid)'\n" +
+          "  ] loop\n" +
+          "    execute format('revoke all on function %s from public', sig);\n" +
+          "    execute format('revoke all on function %s from anon', sig);\n" +
+          "    execute format('revoke all on function %s from authenticated', sig);\n" +
+          "    execute format('grant execute on function %s to service_role', sig);\n" +
+          "  end loop;\n" +
+          "end\n" +
+          "$$;",
+      });
+      const fns = discoverSqlFunctions({ listFiles: m.listFiles, readText: m.readText, migrationsRoot: m.migrationsRoot });
+      for (const name of ["mfa_recovery_begin_completion", "mfa_recovery_finalize"]) {
+        const fn = fns.find((f) => f.name === name);
+        expect(fn.effectiveState).toEqual({ anon: "revoked", authenticated: "revoked" });
+        expect(fn.grantedRoles).toEqual(["service_role"]);
+      }
+      const surface = discoverDirectRpcSurface({ listFiles: m.listFiles, readText: m.readText, migrationsRoot: m.migrationsRoot, routeFiles: [], keywords: ["mfa"] });
+      expect(surface.requiresDisposition).toEqual([]);
+    });
   });
 
   it("excludes a directly-callable function whose name matches no discovery keyword (not relevant)", () => {

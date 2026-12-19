@@ -247,18 +247,26 @@ export function checkDiscoveryCoverage({ rows, discovered, allowed = discovered 
 }
 
 /**
- * Fails closed on row164's remaining 2026-12-18 fix-round-1 re-review P1
- * (keyword-boundary completeness, route-file half): a route file with a
- * structural (naming-independent) write signal —
- * `discoverRouteSurface`'s `mutationSignal`, a repository/provider/RPC
- * write call independent of the money-keyword list — that is NOT already
- * in the keyword-matched sensitive set and has no registry row citing it.
- * The keyword scan (`checkDiscoveryCoverage`) can only require a row for a
- * mutation that NAMES itself with a money word; a neutral path, neutral
- * operation/call/table name performing a real write was invisible to it
- * until now. A file this flags needs a registry row — `UNKNOWN` ("not yet
- * examined") is always an acceptable disposition, a silent omission never
- * is, and this rule never manufactures a default `NOT_APPLICABLE`.
+ * Fails closed on row164's keyword-boundary completeness gap (route-file
+ * half), fixed in two passes: fix-round-2 (2026-12-18 re-review) added a
+ * structural, naming-independent write-call signal
+ * (`discoverRouteSurface`'s `mutationSignal`); fix-round-3 (2026-12-19
+ * re-review) found that signal alone was NOT conservative enough — a
+ * domain/repository method with a name outside its fixed call list (e.g.
+ * `application.remove(...)`, the exact `src/app/api/property-valuations/
+ * route.js` counterexample the re-review cited) performs a real write
+ * while matching none of it. `unreviewedMutatingFiles` is now the union of
+ * `mutationSignal` AND `stateChangingSignal` (any exported HTTP method not
+ * presumed read-only, i.e. not `GET` — see `hasStateChangingHttpMethod` in
+ * lib/discover.mjs): a boundary that cannot be dodged by a call/method name
+ * the fixed mutation-call list doesn't happen to include, because it does
+ * not look at call names at all. The keyword scan (`checkDiscoveryCoverage`)
+ * can only require a row for an operation that NAMES itself with a money
+ * word; a neutral path, neutral call/table/method name performing a real,
+ * state-changing operation was invisible to it until now. A file this flags
+ * needs a registry row — `UNKNOWN` ("not yet examined") is always an
+ * acceptable disposition, a silent omission never is, and this rule never
+ * manufactures a default `NOT_APPLICABLE`.
  */
 export function checkMutationCoverage({ rows, unreviewedMutatingFiles }) {
   const errors = [];
@@ -445,16 +453,21 @@ export function checkDuplicateRpcIds(rows) {
 }
 
 /**
- * Fails closed on row164's remaining 2026-12-18 fix-round-1 re-review P1
- * (keyword-boundary completeness, directly-callable-RPC half): a Postgres
- * function whose name matches a discovery keyword, is GRANTed EXECUTE to
- * `anon`/`authenticated` (directly callable via PostgREST, independent of
- * any Next.js route), and that no discovered route file's own
- * `.rpc("name")` call already surfaces, must have an `rpc-registry.json`
- * row citing it — `UNKNOWN` is always acceptable, a silent omission never
- * is. Symmetric with `checkDiscoveryCoverage`: a registry row for a name
- * the live scan no longer finds in that required set is also an error, so
- * the registry can never silently drift ahead of what discovery can prove.
+ * Fails closed on row164's keyword-boundary completeness gap
+ * (directly-callable-RPC half): a Postgres function whose name matches a
+ * discovery keyword and whose effective `anon`/`authenticated` privilege
+ * state is not CONFIDENTLY excluded (directly callable via PostgREST, or
+ * unresolved under this project's ambient default-privilege grant — see
+ * `discoverDirectRpcSurface` in lib/discoverRpc.mjs) must have an
+ * `rpc-registry.json` row citing it — `UNKNOWN` is always acceptable, a
+ * silent omission never is. This is true REGARDLESS of whether a Next.js
+ * route also calls the same function (row164 fix-round-3 P1: a route's own
+ * classification never establishes the RPC entry point's independent
+ * authorization contract, so `requiresDisposition` is no longer subtracted
+ * by route usage). Symmetric with `checkDiscoveryCoverage`: a registry row
+ * for a name the live scan no longer finds in that required set is also an
+ * error, so the registry can never silently drift ahead of what discovery
+ * can prove.
  */
 export function checkRpcCoverage({ rpcRows, requiresDisposition }) {
   const errors = [];
@@ -462,8 +475,9 @@ export function checkRpcCoverage({ rpcRows, requiresDisposition }) {
   const requiredNames = new Set(requiresDisposition.map((fn) => fn.name));
   for (const fn of requiresDisposition) {
     if (!registryNames.has(fn.name)) {
+      const state = fn.effectiveState ?? { anon: "unknown", authenticated: "unknown" };
       errors.push(
-        `unclassified directly-callable RPC — discovery found "${fn.name}" (granted EXECUTE to ${fn.grantedRoles.join("/")}, last defined in "${fn.migrationFile}") with no rpc-registry row citing it`
+        `unclassified directly-callable RPC — discovery found "${fn.name}" (effective privilege state: anon=${state.anon}, authenticated=${state.authenticated}; explicit grants: ${fn.grantedRoles?.join("/") || "none"}; last defined in "${fn.migrationFile}") with no rpc-registry row citing it`
       );
     }
   }

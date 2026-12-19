@@ -6,10 +6,13 @@ runs. Built for row 164 / `FORGE-P-20261210-CHATGPT-MONEY-ACTION-STEPUP-INVENTOR
 `AGENT-PROPOSALS.md` in `forge-ai-drop`, and Muse's 2026-12-11 conditions in that row's tail).
 Fixed for three P1s from the 2026-12-18 ChatGPT review
 (`results/chatgpt/row164-security-surface-inventory-review-2026-12-18.md` in `forge-ai-drop`) —
-see "What changed in the 2026-12-18 fix round" below — and then for the one remaining P1
+see "What changed in the 2026-12-18 fix round" below — then for the one remaining P1
 ("keyword-boundary completeness") from that fix round's own re-review
 (`results/chatgpt/row164-security-surface-inventory-fixround1-rereview-2026-12-18.md`) — see
-"What changed in the fix-round-2 pass" below.
+"What changed in the fix-round-2 pass" below — and then for three further completeness P1s from
+fix-round-2's own re-review
+(`results/chatgpt/row164-security-surface-inventory-fixround2-review-2026-12-19.md`) — see
+"What changed in the fix-round-3 pass" below.
 
 This tool **never** changes auth policy, sessions, bank data, migrations, schedulers, hooks,
 queues, deployments, or production. It only reads git objects and `registry.json`/`capabilities.json`,
@@ -164,39 +167,93 @@ route at all) was entirely outside the route-file-only inventory. Two independen
 agnostic scans close those gaps; neither replaces the keyword scan above, and neither collapses
 an unreviewed finding into a default `NOT_APPLICABLE`:
 
-1. **Structural mutation signal on route files** (`lib/discover.mjs`'s `hasMutationSignal` /
-   `discoverRouteSurface`'s `mutationSignal` field). Independent of the keyword list, this looks
-   at HOW the code acts: a Postgrest/Supabase write-method call (`.insert(`/`.update(`/`.upsert(`/
-   `.delete(`/`.create(`/`.save(`/`.destroy(`) or any `.rpc(` call, regardless of what it's named.
-   A route file that has this signal but is NOT already in the keyword-matched sensitive set
-   (`discoverRouteSurface`'s `unreviewedMutatingFiles`) must still have a registry row —
-   `checkMutationCoverage` fails closed if it doesn't. It is deliberately conservative in the
-   INCLUSIVE direction: an unrelated `.create(`/`.save(`/`.destroy(` call (e.g. `Object.create`)
-   is a false positive here, not a false negative — a wider net than strictly necessary is the
-   safe failure mode for a rule whose job is "never silently exclude a real write." This fix round
-   added 92 such files (95 rows — three files multiplex several operations behind one route and
-   needed one row per discriminant, same as the existing operation-granularity rule), all
-   classified `UNKNOWN` ("not yet examined" — never a manufactured `NOT_APPLICABLE`).
+1. **Structural write signal on route files** (`lib/discover.mjs`). Two independent,
+   naming-agnostic signals feed `discoverRouteSurface`'s `unreviewedMutatingFiles` (the set
+   `checkMutationCoverage` fails closed on):
+   - `hasMutationSignal` / the `mutationSignal` field — a Postgrest/Supabase write-method call
+     (`.insert(`/`.update(`/`.upsert(`/`.delete(`/`.create(`/`.save(`/`.destroy(`) or any `.rpc(`
+     call, regardless of what it's named. **Triage-only as of fix-round-3** (see below) — kept as
+     a diagnostic signal, no longer the thing that by itself decides inclusion.
+   - `hasStateChangingHttpMethod` / the `stateChangingSignal` field (fix-round-3) — ANY exported
+     HTTP method other than `GET` is presumed state-changing, full stop, independent of what call
+     names appear in its body. This is the actual gate now: fix-round-2's own re-review
+     (2026-12-19) found that a fixed call-name list can always be dodged by a domain/repository
+     method the list doesn't happen to include — `src/app/api/property-valuations/route.js` calls
+     `application.remove(...)`, `application.recordManual(...)`, and
+     `application.importSpreadsheetRows(...)`, none of which match `hasMutationSignal`'s regex, yet
+     all three persist real financial records with no registry row. A boundary based on which HTTP
+     verbs a file exports cannot be dodged by a call/method name, because it never looks at call
+     names at all.
+
+   A route file with either signal that is NOT already in the keyword-matched sensitive set must
+   still have a registry row. It is deliberately conservative in the INCLUSIVE direction: an
+   unrelated `.create(`/`.save(`/`.destroy(` call (e.g. `Object.create`), or a non-`GET` handler
+   that turns out to be read-only on inspection, is a false positive here, not a false negative —
+   a wider net than strictly necessary is the safe failure mode for a rule whose job is "never
+   silently exclude a real write," and `NOT_APPLICABLE` (with a reason, e.g. "proven read-only") is
+   always available once a human actually examines it. Fix-round-2 added 92 such files via
+   `mutationSignal` alone (95 rows — three files multiplex several operations behind one route and
+   needed one row per discriminant, same as the existing operation-granularity rule). Fix-round-3
+   added 141 more files via the broadened `stateChangingSignal` boundary (141 rows — none of the
+   141 needed discriminant-splitting). All 233 total rows from both rounds are classified
+   `UNKNOWN` ("not yet examined" — never a manufactured `NOT_APPLICABLE`).
 
 2. **Directly-callable relevant RPC entry points** (`lib/discoverRpc.mjs`). Supabase/PostgREST
-   exposes every SQL function GRANTed `EXECUTE` to `anon`/`authenticated` at
+   exposes every SQL function with EXECUTE reachable by `anon`/`authenticated` at
    `/rest/v1/rpc/<name>` to any client holding the project's API key, independent of any Next.js
    route. `discoverDirectRpcSurface` enumerates every function `CREATE`d across
-   `supabase/migrations/*.sql` (at whichever migration file LAST (re)defined it), matches its
-   NAME against the same discovery keyword list, keeps only the ones actually GRANTed EXECUTE to
-   `anon`/`authenticated` (a function with no such grant isn't directly callable by any client),
-   and then subtracts whatever subset a discovered route file's own `.rpc("name")` call already
-   surfaces (that subset was already forced into `registry.json` by the existing token-match
-   mechanism). The remainder needs an `rpc-registry.json` row — `checkRpcCoverage` fails closed if
-   one is missing, symmetrically with `checkDiscoveryCoverage`'s reverse check. This fix round
-   found 41 such functions (see `rpc-registry.json`), all classified `UNKNOWN`.
+   `supabase/migrations/*.sql` (at whichever migration file LAST (re)defined it) and matches its
+   NAME against the same discovery keyword list. Two further P1s in this exact mechanism, found by
+   fix-round-2's own re-review (2026-12-19), are fixed as of fix-round-3:
+   - **Route usage no longer subtracts a function from the required set.** Fix-round-2 subtracted
+     whatever subset a discovered route file's own `.rpc("name")` call already surfaced, on the
+     theory that the route row already forced a disposition. The re-review rejected that: a
+     route's classification is a classification of the ROUTE's own auth/validation/step-up path —
+     never of the independently-callable RPC entry point underneath it, which a client can invoke
+     directly via PostgREST, bypassing the route entirely. `requiresDisposition` is now the FULL
+     directly-callable-or-unresolved set regardless of route usage; `calledByRoute` is reported per
+     function purely as informational metadata.
+   - **Effective reachability, not GRANT-only.** Fix-round-2 recorded only explicit
+     `GRANT EXECUTE ... TO <roles>` statements and never modeled `REVOKE` at all (GRANT was treated
+     as permanent), so a function with zero explicit grant to `anon`/`authenticated` was excluded
+     outright. This codebase's own migrations document why that is unsafe: this Supabase project's
+     production environment carries an ambient `ALTER DEFAULT PRIVILEGES` configuration (set
+     outside any migration file, at the project level) that auto-grants EXECUTE on every newly
+     created function to `anon`/`authenticated`/`service_role`/`postgres` by default (see
+     `supabase/migrations/20260912020000_establish_stripe_webhook_chain_grant_contract.sql`'s
+     header, and `supabase/migrations/20261117110000_forge_dashboard_financial_transactions_v1.sql`
+     :203-210's own comment that a `public`-only revoke "would leave anon with access"). A
+     function with no explicit grant AND no explicit revoke naming `anon`/`authenticated` is not
+     provably excluded from that ambient default — it is UNRESOLVED. `discoverSqlFunctions` now
+     walks every GRANT/REVOKE action across the full migration history (in true chronological +
+     in-file source order, including the dynamic `do $$ ... foreach <var> in array array[...] loop
+     execute format('revoke/grant ... %s ...')` grammar this codebase actually uses in two
+     migrations) and computes, per function, an `effectiveState` for each of `anon`/`authenticated`:
+     the LAST action that explicitly names that role wins (`"granted"`/`"revoked"`), or `"unknown"`
+     if no action ever named it at all. A `GRANT ... TO public` is treated as granting
+     `anon`/`authenticated` directly too (a PUBLIC-granted privilege is available to every role
+     unconditionally) — but `REVOKE ... FROM public` is NOT expanded the same way, matching this
+     codebase's own documented asymmetry. A function is excluded only when BOTH roles are
+     confidently `"revoked"`; `"unknown"` or `"granted"` for either keeps it included —
+     over-inclusion is the safe failure mode, never the reverse.
+
+   101 functions now require disposition (up from 41): 60 new rows this round (34 of them
+   previously excluded only by route usage; 26 of them have no explicit grant/revoke naming
+   `anon`/`authenticated` at all and are included solely because that state is unresolved). The
+   remainder needs an `rpc-registry.json` row — `checkRpcCoverage` fails closed if one is missing,
+   symmetrically with `checkDiscoveryCoverage`'s reverse check. All rows remain classified
+   `UNKNOWN`.
 
 `rpc-registry.json` mirrors `registry.json`'s citation-integrity discipline at a schema sized for
 an RPC entry point (no HTTP methods/body discriminants of its own): `rpcId`, `name`,
 `migrationFile` + `migrationFileBlob` (checked against the subject commit the same way `file` +
 `fileBlob` are — `checkRpcCitationsAndBlobs`), `grantedRoles`, `classification`,
 `classificationReason`. `validateRpcRegistry` enforces its shape and `checkDuplicateRpcIds` its
-`rpcId` uniqueness, the same way the route registry is enforced.
+`rpcId` uniqueness, the same way the route registry is enforced. As of fix-round-3, `grantedRoles`
+on a row either lists the actual explicit grant(s) found (when at least one exists), or — for a
+row included solely because its privilege state is unresolved — the `anon`/`authenticated` role(s)
+this conservative model is NOT confidently excluding; `classificationReason` always states which
+case applies.
 
 `checkDiscoveryCoverage`'s own reverse check (a registry row citing a file outside the "allowed"
 set) now accepts the UNION of the keyword-sensitive set and the mutation-flagged set — a row that
@@ -255,10 +312,14 @@ PASS proves the citation is honest, not that the code is secure).
    (`apiRoot` and `migrationsRoot` both count).
 10. **Concurrent movement** — the tool/delivery `HEAD` changed between the start and the end of
     the run.
-11. **Unreviewed mutation outside keyword scope** (fix-round-2) — a route file with a structural
-    write signal that isn't already keyword-sensitive, and has no registry row.
-12. **Unclassified or stale directly-callable RPC** (fix-round-2) — a money-relevant, directly-
-    callable Postgres function with no `rpc-registry.json` row, a row for a function the live
+11. **Unreviewed mutation outside keyword scope** (fix-round-2, broadened fix-round-3) — a route
+    file with a structural write signal — a named mutation call, OR (fix-round-3) any exported
+    HTTP method other than `GET` — that isn't already keyword-sensitive, and has no registry row.
+12. **Unclassified or stale directly-callable RPC** (fix-round-2, broadened fix-round-3) — a
+    money-relevant Postgres function whose effective `anon`/`authenticated` privilege state is not
+    confidently excluded (directly callable, OR unresolved under this project's ambient
+    default-privilege grant — fix-round-3), regardless of whether a route also calls it
+    (fix-round-3), with no `rpc-registry.json` row, a row for a function the live
     scan no longer requires, or a row whose citation (migration file/blob/function name) doesn't
     hold at the subject commit.
 
@@ -273,17 +334,21 @@ passes) — fixture-fidelity, not just a happy-path test.
   git checkout to be tested.
 - `lib/discover.mjs` — pure, injected discovery (`listFiles`/`readText` callbacks; no fs/git of
   its own): the full route-file denominator, sensitivity (path/token keyword match), the
-  structural `mutationSignal` scan, exported HTTP methods, body-discriminant extraction, and the
+  structural `mutationSignal` scan (triage-only as of fix-round-3) and `stateChangingSignal` scan
+  (fix-round-3's actual gate), exported HTTP methods, body-discriminant extraction, and the
   `sliceOperationRegion` text-boundary slice `checkCoveredEnforcement` uses.
-- `lib/discoverRpc.mjs` — pure, injected discovery of directly-callable, money-relevant Postgres
-  RPC entry points from `supabase/migrations/*.sql` (fix-round-2; see "Keyword-boundary
-  completeness" above).
+- `lib/discoverRpc.mjs` — pure, injected discovery of directly-callable (or unresolved-therefore-
+  included, fix-round-3), money-relevant Postgres RPC entry points from
+  `supabase/migrations/*.sql`, including the per-role effective-reachability model and the dynamic
+  `do $$ ... foreach ... execute format(...)` grant/revoke grammar (fix-round-2/3; see
+  "Keyword-boundary completeness" above).
 - `lib/git.mjs` — thin, injectable wrapper around the git reads this tool needs: commit-pinned
   file listing/text/blob reads (`listFilesAtCommit`/`readTextAtCommit`/`readBlobAtCommit`),
   `commitExists`, `readTreeAt`, `workingTreeStatus`, `diffPaths`.
 - `lib/validate.mjs` — the pure fail-closed rules themselves (no I/O beyond what's passed in).
 - `registry.json` — the reviewed route registry (see above).
-- `rpc-registry.json` — the reviewed directly-callable-RPC registry (fix-round-2).
+- `rpc-registry.json` — the reviewed directly-callable-RPC registry (fix-round-2, broadened
+  fix-round-3).
 - `capabilities.json` — the provider/SDK capability manifest `COVERED` rows are checked against.
 - `__tests__/check.test.mjs` — fixture-fidelity tests (vitest).
 - `receipts/` — JSON receipts written by `--out` runs; not auto-generated on every invocation.
@@ -337,6 +402,46 @@ reason as the first fix round: this pass touches only `tools/security-surface-in
 `supabase/migrations/**` — so the pinned subject's source is provably unchanged and
 current-checkout-consistency passes with zero relevant-path drift (the check now also covers
 `migrationsRoot`, since a directly-callable RPC can live only there).
+
+## What changed in the fix-round-3 pass
+
+ChatGPT's re-review of fix-round-2
+(`results/chatgpt/row164-security-surface-inventory-fixround2-review-2026-12-19.md`) found three
+further P1 completeness seams, all fixed in this pass — see the detailed writeups in "Keyword-
+boundary completeness" above for each:
+
+1. **Mutation fallback not conservative enough.** `hasMutationSignal`'s fixed call-name list missed
+   `src/app/api/property-valuations/route.js`'s `application.remove(...)` /
+   `.recordManual(...)` / `.importSpreadsheetRows(...)` — real financial-record writes with no
+   registry row. Fixed by `hasStateChangingHttpMethod` (any exported HTTP method other than `GET`
+   presumed state-changing) replacing `mutationSignal` as the actual gate; `mutationSignal` is now
+   triage-only. 141 more route files (141 rows) added as `UNKNOWN`.
+2. **Direct RPC entry points removed when a route also calls them.** `requiresDisposition` no
+   longer subtracts a function just because a classified route's own `.rpc("name")` call surfaces
+   it — a route's classification never establishes the RPC entry point's own authorization
+   contract. 34 of the 60 new RPC rows this round were already GRANTed and already route-called.
+3. **GRANT-only discovery undercounts callable functions.** `discoverSqlFunctions` now computes a
+   conservative effective-reachability model per `anon`/`authenticated` role (last explicit
+   GRANT/REVOKE action wins, in true source order, including this codebase's dynamic
+   `do $$ ... foreach ... execute format(...)` grant/revoke grammar and `PUBLIC`-grant expansion)
+   instead of a naive GRANT-only union with no REVOKE modeling. 26 of the 60 new RPC rows this
+   round have no explicit grant or revoke naming `anon`/`authenticated` at all and are included
+   solely because that privilege state is unresolved under this project's ambient Supabase
+   default-privilege configuration — never excluded.
+
+101 total directly-callable-or-unresolved RPC functions now require disposition (up from 41); 442
+total route rows (up from 301). All new rows classified `UNKNOWN`. Negative controls added per the
+re-review's own wording: the exact `property-valuations` counterexample (installed verbatim from
+the real pinned-subject source, not a synthetic abstraction) plus a second, distinct neutral
+custom-repository-method write; an authenticated-granted RPC called by a classified route but
+omitted from `rpc-registry.json`; and the effective-reachability matrix (no explicit grant/revoke,
+`PUBLIC`/default grant, explicit role revoke, quoted/multi-role grants, the dynamic grant/revoke
+grammar, and the route-called case) — see `__tests__/check.test.mjs`.
+
+The subject commit stayed pinned at `51ae8e703590eed5c18623a996bd67465cff0d34` for the same reason
+as both prior fix rounds: this pass touches only `tools/security-surface-inventory/` — never
+`src/app/api/**` or `supabase/migrations/**` — so the pinned subject's source is provably unchanged
+and current-checkout-consistency passes with zero relevant-path drift.
 
 ## Re-running after the tree changes
 

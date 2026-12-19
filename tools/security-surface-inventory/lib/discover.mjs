@@ -69,9 +69,9 @@ function matchesKeyword(haystackLower, keywords) {
 
 // Naming-independent structural signal that a route performs a write,
 // regardless of whether its path/tokens ever name a money concept — the
-// remaining P1 from row164's 2026-12-18 fix-round-1 re-review ("keyword-
-// boundary completeness"): the keyword scan above can only find a mutation
-// that NAMES itself with a money-ish word. A route with a neutral path and
+// P1 from row164's 2026-12-18 fix-round-1 re-review ("keyword-boundary
+// completeness"): the keyword scan above can only find a mutation that
+// NAMES itself with a money-ish word. A route with a neutral path and
 // neutral operation/call/table names that still performs a real
 // repository/provider/RPC write is invisible to it. This scan looks at HOW
 // the code acts — a Postgrest/Supabase write-method call, or any `.rpc(`
@@ -79,14 +79,46 @@ function matchesKeyword(haystackLower, keywords) {
 // catches exactly that gap. It is deliberately conservative in the
 // INCLUSIVE direction: a `.create(`/`.save(`/`.destroy(` call unrelated to
 // a database write (e.g. `Object.create`) is a false positive here, not a
-// false negative — see `checkMutationCoverage` in lib/validate.mjs, which
-// is the rule that actually requires a disposition for a file this flags,
-// and which never collapses that disposition into a default NOT_APPLICABLE.
+// false negative.
+//
+// row164's fix-round-3 re-review (2026-12-19) found this signal was NOT
+// conservative enough on its own to be the thing that GATES a disposition
+// requirement: a domain/repository method with any other name —
+// `application.remove(...)`, `application.recordManual(...)`,
+// `application.importSpreadsheetRows(...)` (the exact counterexample cited
+// against `src/app/api/property-valuations/route.js`, which calls all
+// three and has no row) — performs a real write but matches none of the
+// fixed call names above. A finite call-name list can always be dodged by a
+// domain method the list doesn't happen to name. `hasMutationSignal` /
+// `mutationSignal` are KEPT below as a triage/diagnostic signal only (per
+// the re-review's own wording) — they no longer decide, by themselves,
+// which files need a disposition. See `stateChangingSignal` /
+// `hasStateChangingHttpMethod` immediately below for the boundary that now
+// actually gates `unreviewedMutatingFiles` / `checkMutationCoverage`: ANY
+// exported non-GET HTTP method is presumed state-changing — and therefore
+// requires a reviewed disposition — unless a human reviewer examines it and
+// records otherwise (NOT_APPLICABLE with a reason, e.g. "proven read-only").
+// This cannot be dodged by a domain method's name, because it does not look
+// at call names at all; it looks at which HTTP verbs the file exports.
 const MUTATION_CALL_RE = /\.(insert|update|upsert|delete|create|save|destroy)\s*\(|\.rpc\s*\(/;
 
-/** True when `text` contains a structural (naming-independent) write-call shape. */
+/** True when `text` contains a structural (naming-independent) write-call shape. Triage-only signal — see module header. */
 export function hasMutationSignal(text) {
   return MUTATION_CALL_RE.test(text);
+}
+
+// HTTP methods this inventory presumes are state-changing unless a human
+// reviewer proves otherwise. GET is the sole method presumed read-only by
+// HTTP convention; every other exported method below is "not proven
+// read-only" until a registry row says so — the conservative boundary
+// row164's fix-round-3 re-review required ("require a reviewed disposition
+// for every state-changing HTTP operation not proven read-only; mutation
+// signals as triage only").
+const PRESUMED_STATE_CHANGING_METHODS = Object.freeze(["POST", "PUT", "PATCH", "DELETE"]);
+
+/** True when `httpMethods` (the file's exported HTTP method names) contains any method not presumed read-only. */
+export function hasStateChangingHttpMethod(httpMethods) {
+  return httpMethods.some((m) => PRESUMED_STATE_CHANGING_METHODS.includes(m));
 }
 
 /**
@@ -157,13 +189,18 @@ export function extractOperationDiscriminants(text) {
  *
  * `sensitive` keeps its original keyword-only meaning (used for the
  * detailed per-operation classification requirement and the README's
- * documented inclusion rationale). `mutationSignal` is a SEPARATE, broader
- * signal: a file can have `mutationSignal: true` and `sensitive: false` —
- * a real write whose path/tokens never name a money concept. That subset
- * (`sensitiveFiles` minus `mutationSignal`-flagged files that aren't
- * already sensitive) is exactly what `checkMutationCoverage` in
- * lib/validate.mjs requires a disposition for; it is reported here as
- * `unreviewedMutatingFiles` so check.mjs never has to re-derive it.
+ * documented inclusion rationale). `mutationSignal` (triage-only, see above)
+ * and `stateChangingSignal` (the actual gate — any exported non-GET HTTP
+ * method) are each SEPARATE, broader signals: a file can have either true
+ * and `sensitive: false` — a real write whose path/tokens never name a
+ * money concept. The union of every file that is NOT already `sensitive`
+ * but IS `mutationSignal` or `stateChangingSignal` is exactly what
+ * `checkMutationCoverage` in lib/validate.mjs requires a disposition for;
+ * it is reported here as `unreviewedMutatingFiles` so check.mjs never has
+ * to re-derive it. (The field name is kept from the fix-round-2 pass that
+ * introduced it; its definition was broadened in fix-round-3 — see
+ * `hasStateChangingHttpMethod` above for why `mutationSignal` alone was not
+ * conservative enough to gate this on its own.)
  */
 export function discoverRouteSurface({ listFiles, readText, apiRoot, keywords = DISCOVERY_KEYWORDS }) {
   const allRouteFiles = listRouteFiles({ listFiles, apiRoot });
@@ -173,12 +210,14 @@ export function discoverRouteSurface({ listFiles, readText, apiRoot, keywords = 
     const tokens = [...extractTokens(text)].map((t) => t.toLowerCase());
     const tokenMatch = tokens.some((t) => matchesKeyword(t, keywords));
     const sensitive = pathMatch || tokenMatch;
+    const httpMethods = extractExportedMethods(text);
     return {
       file,
       sensitive,
       mutationSignal: hasMutationSignal(text),
+      stateChangingSignal: hasStateChangingHttpMethod(httpMethods),
       matchedVia: pathMatch && tokenMatch ? "path+token" : pathMatch ? "path" : tokenMatch ? "token" : "none",
-      httpMethods: extractExportedMethods(text),
+      httpMethods,
       operationDiscriminants: extractOperationDiscriminants(text),
     };
   });
@@ -186,7 +225,10 @@ export function discoverRouteSurface({ listFiles, readText, apiRoot, keywords = 
     totalRouteFiles: allRouteFiles.length,
     files,
     sensitiveFiles: files.filter((f) => f.sensitive).map((f) => f.file).sort(),
-    unreviewedMutatingFiles: files.filter((f) => f.mutationSignal && !f.sensitive).map((f) => f.file).sort(),
+    unreviewedMutatingFiles: files
+      .filter((f) => (f.mutationSignal || f.stateChangingSignal) && !f.sensitive)
+      .map((f) => f.file)
+      .sort(),
   };
 }
 
