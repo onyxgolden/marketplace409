@@ -2533,6 +2533,30 @@ fn verify_project_owns_step(project_id: &str, step_id: &str) -> Result<(), Strin
     }
 }
 
+/// Fix round 30 (P2): reads back a staged narration take's WAV bytes for
+/// in-app playback on the Review-narration surface. There is no asset-
+/// protocol scope configured for this app (`capabilities/default.json`
+/// grants no filesystem/asset permission, and the window CSP's
+/// `media-src` allows only `'self' blob:'`, not an `asset:`/custom
+/// scheme) -- so this returns raw bytes over the same IPC channel
+/// `pptx_video_read_thumb` already uses for images, and the frontend
+/// wraps them in a `Blob` + `URL.createObjectURL`, which that CSP does
+/// allow. `attempt_id` is never caller-trusted as a free-form path: it
+/// goes through the exact same `verify_project_owns_step` +
+/// `resolve_attempt_wav_path` containment/reparse checks the synthesis
+/// write path itself uses, so a caller cannot use this command to read
+/// any file outside that step's own takes directory.
+#[tauri::command]
+pub fn pptx_video_read_narration_take(
+    project_id: String,
+    step_id: String,
+    attempt_id: String,
+) -> Result<Vec<u8>, String> {
+    verify_project_owns_step(&project_id, &step_id)?;
+    let wav_path = resolve_attempt_wav_path(&project_id, &step_id, &attempt_id)?;
+    std::fs::read(&wav_path).map_err(|e| format!("cannot read the staged narration take: {e}"))
+}
+
 /// Consent-aware voice picker (brief §Slice 3): lists every enrolled
 /// presenter, each marked `available` only if BOTH their consent receipt
 /// is `status: "active"` with `"voice"` in scope AND the hash of their
@@ -2547,10 +2571,30 @@ fn verify_project_owns_step(project_id: &str, step_id: &str) -> Result<(), Strin
 #[tauri::command]
 pub fn pptx_video_list_voices() -> Result<Vec<VoiceOption>, String> {
     let presenters_dir = narration_presenters_dir()?;
+    Ok(list_voices_in_dir(&presenters_dir))
+}
+
+/// Pure directory-driven core of [`pptx_video_list_voices`], extracted so
+/// tests can point it at a tempdir instead of mutating the real
+/// `%LOCALAPPDATA%` (which this module has no injectable override for,
+/// unlike [`SynthesisJobs::with_store_dir`]).
+///
+/// A missing presenter directory or an unreadable entry is silently
+/// skipped (not a presenter yet — not an error). A `consent.json` that
+/// exists but fails to parse (bad JSON, or missing one of the fields
+/// still strictly required below) is the defect this fix closes: it is
+/// no longer silently dropped from the list. It is surfaced as an
+/// unavailable entry with a loud `eprintln!` and a reason, so the
+/// picker tells the truth about why a presenter isn't selectable instead
+/// of pretending they don't exist. A consent file that parses using the
+/// newer fields' `#[serde(default)]` fallback (i.e. it predates
+/// `display_name`/`recorded_at`/`reviewed_by`/`granted_at`/
+/// `audit_events`) also gets a loud log, but is listed normally.
+fn list_voices_in_dir(presenters_dir: &Path) -> Vec<VoiceOption> {
     let mut out = Vec::new();
-    let entries = match std::fs::read_dir(&presenters_dir) {
+    let entries = match std::fs::read_dir(presenters_dir) {
         Ok(e) => e,
-        Err(_) => return Ok(out), // no narration root yet => no voices yet, not an error
+        Err(_) => return out, // no narration root yet => no voices yet, not an error
     };
     for entry in entries.flatten() {
         let path = entry.path();
@@ -2570,14 +2614,45 @@ pub fn pptx_video_list_voices() -> Result<Vec<VoiceOption>, String> {
             continue;
         }
         let consent_path = path.join("consent.json");
-        let consent: ConsentReceipt = match std::fs::read_to_string(&consent_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-        {
-            Some(c) => c,
-            None => continue, // no consent receipt at all => not a presenter yet, not listed
+        let consent_text = match std::fs::read_to_string(&consent_path) {
+            Ok(s) => s,
+            Err(_) => continue, // no consent receipt at all => not a presenter yet, not listed
         };
-        let display_name = consent.display_name.clone();
+        let consent: ConsentReceipt = match serde_json::from_str(&consent_text) {
+            Ok(c) => c,
+            Err(e) => {
+                // Fix round 30 (P1): a consent file that exists but cannot
+                // be parsed used to vanish from the list via a silent
+                // `.ok()` skip — the exact defect this round closes.
+                eprintln!(
+                    "pptx narration: presenter {presenter_id} has a consent.json that could not \
+                     be read ({e}); listing as unavailable instead of silently omitting it"
+                );
+                out.push(VoiceOption {
+                    presenter_id,
+                    display_name: String::new(),
+                    available: false,
+                    unavailable_reason: Some(format!("consent record malformed: {e}")),
+                });
+                continue;
+            }
+        };
+        if consent.recorded_at.is_empty()
+            || consent.granted_at.is_empty()
+            || consent.audit_events.is_empty()
+        {
+            eprintln!(
+                "pptx narration: presenter {presenter_id} consent.json predates the current \
+                 consent schema (missing display_name/recorded_at/reviewed_by/granted_at/\
+                 audit_events) -- loading with legacy-tolerant defaults; re-issue consent under \
+                 the current schema when practical"
+            );
+        }
+        let display_name = if consent.display_name.is_empty() {
+            presenter_id.clone()
+        } else {
+            consent.display_name.clone()
+        };
         let (available, reason) = evaluate_voice_availability(&path, &consent);
         out.push(VoiceOption {
             presenter_id,
@@ -2588,7 +2663,7 @@ pub fn pptx_video_list_voices() -> Result<Vec<VoiceOption>, String> {
     }
     // Stable order for the UI: presenter_id, ascending.
     out.sort_by(|a, b| a.presenter_id.cmp(&b.presenter_id));
-    Ok(out)
+    out
 }
 
 fn evaluate_voice_availability(
@@ -7205,6 +7280,224 @@ mod tests {
             reason,
             Some("consent scope does not include voice".to_string())
         );
+    }
+
+    // --- list_voices_in_dir: fix round 30, P1 (ConsentReceipt schema
+    // tolerance / loud-not-silent malformed consent) --------------------
+
+    fn voices_test_dir(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "pptx-test-voices-{name}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    const VOICES_TEST_ARTIFACT_BYTES: &[u8] = b"not a real mp4, just consent-artifact fixture bytes";
+
+    fn voices_test_artifact_sha256_hex() -> String {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(VOICES_TEST_ARTIFACT_BYTES);
+        format!("{:x}", hasher.finalize())
+    }
+
+    /// Writes the presenter's `consent-artifact.mp4` (fixed known bytes,
+    /// so its SHA-256 is `voices_test_artifact_sha256_hex()`) and
+    /// `consent.json`, then optionally an active `enrollment.json`.
+    fn write_presenter_fixture(
+        presenters_dir: &Path,
+        presenter_id: &str,
+        consent_json: &str,
+        with_active_enrollment: bool,
+    ) {
+        let dir = presenters_dir.join(presenter_id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("consent-artifact.mp4"), VOICES_TEST_ARTIFACT_BYTES).unwrap();
+        std::fs::write(dir.join("consent.json"), consent_json).unwrap();
+        if with_active_enrollment {
+            let enrollment = serde_json::json!({
+                "version": 1,
+                "presenter_id": presenter_id,
+                "consent_receipt_version": 1,
+                "consent_artifact_sha256": "placeholder",
+                "model_id": "openvoice-v2",
+                "model_version": "checkpoints_v2_0417",
+                "model_code_commit": "0000000000000000000000000000000000000000",
+                "weights_sha256": "0".repeat(64),
+                "reference_audio_sha256": "0".repeat(64),
+                "preprocessing_version": "1",
+                "speaker_embedding_path": serde_json::Value::Null,
+                "reference_clip_path": "ref.wav",
+                "created_at": "2026-01-01T00:00:00Z",
+                "last_used_at": serde_json::Value::Null,
+                "status": "active",
+            });
+            std::fs::write(
+                dir.join("enrollment.json"),
+                serde_json::to_string(&enrollment).unwrap(),
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn list_voices_reads_a_real_shape_legacy_consent_file_and_selects_the_voice() {
+        // Byte-for-byte the real on-disk shape this fix closes: the
+        // original Slice A consent.json, written before display_name/
+        // recorded_at/reviewed_by/granted_at/audit_events existed on
+        // ConsentReceipt. Confirmed against the actual production file
+        // on this machine (narration/presenters/tyler-welch/consent.json)
+        // before this fix landed: that exact shape returned `[]` from
+        // pptx_video_list_voices (Tyler silently absent). This fixture
+        // reproduces the identical field set, not a simplification.
+        let dir = voices_test_dir("legacy-shape");
+        let presenters_dir = dir.join("presenters");
+        std::fs::create_dir_all(&presenters_dir).unwrap();
+        let hash = voices_test_artifact_sha256_hex();
+        write_presenter_fixture(
+            &presenters_dir,
+            "legacy-presenter",
+            &format!(
+                r#"{{"version":1,"presenter_id":"legacy-presenter","status":"active","scope":["voice"],"consent_artifact_path":"consent-artifact.mp4","artifact_sha256":"{hash}"}}"#
+            ),
+            true,
+        );
+
+        let voices = list_voices_in_dir(&presenters_dir);
+        let found = voices
+            .iter()
+            .find(|v| v.presenter_id == "legacy-presenter")
+            .unwrap_or_else(|| {
+                panic!("legacy-shape presenter must be listed, got {voices:?}")
+            });
+        assert!(
+            found.available,
+            "legacy-shape consent + active enrollment + matching artifact hash must select \
+             as available, got {found:?}"
+        );
+        assert_eq!(found.unavailable_reason, None);
+        // display_name falls back to presenter_id when the legacy file
+        // carries no display_name at all.
+        assert_eq!(found.display_name, "legacy-presenter");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn list_voices_never_silently_drops_a_malformed_consent_file() {
+        let dir = voices_test_dir("malformed");
+        let presenters_dir = dir.join("presenters");
+        std::fs::create_dir_all(&presenters_dir).unwrap();
+        let presenter_dir = presenters_dir.join("broken-presenter");
+        std::fs::create_dir_all(&presenter_dir).unwrap();
+        // Missing artifact_sha256 entirely (one of the still-strictly-
+        // required base fields) -- this is corrupt/incomplete, not
+        // merely old-schema, and must never be silently absent from the
+        // list.
+        std::fs::write(
+            presenter_dir.join("consent.json"),
+            r#"{"version":1,"presenter_id":"broken-presenter","status":"active","scope":["voice"],"consent_artifact_path":"consent-artifact.mp4"}"#,
+        )
+        .unwrap();
+
+        let voices = list_voices_in_dir(&presenters_dir);
+        let found = voices
+            .iter()
+            .find(|v| v.presenter_id == "broken-presenter")
+            .unwrap_or_else(|| {
+                panic!("a malformed consent file must still be listed (unavailable), not silently dropped, got {voices:?}")
+            });
+        assert!(!found.available);
+        assert!(
+            found
+                .unavailable_reason
+                .as_ref()
+                .is_some_and(|r| r.contains("malformed")),
+            "expected a 'malformed' reason, got {:?}",
+            found.unavailable_reason
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn list_voices_still_skips_a_presenter_directory_with_no_consent_file_at_all() {
+        // Not a regression target of this fix: a presenter mid-enrollment
+        // with no consent.json yet is legitimately not listed at all,
+        // not listed as unavailable -- distinct from the malformed case.
+        let dir = voices_test_dir("no-consent-yet");
+        let presenters_dir = dir.join("presenters");
+        let presenter_dir = presenters_dir.join("mid-enrollment");
+        std::fs::create_dir_all(&presenter_dir).unwrap();
+
+        let voices = list_voices_in_dir(&presenters_dir);
+        assert!(
+            !voices.iter().any(|v| v.presenter_id == "mid-enrollment"),
+            "a presenter directory with no consent.json at all must not be listed, got {voices:?}"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // --- pptx_video_read_narration_take: fix round 30, P2 (Review
+    // narration Play control) -----------------------------------------
+
+    #[test]
+    fn read_narration_take_returns_the_real_staged_wav_bytes() {
+        let project_id = "test-read-take-project-a";
+        write_real_test_project(project_id, &["slide-2"]);
+        let wav_path =
+            resolve_attempt_wav_path(project_id, "step-slide-2", "att-1").unwrap();
+        let (bytes, _duration) = real_wav_bytes(16000);
+        std::fs::write(&wav_path, &bytes).unwrap();
+
+        let got =
+            pptx_video_read_narration_take(project_id.to_string(), "step-slide-2".to_string(), "att-1".to_string())
+                .unwrap();
+        assert_eq!(got, bytes);
+
+        remove_real_test_project(project_id);
+    }
+
+    #[test]
+    fn read_narration_take_rejects_a_step_the_project_does_not_own() {
+        let project_id = "test-read-take-project-b";
+        write_real_test_project(project_id, &["slide-2"]);
+        let wav_path =
+            resolve_attempt_wav_path(project_id, "step-slide-9", "att-1").unwrap();
+        std::fs::write(&wav_path, b"not actually owned").unwrap();
+
+        // slide-9 is not in this project's manifest -- the read must be
+        // refused by `verify_project_owns_step`, never served, even
+        // though a file happens to exist at the resolved path.
+        let err = pptx_video_read_narration_take(
+            project_id.to_string(),
+            "step-slide-9".to_string(),
+            "att-1".to_string(),
+        )
+        .unwrap_err();
+        assert!(err.contains("does not belong to project"), "got: {err}");
+
+        remove_real_test_project(project_id);
+    }
+
+    #[test]
+    fn read_narration_take_fails_loud_when_no_take_was_ever_staged() {
+        let project_id = "test-read-take-project-c";
+        write_real_test_project(project_id, &["slide-2"]);
+
+        let err = pptx_video_read_narration_take(
+            project_id.to_string(),
+            "step-slide-2".to_string(),
+            "att-never-synthesized".to_string(),
+        )
+        .unwrap_err();
+        assert!(err.contains("cannot read the staged narration take"), "got: {err}");
+
+        remove_real_test_project(project_id);
     }
 
     // --- compute_wav_duration_sec: fix round 3, P1.4 residual --------------

@@ -879,6 +879,55 @@ def test_resolve_contained_path_rejects_a_symlinked_escape(tmp_path):
     assert lib.resolve_contained_path(candidate, root) is None
 
 
+# --- fix round 30 (P1): \\?\-prefixed candidate vs. a plain root ----------
+#
+# Real regression, reproduced with the real repro shape: the Rust side's
+# resolve_attempt_wav_path hands this function a verbatim \\?\-prefixed
+# path (std::fs::canonicalize always returns that form on real Windows);
+# the takes root here is a plain, non-prefixed Path.resolve(). Before this
+# fix, those two representations of the identical real directory never
+# compared equal, so every real synthesis call failed with
+# out_wav_escapes_pptx_takes_root -- not a hypothetical, this is the exact
+# shape captured live against a1880a74 in
+# results/claude/pr872-narration-staging-dec17.md.
+
+def test_resolve_contained_path_accepts_a_real_verbatim_prefixed_candidate_inside_root(tmp_path):
+    root = tmp_path / "cache-root"
+    root.mkdir()
+    candidate = root / "project-a" / "step-1" / "att-1.wav"
+    candidate.parent.mkdir(parents=True)
+    # The real repro: candidate is already \\?\-prefixed (as
+    # resolve_attempt_wav_path's return value is on real Windows), root is
+    # plain. Build the prefixed form from the SAME real directory rather
+    # than a synthetic string, so this is the real repro, not a lookalike.
+    verbatim_candidate = Path("\\\\?\\" + str(candidate.parent.resolve())) / candidate.name
+    resolved = lib.resolve_contained_path(verbatim_candidate, root)
+    assert resolved is not None
+    assert resolved == candidate.resolve()
+
+
+def test_resolve_contained_path_still_rejects_a_real_verbatim_prefixed_candidate_outside_root(tmp_path):
+    root = tmp_path / "cache-root"
+    root.mkdir()
+    outside = tmp_path / "somewhere-else" / "att-1.wav"
+    outside.parent.mkdir(parents=True)
+    verbatim_outside = Path("\\\\?\\" + str(outside.parent.resolve())) / outside.name
+    assert lib.resolve_contained_path(verbatim_outside, root) is None
+
+
+def test_resolve_contained_path_accepts_a_verbatim_prefixed_root_too(tmp_path):
+    # The prefix can land on either side depending on which code path
+    # resolved it first -- both directions must normalize the same way.
+    root = tmp_path / "cache-root"
+    root.mkdir()
+    candidate = root / "project-a" / "step-1" / "att-1.wav"
+    candidate.parent.mkdir(parents=True)
+    verbatim_root = Path("\\\\?\\" + str(root.resolve()))
+    resolved = lib.resolve_contained_path(candidate, verbatim_root)
+    assert resolved is not None
+    assert resolved == candidate.resolve()
+
+
 def test_presenter_lock_rejects_invalid_id(tmp_path):
     with pytest.raises(ValueError, match="invalid presenter id"):
         with lib.presenter_lock(tmp_path, "../escape"):

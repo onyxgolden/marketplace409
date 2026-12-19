@@ -120,6 +120,120 @@ class TestRegistryStrictness:
         assert not (root / "managed-outputs.json").exists()
 
 
+# --- fix round 30 (blocker): legacy registry migration on publish ------------
+#
+# Real production repro: narration/managed-outputs.json on the actual
+# machine held exactly this row (job_id/output_file/output_sha256/
+# presenter_id/published_at/saved_to_forge/status, version 1, written
+# 2026-11-13, before PR #873/#874's shared store introduced kind/id/
+# destination/content_sha256/transaction_id). publish_output used to bump
+# the whole document to version 2 and re-validate the OLD row under the
+# v2 field rules, which it never satisfied -- "refusing to write an
+# invalid registry: outputs[0].kind must be one of (...)" on every single
+# publish attempt, forever, until someone hand-edited the file. This class
+# proves the fix with the REAL row bytes, not a simplified stand-in.
+
+REAL_LEGACY_ROW = {
+    "job_id": "narr-11f89dc6758134c6",
+    "output_file": "jobs/narr-11f89dc6758134c6/output.mp4",
+    "output_sha256":
+        "42ffac3e55cca31e092eabd833b7baa0da98edfb564a5c608b6e2b27a8b868fe",
+    "presenter_id": PRESENTER,
+    "published_at": None,
+    "saved_to_forge": False,
+    "status": "active",
+}
+
+
+class TestLegacyRegistryMigration:
+    def test_publish_succeeds_with_a_real_legacy_file_present(self, root, auth):
+        write_json(root / "managed-outputs.json",
+                   {"outputs": [dict(REAL_LEGACY_ROW)], "version": 1})
+
+        render = fake_final(root, "job-new")
+        committed = publish_job(root, "job-new", auth, render)
+        assert committed["status"] == "active"
+
+        doc = store.read_registry(root)
+        assert doc["version"] == 2
+
+        migrated = store.find_row(doc, "job", "narr-11f89dc6758134c6")
+        assert migrated is not None
+        # Original v1 fields preserved losslessly (additive, never
+        # rewritten/dropped).
+        assert migrated["job_id"] == "narr-11f89dc6758134c6"
+        assert migrated["output_file"] == "jobs/narr-11f89dc6758134c6/output.mp4"
+        assert migrated["output_sha256"] == REAL_LEGACY_ROW["output_sha256"]
+        assert migrated["published_at"] is None
+        assert migrated["saved_to_forge"] is False
+        # New v2 fields added, lossless migration, no fabricated
+        # transaction_id.
+        assert migrated["kind"] == "job"
+        assert migrated["id"] == "narr-11f89dc6758134c6"
+        assert migrated["destination"] == "jobs/narr-11f89dc6758134c6/output.mp4"
+        assert migrated["content_sha256"] == REAL_LEGACY_ROW["output_sha256"]
+        assert "transaction_id" not in migrated
+
+        new_row = store.find_row(doc, "job", "job-new")
+        assert new_row is not None
+        assert new_row["kind"] == "job"
+        assert new_row.get("transaction_id")
+
+        # A subsequent read (not just the in-memory doc) must also
+        # succeed -- the written bytes themselves are valid, not just
+        # the pre-write in-memory value.
+        store.read_registry(root)
+
+    def test_corrupt_legacy_file_still_holds_and_is_never_silently_migrated(
+            self, root, auth):
+        corrupt_row = dict(REAL_LEGACY_ROW)
+        corrupt_row["output_sha256"] = "not-a-real-hash"
+        write_json(root / "managed-outputs.json",
+                   {"outputs": [corrupt_row], "version": 1})
+        before = (root / "managed-outputs.json").read_bytes()
+
+        render = fake_final(root, "job-new-2")
+        with pytest.raises(store.RegistryError, match="output_sha256"):
+            publish_job(root, "job-new-2", auth, render)
+
+        after = (root / "managed-outputs.json").read_bytes()
+        assert before == after, "a failed migration must never touch the on-disk bytes"
+
+    def test_check_access_for_a_legacy_row_still_works_after_migration(
+            self, root, auth):
+        # Self-consistent synthetic bytes (unlike REAL_LEGACY_ROW, whose
+        # real production mp4 bytes this fixture does not have) so the
+        # live-bytes half of check_access's legacy policy can actually
+        # run end to end, before AND after migration.
+        data = b"legacy job final bytes, pre-dating the shared store"
+        legacy_job_id = "legacy-job-pre-874"
+        out = root / "jobs" / legacy_job_id / "output.mp4"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(data)
+        legacy_row = {
+            "job_id": legacy_job_id,
+            "output_file": f"jobs/{legacy_job_id}/output.mp4",
+            "output_sha256": sha256_bytes(data),
+            "presenter_id": PRESENTER,
+            "published_at": None,
+            "saved_to_forge": False,
+            "status": "active",
+        }
+        write_json(root / "managed-outputs.json",
+                   {"outputs": [legacy_row], "version": 1})
+
+        before = store.check_access(root, kind="job", row_id=legacy_job_id)
+        assert before["allowed"] is True
+        assert before["reason"] == "legacy row + live bytes + consent active"
+
+        render = fake_final(root, "job-new-3")
+        publish_job(root, "job-new-3", auth, render)
+
+        after = store.check_access(root, kind="job", row_id=legacy_job_id)
+        assert after["allowed"] is True
+        assert after["reason"] == "legacy row + live bytes + consent active"
+
+
 # --- intent state machine -----------------------------------------------------
 
 class TestIntentStateMachine:

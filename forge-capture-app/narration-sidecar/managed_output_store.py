@@ -380,12 +380,56 @@ def _empty_registry() -> dict:
     return {"version": REGISTRY_SCHEMA_VERSION, "outputs": []}
 
 
+def _row_is_legacy_shaped(row: dict) -> bool:
+    """True when a row carries no ``kind`` key at all -- the v1 field
+    names (``job_id``/``output_file``/``output_sha256``) rather than the
+    v2 ones (``kind``/``id``/``destination``/``content_sha256``).
+
+    Fix round 30 (blocker): identity/validation decisions for a row are
+    made from the ROW'S OWN shape, never the document's top-level
+    ``version`` field. A pre-existing v1-shaped row is preserved
+    losslessly (per this module's own docstring) even after new rows
+    bump the document to version 2 -- ``publish_output`` never rewrites
+    or drops it, just migrates it additively (see
+    ``_migrate_legacy_row``), and this is the one place that recognizes
+    its shape is still legitimate rather than a corrupt v2 row.
+    """
+    return "kind" not in row
+
+
 def _row_identity(row: dict):
-    """(kind, id) for a row. Legacy v1 rows infer kind='job', id=job_id."""
-    version = row.get("_registry_version", 2)
-    if version == 1:
+    """(kind, id) for a row. Legacy v1-shaped rows infer kind='job',
+    id=job_id, regardless of the document's top-level version."""
+    if _row_is_legacy_shaped(row):
         return ("job", row.get("job_id"))
     return (row.get("kind"), row.get("id"))
+
+
+def _migrate_legacy_row(row: dict) -> dict:
+    """Additively migrates one pre-existing legacy v1-shaped row so it
+    also carries the v2 field names, WITHOUT touching or dropping its
+    original fields and WITHOUT fabricating a ``transaction_id``.
+
+    Fix round 30 (blocker): called on every existing row the moment
+    ``publish_output`` bumps a registry document to version 2 to add a
+    brand-new row alongside it. No publication-intent record exists for
+    a row that predates this store's transaction machinery, so
+    inventing one would be exactly the kind of fabricated data this
+    team's standing rule forbids -- ``transaction_id`` is deliberately
+    left absent. `check_access`/`conflicting_committed_output` already
+    treat "no transaction_id" as the legitimate legacy state (see their
+    docstrings), so leaving it absent here is what keeps those
+    pre-existing access paths working unchanged after migration, not a
+    gap. A row that already carries "kind" is returned unchanged.
+    """
+    if not _row_is_legacy_shaped(row):
+        return row
+    migrated = dict(row)
+    migrated["kind"] = "job"
+    migrated["id"] = row.get("job_id")
+    migrated["destination"] = row.get("output_file")
+    migrated["content_sha256"] = row.get("output_sha256")
+    return migrated
 
 
 def validate_registry_doc(doc) -> list:
@@ -408,7 +452,13 @@ def validate_registry_doc(doc) -> list:
         if not isinstance(row, dict):
             errors.append(f"{where} must be an object")
             continue
-        if version == 1:
+        if _row_is_legacy_shaped(row):
+            # Fix round 30 (blocker): a legacy v1-shaped row is validated
+            # under the v1 field rules by its OWN shape, never by the
+            # document's top-level version -- this is what lets a
+            # pre-existing v1 row keep validating even after
+            # publish_output bumps the document to version 2 to add a
+            # new row alongside it.
             for field in ("job_id", "presenter_id", "output_file",
                           "output_sha256", "status"):
                 if not row.get(field):
@@ -431,8 +481,16 @@ def validate_registry_doc(doc) -> list:
                 errors.append(f"{where}.content_sha256 must be 64 lowercase hex")
             if not row.get("content_sha256"):
                 errors.append(f"{where}.content_sha256 is required")
-            if not row.get("transaction_id"):
-                errors.append(f"{where}.transaction_id is required")
+            # transaction_id is OPTIONAL (fix round 30, blocker): a row
+            # with no transaction_id is the documented "legacy, no
+            # publication proof" state that check_access/
+            # conflicting_committed_output already handle explicitly
+            # elsewhere in this module -- absence is not an error, only
+            # a present-but-empty/non-string value is.
+            tx_id = row.get("transaction_id")
+            if tx_id is not None and (not isinstance(tx_id, str) or tx_id == ""):
+                errors.append(
+                    f"{where}.transaction_id must be a non-empty string when present")
             auth = row.get("authorization")
             if auth is not None and not isinstance(auth, dict):
                 errors.append(f"{where}.authorization must be an object")
@@ -511,7 +569,11 @@ def find_row(doc: dict, kind: str, row_id: str):
 
 
 def _row_content_hash(row: dict, version: int):
-    if version == 1:
+    # `version` (the document's top-level field) is accepted for call-site
+    # compatibility but no longer consulted -- the row's OWN shape decides
+    # (fix round 30, blocker: see `_row_is_legacy_shaped`).
+    del version
+    if _row_is_legacy_shaped(row):
         return row.get("output_sha256")
     return row.get("content_sha256")
 
@@ -1366,7 +1428,7 @@ def publish_output(root, *, kind: str, row_id: str, presenter_id: str,
             row["output_file"] = destination
             row["output_sha256"] = content_sha256
         doc["outputs"] = [
-            r for r in doc["outputs"]
+            _migrate_legacy_row(r) for r in doc["outputs"]
             if _row_identity({**r, "_registry_version": version}) != (kind, row_id)
         ]
         doc["outputs"].append(row)
@@ -1854,7 +1916,7 @@ def _recover_intent_locked(root, intent: dict) -> str:
                 new_row["output_file"] = intent["destination"]
                 new_row["output_sha256"] = intent["content_sha256"]
             doc["outputs"] = [
-                r for r in doc["outputs"]
+                _migrate_legacy_row(r) for r in doc["outputs"]
                 if _row_identity({**r, "_registry_version": version})
                 != (kind, row_id)
             ]

@@ -351,8 +351,25 @@ fn empty_registry() -> serde_json::Value {
     serde_json::json!({ "version": REGISTRY_SCHEMA_VERSION, "outputs": [] })
 }
 
+/// True when a row carries no `kind` key at all -- the v1 field names
+/// (`job_id`/`output_file`/`output_sha256`) rather than the v2 ones
+/// (`kind`/`id`/`destination`/`content_sha256`).
+///
+/// Fix round 30 (blocker): identity/validation decisions for a row are
+/// made from the ROW'S OWN shape, never the document's top-level
+/// `version` field -- this is what lets a pre-existing v1-shaped row
+/// (preserved losslessly, per this module's own doc comment) keep
+/// validating even after the Python sidecar's `publish_output` bumps
+/// the document to version 2 to add a new row alongside it. Mirrors
+/// `narration-sidecar/managed_output_store.py`'s `_row_is_legacy_shaped`
+/// exactly -- both languages must agree on this.
+fn row_is_legacy_shaped(row: &serde_json::Value) -> bool {
+    row.get("kind").is_none()
+}
+
 fn row_identity(row: &serde_json::Value, version: u64) -> (Option<String>, Option<String>) {
-    if version == 1 {
+    let _ = version; // kept for call-site compatibility; shape decides now.
+    if row_is_legacy_shaped(row) {
         (
             Some("job".to_string()),
             row.get("job_id")
@@ -396,7 +413,13 @@ pub fn validate_registry_doc(doc: &serde_json::Value) -> Vec<String> {
             errors.push(format!("{where_} must be an object"));
             continue;
         };
-        if version == 1 {
+        if row_is_legacy_shaped(row) {
+            // Fix round 30 (blocker): a legacy v1-shaped row is
+            // validated under the v1 field rules by its OWN shape,
+            // never by the document's top-level version -- this is
+            // what lets a pre-existing v1 row keep validating even
+            // after the Python sidecar's `publish_output` bumps the
+            // document to version 2 to add a new row alongside it.
             for field in [
                 "job_id",
                 "presenter_id",
@@ -447,12 +470,18 @@ pub fn validate_registry_doc(doc: &serde_json::Value) -> Vec<String> {
                 Some(h) if is_sha256_hex(h) => {}
                 _ => errors.push(format!("{where_}.content_sha256 must be 64 lowercase hex")),
             }
-            if row_obj
-                .get("transaction_id")
-                .and_then(|v| v.as_str())
-                .is_none_or(|s| s.is_empty())
-            {
-                errors.push(format!("{where_}.transaction_id is required"));
+            // transaction_id is OPTIONAL (fix round 30, blocker): a row
+            // with no transaction_id is the documented "legacy, no
+            // publication proof" state that `check_access_locked`/
+            // `conflicting_committed_output` already handle explicitly
+            // elsewhere in this module -- absence is not an error,
+            // only a present-but-empty/non-string value is.
+            if let Some(tx) = row_obj.get("transaction_id") {
+                if tx.as_str().is_none_or(|s| s.is_empty()) {
+                    errors.push(format!(
+                        "{where_}.transaction_id must be a non-empty string when present"
+                    ));
+                }
             }
             if let Some(auth) = row_obj.get("authorization") {
                 if !auth.is_object() {
@@ -558,7 +587,8 @@ pub fn find_row<'a>(
 }
 
 fn row_content_hash(row: &serde_json::Value, version: u64) -> Option<String> {
-    if version == 1 {
+    let _ = version; // kept for call-site compatibility; shape decides now.
+    if row_is_legacy_shaped(row) {
         row.get("output_sha256")
             .and_then(|v| v.as_str())
             .map(str::to_string)

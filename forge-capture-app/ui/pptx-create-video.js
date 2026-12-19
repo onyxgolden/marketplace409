@@ -91,6 +91,13 @@ export function mountPptxCreateVideo(deps = {}) {
 
   let manifest = null; // the open project's PptxVideoProjectV1, or null
   let thumbUrls = new Map(); // slide id -> blob: URL for the card picture
+  // Fix round 30 (P2): Review-narration playback. `takeAudioUrls` caches
+  // one blob: URL per (step, attempt) take so repeat plays don't re-fetch
+  // the WAV bytes; `currentAudio`/`currentAudioKey` track the single take
+  // allowed to play at a time (starting another pauses it first).
+  let takeAudioUrls = new Map(); // "stepId:attemptId" -> blob: URL
+  let currentAudio = null;
+  let currentAudioKey = null;
   let busy = false;
   let currentAbort = null; // AbortController for the in-flight import, if any
   // Fix round 7 (integrated review, P1 request correlation): the
@@ -215,6 +222,11 @@ export function mountPptxCreateVideo(deps = {}) {
     manifest = null;
     for (const url of thumbUrls.values()) URL.revokeObjectURL(url);
     thumbUrls = new Map();
+    if (currentAudio) currentAudio.pause();
+    currentAudio = null;
+    currentAudioKey = null;
+    for (const url of takeAudioUrls.values()) URL.revokeObjectURL(url);
+    takeAudioUrls = new Map();
     projectView.hidden = true;
     narrationView.hidden = true;
     listView.hidden = false;
@@ -709,6 +721,22 @@ export function mountPptxCreateVideo(deps = {}) {
         cancelBtn.addEventListener("click", () => onCancelSynthesisStep(step.id));
         actions.appendChild(cancelBtn);
       }
+      // Fix round 30 (P2): listen-and-judge needs something to click —
+      // the staged take itself, not a workaround (opening the WAV file
+      // from disk outside the app, per results/claude/
+      // pr872-narration-staging-dec17.md Finding 3). Available whenever
+      // a take exists, including a stale one (judging whether a stale
+      // take still sounds right is a legitimate use, not an error state).
+      if (step.audio) {
+        const playKey = `${step.id}:${step.audio.attemptId}`;
+        const playBtn = document.createElement("button");
+        playBtn.type = "button";
+        playBtn.className = "ghost-btn small";
+        playBtn.textContent =
+          currentAudioKey === playKey && currentAudio && !currentAudio.paused ? "Pause" : "Play";
+        playBtn.addEventListener("click", () => onPlayPauseStep(step, playBtn));
+        actions.appendChild(playBtn);
+      }
 
       const statusP = document.createElement("p");
       statusP.className = "pptx-hint";
@@ -896,6 +924,64 @@ export function mountPptxCreateVideo(deps = {}) {
   function onCancelSynthesisStep(stepId) {
     if (!synthesisHandler) return;
     synthesisHandler.cancel(stepId);
+  }
+
+  /** Play/pause the staged take for one step (fix round 30, P2). Only
+   * one take plays at a time: starting this one pauses whatever else
+   * is playing first. The WAV bytes come over IPC (`pptx_video_read_
+   * narration_take`, not a direct file:// or asset:// URL — this app's
+   * CSP/capabilities grant neither) and are cached per (step, attempt)
+   * as a blob: URL, which the window CSP's `media-src 'self' blob:`
+   * does allow. */
+  async function onPlayPauseStep(step, playBtn) {
+    const audioInfo = step.audio;
+    if (!audioInfo) return;
+    const key = `${step.id}:${audioInfo.attemptId}`;
+    if (currentAudio && currentAudioKey === key && !currentAudio.paused) {
+      currentAudio.pause();
+      return; // the 'pause' listener below resets the button text
+    }
+    if (currentAudio) currentAudio.pause();
+    playBtn.disabled = true;
+    playBtn.textContent = "Loading…";
+    try {
+      let url = takeAudioUrls.get(key);
+      if (!url) {
+        const bytes = await invoke("pptx_video_read_narration_take", {
+          projectId: manifest.id,
+          stepId: step.id,
+          attemptId: audioInfo.attemptId,
+        });
+        const blob = new Blob([new Uint8Array(bytes)], { type: "audio/wav" });
+        url = URL.createObjectURL(blob);
+        takeAudioUrls.set(key, url);
+      }
+      const audio = new Audio(url);
+      currentAudio = audio;
+      currentAudioKey = key;
+      audio.addEventListener("play", () => {
+        playBtn.disabled = false;
+        playBtn.textContent = "Pause";
+      });
+      audio.addEventListener("pause", () => {
+        playBtn.disabled = false;
+        playBtn.textContent = "Play";
+      });
+      audio.addEventListener("ended", () => {
+        playBtn.disabled = false;
+        playBtn.textContent = "Play";
+      });
+      audio.addEventListener("error", () => {
+        playBtn.disabled = false;
+        playBtn.textContent = "Play";
+        setNarrationStatus("Could not play this take — the audio file may be missing or damaged.");
+      });
+      await audio.play();
+    } catch (e) {
+      playBtn.disabled = false;
+      playBtn.textContent = "Play";
+      setNarrationStatus(`Could not play this take: ${describePptxFailure(e)}`);
+    }
   }
 
   async function openNarrationView() {

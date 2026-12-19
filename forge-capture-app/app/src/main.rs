@@ -7313,6 +7313,7 @@ fn main() {
             pptx_video::pptx_video_delete_project,
             narration_draft::pptx_video_generate_narration_draft,
             pptx_narration_synthesis::pptx_video_list_voices,
+            pptx_narration_synthesis::pptx_video_read_narration_take,
             pptx_narration_synthesis::pptx_video_synthesize_step,
             pptx_narration_synthesis::pptx_video_cancel_synthesis_step,
             pptx_narration_synthesis::pptx_video_reconcile_synthesis_step,

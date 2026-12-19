@@ -519,17 +519,42 @@ def verify_project_owns_step(local_app_data: str, project_id: str, step_id: str)
     return any(step_id == f"step-{slide_id}" for slide_id in seen_ids)
 
 
+def _strip_extended_prefix(p: Path) -> Path:
+    """Strips Windows' extended-length-path verbatim prefix (``\\\\?\\``,
+    or ``\\\\?\\UNC\\`` for a UNC share) so two representations of the
+    identical real directory compare equal.
+
+    Fix round 30 (P1, universal regression since fix round 2/4/7,
+    2026-12-04): ``std.fs.canonicalize`` on the Rust side
+    (``resolve_attempt_wav_path``) always returns the verbatim-prefixed
+    form on real Windows; a fresh ``Path.resolve()`` here on the plain
+    (non-prefixed) takes root never adds that prefix. Without stripping
+    it from both sides before comparing, the two paths for the exact
+    same directory never match and every synthesis call failed with
+    ``out_wav_escapes_pptx_takes_root`` -- confirmed: the narration audit
+    log's last clean synthesis events predate this containment-check
+    code entirely (2026-12-01 vs. 2026-12-04)."""
+    s = str(p)
+    if s.startswith("\\\\?\\UNC\\"):
+        return Path("\\\\" + s[8:])
+    if s.startswith("\\\\?\\"):
+        return Path(s[4:])
+    return p
+
+
 def resolve_contained_path(candidate: Path, root: Path) -> Path | None:
     """Resolves ``candidate`` and confirms it is contained under
-    ``root`` (both resolved) -- defense in depth against a crafted
-    ``--out-wav`` pointing outside the intended cache tree, or a reparse
-    point/symlink planted at any level. Returns the resolved path on
-    success, ``None`` on any resolution failure or escape. ``root`` need
-    not exist yet; ``candidate``'s PARENT is what gets resolved, since
-    the file itself is not written yet when this check runs."""
+    ``root`` (both resolved, and both normalized to strip Windows'
+    extended-length-path verbatim prefix if either side carries it) --
+    defense in depth against a crafted ``--out-wav`` pointing outside the
+    intended cache tree, or a reparse point/symlink planted at any
+    level. Returns the resolved path on success, ``None`` on any
+    resolution failure or escape. ``root`` need not exist yet;
+    ``candidate``'s PARENT is what gets resolved, since the file itself
+    is not written yet when this check runs."""
     try:
-        root_resolved = root.resolve()
-        parent_resolved = candidate.parent.resolve()
+        root_resolved = _strip_extended_prefix(root.resolve())
+        parent_resolved = _strip_extended_prefix(candidate.parent.resolve())
     except OSError:
         return None
     if parent_resolved != root_resolved and root_resolved not in parent_resolved.parents:
