@@ -127,7 +127,7 @@ export const reviewItemInput = Object.freeze({
     Object.freeze({ id: "property-1", name: "Rental 1" }),
   ]),
   assignmentStatus: "unassigned",
-  reviewState: "unreviewed",
+  reviewState: "pending",
 });
 
 const RULE_COLUMNS = [
@@ -190,23 +190,33 @@ function postgrestError(pgError) {
 //                              undecodable row (row-mapping fault after an
 //                              acknowledged write)
 export class ControlledSupabaseClient {
-  constructor(db, { actorUid }) {
+  constructor(db, { actorUid, sessionMutex }) {
     this.db = db;
     this.actorUid = actorUid;
+    this.sessionMutex = sessionMutex;
     this.mutationAttempts = [];
     this.readAttempts = [];
     this.faults = {};
   }
 
+  // PGlite is a single connection: `set role` is session state, so
+  // concurrent actors must not interleave role switches with queries.
+  // The mutex models production's per-request connections — each
+  // actor's role context stays atomic for its query.
   async asActor(fn) {
-    await this.db.exec(
-      `set role authenticated; set app.test_uid = '${this.actorUid}';`,
-    );
-    try {
-      return await fn();
-    } finally {
-      await this.db.exec("reset role;");
-    }
+    const run = async () => {
+      await this.db.exec(
+        `set role authenticated; set app.test_uid = '${this.actorUid}';`,
+      );
+      try {
+        return await fn();
+      } finally {
+        await this.db.exec("reset role;");
+      }
+    };
+    return this.sessionMutex
+      ? this.sessionMutex.runExclusive(run)
+      : run();
   }
 
   from(table) {
@@ -435,6 +445,17 @@ export async function createProductionCompositionEnvironment() {
   await db.exec(GRANTS_SQL);
   await db.exec(ENABLE_PROPERTY_RULES_RLS_SQL);
 
+  // Serializes role-context blocks on the single PGlite connection
+  // (see ControlledSupabaseClient.asActor).
+  let sessionChain = Promise.resolve();
+  const sessionMutex = {
+    runExclusive(fn) {
+      const result = sessionChain.then(fn, fn);
+      sessionChain = result.catch(() => {});
+      return result;
+    },
+  };
+
   async function ruleRows() {
     const result = await db.query(
       "select * from property_rules order by id;",
@@ -445,6 +466,7 @@ export async function createProductionCompositionEnvironment() {
   function createAuthenticatedApplication({ actorUid }) {
     const supabaseClient = new ControlledSupabaseClient(db, {
       actorUid,
+      sessionMutex,
     });
     let forgeApplicationSuite;
 
