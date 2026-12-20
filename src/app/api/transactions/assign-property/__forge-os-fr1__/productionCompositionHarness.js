@@ -350,6 +350,7 @@ class PropertyRulesQuery {
       `;
 
       let rows;
+      const writeStartedAt = performance.now();
       try {
         const result = await client.asActor(() =>
           client.db.query(sql),
@@ -359,6 +360,9 @@ class PropertyRulesQuery {
       } catch (pgError) {
         attempt.error = postgrestError(pgError);
         return { data: null, error: attempt.error };
+      } finally {
+        attempt.durationMs =
+          performance.now() - writeStartedAt;
       }
 
       if (client.faults.loseResponse) {
@@ -469,15 +473,18 @@ export async function createProductionCompositionEnvironment() {
       sessionMutex,
     });
     let forgeApplicationSuite;
+    let suiteBuildMs = null;
 
     async function getForgeApplicationSuite() {
       if (!forgeApplicationSuite) {
+        const buildStartedAt = performance.now();
         forgeApplicationSuite = await createForgeApplicationSuite({
           supabaseClient,
           ownerId: actorUid,
           currentOwnerId: async () => actorUid,
           ...shapeFaithfulStandInSuites(),
         });
+        suiteBuildMs = performance.now() - buildStartedAt;
       }
       return forgeApplicationSuite;
     }
@@ -488,6 +495,9 @@ export async function createProductionCompositionEnvironment() {
       effectiveOwnerId: actorUid,
       currentOwnerId: async () => actorUid,
       getForgeApplicationSuite,
+      get suiteBuildMs() {
+        return suiteBuildMs;
+      },
     };
   }
 
