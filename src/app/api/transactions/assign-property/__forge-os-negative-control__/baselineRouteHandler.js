@@ -1,8 +1,10 @@
 // Verbatim copy of the pre-wiring POST handler from
 // src/app/api/transactions/assign-property/route.ts at marketplace main
 // 9a09a0c1 (before the forge-os slice-1 wiring), translated to plain JS
-// only so this test fixture needs no type-only imports. Logic is
-// byte-for-byte identical to the original TypeScript body. Used ONLY by
+// only so this test fixture needs no type-only imports: type annotations
+// stripped, export renamed POST -> baselinePost, formatting compacted;
+// the logic (auth, validation, service call, response shape, error
+// contract) is identical to the original TypeScript body. Used ONLY by
 // route.forge-os-negative-control.test.js to prove the wired route's
 // dispatcher-invocation assertion fails on the real unwired baseline, not
 // merely on a hand-written stand-in. Never imported by production code.
