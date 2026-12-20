@@ -95,38 +95,47 @@ describe("classifyCommitState", () => {
     ).toBe("uncommitted");
   });
 
-  it("reports committed when the tracker observed a committed write", () => {
+  it("reports committed only on acknowledged boundary evidence", () => {
     const tracker = createCommitTracker();
     tracker.callCount = 1;
-    tracker.state = "committed";
+    tracker.mutationOutcome = "acknowledged";
 
     expect(classifyCommitState(tracker)).toBe(
       "committed",
     );
   });
 
-  it("reports uncommitted when the tracker observed a failed write attempt", () => {
-    const tracker = createCommitTracker();
-    tracker.callCount = 1;
-    tracker.state = "uncommitted";
+  it("reports uncommitted on proven rejection or proven non-dispatch", () => {
+    const rejected = createCommitTracker();
+    rejected.callCount = 1;
+    rejected.mutationOutcome = "rejected";
 
-    expect(classifyCommitState(tracker)).toBe(
+    expect(classifyCommitState(rejected)).toBe(
+      "uncommitted",
+    );
+
+    const notDispatched = createCommitTracker();
+    notDispatched.callCount = 1;
+    notDispatched.mutationOutcome = "not-dispatched";
+
+    expect(classifyCommitState(notDispatched)).toBe(
       "uncommitted",
     );
   });
 
-  it("refuses to guess committed or uncommitted for an indeterminate tracker state", () => {
-    const stuckInFlight = createCommitTracker();
-    stuckInFlight.callCount = 1;
-    stuckInFlight.state = "in-flight";
+  it("refuses to guess for a dispatched write without boundary proof", () => {
+    const unacknowledged = createCommitTracker();
+    unacknowledged.callCount = 1;
+    unacknowledged.mutationOutcome =
+      "dispatched-unacknowledged";
 
     expect(
-      classifyCommitState(stuckInFlight),
+      classifyCommitState(unacknowledged),
     ).toBe("unknown");
 
     const unrecognized = createCommitTracker();
     unrecognized.callCount = 1;
-    unrecognized.state = "something-else";
+    unrecognized.mutationOutcome = "something-else";
 
     expect(
       classifyCommitState(unrecognized),
@@ -155,7 +164,7 @@ describe("instrumentManualAssignmentService", () => {
 
     expect(result).toBe(assignmentResult);
     expect(tracker.callCount).toBe(1);
-    expect(tracker.state).toBe("committed");
+    expect(tracker.mutationOutcome).toBe("acknowledged");
     expect(tracker.result).toBe(
       assignmentResult,
     );
@@ -164,10 +173,43 @@ describe("instrumentManualAssignmentService", () => {
     ).toHaveBeenCalledTimes(1);
   });
 
-  it("classifies a rejected write as uncommitted and rethrows", async () => {
+  it("classifies a proven DB rejection as uncommitted and rethrows", async () => {
     const tracker = createCommitTracker();
     const failure = new Error(
       "Assignment failed.",
+    );
+    failure.propertyRuleWriteOutcome = "rejected";
+    const realService = {
+      assignTransactionToProperty:
+        vi.fn(async () => {
+          throw failure;
+        }),
+    };
+
+    const instrumented =
+      instrumentManualAssignmentService(
+        realService,
+        tracker,
+      );
+
+    await expect(
+      instrumented.assignTransactionToProperty(
+        {},
+      ),
+    ).rejects.toBe(failure);
+
+    expect(tracker.callCount).toBe(1);
+    expect(tracker.mutationOutcome).toBe("rejected");
+    expect(classifyCommitState(tracker)).toBe(
+      "uncommitted",
+    );
+    expect(tracker.error).toBe(failure);
+  });
+
+  it("classifies an unmarked rejection as UNKNOWN, never uncommitted (a rejected promise is not no-write evidence)", async () => {
+    const tracker = createCommitTracker();
+    const failure = new Error(
+      "fetch failed: response lost after dispatch",
     );
     const realService = {
       assignTransactionToProperty:
@@ -189,8 +231,52 @@ describe("instrumentManualAssignmentService", () => {
     ).rejects.toBe(failure);
 
     expect(tracker.callCount).toBe(1);
-    expect(tracker.state).toBe("uncommitted");
+    expect(tracker.mutationOutcome).toBe(
+      "dispatched-unacknowledged",
+    );
+    expect(classifyCommitState(tracker)).toBe("unknown");
     expect(tracker.error).toBe(failure);
+  });
+
+  it("recovers a committed result when the boundary acknowledged the write but a downstream fault threw", async () => {
+    const tracker = createCommitTracker();
+    const failure = new Error(
+      "row conversion failed after acknowledgement",
+    );
+    failure.propertyRuleWriteOutcome = "acknowledged";
+    failure.acknowledgedRule = Object.freeze({
+      id: "rule-1",
+    });
+    const realService = {
+      assignTransactionToProperty:
+        vi.fn(async () => {
+          throw failure;
+        }),
+    };
+
+    const instrumented =
+      instrumentManualAssignmentService(
+        realService,
+        tracker,
+      );
+
+    await expect(
+      instrumented.assignTransactionToProperty({
+        transaction,
+        property,
+      }),
+    ).rejects.toBe(failure);
+
+    expect(tracker.mutationOutcome).toBe("acknowledged");
+    expect(classifyCommitState(tracker)).toBe(
+      "committed",
+    );
+    expect(tracker.result).toEqual({
+      transaction,
+      property,
+      rule: { id: "rule-1" },
+      reviewItem: null,
+    });
   });
 
   it("refuses a second call outright -- no fallback or retry writes a second row", async () => {
@@ -359,7 +445,7 @@ describe("dispatchManualTransactionAssignment -- fault injection: pre-dispatch",
 });
 
 describe("dispatchManualTransactionAssignment -- fault injection: service rejection", () => {
-  it("classifies a service-level rejection as uncommitted with the real error preserved", async () => {
+  it("classifies an unmarked service rejection as UNKNOWN with the real error preserved (no no-write evidence)", async () => {
     const failure = new Error(
       "Assignment failed.",
     );
@@ -383,8 +469,9 @@ describe("dispatchManualTransactionAssignment -- fault injection: service reject
         },
       );
 
-    expect(result.commitState).toBe(
-      "uncommitted",
+    expect(result.commitState).toBe("unknown");
+    expect(result.mutationOutcome).toBe(
+      "dispatched-unacknowledged",
     );
     expect(result.error).toBe(failure);
     expect(result.outcome).toBe(undefined);
@@ -395,6 +482,39 @@ describe("dispatchManualTransactionAssignment -- fault injection: service reject
         .manualAssignmentService
         .assignTransactionToProperty,
     ).toHaveBeenCalledTimes(1);
+  });
+
+  it("classifies a proven DB rejection as uncommitted with the real error preserved", async () => {
+    const failure = new Error(
+      "new row violates row-level security policy",
+    );
+    failure.propertyRuleWriteOutcome = "rejected";
+
+    const authenticatedApplication =
+      createAuthenticatedApplication({
+        assignTransactionToProperty:
+          vi.fn(async () => {
+            throw failure;
+          }),
+      });
+
+    const result =
+      await dispatchManualTransactionAssignment(
+        {
+          authenticatedApplication,
+          transaction,
+          property,
+          ownerId: "owner-1",
+          organizationId: null,
+        },
+      );
+
+    expect(result.commitState).toBe(
+      "uncommitted",
+    );
+    expect(result.mutationOutcome).toBe("rejected");
+    expect(result.error).toBe(failure);
+    expect(result.outcome).toBe(undefined);
   });
 });
 

@@ -7,7 +7,10 @@ import {
 } from "vitest";
 
 import {
+  PropertyRuleWriteAcknowledgedError,
+  PropertyRuleWriteRejectedError,
   SupabasePropertyRuleRepository,
+  propertyRuleWriteOutcomeOf,
 } from "../supabase-property-rule.repository";
 
 const query = {
@@ -190,6 +193,168 @@ describe(
         ).toBe(
           "LOWES",
         );
+      },
+    );
+
+
+    it(
+      "classifies a database error response as a proven rejection (no write)",
+      async () => {
+        const databaseError = {
+          message:
+            'new row violates row-level security policy for table "property_rules"',
+          code: "42501",
+        };
+        query.single.mockResolvedValue({
+          data: null,
+          error: databaseError,
+        });
+
+        const repository =
+          new SupabasePropertyRuleRepository(
+            supabaseClient,
+          );
+
+        const failure = await repository
+          .save({
+            id: "rule-1",
+            type: "manual",
+            property: { id: "property-1" },
+            priority: 1000,
+            ownerId: "owner-1",
+            organizationId: null,
+            enabled: true,
+            match: {
+              field: "merchantName",
+              value: "LOWES",
+              mode: "equals",
+            },
+          })
+          .catch((error: unknown) => error);
+
+        expect(failure).toBeInstanceOf(
+          PropertyRuleWriteRejectedError,
+        );
+        expect(propertyRuleWriteOutcomeOf(failure)).toBe(
+          "rejected",
+        );
+        expect(
+          (failure as PropertyRuleWriteRejectedError)
+            .databaseError,
+        ).toBe(databaseError);
+      },
+    );
+
+    it(
+      "classifies a thrown transport error as unproven (never a rejection)",
+      async () => {
+        const transportError = new TypeError(
+          "fetch failed: response lost after dispatch",
+        );
+        query.single.mockRejectedValue(transportError);
+
+        const repository =
+          new SupabasePropertyRuleRepository(
+            supabaseClient,
+          );
+
+        const failure = await repository
+          .save({
+            id: "rule-1",
+            type: "manual",
+            property: { id: "property-1" },
+            priority: 1000,
+            ownerId: "owner-1",
+            organizationId: null,
+            enabled: true,
+            match: {
+              field: "merchantName",
+              value: "LOWES",
+              mode: "equals",
+            },
+          })
+          .catch((error: unknown) => error);
+
+        expect(failure).toBe(transportError);
+        expect(
+          propertyRuleWriteOutcomeOf(failure),
+        ).toBeUndefined();
+      },
+    );
+
+    it(
+      "classifies a row-conversion fault after acknowledgement as committed, carrying the acknowledged rule",
+      async () => {
+        query.single.mockResolvedValue({
+          data: {
+            id: "rule-1",
+            type: "manual",
+            property_id: "property-1",
+            // Undecodable snapshot: conversion must fail AFTER the
+            // write was acknowledged.
+            property_snapshot: null,
+            priority: 1000,
+            owner_id: "owner-1",
+            organization_id: null,
+            enabled: true,
+            match_field: "merchantName",
+            match_value: "LOWES",
+            match_mode: "equals",
+          },
+          error: null,
+        });
+
+        const repository =
+          new SupabasePropertyRuleRepository(
+            supabaseClient,
+          );
+
+        const failure = await repository
+          .save({
+            id: "rule-1",
+            type: "manual",
+            property: {
+              id: "property-1",
+              name: "Rental 1",
+            },
+            priority: 1000,
+            ownerId: "owner-1",
+            organizationId: null,
+            enabled: true,
+            match: {
+              field: "merchantName",
+              value: "LOWES",
+              mode: "equals",
+            },
+          })
+          .catch((error: unknown) => error);
+
+        expect(failure).toBeInstanceOf(
+          PropertyRuleWriteAcknowledgedError,
+        );
+        expect(propertyRuleWriteOutcomeOf(failure)).toBe(
+          "acknowledged",
+        );
+        expect(
+          (failure as PropertyRuleWriteAcknowledgedError)
+            .acknowledgedRule,
+        ).toEqual({
+          id: "rule-1",
+          type: "manual",
+          property: {
+            id: "property-1",
+            name: "Rental 1",
+          },
+          priority: 1000,
+          ownerId: "owner-1",
+          organizationId: null,
+          enabled: true,
+          match: {
+            field: "merchantName",
+            value: "LOWES",
+            mode: "equals",
+          },
+        });
       },
     );
 

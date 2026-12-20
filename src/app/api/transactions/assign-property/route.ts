@@ -130,10 +130,19 @@ export async function POST(request: Request) {
       error,
     );
 
+    // Legacy pre-write contract: a proven database rejection returns
+    // the generic failure message, exactly as the unwired route did
+    // (the raw PostgREST error object is not an Error instance, so the
+    // legacy catch fell back to the generic text). The repository now
+    // wraps rejections in a typed error carrying the database detail
+    // for logs; the response body stays byte-identical.
     const message =
-      error instanceof Error
-        ? error.message
-        : "Unable to assign transaction to property.";
+      (error as { propertyRuleWriteOutcome?: unknown })
+        ?.propertyRuleWriteOutcome === "rejected"
+        ? "Unable to assign transaction to property."
+        : error instanceof Error
+          ? error.message
+          : "Unable to assign transaction to property.";
 
     return NextResponse.json(
       {

@@ -344,10 +344,72 @@ describe(
       async () => {
         configureAuthenticatedRequest();
 
+        // The real service surfaces a proven database rejection as an
+        // error carrying the repository's no-write outcome marker;
+        // only that proven-uncommitted rejection keeps the legacy
+        // failure contract (500 + generic message, byte-identical to
+        // the unwired route). An unmarked rejection is UNKNOWN (next
+        // test).
+        const provenRejection = new Error(
+          "new row violates row-level security policy",
+        );
+        provenRejection.propertyRuleWriteOutcome =
+          "rejected";
+
+        mocks.assignTransactionToProperty
+          .mockRejectedValue(provenRejection);
+
+        const consoleError =
+          vi.spyOn(
+            console,
+            "error",
+          ).mockImplementation(
+            () => {},
+          );
+
+        const response =
+          await POST(
+            new Request(
+              "http://localhost/api/transactions/assign-property",
+              {
+                method:
+                  "POST",
+                body:
+                  JSON.stringify({
+                    transaction,
+                    property,
+                  }),
+              },
+            ),
+          );
+
+        expect(
+          response.status,
+        ).toBe(500);
+
+        await expect(
+          response.json(),
+        ).resolves.toEqual({
+          error:
+            "Unable to assign transaction to property.",
+        });
+
+        consoleError.mockRestore();
+      },
+    );
+
+    it(
+      "returns the do-not-retry 500 when the write outcome is unproven",
+      async () => {
+        configureAuthenticatedRequest();
+
+        // An unmarked rejection (e.g. a transport failure after
+        // dispatch) carries no no-write evidence: the write may have
+        // been applied, so the response must say so.
         mocks.assignTransactionToProperty
           .mockRejectedValue(
             new Error(
-              "Assignment failed.",
+              "fetch failed: response lost after dispatch",
             ),
           );
 
@@ -383,7 +445,7 @@ describe(
           response.json(),
         ).resolves.toEqual({
           error:
-            "Assignment failed.",
+            "Transaction assignment result could not be determined. Do not retry; check existing property rules before resubmitting.",
         });
 
         consoleError.mockRestore();
