@@ -69,10 +69,32 @@ const property = Object.freeze({
 function configureAuthenticatedRequest() {
   mocks.getForgeApplicationSuite
     .mockResolvedValue({
+      // forge-os's registerAuthenticatedBusinessManagers composes
+      // FinancialManager alongside TransactionReviewManager from the same
+      // forgeApplicationSuite the real createForgeApplicationSuite always
+      // builds (see src/infrastructure/composition/createForgeApplicationSuite.js),
+      // so this fixture must mirror that full production shape, not just
+      // the slice of it this route itself reads.
+      financialApplicationSuite: {
+        financialOperationsApplication: {
+          buildFinancialOperations:
+            async () => ({
+              type:
+                "financial-operations",
+              actions: [],
+            }),
+        },
+      },
       transactionReviewApplicationSuite: {
         manualAssignmentService: {
           assignTransactionToProperty:
             mocks.assignTransactionToProperty,
+        },
+        bulkAssignmentService: {
+          assignTransactionsToProperty:
+            async () => ({
+              assignedCount: 0,
+            }),
         },
       },
     });
