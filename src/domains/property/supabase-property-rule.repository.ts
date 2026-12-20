@@ -11,27 +11,37 @@ type SupabaseClientLike = Readonly<{
   from(table: string): any;
 }>;
 
-// Mutation-outcome contract (FORGE OS slice 1 fix round 1, P1-A).
+// Mutation-outcome contract (FORGE OS slice 1 fix round 1, P1-A;
+// status-aware rejection added in fix round 2).
 //
 // A rejected promise from save() is NOT by itself evidence about whether
 // the write landed. The repository therefore classifies every save()
 // failure at the mutation boundary, where the evidence actually exists:
 //
-// - "rejected": the database returned an error response (RLS denial,
-//   constraint violation, ...). The statement was refused/rolled back —
-//   positive evidence of no write.
-// - "acknowledged": the database acknowledged the write (a row came
-//   back) but converting that row into a domain rule failed. The write
-//   IS committed; the error carries the acknowledged rule so callers can
-//   report the committed outcome truthfully instead of a failure.
+// - "rejected": the full PostgREST response carries positive
+//   noncommit evidence — a real HTTP error status (400–599) AND a
+//   database-originated Postgres SQLSTATE whose semantics prove the
+//   statement was refused/rolled back (RLS 42501, constraint
+//   violations, transaction rollback, ...). Only then is "no write"
+//   a proven fact.
+// - "acknowledged": the database acknowledged the write (a 2xx
+//   response carrying the written row) but converting that row into
+//   a domain rule failed. The write IS committed; the error carries
+//   the acknowledged rule so callers can report the committed
+//   outcome truthfully instead of a failure.
 // - "not-dispatched": the failure happened before the mutation was sent
 //   (pure input construction in the management service). No write was
 //   attempted.
-// - anything else (a thrown transport error after dispatch, an
-//   undecodable response, ...): the outcome is genuinely unknown — the
-//   write may have been applied with the acknowledgement lost. Such
-//   errors are rethrown unmarked and callers must classify them UNKNOWN,
-//   never uncommitted.
+// - anything else: the outcome is genuinely unknown — the write may
+//   have been applied with the acknowledgement lost. This includes
+//   the installed postgrest-js builder's resolved status-0 error
+//   objects (empty code) on transport failure, ambiguous
+//   intermediary/gateway errors, PostgREST codes that do not prove
+//   rollback (e.g. PGRST116 on a returning write), connection-class
+//   and statement-completion-unknown SQLSTATEs, invalid or
+//   undecodable responses, and thrown transport errors. Such
+//   failures are thrown unmarked and callers must classify them
+//   UNKNOWN, never uncommitted, and never retry after dispatch.
 //
 // Consumers read the outcome from the `propertyRuleWriteOutcome` marker
 // (duck-typed so the forge-os dispatch layer needs no domain import) or
@@ -106,6 +116,164 @@ export function propertyRuleWriteOutcomeOf(
     : undefined;
 }
 
+// --- Status-aware response classification (FR2) ---------------------------
+
+type PostgrestWriteResponse = Readonly<{
+  data?: unknown;
+  error?: unknown;
+  status?: unknown;
+  statusText?: unknown;
+}>;
+
+function isRecord(
+  value: unknown,
+): value is Record<string, unknown> {
+  return (
+    value != null &&
+    typeof value === "object" &&
+    !Array.isArray(value)
+  );
+}
+
+// Postgres SQLSTATE classes whose error semantics prove the statement
+// did not commit: the database refused or rolled back the statement
+// itself (data/integrity/authorization/syntax/transaction-rollback
+// classes, plus pre-execution specification errors). Deliberately
+// excluded — outcome unproven, classify UNKNOWN:
+// - class 08 (connection exception, incl. 08007 transaction
+//   resolution unknown): the connection may have died after commit;
+// - 40003 (statement_completion_unknown): unknown by definition;
+// - operator-intervention shutdown codes (57P01/57P02/57P03): the
+//   session may have been terminated around the commit boundary
+//   (57014 query_canceled alone is a proven rollback);
+// - class 58 (system/IO error) and XX (internal error): not safe
+//   rollback proof at the commit boundary;
+// - PostgREST PGRST* codes: transport/request-layer outcomes (e.g.
+//   PGRST116 on a returning write) do not prove rollback.
+const POSITIVE_NONCOMMIT_SQLSTATE_CLASSES = new Set([
+  "0A", // feature not supported
+  "0B", // invalid transaction initiation
+  "0F", // locator exception
+  "0L", // invalid grantor
+  "0P", // invalid role specification
+  "0Z", // diagnostics exception
+  "20", // case not found
+  "21", // cardinality violation
+  "22", // data exception
+  "23", // integrity constraint violation
+  "24", // invalid cursor state
+  "25", // invalid transaction state
+  "26", // invalid SQL statement name
+  "27", // triggered data change violation
+  "28", // invalid authorization specification
+  "2B", // dependent privilege descriptors still exist
+  "2D", // invalid transaction termination
+  "2F", // SQL routine exception
+  "34", // invalid cursor name
+  "38", // external routine exception
+  "39", // external routine invocation exception
+  "3B", // savepoint exception
+  "3D", // invalid catalog name
+  "3F", // invalid schema name
+  "40", // transaction rollback (40003 excluded below)
+  "42", // syntax error / access rule violation (incl. 42501 RLS)
+  "44", // with check option violation
+  "53", // insufficient resources
+  "54", // program limit exceeded
+  "55", // object not in prerequisite state
+  "72", // snapshot too old
+  "F0", // configuration file error
+  "HV", // foreign data wrapper error
+  "P0", // PL/pgSQL error
+]);
+
+const NONCOMMIT_EXCLUDED_SQLSTATES = new Set([
+  "40003", // statement_completion_unknown
+]);
+
+// Positive DB/PostgREST noncommit evidence requires BOTH a real HTTP
+// error status from PostgREST AND a database-originated SQLSTATE
+// with rollback semantics. A returned error object alone — status 0,
+// an empty code, a gateway body, a malformed payload — proves
+// nothing about whether the write landed.
+function hasPositiveDatabaseNoncommitEvidence(
+  response: PostgrestWriteResponse,
+): boolean {
+  const { error, status } = response;
+  if (!isRecord(error)) {
+    return false;
+  }
+  if (
+    typeof status !== "number" ||
+    !Number.isInteger(status) ||
+    status < 400 ||
+    status > 599
+  ) {
+    return false;
+  }
+  const { code, message, details, hint } = error;
+  if (
+    typeof code !== "string" ||
+    typeof message !== "string" ||
+    message.length === 0
+  ) {
+    return false;
+  }
+  for (const field of [details, hint]) {
+    if (
+      field !== undefined &&
+      field !== null &&
+      typeof field !== "string"
+    ) {
+      return false;
+    }
+  }
+  const sqlstate = code.trim().toUpperCase();
+  if (!/^[0-9A-Z]{5}$/.test(sqlstate)) {
+    return false;
+  }
+  if (NONCOMMIT_EXCLUDED_SQLSTATES.has(sqlstate)) {
+    return false;
+  }
+  if (sqlstate === "57014") {
+    // query_canceled: the statement was rolled back.
+    return true;
+  }
+  return POSITIVE_NONCOMMIT_SQLSTATE_CLASSES.has(
+    sqlstate.slice(0, 2),
+  );
+}
+
+function isSuccessStatus(status: unknown): boolean {
+  return (
+    typeof status === "number" &&
+    Number.isInteger(status) &&
+    status >= 200 &&
+    status <= 299
+  );
+}
+
+// Unmarked on purpose: no propertyRuleWriteOutcome marker, so every
+// consumer classifies the dispatched write UNKNOWN (do-not-retry),
+// never uncommitted and never committed.
+function unknownWriteOutcomeError(
+  response: unknown,
+): Error {
+  const databaseError = isRecord(response)
+    ? response.error
+    : undefined;
+  const message =
+    isRecord(databaseError) &&
+    typeof databaseError.message === "string" &&
+    databaseError.message.length > 0
+      ? databaseError.message
+      : "Property rule write outcome could not be determined from the database response.";
+  const unknown = new Error(message);
+  unknown.name = "PropertyRuleWriteOutcomeUnknownError";
+  unknown.cause = databaseError ?? response;
+  return unknown;
+}
+
 type PropertyRuleRow = Readonly<{
   id: string;
   type: PropertyResolutionRuleType;
@@ -143,16 +311,44 @@ export class SupabasePropertyRuleRepository
     // A thrown error here is a transport failure after dispatch: the
     // write may or may not have been applied, so it propagates unmarked
     // (unknown outcome) rather than being dressed up as a rejection.
-    const { data, error } = await this.supabaseClient
-      .from("property_rules")
-      .upsert(row)
-      .select("*")
-      .single();
+    const response: PostgrestWriteResponse =
+      await this.supabaseClient
+        .from("property_rules")
+        .upsert(row)
+        .select("*")
+        .single();
+
+    return this.acknowledgedRuleFromResponse(response, rule);
+  }
+
+  // Classifies one write response at the mutation boundary:
+  // - error + positive DB noncommit evidence -> rejected (proven
+  //   rollback; the legacy failure contract applies);
+  // - error without that evidence (status 0, gateway, invalid) ->
+  //   unmarked UNKNOWN;
+  // - 2xx carrying the written row -> convert it; a conversion fault
+  //   is an acknowledged (committed) write, never a failure;
+  // - 2xx without a row object -> invalid response, UNKNOWN (no
+  //   acknowledgement was actually received).
+  private acknowledgedRuleFromResponse(
+    response: PostgrestWriteResponse,
+    rule: PropertyResolutionRule,
+  ): PropertyResolutionRule {
+    if (!isRecord(response)) {
+      throw unknownWriteOutcomeError(response);
+    }
+
+    const { data, error, status } = response;
 
     if (error) {
-      // The database answered with a refusal: positive evidence the
-      // statement did not commit.
-      throw new PropertyRuleWriteRejectedError(error);
+      if (hasPositiveDatabaseNoncommitEvidence(response)) {
+        throw new PropertyRuleWriteRejectedError(error);
+      }
+      throw unknownWriteOutcomeError(response);
+    }
+
+    if (!isSuccessStatus(status) || !isRecord(data)) {
+      throw unknownWriteOutcomeError(response);
     }
 
     try {
@@ -178,16 +374,40 @@ export class SupabasePropertyRuleRepository
 
     const rows = rules.map((rule) => this.toRow(rule));
 
-    const { data, error } = await this.supabaseClient
-      .from("property_rules")
-      .upsert(rows)
-      .select("*");
+    const response: PostgrestWriteResponse =
+      await this.supabaseClient
+        .from("property_rules")
+        .upsert(rows)
+        .select("*");
+
+    if (!isRecord(response)) {
+      throw unknownWriteOutcomeError(response);
+    }
+
+    const { data, error, status } = response;
 
     if (error) {
-      throw new PropertyRuleWriteRejectedError(error);
+      if (hasPositiveDatabaseNoncommitEvidence(response)) {
+        throw new PropertyRuleWriteRejectedError(error);
+      }
+      throw unknownWriteOutcomeError(response);
+    }
+
+    // An acknowledgement that does not carry exactly the written
+    // rows cannot prove which writes landed: UNKNOWN, never a
+    // partial success claim.
+    if (
+      !isSuccessStatus(status) ||
+      !Array.isArray(data) ||
+      data.length !== rules.length
+    ) {
+      throw unknownWriteOutcomeError(response);
     }
 
     return (data as PropertyRuleRow[]).map((row, index) => {
+      if (!isRecord(row)) {
+        throw unknownWriteOutcomeError(response);
+      }
       try {
         return this.toAcknowledgedRule(row);
       } catch (conversionError) {
