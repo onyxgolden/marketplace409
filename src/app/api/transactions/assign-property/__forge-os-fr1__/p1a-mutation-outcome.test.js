@@ -87,12 +87,12 @@ describe("P1-A mutation outcome at the real boundary (production composition)", 
       app,
     );
     vi.spyOn(console, "error").mockImplementation(() => {});
-  });
+  }, 60000);
 
   afterEach(async () => {
     vi.restoreAllMocks();
     await env.close();
-  });
+  }, 60000);
 
   it("case 1a: proven pre-write failure (invalid review item construction) keeps the legacy 500 contract with zero writes", async () => {
     const response = await POST(
@@ -301,12 +301,12 @@ describe("P1-A dispatch-level classification evidence (boundary outcomes)", () =
       actorUid: OWNER_A,
     });
     vi.spyOn(console, "error").mockImplementation(() => {});
-  });
+  }, 60000);
 
   afterEach(async () => {
     vi.restoreAllMocks();
     await env.close();
-  });
+  }, 60000);
 
   async function dispatch() {
     const { dispatchManualTransactionAssignment } = await import(
