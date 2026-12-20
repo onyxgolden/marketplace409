@@ -108,6 +108,8 @@ describe(
           },
           error:
             null,
+          status: 201,
+          statusText: "Created",
         });
 
         const repository =
@@ -208,6 +210,8 @@ describe(
         query.single.mockResolvedValue({
           data: null,
           error: databaseError,
+          status: 403,
+          statusText: "Forbidden",
         });
 
         const repository =
@@ -242,6 +246,297 @@ describe(
           (failure as PropertyRuleWriteRejectedError)
             .databaseError,
         ).toBe(databaseError);
+      },
+    );
+
+    // FR2 (P1-A residual): the installed postgrest-js builder resolves
+    // an error object with status 0 / empty code when fetch fails on
+    // the non-idempotent upsert. That shape is NOT positive evidence
+    // of rollback — the write may have committed with the
+    // acknowledgement lost — so it must never classify rejected.
+    it.each([
+      [
+        "resolved status-0 transport failure (empty code)",
+        {
+          data: null,
+          error: {
+            message: "TypeError: fetch failed",
+            details: "",
+            hint: "",
+            code: "",
+          },
+          status: 0,
+          statusText: "",
+        },
+      ],
+      [
+        "ambiguous gateway response (502, no database code)",
+        {
+          data: null,
+          error: { message: "Bad Gateway" },
+          status: 502,
+          statusText: "Bad Gateway",
+        },
+      ],
+      [
+        "PostgREST singular-response error (PGRST116 is not rollback proof for a returning write)",
+        {
+          data: null,
+          error: {
+            message:
+              "JSON object requested, multiple (or no) rows returned",
+            details: "Results contain 0 rows",
+            hint: null,
+            code: "PGRST116",
+          },
+          status: 406,
+          statusText: "Not Acceptable",
+        },
+      ],
+      [
+        "statement_completion_unknown (SQLSTATE 40003)",
+        {
+          data: null,
+          error: {
+            message: "statement completion unknown",
+            details: null,
+            hint: null,
+            code: "40003",
+          },
+          status: 500,
+          statusText: "Internal Server Error",
+        },
+      ],
+      [
+        "connection-class SQLSTATE (08006 connection_failure)",
+        {
+          data: null,
+          error: {
+            message: "connection failure",
+            details: null,
+            hint: null,
+            code: "08006",
+          },
+          status: 500,
+          statusText: "Internal Server Error",
+        },
+      ],
+      [
+        "undecodable success body (201 with a non-database error)",
+        {
+          data: null,
+          error: { message: "not-json" },
+          status: 201,
+          statusText: "Created",
+        },
+      ],
+      [
+        "database-shaped error without a real HTTP status",
+        {
+          data: null,
+          error: {
+            message:
+              'new row violates row-level security policy for table "property_rules"',
+            code: "42501",
+          },
+          status: 0,
+          statusText: "",
+        },
+      ],
+    ])(
+      "classifies %s as unproven (never a rejection)",
+      async (_label, response) => {
+        query.single.mockResolvedValue(response);
+
+        const repository =
+          new SupabasePropertyRuleRepository(
+            supabaseClient,
+          );
+
+        const failure = await repository
+          .save({
+            id: "rule-1",
+            type: "manual",
+            property: { id: "property-1" },
+            priority: 1000,
+            ownerId: "owner-1",
+            organizationId: null,
+            enabled: true,
+            match: {
+              field: "merchantName",
+              value: "LOWES",
+              mode: "equals",
+            },
+          })
+          .catch((error: unknown) => error);
+
+        expect(failure).not.toBeInstanceOf(
+          PropertyRuleWriteRejectedError,
+        );
+        expect(failure).not.toBeInstanceOf(
+          PropertyRuleWriteAcknowledgedError,
+        );
+        expect(
+          propertyRuleWriteOutcomeOf(failure),
+        ).toBeUndefined();
+      },
+    );
+
+    it(
+      "classifies a constraint violation (409 + SQLSTATE 23505) as a proven rejection",
+      async () => {
+        const databaseError = {
+          message:
+            'duplicate key value violates unique constraint "property_rules_pkey"',
+          details: "Key (id)=(rule-1) already exists.",
+          hint: null,
+          code: "23505",
+        };
+        query.single.mockResolvedValue({
+          data: null,
+          error: databaseError,
+          status: 409,
+          statusText: "Conflict",
+        });
+
+        const repository =
+          new SupabasePropertyRuleRepository(
+            supabaseClient,
+          );
+
+        const failure = await repository
+          .save({
+            id: "rule-1",
+            type: "manual",
+            property: { id: "property-1" },
+            priority: 1000,
+            ownerId: "owner-1",
+            organizationId: null,
+            enabled: true,
+            match: {
+              field: "merchantName",
+              value: "LOWES",
+              mode: "equals",
+            },
+          })
+          .catch((error: unknown) => error);
+
+        expect(failure).toBeInstanceOf(
+          PropertyRuleWriteRejectedError,
+        );
+        expect(propertyRuleWriteOutcomeOf(failure)).toBe(
+          "rejected",
+        );
+      },
+    );
+
+    it(
+      "classifies a success status with no acknowledged row as unproven (invalid response, not committed)",
+      async () => {
+        query.single.mockResolvedValue({
+          data: null,
+          error: null,
+          status: 201,
+          statusText: "Created",
+        });
+
+        const repository =
+          new SupabasePropertyRuleRepository(
+            supabaseClient,
+          );
+
+        const failure = await repository
+          .save({
+            id: "rule-1",
+            type: "manual",
+            property: { id: "property-1" },
+            priority: 1000,
+            ownerId: "owner-1",
+            organizationId: null,
+            enabled: true,
+            match: {
+              field: "merchantName",
+              value: "LOWES",
+              mode: "equals",
+            },
+          })
+          .catch((error: unknown) => error);
+
+        expect(failure).not.toBeInstanceOf(
+          PropertyRuleWriteAcknowledgedError,
+        );
+        expect(
+          propertyRuleWriteOutcomeOf(failure),
+        ).toBeUndefined();
+      },
+    );
+
+    it(
+      "saveMany applies the same status-aware classification (status 0 unproven, DB error rejected)",
+      async () => {
+        const rule = {
+          id: "rule-1",
+          type: "manual" as const,
+          property: { id: "property-1" },
+          priority: 1000,
+          ownerId: "owner-1",
+          organizationId: null,
+          enabled: true,
+          match: {
+            field: "merchantName",
+            value: "LOWES",
+            mode: "equals" as const,
+          },
+        };
+        const repository =
+          new SupabasePropertyRuleRepository(
+            supabaseClient,
+          );
+
+        query.select.mockReturnValueOnce(
+          Promise.resolve({
+            data: null,
+            error: {
+              message: "TypeError: fetch failed",
+              details: "",
+              hint: "",
+              code: "",
+            },
+            status: 0,
+            statusText: "",
+          }),
+        );
+        const unknownFailure = await repository
+          .saveMany([rule])
+          .catch((error: unknown) => error);
+        expect(unknownFailure).not.toBeInstanceOf(
+          PropertyRuleWriteRejectedError,
+        );
+        expect(
+          propertyRuleWriteOutcomeOf(unknownFailure),
+        ).toBeUndefined();
+
+        query.select.mockReturnValueOnce(
+          Promise.resolve({
+            data: null,
+            error: {
+              message:
+                'new row violates row-level security policy for table "property_rules"',
+              code: "42501",
+            },
+            status: 403,
+            statusText: "Forbidden",
+          }),
+        );
+        const rejectedFailure = await repository
+          .saveMany([rule])
+          .catch((error: unknown) => error);
+        expect(rejectedFailure).toBeInstanceOf(
+          PropertyRuleWriteRejectedError,
+        );
+        expect(
+          propertyRuleWriteOutcomeOf(rejectedFailure),
+        ).toBe("rejected");
       },
     );
 
@@ -302,6 +597,8 @@ describe(
             match_mode: "equals",
           },
           error: null,
+          status: 201,
+          statusText: "Created",
         });
 
         const repository =

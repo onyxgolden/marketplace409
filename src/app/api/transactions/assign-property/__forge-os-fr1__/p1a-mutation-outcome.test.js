@@ -121,7 +121,7 @@ describe("P1-A mutation outcome at the real boundary (production composition)", 
     await expect(env.ruleRows()).resolves.toEqual([]);
   });
 
-  it("case 1b: transport failure with no DB apply still classifies UNKNOWN (the client cannot prove non-delivery)", async () => {
+  it("case 1b: pre-delivery status-0 failure still classifies UNKNOWN (the client cannot prove non-delivery)", async () => {
     app.supabaseClient.faults.preDispatchError = new TypeError(
       "fetch failed: connection refused before dispatch",
     );
@@ -131,8 +131,9 @@ describe("P1-A mutation outcome at the real boundary (production composition)", 
     );
 
     // The harness knows the query never executed; the repository only
-    // sees a thrown transport error, indistinguishable from a
-    // mid-flight failure. Conservative classification: UNKNOWN.
+    // sees the installed builder's resolved status-0 error object
+    // (empty code), indistinguishable from a lost acknowledgement.
+    // Conservative classification: UNKNOWN.
     expect(response.status).toBe(500);
     await expect(response.json()).resolves.toEqual({
       error: UNKNOWN_ERROR,
@@ -142,6 +143,12 @@ describe("P1-A mutation outcome at the real boundary (production composition)", 
     expect(
       app.supabaseClient.mutationAttempts[0].applied,
     ).toBe(false);
+    expect(
+      app.supabaseClient.mutationAttempts[0].responseStatus,
+    ).toBe(0);
+    expect(
+      app.supabaseClient.mutationAttempts[0].error.code,
+    ).toBe("");
     await expect(env.ruleRows()).resolves.toEqual([]);
   });
 
@@ -189,10 +196,13 @@ describe("P1-A mutation outcome at the real boundary (production composition)", 
     expect(
       app.supabaseClient.mutationAttempts[0].error.code,
     ).toBe("42501");
+    expect(
+      app.supabaseClient.mutationAttempts[0].responseStatus,
+    ).toBe(403);
     await expect(env.ruleRows()).resolves.toEqual([]);
   });
 
-  it("case 3: write applied then response lost classifies UNKNOWN with do-not-retry guidance, exactly one write", async () => {
+  it("case 3: write applied then acknowledgement lost (resolved status 0) classifies UNKNOWN with do-not-retry guidance, exactly one write", async () => {
     app.supabaseClient.faults.loseResponse = true;
 
     const response = await POST(
@@ -210,6 +220,12 @@ describe("P1-A mutation outcome at the real boundary (production composition)", 
     expect(
       app.supabaseClient.mutationAttempts[0].applied,
     ).toBe(true);
+    expect(
+      app.supabaseClient.mutationAttempts[0].responseStatus,
+    ).toBe(0);
+    expect(
+      app.supabaseClient.mutationAttempts[0].error.code,
+    ).toBe("");
     const rows = await env.ruleRows();
     expect(rows).toHaveLength(1);
     expect(rows[0].owner_id).toBe(OWNER_A);
@@ -348,7 +364,7 @@ describe("P1-A dispatch-level classification evidence (boundary outcomes)", () =
     await expect(env.ruleRows()).resolves.toEqual([]);
   });
 
-  it("transport throw: UNKNOWN with dispatched-unacknowledged boundary evidence", async () => {
+  it("pre-delivery status-0 failure: UNKNOWN with dispatched-unacknowledged boundary evidence", async () => {
     app.supabaseClient.faults.preDispatchError = new TypeError(
       "fetch failed: connection refused before dispatch",
     );
