@@ -9,6 +9,7 @@ import {
 } from "@/domains/transaction-review";
 import type { Property } from "@/domains/property";
 import type { Transaction } from "@/domains/transaction";
+import { dispatchManualTransactionAssignment } from "@/forge-os/managers/transaction-review/dispatchManualAssignment.js";
 
 type AssignPropertyRequestBody = Readonly<{
   transaction?: Transaction;
@@ -52,56 +53,96 @@ export async function POST(request: Request) {
       );
     }
 
-    const {
-      transactionReviewApplicationSuite,
-    } =
-      await authenticatedApplication
-        .getForgeApplicationSuite();
+    const dispatchResult =
+      await dispatchManualTransactionAssignment({
+        authenticatedApplication,
+        transaction:
+          body.transaction,
+        property:
+          body.property,
+        ownerId:
+          authenticatedApplication.user.id,
+        organizationId:
+          null,
+        reviewItem:
+          body.reviewItem
+            ? new TransactionReviewItem(
+                body.reviewItem,
+              )
+            : undefined,
+      });
 
-    const {
-      manualAssignmentService,
-    } = transactionReviewApplicationSuite;
+    if (
+      dispatchResult.commitState ===
+      "committed"
+    ) {
+      const result =
+        dispatchResult.producedOutput ??
+        {};
 
-    const result =
-      await manualAssignmentService
-        .assignTransactionToProperty({
-          transaction:
-            body.transaction,
-          property:
-            body.property,
-          ownerId:
-            authenticatedApplication.user.id,
-          organizationId:
-            null,
-          reviewItem:
-            body.reviewItem
-              ? new TransactionReviewItem(
-                  body.reviewItem,
-                )
-              : undefined,
-        });
+      if (dispatchResult.error) {
+        console.error(
+          "Manual property assignment committed but forge-os post-processing failed",
+          dispatchResult.error,
+        );
+      }
 
-    return NextResponse.json({
-      success: true,
-      transaction:
-        result.transaction,
-      property:
-        result.property,
-      rule:
-        result.rule,
-      reviewItem:
-        result.reviewItem,
-    });
+      return NextResponse.json({
+        success: true,
+        transaction:
+          result.transaction,
+        property:
+          result.property,
+        rule:
+          result.rule,
+        reviewItem:
+          result.reviewItem,
+      });
+    }
+
+    if (
+      dispatchResult.commitState ===
+      "unknown"
+    ) {
+      console.error(
+        "Manual property assignment commit state unknown",
+        dispatchResult.error,
+      );
+
+      return NextResponse.json(
+        {
+          error:
+            "Transaction assignment result could not be determined. Do not retry; check existing property rules before resubmitting.",
+        },
+        {
+          status: 500,
+        },
+      );
+    }
+
+    throw dispatchResult.error ??
+      new Error(
+        "Unable to assign transaction to property.",
+      );
   } catch (error) {
     console.error(
       "Manual property assignment error",
       error,
     );
 
+    // Legacy pre-write contract: a proven database rejection returns
+    // the generic failure message, exactly as the unwired route did
+    // (the raw PostgREST error object is not an Error instance, so the
+    // legacy catch fell back to the generic text). The repository now
+    // wraps rejections in a typed error carrying the database detail
+    // for logs; the response body stays byte-identical.
     const message =
-      error instanceof Error
-        ? error.message
-        : "Unable to assign transaction to property.";
+      (error as { propertyRuleWriteOutcome?: unknown })
+        ?.propertyRuleWriteOutcome === "rejected"
+        ? "Unable to assign transaction to property."
+        : error instanceof Error
+          ? error.message
+          : "Unable to assign transaction to property.";
 
     return NextResponse.json(
       {

@@ -2,8 +2,8 @@
   "schemaVersion": 4,
   "note": "schemaVersion 4 (row164 2026-12-19 fix-round-3, three P1s from results/chatgpt/row164-security-surface-inventory-fixround2-review-2026-12-19.md): (1) the mutation-call-name signal (hasMutationSignal) was not conservative enough on its own -- a domain/repository method outside its fixed call-name list (the property-valuations application.remove/recordManual/importSpreadsheetRows counterexample) performed a real write invisibly; unreviewedMutatingFiles is now the union of mutationSignal AND the new, naming-independent stateChangingSignal (any exported HTTP method other than GET is presumed state-changing and requires a disposition) -- 141 more route files (141 rows, none needed discriminant-splitting) added as UNKNOWN; (2) rpc-registry.json's requiresDisposition no longer subtracts a directly-callable RPC just because a classified route also calls it -- a route's own classification never establishes the RPC entry point's independent authorization contract; (3) lib/discoverRpc.mjs now computes a conservative effective-reachability model per anon/authenticated role (last explicit GRANT/REVOKE action wins, in true source order, across the full migration history, including this codebase's dynamic do-1265-foreach-format(...) grant/revoke grammar and PUBLIC-grant expansion) instead of a naive GRANT-only union with no REVOKE modeling -- unresolved privilege state (no explicit grant or revoke naming a role at all, which this project's ambient Supabase default-privilege configuration can still leave reachable) is now included, never excluded; see rpc-registry.json's own note for its resulting row count. schemaVersion 3 note (row164 2026-12-18 fix-round-2, the one remaining P1 from results/chatgpt/row164-security-surface-inventory-fixround1-rereview-2026-12-18.md, 'keyword-boundary completeness'): added a structural, naming-independent mutation-signal scan (lib/discover.mjs hasMutationSignal) that requires a disposition for any route file performing a repository/provider/RPC write whose path/tokens never matched a money keyword — 92 such files (95 rows, discriminant-split) added as UNKNOWN; see rpc-registry.json for the companion directly-callable-RPC half of the same fix (lib/discoverRpc.mjs), and migrationsRoot below for its source root. schemaVersion 2 note (row164 2026-12-18 fix round, three P1s from results/chatgpt/row164-security-surface-inventory-review-2026-12-18.md): discoveryKeywords stems fixed (financing->financ, reconcile->reconcil) and extended (receipt, transaction, settl, mandate); discovery now matches a file's PATH or its source TOKENS (identifiers/RPC-name string literals), not path alone — see tools/security-surface-inventory/README.md. pinnedAt.head is intentionally unchanged across all three fix rounds (none touches src/app/api or supabase/migrations, so the pinned subject's source is provably unmoved).",
   "pinnedAt": {
-    "head": "51ae8e703590eed5c18623a996bd67465cff0d34",
-    "tree": "1d0046c0c1dfe6588cca3ff24a91acbec540e534"
+    "head": "2720e492f1d65cc640611ce0b6aab7208651ab0b",
+    "tree": "02cbb3dfeed3f95c78f1c5e0fd47fd831f821a3b"
   },
   "discoveryKeywords": [
     "bank",
@@ -6357,7 +6357,7 @@
     {
       "opId": "TRANSACTIONS-ASSIGN-PROPERTY-POST-PENDING-REVIEW",
       "file": "src/app/api/transactions/assign-property/route.ts",
-      "fileBlob": "ab7a9589ad5cfe8063b4a77359662296f0e0c7e7",
+      "fileBlob": "56bc5d3d7b8297f37a2a8b607c1a870dd0f88be9",
       "methods": [
         "POST"
       ],
@@ -6389,7 +6389,7 @@
       },
       "providerCapabilityDependency": null,
       "classification": "UNKNOWN",
-      "classificationReason": "Newly in scope after the row164 P1-1 discovery-completeness fix (2026-12-18): the previous path-only keyword scan missed this operation; the corrected scan (fixed keyword stems + source-text/identifier token match, see lib/discover.mjs) now finds it. Not yet individually examined for step-up enforcement this fix round — classified UNKNOWN per Muse's 2026-12-11 conditions (never silently collapsed into UNPROVED/NOT_APPLICABLE/COVERED), tracked for the next classification pass."
+      "classificationReason": "FORGE OS slice 1 (PR #888) wired this route through the authenticated forge-os runtime and TransactionReviewManager (Dec 20, 2026); fix round 1 (same day) moved mutation-outcome classification to the repository boundary and preserved the legacy pre-write failure contract. The wiring changes no auth/step-up surface: same createAuthenticatedForgeApplication auth, same server-derived owner, same single property_rules write under the same RLS policies. Classification stays UNKNOWN: this operation has still not been individually examined for step-up enforcement; the wiring neither adds nor removes any step-up ceremony."
     },
     {
       "opId": "WORK-PACKAGES-IMPORT-PREVIEW-POST-PENDING-REVIEW",
