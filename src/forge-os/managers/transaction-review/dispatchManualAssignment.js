@@ -174,6 +174,12 @@ export async function dispatchManualTransactionAssignment({
   ownerId,
   organizationId = null,
   reviewItem,
+  // Test-only seam, mirroring createAuthenticatedForgeRuntime's own
+  // authenticatedApplicationFactory override: lets fault-injection tests
+  // substitute a runtime whose evidence/governance/context stage throws,
+  // while every other stage (dispatcher, registry, manager, the real
+  // instrumented service) stays real. The route never passes this.
+  createRuntime = createAuthenticatedForgeRuntime,
 }) {
   const tracker = createCommitTracker();
 
@@ -202,13 +208,11 @@ export async function dispatchManualTransactionAssignment({
 
   try {
     const { runtime } =
-      await createAuthenticatedForgeRuntime(
-        {
-          authenticatedApplicationFactory:
-            async () =>
-              wrappedAuthenticatedApplication,
-        },
-      );
+      await createRuntime({
+        authenticatedApplicationFactory:
+          async () =>
+            wrappedAuthenticatedApplication,
+      });
 
     const outcome =
       await runtime.dispatch(request);
