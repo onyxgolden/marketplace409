@@ -1,7 +1,7 @@
 //! Narration-over-capture job contract — Phase 3 Slice A.
 //!
 //! Consent-gated local narration pipeline: a presenter clones their own
-//! voice (OpenVoice V2, local iBUYPOWER GPU) to narrate a recorded
+//! voice (Chatterbox, local iBUYPOWER GPU) to narrate a recorded
 //! capture. No generated face, no cloud, no paid service in this slice.
 //!
 //! Same honest, local-first design as [`crate::ai_edit`] and
@@ -38,30 +38,39 @@ pub const NARRATION_DIR: &str = "narration";
 /// Job-type discriminator written into every narration manifest.
 pub const JOB_TYPE_NARRATE: &str = "narrate";
 
-/// Pinned first local voice-cloning model (OpenVoice V2).
-pub const MODEL_ID_OPENVOICE_V2: &str = "openvoice-v2";
-/// Pinned OpenVoice V2 checkpoint bundle.
-pub const MODEL_VERSION_V2: &str = "checkpoints_v2_0417";
-/// Pinned OpenVoice source commit.
-pub const OPENVOICE_CODE_COMMIT: &str = "74a1d147b17a8c3092dd5430504bd83ef6c7eb23";
-/// Pinned MeloTTS (OpenVoice base TTS) source commit.
-pub const MELOTTS_CODE_COMMIT: &str = "209145371cff8fc3bd60d7be902ea69cbdb7965a";
-/// SHA-256 of the checkpoints zip.
-///
-/// The deterministic zip built from the official Hugging Face repos
-/// (`myshell-ai/OpenVoice`, revision
-/// `c70fc8b939bd1d8213994ff7c88e32be39708271`, for the nine files of
-/// the `checkpoints/` tree; `myshell-ai/OpenVoiceV2`, revision
-/// `f36e7edfe1684461a8343844af60babc2efbb727`, for the six English
-/// `base_speakers/ses/` embeddings the V2 generation path loads) by
-/// `narration-sidecar/build_checkpoints_zip.py`: the fifteen files
-/// packed as `checkpoints_v2/...` with fixed timestamps, permissions,
-/// and order. The upstream S3 zip this used to come from is gone
-/// (bucket deleted); the setup script rebuilds the same bytes, so the
-/// receipt's `checkpoints_v2_zip_sha256` equals this value. Any
-/// receipt carrying a different value is not this pinned weights set.
-pub const CHECKPOINTS_ZIP_SHA256: &str =
-    "cf5ce18b3a3841d3079fc47a3cd6ec76e0b51d12da5b62d33787c63e16028020";
+/// Pinned production voice-cloning model (Chatterbox, Resemble AI, MIT).
+/// Adopted Dec 21, 2026 in place of OpenVoice V2 + MeloTTS after Jason's
+/// listen verdict (bake-off round 1 PASS; see
+/// `results/claude/pr872-engine-bakeoff-dec20.md` in the forge-ai-drop repo).
+pub const MODEL_ID_CHATTERBOX: &str = "chatterbox";
+/// Pinned `chatterbox-tts` PyPI package version.
+pub const MODEL_VERSION_CHATTERBOX: &str = "0.1.7";
+/// SHA-256 of the pinned `chatterbox-tts` 0.1.7 wheel
+/// (`chatterbox_tts-0.1.7-py3-none-any.whl`, verified from the PyPI JSON
+/// API `https://pypi.org/pypi/chatterbox-tts/0.1.7/json`) — there is no
+/// git commit to pin (chatterbox-tts ships from PyPI; the upstream
+/// `resemble-ai/chatterbox` repo was archived Aug 2026), so the `code_commit`
+/// field carries this wheel hash instead.
+pub const CHATTERBOX_CODE_WHEEL_SHA256: &str =
+    "83782500e3ad4e7c919132e9d7eb8755f29f57c5bde5ec48c655ca23a4eb113c";
+/// Chatterbox is single-stage (T3 + S3Gen): there is no separate base TTS,
+/// unlike OpenVoice's MeloTTS. `base_tts`/`base_tts_commit` are kept as
+/// schema fields (the Python runner and UI depend on the field names) but
+/// carry no base-TTS identity for this engine.
+pub const CHATTERBOX_BASE_TTS: &str = "none";
+/// SHA-256 of the five pinned Chatterbox weight files (`ve.safetensors`,
+/// `t3_cfg.safetensors`, `s3gen.safetensors`, `tokenizer.json`,
+/// `conds.pt`), downloaded from the official Hugging Face repo
+/// `ResembleAI/chatterbox` at revision
+/// `5bb1f6ee58e50c3b8d408bc82a6d3740c2db6e18` (verified 2026-12-21) and
+/// staged under `C:\forge-bridge\narration\chatterbox-weights\`. The
+/// aggregate hash is the SHA-256 of the compact JSON of the five
+/// `(filename, sha256)` pairs sorted by filename — see
+/// `narration-sidecar/narration_runner.py`'s `CHATTERBOX_WEIGHTS_FILES`
+/// for the per-file manifest this is built from. Any receipt carrying a
+/// different value is not this pinned weights set.
+pub const CHATTERBOX_WEIGHTS_SHA256: &str =
+    "55b54a9891f43ba1dec9de304df0dd2446494836c4e658635b1208fd79f3de90";
 
 /// Hard cap on narration segments accepted in one script.
 pub const MAX_SEGMENTS: usize = 1000;
@@ -1136,12 +1145,12 @@ fn failed_job_result(
         },
         outbound_requests: Vec::new(),
         model: NarrationModelReceipt {
-            model_id: MODEL_ID_OPENVOICE_V2.to_string(),
-            model_version: MODEL_VERSION_V2.to_string(),
-            code_commit: OPENVOICE_CODE_COMMIT.to_string(),
-            weights_sha256: CHECKPOINTS_ZIP_SHA256.to_string(),
-            base_tts: "melotts".to_string(),
-            base_tts_commit: MELOTTS_CODE_COMMIT.to_string(),
+            model_id: MODEL_ID_CHATTERBOX.to_string(),
+            model_version: MODEL_VERSION_CHATTERBOX.to_string(),
+            code_commit: CHATTERBOX_CODE_WHEEL_SHA256.to_string(),
+            weights_sha256: CHATTERBOX_WEIGHTS_SHA256.to_string(),
+            base_tts: CHATTERBOX_BASE_TTS.to_string(),
+            base_tts_commit: String::new(),
         },
         consent_receipt_version,
         completed_at: revoked_at.to_string(),
@@ -1374,10 +1383,10 @@ pub fn execute_revocation(
             presenter_id: presenter_id.to_string(),
             consent_receipt_version: receipt.version,
             consent_artifact_sha256: receipt.artifact_sha256.clone(),
-            model_id: MODEL_ID_OPENVOICE_V2.to_string(),
-            model_version: MODEL_VERSION_V2.to_string(),
-            model_code_commit: OPENVOICE_CODE_COMMIT.to_string(),
-            weights_sha256: CHECKPOINTS_ZIP_SHA256.to_string(),
+            model_id: MODEL_ID_CHATTERBOX.to_string(),
+            model_version: MODEL_VERSION_CHATTERBOX.to_string(),
+            model_code_commit: CHATTERBOX_CODE_WHEEL_SHA256.to_string(),
+            weights_sha256: CHATTERBOX_WEIGHTS_SHA256.to_string(),
             reference_audio_sha256: String::new(),
             preprocessing_version: String::new(),
             speaker_embedding_path: None,
@@ -1946,9 +1955,9 @@ mod tests {
             presenter_id: "tyler-welch".to_string(),
             consent_receipt_version: 1,
             consent_artifact_sha256: hex_64('a'),
-            model_id: MODEL_ID_OPENVOICE_V2.to_string(),
-            model_version: MODEL_VERSION_V2.to_string(),
-            model_code_commit: OPENVOICE_CODE_COMMIT.to_string(),
+            model_id: MODEL_ID_CHATTERBOX.to_string(),
+            model_version: MODEL_VERSION_CHATTERBOX.to_string(),
+            model_code_commit: CHATTERBOX_CODE_WHEEL_SHA256.to_string(),
             weights_sha256: hex_64('b'),
             reference_audio_sha256: hex_64('c'),
             preprocessing_version: "v1".to_string(),
@@ -1966,8 +1975,8 @@ mod tests {
         input_hashes.insert("script_sha256".to_string(), hex_64('b'));
         input_hashes.insert("reference_audio_sha256".to_string(), hex_64('c'));
         let mut model_hashes = BTreeMap::new();
-        model_hashes.insert("model_id".to_string(), MODEL_ID_OPENVOICE_V2.to_string());
-        model_hashes.insert("code_commit".to_string(), OPENVOICE_CODE_COMMIT.to_string());
+        model_hashes.insert("model_id".to_string(), MODEL_ID_CHATTERBOX.to_string());
+        model_hashes.insert("code_commit".to_string(), CHATTERBOX_CODE_WHEEL_SHA256.to_string());
         model_hashes.insert("weights_sha256".to_string(), hex_64('d'));
         RenderManifest {
             version: 1,
@@ -2191,8 +2200,8 @@ mod tests {
         let a = canonical_job_id(
             "tyler-welch",
             1,
-            MODEL_ID_OPENVOICE_V2,
-            MODEL_VERSION_V2,
+            MODEL_ID_CHATTERBOX,
+            MODEL_VERSION_CHATTERBOX,
             &hex_64('b'),
             &hex_64('a'),
             &hex_64('c'),
@@ -2200,8 +2209,8 @@ mod tests {
         let b = canonical_job_id(
             "tyler-welch",
             1,
-            MODEL_ID_OPENVOICE_V2,
-            MODEL_VERSION_V2,
+            MODEL_ID_CHATTERBOX,
+            MODEL_VERSION_CHATTERBOX,
             &hex_64('b'),
             &hex_64('a'),
             &hex_64('c'),
@@ -2215,8 +2224,8 @@ mod tests {
             canonical_job_id(
                 "josh-morgan",
                 1,
-                MODEL_ID_OPENVOICE_V2,
-                MODEL_VERSION_V2,
+                MODEL_ID_CHATTERBOX,
+                MODEL_VERSION_CHATTERBOX,
                 &hex_64('b'),
                 &hex_64('a'),
                 &hex_64('c')
@@ -2227,8 +2236,8 @@ mod tests {
             canonical_job_id(
                 "tyler-welch",
                 2,
-                MODEL_ID_OPENVOICE_V2,
-                MODEL_VERSION_V2,
+                MODEL_ID_CHATTERBOX,
+                MODEL_VERSION_CHATTERBOX,
                 &hex_64('b'),
                 &hex_64('a'),
                 &hex_64('c')
@@ -2240,7 +2249,7 @@ mod tests {
                 "tyler-welch",
                 1,
                 "other-model",
-                MODEL_VERSION_V2,
+                MODEL_VERSION_CHATTERBOX,
                 &hex_64('b'),
                 &hex_64('a'),
                 &hex_64('c')
@@ -2251,7 +2260,7 @@ mod tests {
             canonical_job_id(
                 "tyler-welch",
                 1,
-                MODEL_ID_OPENVOICE_V2,
+                MODEL_ID_CHATTERBOX,
                 "other-version",
                 &hex_64('b'),
                 &hex_64('a'),
@@ -2263,8 +2272,8 @@ mod tests {
             canonical_job_id(
                 "tyler-welch",
                 1,
-                MODEL_ID_OPENVOICE_V2,
-                MODEL_VERSION_V2,
+                MODEL_ID_CHATTERBOX,
+                MODEL_VERSION_CHATTERBOX,
                 &hex_64('d'),
                 &hex_64('a'),
                 &hex_64('c')
@@ -2275,8 +2284,8 @@ mod tests {
             canonical_job_id(
                 "tyler-welch",
                 1,
-                MODEL_ID_OPENVOICE_V2,
-                MODEL_VERSION_V2,
+                MODEL_ID_CHATTERBOX,
+                MODEL_VERSION_CHATTERBOX,
                 &hex_64('b'),
                 &hex_64('e'),
                 &hex_64('c')
@@ -2287,8 +2296,8 @@ mod tests {
             canonical_job_id(
                 "tyler-welch",
                 1,
-                MODEL_ID_OPENVOICE_V2,
-                MODEL_VERSION_V2,
+                MODEL_ID_CHATTERBOX,
+                MODEL_VERSION_CHATTERBOX,
                 &hex_64('b'),
                 &hex_64('a'),
                 &hex_64('f')
@@ -2540,8 +2549,8 @@ mod tests {
             capture_file: "capture.mp4".to_string(),
             capture_path: "library/capture.mp4".to_string(),
             capture_sha256: hex_64('a'),
-            model_id: MODEL_ID_OPENVOICE_V2.to_string(),
-            model_version: MODEL_VERSION_V2.to_string(),
+            model_id: MODEL_ID_CHATTERBOX.to_string(),
+            model_version: MODEL_VERSION_CHATTERBOX.to_string(),
             script_sha256: hex_64('b'),
             created_at: "2026-11-12T08:00:00Z".to_string(),
             status: "queued".to_string(),
@@ -2555,26 +2564,22 @@ mod tests {
 
     #[test]
     fn constants_match_the_pinned_scope() {
-        assert_eq!(MODEL_ID_OPENVOICE_V2, "openvoice-v2");
-        assert_eq!(MODEL_VERSION_V2, "checkpoints_v2_0417");
+        assert_eq!(MODEL_ID_CHATTERBOX, "chatterbox");
+        assert_eq!(MODEL_VERSION_CHATTERBOX, "0.1.7");
         assert_eq!(
-            OPENVOICE_CODE_COMMIT,
-            "74a1d147b17a8c3092dd5430504bd83ef6c7eb23"
+            CHATTERBOX_CODE_WHEEL_SHA256,
+            "83782500e3ad4e7c919132e9d7eb8755f29f57c5bde5ec48c655ca23a4eb113c"
         );
-        assert_eq!(
-            MELOTTS_CODE_COMMIT,
-            "209145371cff8fc3bd60d7be902ea69cbdb7965a"
-        );
+        assert_eq!(CHATTERBOX_BASE_TTS, "none");
         assert_eq!(MAX_SEGMENTS, 1000);
         assert_eq!(MAX_SEGMENT_TEXT_CHARS, 5000);
-        // Pinned weights hash: the deterministic checkpoints zip
-        // (Hugging Face myshell-ai/OpenVoice @ c70fc8b9... + the six
-        // English ses embeddings from myshell-ai/OpenVoiceV2 @
-        // f36e7edf...; fifteen files, fix round 3).
-        assert!(is_sha256_hex(CHECKPOINTS_ZIP_SHA256));
+        // Pinned weights hash: the five Chatterbox weight files from the
+        // official Hugging Face repo ResembleAI/chatterbox @
+        // 5bb1f6ee58e50c3b8d408bc82a6d3740c2db6e18 (verified 2026-12-21).
+        assert!(is_sha256_hex(CHATTERBOX_WEIGHTS_SHA256));
         assert_eq!(
-            CHECKPOINTS_ZIP_SHA256,
-            "cf5ce18b3a3841d3079fc47a3cd6ec76e0b51d12da5b62d33787c63e16028020"
+            CHATTERBOX_WEIGHTS_SHA256,
+            "55b54a9891f43ba1dec9de304df0dd2446494836c4e658635b1208fd79f3de90"
         );
     }
 
@@ -2658,8 +2663,8 @@ mod tests {
                     capture_file: "capture.mp4".to_string(),
                     capture_path: "library/capture.mp4".to_string(),
                     capture_sha256: hex_64('a'),
-                    model_id: MODEL_ID_OPENVOICE_V2.to_string(),
-                    model_version: MODEL_VERSION_V2.to_string(),
+                    model_id: MODEL_ID_CHATTERBOX.to_string(),
+                    model_version: MODEL_VERSION_CHATTERBOX.to_string(),
                     script_sha256: hex_64('b'),
                     created_at: "2026-11-12T08:00:00Z".to_string(),
                     status: "queued".to_string(),
@@ -3026,12 +3031,12 @@ mod tests {
                 "resources": {"peak_vram_mib": null, "peak_ram_mib": null, "gpu": "test"},
                 "outbound_requests": [],
                 "model": {
-                    "model_id": MODEL_ID_OPENVOICE_V2,
-                    "model_version": MODEL_VERSION_V2,
-                    "code_commit": OPENVOICE_CODE_COMMIT,
-                    "weights_sha256": CHECKPOINTS_ZIP_SHA256,
-                    "base_tts": "melotts",
-                    "base_tts_commit": MELOTTS_CODE_COMMIT,
+                    "model_id": MODEL_ID_CHATTERBOX,
+                    "model_version": MODEL_VERSION_CHATTERBOX,
+                    "code_commit": CHATTERBOX_CODE_WHEEL_SHA256,
+                    "weights_sha256": CHATTERBOX_WEIGHTS_SHA256,
+                    "base_tts": CHATTERBOX_BASE_TTS,
+                    "base_tts_commit": "",
                 },
                 "consent_receipt_version": 1,
                 "completed_at": "2026-11-12T09:00:00Z",
@@ -3071,8 +3076,8 @@ mod tests {
                 capture_file: "capture.mp4".to_string(),
                 capture_path: "library/capture.mp4".to_string(),
                 capture_sha256: hex_64('a'),
-                model_id: MODEL_ID_OPENVOICE_V2.to_string(),
-                model_version: MODEL_VERSION_V2.to_string(),
+                model_id: MODEL_ID_CHATTERBOX.to_string(),
+                model_version: MODEL_VERSION_CHATTERBOX.to_string(),
                 script_sha256: hex_64('b'),
                 created_at: "2026-11-12T09:00:00Z".to_string(),
                 status: "queued".to_string(),
@@ -3256,12 +3261,12 @@ mod tests {
             },
             outbound_requests: vec![],
             model: NarrationModelReceipt {
-                model_id: MODEL_ID_OPENVOICE_V2.to_string(),
-                model_version: MODEL_VERSION_V2.to_string(),
-                code_commit: OPENVOICE_CODE_COMMIT.to_string(),
+                model_id: MODEL_ID_CHATTERBOX.to_string(),
+                model_version: MODEL_VERSION_CHATTERBOX.to_string(),
+                code_commit: CHATTERBOX_CODE_WHEEL_SHA256.to_string(),
                 weights_sha256: hex_64('b'),
-                base_tts: "melotts".to_string(),
-                base_tts_commit: MELOTTS_CODE_COMMIT.to_string(),
+                base_tts: CHATTERBOX_BASE_TTS.to_string(),
+                base_tts_commit: String::new(),
             },
             consent_receipt_version: 1,
             completed_at: "2026-11-12T09:00:00Z".to_string(),
@@ -3403,8 +3408,8 @@ mod tests {
                 "reference_audio_sha256": hex_64('c'),
             },
             "model_hashes": {
-                "model_id": MODEL_ID_OPENVOICE_V2,
-                "code_commit": OPENVOICE_CODE_COMMIT,
+                "model_id": MODEL_ID_CHATTERBOX,
+                "code_commit": CHATTERBOX_CODE_WHEEL_SHA256,
                 "weights_sha256": hex_64('d'),
             },
             "ffmpeg_version": "7.1",

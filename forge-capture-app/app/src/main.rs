@@ -6114,9 +6114,9 @@ fn narration_create_job(
     let job_id = narr::canonical_job_id(
         &dto.presenter_id,
         receipt.version,
-        narr::MODEL_ID_OPENVOICE_V2,
-        narr::MODEL_VERSION_V2,
-        narr::CHECKPOINTS_ZIP_SHA256,
+        narr::MODEL_ID_CHATTERBOX,
+        narr::MODEL_VERSION_CHATTERBOX,
+        narr::CHATTERBOX_WEIGHTS_SHA256,
         &capture_sha256,
         &script_hash,
     );
@@ -6149,8 +6149,8 @@ fn narration_create_job(
         capture_file: dto.capture_file.clone(),
         capture_path: dto.capture_path.clone(),
         capture_sha256,
-        model_id: narr::MODEL_ID_OPENVOICE_V2.to_string(),
-        model_version: narr::MODEL_VERSION_V2.to_string(),
+        model_id: narr::MODEL_ID_CHATTERBOX.to_string(),
+        model_version: narr::MODEL_VERSION_CHATTERBOX.to_string(),
         script_sha256: script_hash,
         created_at: forge_capture_core::timestamp::now_utc_iso8601(),
         status: "queued".to_string(),

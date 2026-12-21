@@ -1077,11 +1077,21 @@ pub fn capture_authorization(root: &Path, presenter_id: &str) -> Result<serde_js
             enrollment.get("status")
         ));
     }
-    let embedding_path = presenter_dir.join("speaker_embedding.json");
-    let embedding_sha = if embedding_path.is_file() {
-        Some(sha256_file_hex(&embedding_path)?)
-    } else {
-        None
+    // The enrollment artifact's filename is engine-defined (OpenVoice wrote
+    // a JSON speaker embedding; Chatterbox writes a binary conditionals
+    // blob) -- read the actual relative path the enrollment record names,
+    // the same way `revocation_plan` already does, rather than hardcoding
+    // one engine's filename.
+    let embedding_sha = match enrollment.get("speaker_embedding_path").and_then(|v| v.as_str()) {
+        Some(rel) if !rel.is_empty() => {
+            let embedding_path = presenter_dir.join(rel);
+            if embedding_path.is_file() {
+                Some(sha256_file_hex(&embedding_path)?)
+            } else {
+                None
+            }
+        }
+        _ => None,
     };
     let mut scope_sorted = scope.clone();
     scope_sorted.sort();
