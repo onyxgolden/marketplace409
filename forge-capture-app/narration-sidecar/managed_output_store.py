@@ -894,10 +894,17 @@ def capture_authorization(root, presenter_id: str) -> dict:
         raise RegistryError(
             f"enrollment not active for presenter {presenter_id!r}: "
             f"{enrollment.get('status')!r}")
-    embedding_path = presenter_dir / "speaker_embedding.json"
+    # The enrollment artifact's filename is engine-defined (OpenVoice
+    # wrote a JSON speaker embedding; Chatterbox writes a binary
+    # conditionals blob) -- read the actual relative path the
+    # enrollment record names, rather than hardcoding one engine's
+    # filename.
     embedding_sha = None
-    if embedding_path.is_file():
-        embedding_sha = sha256_file(embedding_path)
+    embedding_rel = enrollment.get("speaker_embedding_path")
+    if isinstance(embedding_rel, str) and embedding_rel:
+        embedding_path = presenter_dir / embedding_rel
+        if embedding_path.is_file():
+            embedding_sha = sha256_file(embedding_path)
     return {
         "consent_receipt_version": consent.get("version"),
         "consent_artifact_sha256": expected,

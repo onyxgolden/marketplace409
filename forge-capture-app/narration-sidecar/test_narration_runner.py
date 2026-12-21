@@ -1,7 +1,7 @@
 """Tests for narration_runner.py's PPTX Slice 3 synthesis-publish gate
 (fix round 1 on PR #872's safety review).
 
-Hermetic: no torch/melo/openvoice, no real ffprobe -- ``probe_audio_duration_sec``
+Hermetic: no torch/torchaudio/chatterbox, no real ffprobe -- ``probe_audio_duration_sec``
 is monkeypatched so these tests run on any dev box. The TTS/conversion call
 chain (``synthesize_text``'s heavy-import body) is exercised separately by
 the real smoke test recorded in the fix-round receipt; these tests target
@@ -592,7 +592,7 @@ def test_synthesize_text_rejects_an_invalid_presenter_id_before_any_consent_read
 
 def test_synthesize_text_rejects_without_consent_before_any_model_import(tmp_path):
     # No consent.json at all for this presenter -- must fail at the
-    # preflight check, long before torch/melo/openvoice would be
+    # preflight check, long before torch/torchaudio/chatterbox would be
     # imported (those imports are lazy specifically so this path stays
     # import-free on a machine without the model stack).
     root = tmp_path
