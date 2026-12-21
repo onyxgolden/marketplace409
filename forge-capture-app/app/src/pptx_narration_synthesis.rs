@@ -267,11 +267,14 @@ use forge_capture_core::narration::{ConsentReceipt, VoiceEnrollment};
 /// first"). Not configurable at runtime: a different install location is
 /// a different deployment, not a setting.
 const SIDECAR_SCRIPT: &str = r"C:\forge-bridge\narration\sidecar\narration_runner.py";
-const VENV_PYTHON: &str = r"C:\forge-bridge\narration\venv\Scripts\python.exe";
+/// Chatterbox adoption (Dec 21, 2026): repointed from the retired
+/// OpenVoice V2 venv (`...\narration\venv\`, left in place but unused) to
+/// the new venv built by `tools/narration/setup-chatterbox-venv.ps1`.
+const VENV_PYTHON: &str = r"C:\forge-bridge\narration\venv-chatterbox\Scripts\python.exe";
 
-/// Cold-load (OpenVoice + MeloTTS + BERT from disk) plus generation for a
-/// short paragraph has been observed to take 20-30s on this machine (RTX
-/// 5080) per call, since every invocation is a fresh process. Bounded well
+/// Cold-load (Chatterbox weights from disk) plus generation for a short
+/// paragraph has been observed to take 20-30s on this machine (RTX 5080)
+/// per call, since every invocation is a fresh process. Bounded well
 /// above that so a slow-but-real synthesis is never mistaken for a hang;
 /// a genuinely stuck process still gets killed rather than blocking the
 /// UI forever.
