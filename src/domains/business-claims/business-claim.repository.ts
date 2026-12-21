@@ -2,14 +2,15 @@ import { supabase } from "@/lib/supabase";
 
 export class BusinessClaimRepository {
   async createClaim(payload: any) {
-    const { data, error } = await supabase
-      .from("business_claims")
-      .insert([payload])
-      .select()
-      .single();
+    // No .select() readback: business_claims reads are restricted to the
+    // claimant's session email and the admin (20261221070000), and an
+    // anonymous submission has no session to read its row back with.
+    // INSERT ... RETURNING would fail RLS even though the insert itself
+    // is allowed, so the submitted payload is the return value.
+    const { error } = await supabase.from("business_claims").insert([payload]);
 
     if (error) throw error;
-    return data;
+    return payload;
   }
 
   async getAllClaims() {

@@ -4,16 +4,25 @@ export class BusinessDeleteApplication {
   }
 
   async deleteBusiness({ businessId }) {
-    const { error } = await this.supabase
+    const { data, error } = await this.supabase
       .from("businesses")
       .delete()
-      .eq("id", businessId);
+      .eq("id", businessId)
+      .select("id");
 
     if (error) {
       return {
         ok: false,
         message: error.message || "Error deleting business",
         error,
+      };
+    }
+
+    if (!data?.length) {
+      return {
+        ok: false,
+        message:
+          "That business wasn't deleted. You may not have permission, or it no longer exists.",
       };
     }
 

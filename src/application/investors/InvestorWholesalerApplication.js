@@ -105,16 +105,25 @@ export class InvestorWholesalerApplication {
   }
 
   async updateWholesaler({ wholesalerId, form }) {
-    const { error } = await this.supabase
+    const { data, error } = await this.supabase
       .from("investor_wholesalers")
       .update(buildWholesalerPayload(form))
-      .eq("id", wholesalerId);
+      .eq("id", wholesalerId)
+      .select("id");
 
     if (error) {
       return {
         ok: false,
         message: error.message || "Error updating wholesaler contact",
         error,
+      };
+    }
+
+    if (!data?.length) {
+      return {
+        ok: false,
+        message:
+          "That change didn't save. You may not have permission to edit this contact, or it no longer exists.",
       };
     }
 
@@ -126,16 +135,25 @@ export class InvestorWholesalerApplication {
   }
 
   async deleteWholesaler(wholesalerId) {
-    const { error } = await this.supabase
+    const { data, error } = await this.supabase
       .from("investor_wholesalers")
       .delete()
-      .eq("id", wholesalerId);
+      .eq("id", wholesalerId)
+      .select("id");
 
     if (error) {
       return {
         ok: false,
         message: error.message || "Error deleting wholesaler contact",
         error,
+      };
+    }
+
+    if (!data?.length) {
+      return {
+        ok: false,
+        message:
+          "That contact wasn't deleted. You may not have permission, or it no longer exists.",
       };
     }
 

@@ -92,16 +92,25 @@ export class InvestorCashBuyerApplication {
   }
 
   async updateCashBuyer({ buyerId, form }) {
-    const { error } = await this.supabase
+    const { data, error } = await this.supabase
       .from("cash_buyers")
       .update(buildCashBuyerPayload(form))
-      .eq("id", buyerId);
+      .eq("id", buyerId)
+      .select("id");
 
     if (error) {
       return {
         ok: false,
         message: error.message || "Error updating cash buyer",
         error,
+      };
+    }
+
+    if (!data?.length) {
+      return {
+        ok: false,
+        message:
+          "That change didn't save. You may not have permission to edit this buyer, or it no longer exists.",
       };
     }
 
@@ -113,16 +122,25 @@ export class InvestorCashBuyerApplication {
   }
 
   async deleteCashBuyer(buyerId) {
-    const { error } = await this.supabase
+    const { data, error } = await this.supabase
       .from("cash_buyers")
       .update({ is_active: false })
-      .eq("id", buyerId);
+      .eq("id", buyerId)
+      .select("id");
 
     if (error) {
       return {
         ok: false,
         message: error.message || "Error removing cash buyer",
         error,
+      };
+    }
+
+    if (!data?.length) {
+      return {
+        ok: false,
+        message:
+          "That buyer wasn't removed. You may not have permission, or it no longer exists.",
       };
     }
 
