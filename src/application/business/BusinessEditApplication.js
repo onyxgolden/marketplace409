@@ -82,7 +82,7 @@ export class BusinessEditApplication {
       recordId: businessId,
     });
 
-    const { error } = await this.supabase
+    const { data, error } = await this.supabase
       .from("businesses")
       .update(
         buildBusinessUpdatePayload({
@@ -90,13 +90,22 @@ export class BusinessEditApplication {
           imageUrl: finalImageUrl,
         }),
       )
-      .eq("id", businessId);
+      .eq("id", businessId)
+      .select("id");
 
     if (error) {
       return {
         ok: false,
         message: "Error updating business",
         error,
+      };
+    }
+
+    if (!data?.length) {
+      return {
+        ok: false,
+        message:
+          "That change didn't save. You may not have permission to edit this business, or it no longer exists.",
       };
     }
 

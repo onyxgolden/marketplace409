@@ -7,9 +7,11 @@ function createSupabaseMock({
   loadError = null,
   insertError = null,
   updateError = null,
+  updateRows = [{ id: "buyer-1" }],
 } = {}) {
   const insert = vi.fn(async () => ({ error: insertError }));
-  const updateEq = vi.fn(async () => ({ error: updateError }));
+  const updateSelect = vi.fn(async () => ({ data: updateRows, error: updateError }));
+  const updateEq = vi.fn(() => ({ select: updateSelect }));
   const update = vi.fn(() => ({ eq: updateEq }));
   const single = vi.fn(async () => ({ data: loadData, error: loadError }));
   const selectEq = vi.fn(() => ({ single }));
@@ -170,6 +172,29 @@ describe("InvestorCashBuyerApplication", () => {
       redirectTo: "/investors/cash-buyers",
       message: "Cash buyer updated",
     });
+  });
+
+  it("reports failure instead of false success when an update touches zero rows", async () => {
+    const supabase = createSupabaseMock({ updateRows: [] });
+    const application = new InvestorCashBuyerApplication({ supabase });
+
+    const result = await application.updateCashBuyer({
+      buyerId: "buyer-1",
+      form: application.getInitialCashBuyerForm(),
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.message).toMatch(/didn't save/i);
+  });
+
+  it("reports failure instead of false success when a soft delete touches zero rows", async () => {
+    const supabase = createSupabaseMock({ updateRows: [] });
+    const application = new InvestorCashBuyerApplication({ supabase });
+
+    const result = await application.deleteCashBuyer("buyer-1");
+
+    expect(result.ok).toBe(false);
+    expect(result.message).toMatch(/wasn't removed/i);
   });
 
   it("soft deletes an investor cash buyer", async () => {

@@ -9,11 +9,15 @@ function createSupabaseMock({
   insertError = null,
   updateError = null,
   deleteError = null,
+  updateRows = [{ id: "property-1" }],
+  deleteRows = [{ id: "property-1" }],
 } = {}) {
   const insert = vi.fn(async () => ({ error: insertError }));
-  const updateEq = vi.fn(async () => ({ error: updateError }));
+  const updateSelect = vi.fn(async () => ({ data: updateRows, error: updateError }));
+  const updateEq = vi.fn(() => ({ select: updateSelect }));
   const update = vi.fn(() => ({ eq: updateEq }));
-  const deleteEq = vi.fn(async () => ({ error: deleteError }));
+  const deleteSelect = vi.fn(async () => ({ data: deleteRows, error: deleteError }));
+  const deleteEq = vi.fn(() => ({ select: deleteSelect }));
   const deleteFn = vi.fn(() => ({ eq: deleteEq }));
   const single = vi.fn(async () => ({ data: loadData, error: loadError }));
   const selectEq = vi.fn(() => ({ single }));
@@ -222,6 +226,34 @@ describe("InvestorPropertyApplication", () => {
       ok: true,
       redirectTo: "/investors/properties",
     });
+  });
+
+  it("reports failure instead of false success when an update touches zero rows", async () => {
+    const supabase = createSupabaseMock({ updateRows: [] });
+    const imageUploader = vi.fn(async () => "updated-image-url");
+    const application = new InvestorPropertyApplication({
+      supabase,
+      imageUploader,
+    });
+
+    const result = await application.updateProperty({
+      propertyId: "property-1",
+      form: application.getInitialPropertyForm(),
+      newImage: null,
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.message).toMatch(/didn't save/i);
+  });
+
+  it("reports failure instead of false success when a delete touches zero rows", async () => {
+    const supabase = createSupabaseMock({ deleteRows: [] });
+    const application = new InvestorPropertyApplication({ supabase });
+
+    const result = await application.deleteProperty("property-1");
+
+    expect(result.ok).toBe(false);
+    expect(result.message).toMatch(/wasn't deleted/i);
   });
 
   it("deletes an investor property", async () => {

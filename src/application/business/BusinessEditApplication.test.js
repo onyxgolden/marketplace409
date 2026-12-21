@@ -6,8 +6,10 @@ function createSupabaseMock({
   loadData = null,
   loadError = null,
   updateError = null,
+  updateRows = [{ id: "business-1" }],
 } = {}) {
-  const updateEq = vi.fn(async () => ({ error: updateError }));
+  const updateSelect = vi.fn(async () => ({ data: updateRows, error: updateError }));
+  const updateEq = vi.fn(() => ({ select: updateSelect }));
   const update = vi.fn(() => ({ eq: updateEq }));
   const single = vi.fn(async () => ({
     data: loadData,
@@ -121,6 +123,25 @@ describe("BusinessEditApplication", () => {
       message: "Business not found.",
       error: { message: "Not found" },
     });
+  });
+
+  it("reports failure instead of false success when an update touches zero rows", async () => {
+    const supabase = createSupabaseMock({ updateRows: [] });
+    const imageUploader = vi.fn(async () => "updated-image-url");
+
+    const application = new BusinessEditApplication({
+      supabase,
+      imageUploader,
+    });
+
+    const result = await application.updateBusiness({
+      businessId: "business-1",
+      form: application.getInitialBusinessEditForm(),
+      newImageFile: null,
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.message).toMatch(/didn't save/i);
   });
 
   it("updates a business after coordinating image upload", async () => {

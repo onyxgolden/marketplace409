@@ -49,20 +49,21 @@ create policy investor_properties_owner_delete
   );
 
 -- ---------------------------------------------------------------------------
--- investor_wholesalers: no owner column exists yet. Interim: updating a
--- contact requires an authenticated session, deleting one is admin-only
--- (hard delete). Public SELECT and public submission INSERT are unchanged.
--- Owner binding via a future created_by column is a follow-up slice.
+-- investor_wholesalers: no owner column exists yet, so UPDATE and DELETE
+-- are admin-only until owner binding lands (ChatGPT PR #890 verdict,
+-- bounded acceptance: fail closed now rather than ship authenticated-
+-- anyone horizontal writes). Public SELECT and public submission INSERT
+-- are unchanged; submissions are moderated by the admin writer.
 -- ---------------------------------------------------------------------------
 drop policy if exists "Anyone can update investor wholesalers" on public.investor_wholesalers;
 drop policy if exists "Anyone can delete investor wholesalers" on public.investor_wholesalers;
 
-drop policy if exists investor_wholesalers_authenticated_update on public.investor_wholesalers;
-create policy investor_wholesalers_authenticated_update
+drop policy if exists investor_wholesalers_admin_update on public.investor_wholesalers;
+create policy investor_wholesalers_admin_update
   on public.investor_wholesalers for update
   to authenticated
-  using (true)
-  with check (true);
+  using ((auth.jwt() ->> 'email') = 'jasonmorgan99@gmail.com')
+  with check ((auth.jwt() ->> 'email') = 'jasonmorgan99@gmail.com');
 
 drop policy if exists investor_wholesalers_admin_delete on public.investor_wholesalers;
 create policy investor_wholesalers_admin_delete
@@ -72,9 +73,9 @@ create policy investor_wholesalers_admin_delete
 
 -- ---------------------------------------------------------------------------
 -- cash_buyers: updating (including the soft delete via is_active = false)
--- requires an authenticated session. Public SELECT now matches its name:
--- active rows only. Authenticated callers keep full read for edit flows,
--- and the admin keeps full read for moderation.
+-- is admin-only until owner binding lands (same bounded acceptance as
+-- investor_wholesalers). Public SELECT now matches its name: active rows
+-- only. Authenticated callers keep full read; writes are the admin's.
 -- ---------------------------------------------------------------------------
 drop policy if exists "Anyone can update cash buyers" on public.cash_buyers;
 drop policy if exists "Anyone can view active cash buyers" on public.cash_buyers;
@@ -91,12 +92,12 @@ create policy cash_buyers_authenticated_select
   to authenticated
   using (true);
 
-drop policy if exists cash_buyers_authenticated_update on public.cash_buyers;
-create policy cash_buyers_authenticated_update
+drop policy if exists cash_buyers_admin_update on public.cash_buyers;
+create policy cash_buyers_admin_update
   on public.cash_buyers for update
   to authenticated
-  using (true)
-  with check (true);
+  using ((auth.jwt() ->> 'email') = 'jasonmorgan99@gmail.com')
+  with check ((auth.jwt() ->> 'email') = 'jasonmorgan99@gmail.com');
 
 -- ---------------------------------------------------------------------------
 -- businesses: remove the public UPDATE policy that voided the Jason-only

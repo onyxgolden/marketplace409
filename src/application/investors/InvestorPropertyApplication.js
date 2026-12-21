@@ -184,7 +184,7 @@ export class InvestorPropertyApplication {
       recordId: propertyId,
     });
 
-    const { error } = await this.supabase
+    const { data, error } = await this.supabase
       .from("investor_properties")
       .update(
         buildUpdatePropertyPayload({
@@ -192,13 +192,22 @@ export class InvestorPropertyApplication {
           imageUrl,
         }),
       )
-      .eq("id", propertyId);
+      .eq("id", propertyId)
+      .select("id");
 
     if (error) {
       return {
         ok: false,
         message: error.message,
         error,
+      };
+    }
+
+    if (!data?.length) {
+      return {
+        ok: false,
+        message:
+          "That change didn't save. You may not have permission to edit this property, or it no longer exists.",
       };
     }
 
@@ -209,16 +218,25 @@ export class InvestorPropertyApplication {
   }
 
   async deleteProperty(propertyId) {
-    const { error } = await this.supabase
+    const { data, error } = await this.supabase
       .from("investor_properties")
       .delete()
-      .eq("id", propertyId);
+      .eq("id", propertyId)
+      .select("id");
 
     if (error) {
       return {
         ok: false,
         message: error.message,
         error,
+      };
+    }
+
+    if (!data?.length) {
+      return {
+        ok: false,
+        message:
+          "That property wasn't deleted. You may not have permission, or it no longer exists.",
       };
     }
 

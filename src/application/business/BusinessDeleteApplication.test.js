@@ -2,9 +2,13 @@ import { describe, expect, it, vi } from "vitest";
 
 import { BusinessDeleteApplication } from "./BusinessDeleteApplication";
 
-function createSupabaseMock({ deleteError = null } = {}) {
-  const deleteEq = vi.fn(async () => ({
+function createSupabaseMock({ deleteError = null, deleteRows = [{ id: "business-1" }] } = {}) {
+  const deleteSelect = vi.fn(async () => ({
+    data: deleteRows,
     error: deleteError,
+  }));
+  const deleteEq = vi.fn(() => ({
+    select: deleteSelect,
   }));
 
   const deleteOperation = vi.fn(() => ({
@@ -52,6 +56,21 @@ describe("BusinessDeleteApplication", () => {
       reload: true,
       message: "Business deleted",
     });
+  });
+
+  it("reports failure instead of false success when a delete touches zero rows", async () => {
+    const supabase = createSupabaseMock({ deleteRows: [] });
+
+    const application = new BusinessDeleteApplication({
+      supabase,
+    });
+
+    const result = await application.deleteBusiness({
+      businessId: "business-1",
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.message).toMatch(/wasn't deleted/i);
   });
 
   it("normalizes delete failures", async () => {

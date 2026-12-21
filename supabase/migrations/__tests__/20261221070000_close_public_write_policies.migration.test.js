@@ -268,28 +268,29 @@ describe("investor_properties — owner-or-admin mutation", () => {
   });
 });
 
-describe("investor_wholesalers — authenticated edit, admin delete", () => {
+describe("investor_wholesalers — admin-only write until owner binding lands", () => {
   it("anon update and delete affect zero rows", async () => {
     await asAnon();
     expect(await query(`update investor_wholesalers set name = 'hacked' where id = '${WHOLESALER_ID}' returning id`)).toHaveLength(0);
     expect(await query(`delete from investor_wholesalers where id = '${WHOLESALER_ID}' returning id`)).toHaveLength(0);
   });
 
-  it("authenticated non-admin can update but cannot delete", async () => {
+  it("an unrelated authenticated user cannot update or delete (P1 negative)", async () => {
     await asAuthenticated();
     await asActor("member_1", "member@example.com");
-    expect(await query(`update investor_wholesalers set name = 'Wanda W.' where id = '${WHOLESALER_ID}' returning id`)).toHaveLength(1);
+    expect(await query(`update investor_wholesalers set name = 'hacked' where id = '${WHOLESALER_ID}' returning id`)).toHaveLength(0);
     expect(await query(`delete from investor_wholesalers where id = '${WHOLESALER_ID}' returning id`)).toHaveLength(0);
   });
 
-  it("admin can delete", async () => {
+  it("admin can update and delete", async () => {
     await asAuthenticated();
     await asActor("jason", "jasonmorgan99@gmail.com");
+    expect(await query(`update investor_wholesalers set name = 'Wanda W.' where id = '${WHOLESALER_ID}' returning id`)).toHaveLength(1);
     expect(await query(`delete from investor_wholesalers where id = '${WHOLESALER_ID}' returning id`)).toHaveLength(1);
   });
 });
 
-describe("cash_buyers — active-only public read, authenticated update", () => {
+describe("cash_buyers — active-only public read, admin-only write", () => {
   it("anon sees only active buyers and cannot update", async () => {
     await asAnon();
     const rows = await query(`select id from cash_buyers order by id`);
@@ -297,10 +298,17 @@ describe("cash_buyers — active-only public read, authenticated update", () => 
     expect(await query(`update cash_buyers set is_active = false where id = '${BUYER_ACTIVE_ID}' returning id`)).toHaveLength(0);
   });
 
-  it("authenticated sees all buyers and can soft-delete", async () => {
+  it("an unrelated authenticated user reads all but cannot update or soft-delete (P1 negative)", async () => {
     await asAuthenticated();
     await asActor("member_1", "member@example.com");
     expect(await query(`select id from cash_buyers`)).toHaveLength(2);
+    expect(await query(`update cash_buyers set name = 'hacked' where id = '${BUYER_ACTIVE_ID}' returning id`)).toHaveLength(0);
+    expect(await query(`update cash_buyers set is_active = false where id = '${BUYER_ACTIVE_ID}' returning id`)).toHaveLength(0);
+  });
+
+  it("admin can update and soft-delete", async () => {
+    await asAuthenticated();
+    await asActor("jason", "jasonmorgan99@gmail.com");
     expect(await query(`update cash_buyers set is_active = false where id = '${BUYER_ACTIVE_ID}' returning id`)).toHaveLength(1);
   });
 });
