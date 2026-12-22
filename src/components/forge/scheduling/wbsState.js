@@ -27,6 +27,15 @@ export function activitiesForWbsNode(board, wbsId) {
   return board.wbs.activities.filter((activity) => activity.wbsId === wbsId).sort((a, b) => a.order - b.order);
 }
 
+// Same set as activitiesForWbsNode, but the raw unified block (taskCode/label/laneId/
+// percentComplete/duration) rather than the activityViewFromBlock projection -- what
+// WbsPage.jsx's own activity rows need (they also render a block's Gantt placement, which
+// the projected view doesn't carry), and the same shape unassignedActivityBlocks already
+// returns, so one row component can render either list.
+export function blocksForWbsNode(board, wbsId) {
+  return board.blocks.filter((block) => block.wbsId === wbsId).sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0));
+}
+
 // Every block (Gantt-placed or not) that has never been filed into the WBS -- the Unassigned
 // tray's contents. This is every project activity with no WBS element yet, not just the ones
 // created from the WBS screen itself: a plain Gantt block nobody has WBS-assigned also belongs
