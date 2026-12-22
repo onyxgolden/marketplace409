@@ -344,7 +344,10 @@ describe("WBS depth limit", () => {
 describe("wbsNodeRollup", () => {
   it("returns a null/zero rollup for a node with no activities anywhere in its subtree", () => {
     const board = boardWithNode("Empty phase");
-    expect(wbsNodeRollup(board, board.wbs.nodes[0].id)).toEqual({ activityCount: 0, percentComplete: null, earliestStart: null, latestFinish: null });
+    expect(wbsNodeRollup(board, board.wbs.nodes[0].id)).toEqual({
+      activityCount: 0, percentComplete: null, earliestStart: null, latestFinish: null,
+      status: null, statusCounts: { not_started: 0, in_progress: 0, complete: 0 }, remainingDurationWeeks: null,
+    });
   });
 
   it("rolls up activities assigned directly to the node AND to its descendants", () => {
@@ -384,6 +387,48 @@ describe("wbsNodeRollup", () => {
     expect(rollup.percentComplete).toBe(18);
     expect(rollup.earliestStart).toBe("2026-03-02");
     expect(rollup.latestFinish).toBe("2026-03-06");
+  });
+
+  // Slice 4: the rollup's own status/remaining-duration are derived from the SAME per-activity
+  // percentComplete/actualStart/actualFinish this rollup already reads for its weighted %
+  // complete -- never a second, independently-maintained aggregation that could disagree.
+  it("rollup status is not_started only when every activity in the subtree is not_started", () => {
+    let board = boardWithNode("Phase 1");
+    const phase1 = board.wbs.nodes[0].id;
+    board = addActivity(board, phase1, { name: "A", durationWeeks: 2 });
+    board = addActivity(board, phase1, { name: "B", durationWeeks: 3 });
+    const rollup = wbsNodeRollup(board, phase1);
+    expect(rollup.status).toBe("not_started");
+    expect(rollup.statusCounts).toEqual({ not_started: 2, in_progress: 0, complete: 0 });
+    expect(rollup.remainingDurationWeeks).toBe(5);
+  });
+
+  it("rollup status is complete only when every activity in the subtree is complete", () => {
+    let board = boardWithNode("Phase 1");
+    const phase1 = board.wbs.nodes[0].id;
+    board = addActivity(board, phase1, { name: "A", durationWeeks: 2 });
+    board = updateActivity(board, board.wbs.activities[0].id, { percentComplete: 100 });
+    board = addActivity(board, phase1, { name: "B", durationWeeks: 3 });
+    board = updateActivity(board, board.wbs.activities.find((a) => a.name === "B").id, { percentComplete: 100 });
+    const rollup = wbsNodeRollup(board, phase1);
+    expect(rollup.status).toBe("complete");
+    expect(rollup.statusCounts).toEqual({ not_started: 0, in_progress: 0, complete: 2 });
+    expect(rollup.remainingDurationWeeks).toBe(0);
+  });
+
+  it("rollup status is in_progress for any mix that is neither all not_started nor all complete", () => {
+    let board = boardWithNode("Phase 1");
+    const phase1 = board.wbs.nodes[0].id;
+    board = addActivity(board, phase1, { name: "Done", durationWeeks: 2 });
+    board = updateActivity(board, board.wbs.activities[0].id, { percentComplete: 100 });
+    board = addActivity(board, phase1, { name: "Untouched", durationWeeks: 2 });
+    board = addActivity(board, phase1, { name: "Partial", durationWeeks: 4 });
+    board = updateActivity(board, board.wbs.activities.find((a) => a.name === "Partial").id, { percentComplete: 50 });
+    const rollup = wbsNodeRollup(board, phase1);
+    expect(rollup.status).toBe("in_progress");
+    expect(rollup.statusCounts).toEqual({ not_started: 1, in_progress: 1, complete: 1 });
+    // Done: 0 remaining. Untouched: 2 remaining. Partial: 4 * (1 - 0.5) = 2 remaining. Total 4.
+    expect(rollup.remainingDurationWeeks).toBe(4);
   });
 });
 

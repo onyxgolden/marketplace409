@@ -526,6 +526,10 @@ export function addBlock(state, chip, weekIdx, laneIdx) {
     // board-sourced only once a block is WBS-assigned (see the sync migration's comment).
     wbsId: null,
     percentComplete: 0,
+    // Slice 4 (progress fields): null means "not set" -- same convention as wbsId. Backfilled
+    // onto every older block by hydrateBoardState for a board saved before this slice existed.
+    actualStart: null,
+    actualFinish: null,
   });
   return Object.freeze({
     ...state, nextId: state.nextId + 1, nextTaskNumber: state.nextTaskNumber + TASK_NUMBER_STEP,
@@ -1028,10 +1032,50 @@ export function isWbsAssignedBlock(block) {
 // Projects a unified block into the legacy activity shape wbsState.js/ActivitiesPage.jsx already
 // know how to render -- `scheduled` lets a caller show "placed on the Gantt" without needing to
 // know the block's own laneId/startIdx fields are the reason why.
+// --- Slice 4: progress fields (actual start/finish, status, remaining duration) --------------
+//
+// A block's displayed progress status and remaining duration are ALWAYS derived from the same
+// three raw fields (percentComplete, actualStart, actualFinish), never stored as their own
+// field, so Gantt/Activities/WBS can never show a status or remaining-duration value that
+// disagrees with the same block's own percent/actual-dates -- "never silently diverge the three
+// screens" is structural here, not a discipline every caller has to maintain by hand.
+export const ACTIVITY_STATUSES = Object.freeze(["not_started", "in_progress", "complete"]);
+export const ACTIVITY_STATUS_LABELS = Object.freeze({
+  not_started: "Not Started", in_progress: "In Progress", complete: "Complete",
+});
+
+// An entered actual finish date (or 100%) always wins even when percentComplete wasn't also
+// bumped to 100 -- a user who fills in an actual finish date clearly means "this is done," and a
+// stale 90% left behind shouldn't contradict that. A milestone has no duration to be "in
+// progress" through, so it only ever reads not-started or complete.
+export function deriveActivityStatus({ percentComplete, actualStart, actualFinish } = {}) {
+  const pct = Number(percentComplete) || 0;
+  if (actualFinish || pct >= 100) return "complete";
+  if (actualStart || pct > 0) return "in_progress";
+  return "not_started";
+}
+
+// Remaining duration in the same unit as `duration` (weeks) -- the portion of the activity's
+// CURRENT duration not yet performed. Always 0 once actualFinish is set, regardless of what
+// percentComplete says (same actual-finish-wins rule as deriveActivityStatus, for the same
+// reason). A milestone has no duration to remain. INFERRED, not from a supplied screenshot:
+// remaining = duration * (1 - percent/100) -- this build has no separate "original/at-completion
+// duration" field (a real P6 field) to compute remaining duration against instead, documented
+// here rather than silently assumed.
+export function remainingDurationWeeks(block) {
+  if (block.milestone) return 0;
+  if (deriveActivityStatus(block) === "complete") return 0;
+  const pct = Math.max(0, Math.min(100, Number(block.percentComplete) || 0));
+  const duration = Math.max(0, Number(block.duration) || 0);
+  return Math.round(duration * (1 - pct / 100) * 10) / 10;
+}
+
 export function activityViewFromBlock(block) {
   return Object.freeze({
     id: block.id, code: block.taskCode, wbsId: block.wbsId, name: block.label,
     durationWeeks: block.milestone ? 0 : block.duration, percentComplete: block.percentComplete ?? 0,
+    actualStart: block.actualStart ?? null, actualFinish: block.actualFinish ?? null,
+    status: deriveActivityStatus(block), remainingDurationWeeks: remainingDurationWeeks(block),
     order: block.sortOrder ?? 0, scheduled: isPlacedBlock(block),
   });
 }
@@ -1062,6 +1106,7 @@ export function migrateLegacyWbsActivitiesIntoBlocks(board) {
       id: activity.id, taskCode: activity.code, label: activity.name, category: WBS_ACTIVITY_CATEGORY,
       milestone: false, duration: Math.max(1, activity.durationWeeks || 1), startIdx: 0,
       laneId: null, wbsId: activity.wbsId, percentComplete: activity.percentComplete ?? 0,
+      actualStart: activity.actualStart ?? null, actualFinish: activity.actualFinish ?? null,
       fontSize: null, textColor: null, bold: true, sortOrder: activity.order ?? 0,
     }));
   if (migratedBlocks.length === 0) return board;
@@ -1122,6 +1167,10 @@ export function hydrateBoardState(parsed) {
     // Slice 1: backfill the unified-activity fields onto any block saved before they existed.
     if (!("wbsId" in next) || !("percentComplete" in next)) {
       next = { ...next, wbsId: next.wbsId ?? null, percentComplete: next.percentComplete ?? 0 };
+    }
+    // Slice 4: backfill actual start/finish the same way, for a block saved before this slice.
+    if (!("actualStart" in next) || !("actualFinish" in next)) {
+      next = { ...next, actualStart: next.actualStart ?? null, actualFinish: next.actualFinish ?? null };
     }
     return next;
   });

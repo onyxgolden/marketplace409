@@ -79,6 +79,16 @@ function relationalBlockToUnifiedBlock(projectId, projectStartDate, block) {
     laneId: isPlaced ? stripNamespace(projectId, block.lane_id) : null,
     wbsId: block.wbs_node_id != null ? stripNamespace(projectId, block.wbs_node_id) : null,
     percentComplete: block.percent_complete ?? 0,
+    // Slice 4 (progress fields): actual_start/actual_finish already existed on schedule_blocks
+    // (the pre-existing progress-tracking PATCH route writes them -- see blocks/[taskCode]/
+    // route.js) but, unlike percent_complete, were never read back onto board.blocks at all --
+    // the Gantt drawer could only see them via board.cpm.byTaskCode, which excludes every
+    // WBS-only (unplaced) block by construction (selectGanttBlocks filters to lane_id != null).
+    // Mapping them here, the exact same way percent_complete already is, closes that gap for
+    // every block regardless of placement -- zero migration, this is a read-side fix onto
+    // columns that already exist.
+    actualStart: block.actual_start ?? null,
+    actualFinish: block.actual_finish ?? null,
     sortOrder: block.sort_order ?? 0,
     fontSize: block.font_size ?? null,
     textColor: block.text_color ?? null,
@@ -129,7 +139,9 @@ export function relationalTablesToBoard({ project, calendars = [], wbsNodes = []
         id: stripNamespace(projectId, block.id), code: block.task_code,
         wbsId: stripNamespace(projectId, block.wbs_node_id), name: block.label,
         durationWeeks: block.block_type === "milestone" ? 0 : Math.round(block.duration_days / 7),
-        percentComplete: block.percent_complete ?? 0, order: block.sort_order ?? 0,
+        percentComplete: block.percent_complete ?? 0,
+        actualStart: block.actual_start ?? null, actualFinish: block.actual_finish ?? null,
+        order: block.sort_order ?? 0,
         scheduled: block.lane_id != null,
       }))),
     }),

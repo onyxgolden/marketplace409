@@ -204,6 +204,94 @@ describe("ActivitiesPage", () => {
       expect(percentInput.value).toBe("40");
     });
 
+    // Slice 4: unlike % complete, actual start/finish ALWAYS go through the per-block PATCH
+    // route regardless of row.scheduled -- see ActivitiesPage.jsx's useActivityRowEditing
+    // comment on why the board-jsonb mutate path can't carry these two fields to the
+    // relational table at all (the whole-board PUT's sync function excludes them entirely).
+    it("edits actual start for a SCHEDULED activity through the PATCH route", async () => {
+      const { board } = buildFixtureBoard();
+      global.fetch = mockFetchFor(board);
+      mounted = mount(<ActivitiesPage projectId="p1" />);
+      await flush();
+
+      const input = tableQuery(mounted.container, '[data-scheduling-activity-actual-start-input="A1010"]');
+      await act(async () => { setInputValue(input, "2026-02-03"); });
+      await flush();
+
+      expect(global.fetch).toHaveBeenCalledWith("/api/forge/scheduling/p1/blocks/A1010", expect.objectContaining({
+        method: "PATCH", body: JSON.stringify({ actualStart: "2026-02-03" }),
+      }));
+      expect(input.value).toBe("2026-02-03");
+    });
+
+    it("edits actual finish for an UNSCHEDULED activity through the PATCH route too, not the board mutation path", async () => {
+      const { board } = buildFixtureBoard();
+      global.fetch = mockFetchFor(board);
+      mounted = mount(<ActivitiesPage projectId="p1" />);
+      await flush();
+
+      const input = tableQuery(mounted.container, '[data-scheduling-activity-actual-finish-input="A1030"]');
+      await act(async () => { setInputValue(input, "2026-03-10"); });
+      await flush();
+
+      expect(global.fetch).toHaveBeenCalledWith("/api/forge/scheduling/p1/blocks/A1030", expect.objectContaining({
+        method: "PATCH", body: JSON.stringify({ actualFinish: "2026-03-10" }),
+      }));
+      expect(input.value).toBe("2026-03-10");
+    });
+
+    it("shows a plain-words save confirmation naming the activity (not its taskCode) after a progress-field PATCH succeeds", async () => {
+      const { board } = buildFixtureBoard();
+      global.fetch = mockFetchFor(board);
+      mounted = mount(<ActivitiesPage projectId="p1" />);
+      await flush();
+
+      const input = tableQuery(mounted.container, '[data-scheduling-activity-actual-start-input="A1010"]');
+      await act(async () => { setInputValue(input, "2026-02-03"); });
+      await flush();
+
+      const message = mounted.container.querySelector("[data-scheduling-progress-save-message]");
+      expect(message.textContent).toBe("Saved Pour footings");
+      expect(message.textContent).not.toContain("A1010");
+    });
+
+    it("shows a plain-words failure message naming the activity when the progress-field PATCH fails, and reverts the optimistic value", async () => {
+      const { board } = buildFixtureBoard();
+      global.fetch = vi.fn((url, init = {}) => {
+        const method = init.method || "GET";
+        if (method === "GET") return jsonResponse({ success: true, board, isOwner: true });
+        if (method === "PATCH") return jsonResponse({ error: "nope" }, false);
+        return jsonResponse({ success: true });
+      });
+      mounted = mount(<ActivitiesPage projectId="p1" />);
+      await flush();
+
+      const input = tableQuery(mounted.container, '[data-scheduling-activity-actual-start-input="A1010"]');
+      await act(async () => { setInputValue(input, "2026-02-03"); });
+      await flush();
+
+      const message = mounted.container.querySelector("[data-scheduling-progress-save-message]");
+      expect(message.textContent).toBe("Couldn't save Pour footings -- try again");
+    });
+
+    it("shows a derived status badge and remaining duration that update immediately after a percent-complete edit, with no separate field to set them directly", async () => {
+      const { board } = buildFixtureBoard();
+      global.fetch = mockFetchFor(board);
+      mounted = mount(<ActivitiesPage projectId="p1" />);
+      await flush();
+
+      // A1020 (Framing, unscheduled progress at 0%, 3wk duration) starts not_started.
+      expect(tableQuery(mounted.container, '[data-scheduling-activity-progress-status="A1020"]').textContent).toBe("Not Started");
+      expect(tableQuery(mounted.container, '[data-scheduling-activity-remaining="A1020"]').textContent).toBe("3");
+
+      const percentInput = tableQuery(mounted.container, '[data-scheduling-activity-percent-input="A1020"]');
+      await act(async () => { setInputValue(percentInput, "50"); });
+      await flush();
+
+      expect(tableQuery(mounted.container, '[data-scheduling-activity-progress-status="A1020"]').textContent).toBe("In Progress");
+      expect(tableQuery(mounted.container, '[data-scheduling-activity-remaining="A1020"]').textContent).toBe("1.5");
+    });
+
     it("filters the table by search text", async () => {
       const { board } = buildFixtureBoard();
       global.fetch = mockFetchFor(board);
