@@ -288,6 +288,20 @@ export const LANE_LABEL_WIDTH_PX = 170;
 export const MIN_ZOOM_PX = 50;
 export const MAX_ZOOM_PX = 160;
 
+// Phone Gantt slice 5 (2026-12-22): three discrete timescale presets for the phone's
+// button zoom ("Day"/"Week"/"Month"), derived from the existing continuous-slider bounds
+// rather than new arbitrary numbers. "Month" reuses the slider's own minimum (the most
+// zoomed-out a project can get -- roughly a month of weeks fits the ~240px timeline
+// available at 360px), "Day" reuses the slider's own maximum (wide enough that the
+// per-day calendar/blackout shading already computed for every week column -- see
+// calendarShadingRects/blackoutShadingRects -- reads as individual day bands rather than
+// a solid week block), and "Week" is the midpoint between them.
+export const PHONE_ZOOM_PRESETS = Object.freeze({
+  month: MIN_ZOOM_PX,
+  week: Math.round((MIN_ZOOM_PX + MAX_ZOOM_PX) / 2),
+  day: MAX_ZOOM_PX,
+});
+
 export const BASE_BLOCK_FONT_SIZE_PX = 11.5;
 export const MIN_BLOCK_FONT_SIZE_PX = 8;
 export const AVG_CHAR_WIDTH_RATIO = 0.58; // rough glyph width as a fraction of font-size, for bold sans-serif
