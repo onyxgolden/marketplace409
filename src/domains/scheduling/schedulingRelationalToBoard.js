@@ -58,12 +58,16 @@ function relationalLaneToBoard(projectId, lane) {
   });
 }
 
-// A row is a Gantt block when it has a lane_id (regardless of wbs_node_id -- the forward mapping
-// never sets both, but this checks the field that actually means "placed on the Gantt chart" so
-// it stays correct even if that ever changes). Hammock block_type has no board representation
-// (nothing creates one yet) and is silently excluded, not an error.
-function relationalBlockToGanttBlock(projectId, projectStartDate, block) {
+// Slice 1 (unify activity populations): every schedule_blocks row -- Gantt-placed, WBS-assigned,
+// or both -- becomes exactly ONE entry in board.blocks, carrying whichever of laneId/wbsId the
+// row actually has (null, not stripNamespace'd, when the underlying column is null). Hammock
+// block_type has no board representation (nothing creates one yet) and is silently excluded, not
+// an error. board.wbs.activities is derived from this same array by schedulingBoardState.js's
+// deriveWbsActivitiesView once relationalTablesToBoard hands off to hydrateBoardState (see the
+// GET route) -- this function itself only needs to produce the one unified list.
+function relationalBlockToUnifiedBlock(projectId, projectStartDate, block) {
   const isMilestone = block.block_type === "milestone";
+  const isPlaced = block.lane_id != null;
   return Object.freeze({
     id: stripNamespace(projectId, block.id),
     taskCode: block.task_code,
@@ -71,23 +75,14 @@ function relationalBlockToGanttBlock(projectId, projectStartDate, block) {
     category: block.category,
     milestone: isMilestone,
     duration: isMilestone ? 0 : Math.round(block.duration_days / 7),
-    startIdx: Math.round(daysBetweenISO(projectStartDate, block.start_date) / 7),
-    laneId: stripNamespace(projectId, block.lane_id),
+    startIdx: isPlaced ? Math.round(daysBetweenISO(projectStartDate, block.start_date) / 7) : 0,
+    laneId: isPlaced ? stripNamespace(projectId, block.lane_id) : null,
+    wbsId: block.wbs_node_id != null ? stripNamespace(projectId, block.wbs_node_id) : null,
+    percentComplete: block.percent_complete ?? 0,
+    sortOrder: block.sort_order ?? 0,
     fontSize: block.font_size ?? null,
     textColor: block.text_color ?? null,
     bold: block.bold ?? true,
-  });
-}
-
-function relationalBlockToActivity(projectId, block) {
-  return Object.freeze({
-    id: stripNamespace(projectId, block.id),
-    code: block.task_code,
-    wbsId: stripNamespace(projectId, block.wbs_node_id),
-    name: block.label,
-    durationWeeks: Math.round(block.duration_days / 7),
-    percentComplete: block.percent_complete ?? 0,
-    order: block.sort_order ?? 0,
   });
 }
 
@@ -105,8 +100,9 @@ export function relationalTablesToBoard({ project, calendars = [], wbsNodes = []
   const projectId = project.id;
   const metadata = project.client_metadata || {};
 
-  const ganttBlocks = blocks.filter((block) => block.lane_id != null && block.block_type !== "hammock");
-  const activityBlocks = blocks.filter((block) => block.lane_id == null && block.wbs_node_id != null);
+  // Hammock block_type still has no board representation (nothing creates one yet); every
+  // other row -- Gantt-only, WBS-only, or both -- becomes one unified board.blocks entry.
+  const unifiedBlocks = blocks.filter((block) => block.block_type !== "hammock");
 
   return Object.freeze({
     id: projectId,
@@ -119,14 +115,23 @@ export function relationalTablesToBoard({ project, calendars = [], wbsNodes = []
     categoryNames: metadata.categoryNames ?? {},
     starterChips: metadata.starterChips ?? [],
     customChips: metadata.customChips ?? [],
-    blocks: Object.freeze(ganttBlocks.map((block) => relationalBlockToGanttBlock(projectId, project.start_date, block))),
+    blocks: Object.freeze(unifiedBlocks.map((block) => relationalBlockToUnifiedBlock(projectId, project.start_date, block))),
     dependencies: Object.freeze(dependencies.map((dependency) => relationalDependencyToBoard(projectId, dependency))),
     calendars: Object.freeze(calendars.map((calendar) => relationalCalendarToBoard(projectId, calendar))),
     defaultCalendarId: project.default_calendar_id ? stripNamespace(projectId, project.default_calendar_id) : null,
     blackoutWindows: Object.freeze(blackoutWindows.map((window) => relationalBlackoutWindowToBoard(projectId, window))),
     wbs: Object.freeze({
       nodes: Object.freeze(wbsNodes.map((node) => relationalWbsNodeToBoard(projectId, node))),
-      activities: Object.freeze(activityBlocks.map((block) => relationalBlockToActivity(projectId, block))),
+      // Caller (the GET route, via hydrateBoardState -> withDerivedWbsActivities) recomputes
+      // this from the unified blocks array above as the authoritative derived mirror -- this is
+      // only a correct-in-isolation default for this function's own direct unit tests.
+      activities: Object.freeze(unifiedBlocks.filter((block) => block.wbs_node_id != null).map((block) => Object.freeze({
+        id: stripNamespace(projectId, block.id), code: block.task_code,
+        wbsId: stripNamespace(projectId, block.wbs_node_id), name: block.label,
+        durationWeeks: block.block_type === "milestone" ? 0 : Math.round(block.duration_days / 7),
+        percentComplete: block.percent_complete ?? 0, order: block.sort_order ?? 0,
+        scheduled: block.lane_id != null,
+      }))),
     }),
     nextId: project.next_id ?? 1,
     nextTaskNumber: project.next_task_number ?? 1010,

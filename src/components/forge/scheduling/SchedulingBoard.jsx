@@ -7,7 +7,7 @@ import { useStaleWhileRevalidate } from "@/hooks/useStaleWhileRevalidate";
 import {
   AVG_CHAR_WIDTH_RATIO, BASE_BLOCK_FONT_SIZE_PX, LANE_LABEL_WIDTH_PX, MAX_ZOOM_PX, MIN_ZOOM_PX, MILESTONE_COLOR, RELATIONSHIP_TYPES, ROW_HEIGHT_PX,
   TEXT_COLOR_OPTIONS, TEXT_SIZE_OPTIONS,
-  addBlackoutWindow, addBlock, addCalendar, addCustomChip, addDependency, addLane, applyImportedActivities, blackoutDayRuns,
+  addBlackoutWindow, addBlock, addCalendar, addCustomChip, addDependency, addLane, applyImportedActivities, assignBlockToWbs, blackoutDayRuns,
   blockToChip, calendarById, calendarForLane, chipsByCategory, clampIndex, colorForCategory,
   computeWeeks, dataDateOffset, dependenciesForBlock, dependencyArrowPoints, deserializeBoardState,
   deleteLane, emptyHistory, fitBlockFontSizePx, fitWeekWidthPx, laneIndexOf, linkBlocksInOrder, moveBlock,
@@ -319,6 +319,11 @@ export default function SchedulingBoard({ projectId, wbsEnabled = false }) {
   const selectedBlock = selectedBlockIds.length === 1
     ? board.blocks.find((block) => block.id === selectedBlockIds[0]) || null : null;
 
+  // Slice 1 (unify activity populations): board.blocks can now include WBS-only activities
+  // that have never been placed on the Gantt (laneId null, no real startIdx/lane). Every
+  // Gantt-rendering/positioning concern below operates on placedBlocks, not the raw array.
+  const placedBlocks = useMemo(() => board.blocks.filter((block) => block.laneId != null), [board.blocks]);
+
   // Which real week indices actually render as columns. Hiding empty weeks compresses the
   // timeline (no gap columns for weeks nothing is scheduled in) without touching any
   // block's real startIdx -- that stays real-week-indexed everywhere in `board`.
@@ -342,8 +347,8 @@ export default function SchedulingBoard({ projectId, wbsEnabled = false }) {
   const nextStartColumnByBlockId = useMemo(() => {
     if (!isCompactView) return new Map();
     const resolve = (realIdx) => columnForWeekIdx.get(realIdx) ?? realIdx;
-    return buildNextStartColumnLookup(board.blocks, resolve);
-  }, [board.blocks, columnForWeekIdx, isCompactView]);
+    return buildNextStartColumnLookup(placedBlocks, resolve);
+  }, [placedBlocks, columnForWeekIdx, isCompactView]);
 
   // Phone date labels: one per month, not one per week. At the phone floor a week
   // column is 16px but "M/D/YY" needs ~38px, so weekly labels overlap into a
@@ -437,12 +442,12 @@ export default function SchedulingBoard({ projectId, wbsEnabled = false }) {
     if (!el) return;
     let target = dataDateLineX;
     if (target == null) {
-      const firstStart = board.blocks.reduce(
+      const firstStart = placedBlocks.reduce(
         (min, block) => Math.min(min, columnForWeekIdx.get(block.startIdx) ?? block.startIdx), Infinity);
       target = Number.isFinite(firstStart) ? firstStart * weekWidth : 0;
     }
     el.scrollLeft = Math.max(0, target - el.clientWidth / 3);
-  }, [dataDateLineX, board.blocks, columnForWeekIdx, weekWidth]);
+  }, [dataDateLineX, placedBlocks, columnForWeekIdx, weekWidth]);
 
   // Runs once per project when the compact layout first has a loaded board; the
   // ref guard (not a consumed flag) survives Strict Mode's double-effect run.
@@ -1174,7 +1179,7 @@ export default function SchedulingBoard({ projectId, wbsEnabled = false }) {
                 if (measureDraggedRef.current) { measureDraggedRef.current = false; return; }
                 setMeasure(null);
               }}>
-              {board.blocks.length === 0 && (
+              {placedBlocks.length === 0 && (
                 <div className="pointer-events-none absolute top-3 left-3 rounded bg-white/85 px-2.5 py-1.5 text-xs text-slate-500">
                   Drag a block from the left panel onto the grid to place it.
                 </div>
@@ -1212,7 +1217,7 @@ export default function SchedulingBoard({ projectId, wbsEnabled = false }) {
                   );
                 })}
               </svg>
-              {board.blocks.map((block) => {
+              {placedBlocks.map((block) => {
                 const selectionIndex = selectedBlockIds.indexOf(block.id);
                 const startColumn = resolveColumn(block.startIdx);
                 // FR1/FR2: the next activity starting after this one in the
@@ -1274,6 +1279,7 @@ export default function SchedulingBoard({ projectId, wbsEnabled = false }) {
           onSelectBlock={(id) => setSelectedBlockIds([id])}
           progress={{ ...board.cpm?.byTaskCode?.[selectedBlock.taskCode], ...progressOverrides[selectedBlock.taskCode] }}
           onUpdateProgress={(patch) => updateBlockProgress(selectedBlock.taskCode, patch)}
+          onAssignWbs={(wbsId) => commitBoard((current) => assignBlockToWbs(current, selectedBlock.id, wbsId))}
           projectId={projectId} isOwner={isOwner} resources={resources} costAccounts={costAccounts} />
         )
       )}
@@ -1659,7 +1665,14 @@ function SelectionOrderBadge({ order }) {
   );
 }
 
-function DependencyDrawer({ board, block, onClose, onAddDependency, onRemoveDependency, onChangeDuration, onSelectBlock, progress, onUpdateProgress, projectId, isOwner, resources, costAccounts }) {
+// Flat, depth-prefixed WBS node list for the assignment dropdown below -- same flattening
+// ActivitiesPage.jsx already does locally for its own WBS-element select.
+function flattenWbsNodesForSelect(nodes, parentId = null, depth = 0) {
+  return nodes.filter((node) => node.parentId === parentId).sort((a, b) => a.order - b.order)
+    .flatMap((node) => [{ id: node.id, name: node.name, depth }, ...flattenWbsNodesForSelect(nodes, node.id, depth + 1)]);
+}
+
+function DependencyDrawer({ board, block, onClose, onAddDependency, onRemoveDependency, onChangeDuration, onSelectBlock, progress, onUpdateProgress, onAssignWbs, projectId, isOwner, resources, costAccounts }) {
   const [direction, setDirection] = useState("predecessor");
   const [targetId, setTargetId] = useState("");
   const [relationshipType, setRelationshipType] = useState("FS");
@@ -1738,6 +1751,22 @@ function DependencyDrawer({ board, block, onClose, onAddDependency, onRemoveDepe
           <input type="date" value={progress?.actualFinish || ""} onChange={(e) => onUpdateProgress({ actualFinish: e.target.value })}
             className="rounded border border-slate-300 px-2 py-1 text-xs" data-scheduling-actual-finish-input />
         </label>
+        {/* Slice 1 (unify activity populations): assigning a WBS element here keeps this SAME
+            block -- dates, lane, dependencies, CPM all untouched -- and makes it also appear on
+            the Activities/WBS screens. Clearing it (back to "Not WBS-assigned") removes it from
+            those screens without touching anything about its Gantt placement. */}
+        {board.wbs.nodes.length > 0 && (
+          <label className="flex items-center gap-1.5 text-xs font-bold text-slate-600">
+            WBS element
+            <select value={block.wbsId || ""} onChange={(e) => onAssignWbs(e.target.value || null)}
+              className="rounded border border-slate-300 px-2 py-1 text-xs" data-scheduling-wbs-assign-select>
+              <option value="">Not WBS-assigned</option>
+              {flattenWbsNodesForSelect(board.wbs.nodes).map((node) => (
+                <option key={node.id} value={node.id}>{"— ".repeat(node.depth)}{node.name}</option>
+              ))}
+            </select>
+          </label>
+        )}
         {progress?.earlyStart && (
           <span className="text-[10px] text-slate-400">
             CPM: {progress.earlyStart} &rarr; {progress.earlyFinish}

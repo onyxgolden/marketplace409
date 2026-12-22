@@ -106,31 +106,46 @@ export function daysBetweenISO(fromISO, toISO) {
   return Math.round((toMs - fromMs) / 86_400_000);
 }
 
+// Slice 1 (unify activity populations): board.blocks is the single population now -- a block
+// may carry laneId (Gantt placement), wbsId (WBS assignment), both, or (pre-migration legacy
+// data not yet folded in by schedulingBoardState.js's migrateLegacyWbsActivitiesIntoBlocks)
+// neither axis is forced null anymore; this emits exactly ONE row per board.blocks entry with
+// whichever of lane_id/wbs_node_id the block actually has. category "wbs" is still used for a
+// block that has never been Gantt-placed (laneId null), matching WBS_CATEGORY below, which is
+// also schedulingBoardState.js's WBS_ACTIVITY_CATEGORY -- kept as two independent constants
+// with the same literal value, not a cross-module import, since this file is intentionally
+// framework/module-independent (see the file-level comment).
 export function mapGanttBlockRows(board, { ownerId, projectId }) {
   return Object.freeze((board.blocks || []).map((block) => Object.freeze({
     owner_id: ownerId,
     id: namespacedId(projectId, block.id),
     task_code: block.taskCode,
     schedule_project_id: projectId,
-    lane_id: namespacedId(projectId, block.laneId),
-    wbs_node_id: null,
+    lane_id: block.laneId != null ? namespacedId(projectId, block.laneId) : null,
+    wbs_node_id: block.wbsId != null ? namespacedId(projectId, block.wbsId) : null,
     label: block.label,
     category: block.category,
     block_type: block.milestone ? "milestone" : "task",
-    start_date: addDaysISO(board.startDate, block.startIdx * 7),
-    duration_days: block.milestone ? 0 : block.duration * 7,
-    percent_complete: 0,
+    start_date: block.laneId != null ? addDaysISO(board.startDate, block.startIdx * 7) : null,
+    duration_days: block.milestone ? 0 : (block.duration || 1) * 7,
+    percent_complete: Number.isInteger(block.percentComplete) ? block.percentComplete : 0,
     font_size: block.fontSize ?? null,
     text_color: block.textColor ?? null,
     bold: block.bold ?? true,
-    sort_order: 0,
+    sort_order: Number.isInteger(block.sortOrder) ? block.sortOrder : 0,
     created_at: board.createdAt,
     updated_at: board.updatedAt,
   })));
 }
 
+// Backward-compat only: a board that still has NOT been through
+// migrateLegacyWbsActivitiesIntoBlocks (board.wbs.activities genuinely separate from
+// board.blocks -- shouldn't happen once every board has round-tripped through
+// hydrateBoardState at least once, but this keeps a stale/unmigrated payload mapping
+// correctly rather than silently dropping those activities).
 export function mapActivityBlockRows(board, { ownerId, projectId }) {
-  const activities = board.wbs?.activities || [];
+  const blockIds = new Set((board.blocks || []).map((block) => block.id));
+  const activities = (board.wbs?.activities || []).filter((activity) => !blockIds.has(activity.id));
   return Object.freeze(activities.map((activity) => Object.freeze({
     owner_id: ownerId,
     id: namespacedId(projectId, activity.id),

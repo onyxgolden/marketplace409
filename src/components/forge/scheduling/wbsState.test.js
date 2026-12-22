@@ -160,6 +160,60 @@ describe("addActivity / updateActivity / removeActivity", () => {
     board = removeActivity(board, board.wbs.activities[0].id);
     expect(board.wbs.activities).toHaveLength(0);
   });
+
+  describe("slice 1: an activity IS a unified block, not a separate record", () => {
+    it("addActivity creates an entry in board.blocks, not a separate board.wbs.activities array", () => {
+      let board = boardWithNode();
+      const wbsId = board.wbs.nodes[0].id;
+      board = addActivity(board, wbsId, { name: "Excavate", durationWeeks: 2 });
+      expect(board.blocks).toHaveLength(1);
+      expect(board.blocks[0]).toMatchObject({ wbsId, label: "Excavate", laneId: null, percentComplete: 0, duration: 2 });
+      // board.wbs.activities is the SAME record, projected -- same id.
+      expect(board.wbs.activities[0].id).toBe(board.blocks[0].id);
+    });
+
+    it("updateActivity's percentComplete/duration/name/code edits land on the underlying block", () => {
+      let board = boardWithNode();
+      board = addActivity(board, board.wbs.nodes[0].id, { name: "Excavate" });
+      board = updateActivity(board, board.wbs.activities[0].id, { percentComplete: 55, name: "Excavate footings" });
+      expect(board.blocks[0].percentComplete).toBe(55);
+      expect(board.blocks[0].label).toBe("Excavate footings");
+    });
+
+    it("removeActivity on a block that is ALSO Gantt-placed removes it entirely, including its dependencies", () => {
+      let board = boardWithNode();
+      const wbsId = board.wbs.nodes[0].id;
+      board = addActivity(board, wbsId, { name: "Excavate" });
+      const activityBlockId = board.wbs.activities[0].id;
+      // Simulate the unify action: this activity's block also gets a real Gantt placement.
+      board = { ...board, lanes: [{ id: "lane_1", name: "Field" }],
+        blocks: board.blocks.map((b) => (b.id === activityBlockId ? { ...b, laneId: "lane_1", startIdx: 0 } : b)) };
+      board = removeActivity(board, activityBlockId);
+      expect(board.blocks).toHaveLength(0);
+      expect(board.wbs.activities).toHaveLength(0);
+    });
+
+    it("deleteWbsNode removes the unified block entirely (both its WBS assignment and its Gantt placement), not just the WBS side", () => {
+      let board = boardWithNode();
+      const wbsId = board.wbs.nodes[0].id;
+      board = addActivity(board, wbsId, { name: "Excavate" });
+      const activityBlockId = board.wbs.activities[0].id;
+      board = { ...board, lanes: [{ id: "lane_1", name: "Field" }],
+        blocks: board.blocks.map((b) => (b.id === activityBlockId ? { ...b, laneId: "lane_1", startIdx: 0 } : b)) };
+      board = { ...board, dependencies: [] };
+      board = deleteWbsNode(board, wbsId);
+      expect(board.blocks).toHaveLength(0);
+      expect(board.wbs.activities).toHaveLength(0);
+      expect(board.wbs.nodes).toHaveLength(0);
+    });
+
+    it("WbsPage's activityCount warning (activitiesForWbsNode) still counts a unified block correctly", () => {
+      let board = boardWithNode();
+      const wbsId = board.wbs.nodes[0].id;
+      board = addActivity(board, wbsId, { name: "Excavate" });
+      expect(activitiesForWbsNode(board, wbsId)).toHaveLength(1);
+    });
+  });
 });
 
 describe("moveActivity", () => {
