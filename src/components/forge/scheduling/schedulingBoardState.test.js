@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it } from "vitest";
+import { addWbsNode, addActivity } from "./wbsState";
 import {
   BASE_BLOCK_FONT_SIZE_PX, CALENDAR_PRESETS, HISTORY_LIMIT, MIN_BLOCK_FONT_SIZE_PX, PROJECT_TEMPLATES,
-  addBlock, addBlackoutWindow, addCalendar, addCustomChip, addDependency, addLane, applyImportedActivities, blackoutDayRuns,
+  addBlock, addBlackoutWindow, addCalendar, addCustomChip, addDependency, addLane, applyImportedActivities, assignBlockToWbs, blackoutDayRuns,
   blockAnchorPoint, blockToChip, calendarById, calendarForLane, chipsByCategory, computeWeeks,
   dataDateOffset, deleteLane, defaultBoardState, dependenciesForBlock, dependencyArrowPoints,
   deserializeBoardState, emptyHistory, fitBlockFontSizePx, fitWeekWidthPx, generateProjectId, hydrateBoardState,
@@ -413,6 +414,96 @@ describe("hydrateBoardState", () => {
     const state = addBlock(defaultBoardState("schedule_project_fixed"), TASK_CHIP, 1, 1);
     const json = serializeBoardState(state);
     expect(hydrateBoardState(JSON.parse(json))).toEqual(deserializeBoardState(json));
+  });
+
+  describe("slice 1: unify activity populations (migration-on-load + dual-read)", () => {
+    it("backfills wbsId: null and percentComplete: 0 onto a block saved before those fields existed", () => {
+      const fromApi = { id: "p1", blocks: [{ id: "b1", label: "Kickoff", category: "gov", milestone: true, duration: 0, startIdx: 0, laneId: "lane_ms" }] };
+      const hydrated = hydrateBoardState(fromApi);
+      expect(hydrated.blocks[0].wbsId).toBeNull();
+      expect(hydrated.blocks[0].percentComplete).toBe(0);
+    });
+
+    it("folds a legacy, separately-stored wbs.activities entry into board.blocks on load -- the saved-board migration path", () => {
+      const fromApi = {
+        id: "p1", blocks: [],
+        wbs: { nodes: [{ id: "wbs_1", code: "1", name: "Phase 1", parentId: null, order: 0 }],
+          activities: [{ id: "activity_1", code: "A1", wbsId: "wbs_1", name: "Design review", durationWeeks: 2, percentComplete: 40, order: 0 }] },
+      };
+      const hydrated = hydrateBoardState(fromApi);
+      expect(hydrated.blocks).toHaveLength(1);
+      expect(hydrated.blocks[0]).toMatchObject({ id: "activity_1", taskCode: "A1", label: "Design review", wbsId: "wbs_1", laneId: null, percentComplete: 40, duration: 2 });
+      // Dual-read: the OLD shape is still there, derived, for any reader that hasn't moved on.
+      expect(hydrated.wbs.activities).toEqual([{ id: "activity_1", code: "A1", wbsId: "wbs_1", name: "Design review", durationWeeks: 2, percentComplete: 40, order: 0, scheduled: false }]);
+    });
+
+    it("migrating an already-migrated board is a no-op -- idempotent, no duplicate blocks", () => {
+      const once = hydrateBoardState({
+        id: "p1", blocks: [],
+        wbs: { nodes: [{ id: "wbs_1", code: "1", name: "Phase 1", parentId: null, order: 0 }],
+          activities: [{ id: "activity_1", code: "A1", wbsId: "wbs_1", name: "Design review", durationWeeks: 2, percentComplete: 40, order: 0 }] },
+      });
+      const twice = hydrateBoardState(once);
+      expect(twice.blocks).toHaveLength(1);
+      expect(twice).toEqual(once);
+    });
+
+    it("assignBlockToWbs links an EXISTING Gantt block to a WBS node without touching its placement -- the unification itself", () => {
+      let board = addWbsNode(defaultBoardState("p1"), { name: "Phase 1", parentId: null });
+      const wbsId = board.wbs.nodes[0].id;
+      board = addBlock(board, TASK_CHIP, 2, 0);
+      const blockId = board.blocks[0].id;
+      const originalLaneId = board.blocks[0].laneId;
+      const originalStartIdx = board.blocks[0].startIdx;
+
+      board = assignBlockToWbs(board, blockId, wbsId);
+
+      expect(board.blocks[0].wbsId).toBe(wbsId);
+      expect(board.blocks[0].laneId).toBe(originalLaneId);
+      expect(board.blocks[0].startIdx).toBe(originalStartIdx);
+      expect(board.wbs.activities.map((a) => a.id)).toContain(blockId);
+      expect(board.wbs.activities.find((a) => a.id === blockId).scheduled).toBe(true);
+    });
+
+    it("assignBlockToWbs refuses an unknown WBS node id", () => {
+      let board = addBlock(defaultBoardState("p1"), TASK_CHIP, 0, 0);
+      const blockId = board.blocks[0].id;
+      const next = assignBlockToWbs(board, blockId, "no_such_node");
+      expect(next).toBe(board);
+    });
+
+    it("assignBlockToWbs(..., null) clears the WBS assignment without touching Gantt placement", () => {
+      let board = addWbsNode(defaultBoardState("p1"), { name: "Phase 1", parentId: null });
+      const wbsId = board.wbs.nodes[0].id;
+      board = addBlock(board, TASK_CHIP, 0, 0);
+      const blockId = board.blocks[0].id;
+      board = assignBlockToWbs(board, blockId, wbsId);
+      board = assignBlockToWbs(board, blockId, null);
+      expect(board.blocks[0].wbsId).toBeNull();
+      expect(board.blocks[0].laneId).not.toBeNull();
+      expect(board.wbs.activities).toEqual([]);
+    });
+
+    it("occupiedWeekIndices ignores a WBS-only (unplaced) block -- it must not spuriously occupy week 0", () => {
+      const board = hydrateBoardState({
+        id: "p1", blocks: [],
+        wbs: { nodes: [{ id: "wbs_1", code: "1", name: "Phase 1", parentId: null, order: 0 }],
+          activities: [{ id: "activity_1", code: "A1", wbsId: "wbs_1", name: "Unplaced", durationWeeks: 2, percentComplete: 0, order: 0 }] },
+      });
+      expect(occupiedWeekIndices(board).size).toBe(0);
+    });
+
+    it("addDependency refuses to link a WBS-only (unplaced) block -- no real dates to link to", () => {
+      let board = addWbsNode(defaultBoardState("p1"), { name: "Phase 1", parentId: null });
+      const wbsId = board.wbs.nodes[0].id;
+      board = addBlock(board, TASK_CHIP, 0, 0);
+      const placedId = board.blocks[0].id;
+      board = addActivity(board, wbsId, { name: "Unplaced", durationWeeks: 1 });
+      const unplacedId = board.wbs.activities[0].id;
+      const next = addDependency(board, placedId, unplacedId, "FS", 0);
+      expect(next).toBe(board);
+      expect(next.dependencies).toHaveLength(0);
+    });
   });
 });
 

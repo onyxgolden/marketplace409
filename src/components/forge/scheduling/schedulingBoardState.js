@@ -454,10 +454,13 @@ export function pixelToIndex(px, cellSize) {
 
 // Every week index a block occupies: a task spans [startIdx, startIdx+duration), a
 // milestone occupies just its own week. Backs "hide empty weeks" -- a week with nothing
-// in it, in any lane, is a candidate to collapse out of the timeline.
+// in it, in any lane, is a candidate to collapse out of the timeline. A WBS-only activity
+// (slice 1 unification: laneId null, not yet placed on the Gantt) has no real startIdx and
+// must be skipped here -- otherwise every unplaced activity would spuriously "occupy" week 0.
 export function occupiedWeekIndices(state) {
   const occupied = new Set();
   for (const block of state.blocks) {
+    if (block.laneId == null) continue;
     const span = block.milestone ? 1 : Math.max(1, block.duration);
     for (let i = 0; i < span; i += 1) occupied.add(block.startIdx + i);
   }
@@ -517,6 +520,12 @@ export function addBlock(state, chip, weekIdx, laneIdx) {
     fontSize: chip.fontSize ?? null,
     textColor: chip.textColor ?? null,
     bold: chip.bold ?? true,
+    // Slice 1 (unify activity populations): a Gantt-placed block can also carry a WBS
+    // assignment on this SAME record -- null here (a block created from the palette starts
+    // unassigned), set via assignBlockToWbs. percentComplete likewise starts at 0; it's
+    // board-sourced only once a block is WBS-assigned (see the sync migration's comment).
+    wbsId: null,
+    percentComplete: 0,
   });
   return Object.freeze({
     ...state, nextId: state.nextId + 1, nextTaskNumber: state.nextTaskNumber + TASK_NUMBER_STEP,
@@ -792,10 +801,14 @@ export function setProjectDates(state, startDate, endDate) {
 export const RELATIONSHIP_TYPES = Object.freeze(["FS", "SS", "FF", "SF"]);
 
 // predecessorId finishes/starts before successorId starts/finishes, per relationshipType.
+// Both ends must be placed on the Gantt (laneId set) -- a dependency against an unplaced,
+// date-less WBS-only activity (slice 1 unification) has no real start/finish to link to.
 export function addDependency(state, predecessorId, successorId, relationshipType = "FS", lagDays = 0) {
   if (predecessorId === successorId) return state;
   if (!RELATIONSHIP_TYPES.includes(relationshipType)) return state;
-  if (!state.blocks.some((block) => block.id === predecessorId) || !state.blocks.some((block) => block.id === successorId)) return state;
+  const predecessor = state.blocks.find((block) => block.id === predecessorId);
+  const successor = state.blocks.find((block) => block.id === successorId);
+  if (!predecessor || !successor || predecessor.laneId == null || successor.laneId == null) return state;
   if (state.dependencies.some((dependency) => dependency.predecessorId === predecessorId && dependency.successorId === successorId)) return state;
   const dependency = Object.freeze({
     id: `dep${state.nextId}`, predecessorId, successorId, relationshipType,
@@ -872,11 +885,11 @@ export function dependenciesForBlock(state, blockId) {
 // at or near (within `thresholdWeeks`) the block's start — never auto-linked, just surfaced.
 export function suggestPredecessors(state, blockId, { thresholdWeeks = 1 } = {}) {
   const block = state.blocks.find((item) => item.id === blockId);
-  if (!block) return Object.freeze([]);
+  if (!block || block.laneId == null) return Object.freeze([]);
   const laneIdx = laneIndexOf(state, block.laneId);
   const alreadyLinked = new Set(state.dependencies.filter((d) => d.successorId === blockId).map((d) => d.predecessorId));
   return Object.freeze(state.blocks.filter((candidate) => {
-    if (candidate.id === blockId || alreadyLinked.has(candidate.id)) return false;
+    if (candidate.id === blockId || candidate.laneId == null || alreadyLinked.has(candidate.id)) return false;
     if (Math.abs(laneIndexOf(state, candidate.laneId) - laneIdx) > 1) return false;
     const candidateEnd = candidate.startIdx + (candidate.milestone ? 0 : candidate.duration);
     return Math.abs(candidateEnd - block.startIdx) <= thresholdWeeks;
@@ -887,12 +900,12 @@ export function suggestPredecessors(state, blockId, { thresholdWeeks = 1 } = {})
 // at or near (within `thresholdWeeks`) the block's finish — never auto-linked, just surfaced.
 export function suggestSuccessors(state, blockId, { thresholdWeeks = 1 } = {}) {
   const block = state.blocks.find((item) => item.id === blockId);
-  if (!block) return Object.freeze([]);
+  if (!block || block.laneId == null) return Object.freeze([]);
   const laneIdx = laneIndexOf(state, block.laneId);
   const blockEnd = block.startIdx + (block.milestone ? 0 : block.duration);
   const alreadyLinked = new Set(state.dependencies.filter((d) => d.predecessorId === blockId).map((d) => d.successorId));
   return Object.freeze(state.blocks.filter((candidate) => {
-    if (candidate.id === blockId || alreadyLinked.has(candidate.id)) return false;
+    if (candidate.id === blockId || candidate.laneId == null || alreadyLinked.has(candidate.id)) return false;
     if (Math.abs(laneIndexOf(state, candidate.laneId) - laneIdx) > 1) return false;
     return Math.abs(candidate.startIdx - blockEnd) <= thresholdWeeks;
   }));
@@ -987,6 +1000,98 @@ export function setBlockTextStyle(state, blockIds, patch) {
   });
 }
 
+// --- Slice 1: unified activity record (Gantt blocks + WBS activities, one population) --------
+//
+// Before this slice, a Gantt block (`board.blocks[]`) and a WBS activity
+// (`board.wbs.activities[]`) were two disjoint arrays with disjoint id spaces -- a block never
+// carried a WBS assignment, an activity never carried dates/lane/dependencies/CPM. Going forward,
+// `board.blocks[]` is the single population: every block may carry `wbsId` (null = not WBS-
+// assigned) and `percentComplete` (0-100), and `laneId`/`startIdx` may be absent (null laneId =
+// not yet placed on the Gantt, a WBS-only activity). `board.wbs.activities` is kept as a DERIVED
+// mirror (recomputed by deriveWbsActivitiesView below, never hand-edited) so any existing reader
+// of that field -- including an export, or a client bundle that hasn't picked up the write-side
+// change yet -- keeps seeing correct, current data: additive, not a breaking removal.
+//
+// category "wbs" for a WBS-only (unplaced) activity matches the naming the relational mapping
+// layer (schedulingRelationalMapping.js's WBS_CATEGORY) already uses for this same concept, kept
+// here as the single source of truth so the two layers can't drift.
+export const WBS_ACTIVITY_CATEGORY = "wbs";
+
+export function isPlacedBlock(block) {
+  return block.laneId != null;
+}
+
+export function isWbsAssignedBlock(block) {
+  return block.wbsId != null;
+}
+
+// Projects a unified block into the legacy activity shape wbsState.js/ActivitiesPage.jsx already
+// know how to render -- `scheduled` lets a caller show "placed on the Gantt" without needing to
+// know the block's own laneId/startIdx fields are the reason why.
+export function activityViewFromBlock(block) {
+  return Object.freeze({
+    id: block.id, code: block.taskCode, wbsId: block.wbsId, name: block.label,
+    durationWeeks: block.milestone ? 0 : block.duration, percentComplete: block.percentComplete ?? 0,
+    order: block.sortOrder ?? 0, scheduled: isPlacedBlock(block),
+  });
+}
+
+export function deriveWbsActivitiesView(blocks) {
+  return Object.freeze(blocks.filter(isWbsAssignedBlock).map(activityViewFromBlock));
+}
+
+// Recomputes board.wbs.activities from board.blocks -- call after any mutation that touches a
+// block's wbsId/percentComplete/label/duration, so the derived mirror never goes stale.
+export function withDerivedWbsActivities(board) {
+  return Object.freeze({ ...board, wbs: Object.freeze({ ...board.wbs, activities: deriveWbsActivitiesView(board.blocks) }) });
+}
+
+// One-time-per-load fold of legacy, separately-stored wbs.activities entries into board.blocks --
+// additive (never drops data) and idempotent (a block id already present is left alone, so
+// running this twice, or on a board already migrated, is a no-op). This is the "saved-board
+// migration path" slice 1 asks for: an old board loads exactly as before from the caller's
+// perspective (same activities, same WBS assignments, same percentComplete), just represented as
+// unified blocks from here on.
+export function migrateLegacyWbsActivitiesIntoBlocks(board) {
+  const legacyActivities = board.wbs?.activities || [];
+  if (legacyActivities.length === 0) return board;
+  const existingIds = new Set(board.blocks.map((block) => block.id));
+  const migratedBlocks = legacyActivities
+    .filter((activity) => !existingIds.has(activity.id))
+    .map((activity) => Object.freeze({
+      id: activity.id, taskCode: activity.code, label: activity.name, category: WBS_ACTIVITY_CATEGORY,
+      milestone: false, duration: Math.max(1, activity.durationWeeks || 1), startIdx: 0,
+      laneId: null, wbsId: activity.wbsId, percentComplete: activity.percentComplete ?? 0,
+      fontSize: null, textColor: null, bold: true, sortOrder: activity.order ?? 0,
+    }));
+  if (migratedBlocks.length === 0) return board;
+  return Object.freeze({ ...board, blocks: Object.freeze([...board.blocks, ...migratedBlocks]) });
+}
+
+// Assigns (or clears, with wbsId=null) a WBS node onto an EXISTING Gantt block -- the concrete
+// action that proves unification: the same block keeps its dates/lane/dependencies/CPM
+// eligibility and now also appears in the Activities/WBS screens. percentComplete defaults to 0
+// on first assignment (matching addActivity's own default) if the block didn't already have one.
+export function assignBlockToWbs(board, blockId, wbsId) {
+  if (wbsId !== null && !board.wbs.nodes.some((node) => node.id === wbsId)) return board;
+  const next = Object.freeze({
+    ...board,
+    blocks: Object.freeze(board.blocks.map((block) => (block.id === blockId
+      ? Object.freeze({ ...block, wbsId, percentComplete: block.percentComplete ?? 0 })
+      : block))),
+  });
+  return withDerivedWbsActivities(next);
+}
+
+export function setBlockPercentComplete(board, blockId, percentComplete) {
+  const clamped = Math.max(0, Math.min(100, Number(percentComplete) || 0));
+  const next = Object.freeze({
+    ...board,
+    blocks: Object.freeze(board.blocks.map((block) => (block.id === blockId ? Object.freeze({ ...block, percentComplete: clamped }) : block))),
+  });
+  return withDerivedWbsActivities(next);
+}
+
 export function serializeBoardState(state) {
   return JSON.stringify(state, null, 2);
 }
@@ -1001,6 +1106,9 @@ export function hydrateBoardState(parsed) {
   // means an existing project keeps its identity across saves; only a save from before
   // ids existed gets a newly-generated one, same backfill spirit as taskCode below.
   const merged = { ...defaultBoardState(parsed.id), ...parsed };
+  // wbs is a nested object -- the shallow spread above replaces it wholesale if `parsed.wbs`
+  // exists at all, even partially (e.g. an older save with nodes but no activities key yet).
+  const wbs = { nodes: [], activities: [], ...(merged.wbs || {}) };
   let nextTaskNumber = Number.isInteger(merged.nextTaskNumber) ? merged.nextTaskNumber : FIRST_TASK_NUMBER;
   const blocks = (merged.blocks || []).map((block) => {
     let next = block;
@@ -1011,11 +1119,20 @@ export function hydrateBoardState(parsed) {
     if (!("fontSize" in next) || !("textColor" in next) || !("bold" in next)) {
       next = { ...next, fontSize: next.fontSize ?? null, textColor: next.textColor ?? null, bold: next.bold ?? true };
     }
+    // Slice 1: backfill the unified-activity fields onto any block saved before they existed.
+    if (!("wbsId" in next) || !("percentComplete" in next)) {
+      next = { ...next, wbsId: next.wbsId ?? null, percentComplete: next.percentComplete ?? 0 };
+    }
     return next;
   });
-  return Object.freeze({
-    ...merged, nextTaskNumber, blocks: Object.freeze(blocks), dependencies: Object.freeze(merged.dependencies || []),
+  const hydrated = Object.freeze({
+    ...merged, nextTaskNumber, wbs: Object.freeze(wbs),
+    blocks: Object.freeze(blocks), dependencies: Object.freeze(merged.dependencies || []),
   });
+  // Fold any legacy, separately-stored WBS activities into the unified block population (no-op
+  // once a board has already been migrated), then make board.wbs.activities a derived mirror of
+  // the result -- see the "Slice 1" helpers above for why both of these are additive/dual-read.
+  return withDerivedWbsActivities(migrateLegacyWbsActivitiesIntoBlocks(hydrated));
 }
 
 export function deserializeBoardState(json) {

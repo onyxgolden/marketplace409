@@ -96,8 +96,11 @@ describe("schedulingRelationalToBoard", () => {
     });
     const context = { ownerId: OWNER_ID, projectId: PROJECT_ID, projectName: board.projectName, isPublic: false };
     const result = roundTrip(board, context);
+    // Slice 1 (unify activity populations): a Gantt-only block round-trips with wbsId: null
+    // and percentComplete: 0 (it was never WBS-assigned, so both defaults apply) plus its
+    // relational sort_order.
     expect(result.blocks).toEqual([
-      { id: "b2", taskCode: "A1020", label: "Detailed Design", category: "eng", milestone: false, duration: 2, startIdx: 5, laneId: "lane_eng", fontSize: 14, textColor: "#ffffff", bold: true },
+      { id: "b2", taskCode: "A1020", label: "Detailed Design", category: "eng", milestone: false, duration: 2, startIdx: 5, laneId: "lane_eng", wbsId: null, percentComplete: 0, sortOrder: 0, fontSize: 14, textColor: "#ffffff", bold: true },
     ]);
     expect(result.lanes).toEqual([{ id: "lane_eng", name: "Engineering" }]);
   });
@@ -147,7 +150,12 @@ describe("schedulingRelationalToBoard", () => {
     expect(result.blackoutWindows).toEqual([{ id: "bw_1", label: "Holiday shutdown", startDate: "2026-12-24", endDate: "2026-12-26" }]);
   });
 
-  it("round-trips WBS nodes (with parent/child nesting) and activities, keeping them out of board.blocks", () => {
+  // Slice 1 (unify activity populations): a legacy board.wbs.activities entry (not yet folded
+  // into board.blocks -- see schedulingRelationalMapping.js's mapActivityBlockRows backward-
+  // compat branch) round-trips as ONE unified schedule_blocks row, which now surfaces in BOTH
+  // board.blocks (wbsId set, laneId null -- never placed) and the derived board.wbs.activities
+  // view (scheduled: false), not just the latter.
+  it("round-trips WBS nodes (with parent/child nesting) and activities as a unified, unplaced block", () => {
     const board = minimalBoard({
       wbs: {
         nodes: [
@@ -163,8 +171,10 @@ describe("schedulingRelationalToBoard", () => {
       { id: "wbs_1", code: "1", name: "Root", parentId: null, order: 0 },
       { id: "wbs_2", code: "1.1", name: "Child", parentId: "wbs_1", order: 0 },
     ]);
-    expect(result.wbs.activities).toEqual([{ id: "activity_1", code: "A1", wbsId: "wbs_2", name: "Design review", durationWeeks: 2, percentComplete: 40, order: 0 }]);
-    expect(result.blocks).toEqual([]);
+    expect(result.wbs.activities).toEqual([{ id: "activity_1", code: "A1", wbsId: "wbs_2", name: "Design review", durationWeeks: 2, percentComplete: 40, order: 0, scheduled: false }]);
+    expect(result.blocks).toEqual([
+      { id: "activity_1", taskCode: "A1", label: "Design review", category: "wbs", milestone: false, duration: 2, startIdx: 0, laneId: null, wbsId: "wbs_2", percentComplete: 40, sortOrder: 0, fontSize: null, textColor: null, bold: true },
+    ]);
   });
 
   it("de-namespaces ids correctly even when the legacy id itself contains underscores", () => {

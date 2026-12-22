@@ -4,7 +4,9 @@
 // lives on the board object (board.wbs = { nodes, activities }), so these helpers take and
 // return the whole `board`, matching the pattern in schedulingBoardState.js -- every
 // function here returns a new board object, never mutates the one it's given.
-import { FIRST_TASK_NUMBER, TASK_NUMBER_STEP } from "./schedulingBoardState";
+import {
+  FIRST_TASK_NUMBER, TASK_NUMBER_STEP, WBS_ACTIVITY_CATEGORY, withDerivedWbsActivities, removeBlock,
+} from "./schedulingBoardState";
 
 export const ACTIVITY_STATUSES = Object.freeze(["not_started", "in_progress", "complete"]);
 
@@ -112,7 +114,10 @@ export function renameWbsNodeCode(board, nodeId, code) {
 
 // Cascades to every descendant node (at any depth) and every activity assigned to any of
 // them -- a WBS node standing alone with orphaned children or activities left pointing at
-// a deleted parent would break the tree it's meant to represent.
+// a deleted parent would break the tree it's meant to represent. Slice 1: an "activity" is
+// now a block with wbsId set (possibly also Gantt-placed) -- deleting its WBS node deletes
+// the whole unified record, including any dependencies touching it, matching the existing
+// confirm-dialog wording in WbsPage.jsx ("This also deletes N activities under it") exactly.
 export function deleteWbsNode(board, nodeId) {
   const doomed = new Set([nodeId]);
   let grew = true;
@@ -122,13 +127,14 @@ export function deleteWbsNode(board, nodeId) {
       if (!doomed.has(node.id) && doomed.has(node.parentId)) { doomed.add(node.id); grew = true; }
     }
   }
-  return Object.freeze({
+  const doomedBlockIds = new Set(board.blocks.filter((block) => doomed.has(block.wbsId)).map((block) => block.id));
+  const next = Object.freeze({
     ...board,
-    wbs: Object.freeze({
-      nodes: Object.freeze(board.wbs.nodes.filter((node) => !doomed.has(node.id))),
-      activities: Object.freeze(board.wbs.activities.filter((activity) => !doomed.has(activity.wbsId))),
-    }),
+    wbs: Object.freeze({ ...board.wbs, nodes: Object.freeze(board.wbs.nodes.filter((node) => !doomed.has(node.id))) }),
+    blocks: Object.freeze(board.blocks.filter((block) => !doomedBlockIds.has(block.id))),
+    dependencies: Object.freeze(board.dependencies.filter((d) => !doomedBlockIds.has(d.predecessorId) && !doomedBlockIds.has(d.successorId))),
   });
+  return withDerivedWbsActivities(next);
 }
 
 // Reparents a node under a new parent (or to the root with null) -- refuses to move a node
@@ -182,57 +188,59 @@ export function reorderWbsNode(board, nodeId, direction) {
   });
 }
 
+// Slice 1: an "activity" is a unified block with wbsId set (laneId stays null until/unless it's
+// also placed on the Gantt -- see assignBlockToWbs in schedulingBoardState.js for that direction).
+// board.wbs.activities itself is never written directly anymore -- withDerivedWbsActivities
+// recomputes it from board.blocks after every mutation below, so it's always a live mirror.
 export function addActivity(board, wbsId, { name, durationWeeks = 1 }) {
   const trimmed = name?.trim();
   if (!trimmed || !board.wbs.nodes.some((node) => node.id === wbsId)) return board;
   const nextTaskNumber = Number.isInteger(board.nextTaskNumber) ? board.nextTaskNumber : FIRST_TASK_NUMBER;
-  const activity = Object.freeze({
-    id: `activity_${board.nextId}`, code: `A${nextTaskNumber}`, wbsId, name: trimmed,
-    durationWeeks: Math.max(1, durationWeeks || 1), percentComplete: 0,
-    order: nextOrder(board.wbs.activities, (a) => a.wbsId === wbsId),
+  const block = Object.freeze({
+    id: `activity_${board.nextId}`, taskCode: `A${nextTaskNumber}`, label: trimmed,
+    category: WBS_ACTIVITY_CATEGORY, milestone: false, duration: Math.max(1, durationWeeks || 1),
+    startIdx: 0, laneId: null, wbsId, percentComplete: 0,
+    fontSize: null, textColor: null, bold: true,
+    sortOrder: nextOrder(board.wbs.activities, (a) => a.wbsId === wbsId),
   });
-  return Object.freeze({
+  const next = Object.freeze({
     ...board, nextId: board.nextId + 1, nextTaskNumber: nextTaskNumber + TASK_NUMBER_STEP,
-    wbs: Object.freeze({ ...board.wbs, activities: Object.freeze([...board.wbs.activities, activity]) }),
+    blocks: Object.freeze([...board.blocks, block]),
   });
+  return withDerivedWbsActivities(next);
 }
 
 export function updateActivity(board, activityId, patch) {
-  return Object.freeze({
+  const next = Object.freeze({
     ...board,
-    wbs: Object.freeze({
-      ...board.wbs,
-      activities: Object.freeze(board.wbs.activities.map((activity) => {
-        if (activity.id !== activityId) return activity;
-        const next = { ...activity };
-        if (patch.name !== undefined && patch.name.trim()) next.name = patch.name.trim();
-        if (patch.code !== undefined && patch.code.trim()) next.code = patch.code.trim();
-        if (patch.durationWeeks !== undefined) next.durationWeeks = Math.max(1, Number(patch.durationWeeks) || 1);
-        if (patch.percentComplete !== undefined) next.percentComplete = Math.max(0, Math.min(100, Number(patch.percentComplete) || 0));
-        return Object.freeze(next);
-      })),
-    }),
+    blocks: Object.freeze(board.blocks.map((block) => {
+      if (block.id !== activityId) return block;
+      const nextBlock = { ...block };
+      if (patch.name !== undefined && patch.name.trim()) nextBlock.label = patch.name.trim();
+      if (patch.code !== undefined && patch.code.trim()) nextBlock.taskCode = patch.code.trim();
+      if (patch.durationWeeks !== undefined) nextBlock.duration = Math.max(1, Number(patch.durationWeeks) || 1);
+      if (patch.percentComplete !== undefined) nextBlock.percentComplete = Math.max(0, Math.min(100, Number(patch.percentComplete) || 0));
+      return Object.freeze(nextBlock);
+    })),
   });
+  return withDerivedWbsActivities(next);
 }
 
+// Full unified-record removal (reuses removeBlock -- same cascade cleanup of dependencies a
+// Gantt-side delete gets, in case this activity was also placed on the Gantt).
 export function removeActivity(board, activityId) {
-  return Object.freeze({
-    ...board,
-    wbs: Object.freeze({ ...board.wbs, activities: Object.freeze(board.wbs.activities.filter((activity) => activity.id !== activityId)) }),
-  });
+  return withDerivedWbsActivities(removeBlock(board, activityId));
 }
 
 // Reassigns an activity to a different WBS node -- e.g. after realizing it belongs under a
 // different phase of the breakdown.
 export function moveActivity(board, activityId, newWbsId) {
   if (!board.wbs.nodes.some((node) => node.id === newWbsId)) return board;
-  return Object.freeze({
+  const next = Object.freeze({
     ...board,
-    wbs: Object.freeze({
-      ...board.wbs,
-      activities: Object.freeze(board.wbs.activities.map((activity) => (activity.id === activityId
-        ? Object.freeze({ ...activity, wbsId: newWbsId, order: nextOrder(board.wbs.activities, (a) => a.wbsId === newWbsId) })
-        : activity))),
-    }),
+    blocks: Object.freeze(board.blocks.map((block) => (block.id === activityId
+      ? Object.freeze({ ...block, wbsId: newWbsId, sortOrder: nextOrder(board.wbs.activities, (a) => a.wbsId === newWbsId) })
+      : block))),
   });
+  return withDerivedWbsActivities(next);
 }
