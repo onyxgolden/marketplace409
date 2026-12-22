@@ -147,7 +147,10 @@ describe("slice 3 WBS fidelity against the real seeded Example project board", (
     // A sibling node with no activities rolls up to the zero/null shape -- never fabricated dates.
     const siblingBoard = addWbsNode(board, { name: "Empty phase", parentId: null });
     const siblingId = siblingBoard.wbs.nodes.find((n) => n.name === "Empty phase").id;
-    expect(wbsNodeRollup(siblingBoard, siblingId)).toEqual({ activityCount: 0, percentComplete: null, earliestStart: null, latestFinish: null });
+    expect(wbsNodeRollup(siblingBoard, siblingId)).toEqual({
+      activityCount: 0, percentComplete: null, earliestStart: null, latestFinish: null,
+      status: null, statusCounts: { not_started: 0, in_progress: 0, complete: 0 }, remainingDurationWeeks: null,
+    });
   });
 
   it("the WBS-assigned, dependency-linked real blocks round-trip through the relational forward/reverse mapping as unified rows", () => {

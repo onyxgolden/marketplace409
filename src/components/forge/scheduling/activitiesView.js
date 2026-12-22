@@ -113,6 +113,13 @@ export const ACTIVITY_COLUMNS = Object.freeze([
   Object.freeze({ key: "name", label: "Activity", required: true }),
   Object.freeze({ key: "duration", label: "Duration (wks)", required: true }),
   Object.freeze({ key: "percentComplete", label: "% Complete", required: true }),
+  // Slice 4 (progress fields): status/remaining duration are always derived from percentComplete
+  // + actualStart/actualFinish (see activityViewFromBlock), never a separately-set value, so
+  // there's no risk of this column disagreeing with the % Complete column next to it.
+  Object.freeze({ key: "status", label: "Status" }),
+  Object.freeze({ key: "actualStart", label: "Actual Start" }),
+  Object.freeze({ key: "actualFinish", label: "Actual Finish" }),
+  Object.freeze({ key: "remainingDuration", label: "Remaining (wks)" }),
   Object.freeze({ key: "earlyStart", label: "Early Start" }),
   Object.freeze({ key: "earlyFinish", label: "Early Finish" }),
   Object.freeze({ key: "totalFloat", label: "Total Float" }),

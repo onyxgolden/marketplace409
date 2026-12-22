@@ -100,9 +100,51 @@ describe("schedulingRelationalToBoard", () => {
     // and percentComplete: 0 (it was never WBS-assigned, so both defaults apply) plus its
     // relational sort_order.
     expect(result.blocks).toEqual([
-      { id: "b2", taskCode: "A1020", label: "Detailed Design", category: "eng", milestone: false, duration: 2, startIdx: 5, laneId: "lane_eng", wbsId: null, percentComplete: 0, sortOrder: 0, fontSize: 14, textColor: "#ffffff", bold: true },
+      { id: "b2", taskCode: "A1020", label: "Detailed Design", category: "eng", milestone: false, duration: 2, startIdx: 5, laneId: "lane_eng", wbsId: null, percentComplete: 0, actualStart: null, actualFinish: null, sortOrder: 0, fontSize: 14, textColor: "#ffffff", bold: true },
     ]);
     expect(result.lanes).toEqual([{ id: "lane_eng", name: "Engineering" }]);
+  });
+
+  // Slice 4: actual_start/actual_finish are written ONLY by the per-block PATCH route
+  // (blocks/[taskCode]/route.js), never by the whole-board PUT's sync function (its own column
+  // list excludes them entirely -- see schedule_unify_activity_blocks.sql's section 8 comment) --
+  // so this deliberately calls relationalTablesToBoard directly with a relational row shaped the
+  // way a real PATCH would have left it, rather than through the roundTrip() helper above (which
+  // goes through boardToRelationalTables, the whole-board-PUT forward direction that correctly
+  // never carries these two fields at all). This is the real read path this slice adds: every
+  // GET reconstructs board.blocks[].actualStart/actualFinish straight from this same column,
+  // for a placed OR unplaced block alike.
+  it("surfaces actual_start/actual_finish from a real PATCHed row onto board.blocks, for a placed block", () => {
+    const relational = {
+      project: { id: PROJECT_ID, name: "Test Project", template_id: "capital", start_date: "2026-01-01", end_date: "2026-12-31", client_metadata: {} },
+      calendars: [], wbsNodes: [], blackoutWindows: [],
+      lanes: [{ id: `${PROJECT_ID}_lane_eng`, name: "Engineering", sort_order: 0 }],
+      blocks: [{
+        id: `${PROJECT_ID}_b2`, task_code: "A1020", label: "Detailed Design", category: "eng", block_type: "task",
+        lane_id: `${PROJECT_ID}_lane_eng`, wbs_node_id: null, start_date: "2026-02-05", duration_days: 14,
+        percent_complete: 60, actual_start: "2026-02-05", actual_finish: null, sort_order: 0, font_size: null, text_color: null, bold: true,
+      }],
+      dependencies: [],
+    };
+    const result = relationalTablesToBoard(relational);
+    expect(result.blocks[0]).toMatchObject({ actualStart: "2026-02-05", actualFinish: null, percentComplete: 60 });
+  });
+
+  it("surfaces actual_start/actual_finish for an UNPLACED (WBS-only) block too -- the gap this slice closes (no board.cpm.byTaskCode entry exists for it)", () => {
+    const relational = {
+      project: { id: PROJECT_ID, name: "Test Project", template_id: "capital", start_date: "2026-01-01", end_date: "2026-12-31", client_metadata: {} },
+      calendars: [], blackoutWindows: [], lanes: [],
+      wbsNodes: [{ id: `${PROJECT_ID}_wbs_1`, code: "1", name: "Phase 1", parent_id: null, sort_order: 0 }],
+      blocks: [{
+        id: `${PROJECT_ID}_activity_1`, task_code: "A1", label: "Design review", category: "wbs", block_type: "task",
+        lane_id: null, wbs_node_id: `${PROJECT_ID}_wbs_1`, start_date: null, duration_days: 14,
+        percent_complete: 100, actual_start: "2026-01-05", actual_finish: "2026-01-16", sort_order: 0, font_size: null, text_color: null, bold: true,
+      }],
+      dependencies: [],
+    };
+    const result = relationalTablesToBoard(relational);
+    expect(result.blocks[0]).toMatchObject({ wbsId: "wbs_1", laneId: null, actualStart: "2026-01-05", actualFinish: "2026-01-16" });
+    expect(result.wbs.activities[0]).toMatchObject({ actualStart: "2026-01-05", actualFinish: "2026-01-16" });
   });
 
   it("round-trips a milestone with duration 0 and preserves its startIdx", () => {
@@ -171,9 +213,9 @@ describe("schedulingRelationalToBoard", () => {
       { id: "wbs_1", code: "1", name: "Root", parentId: null, order: 0 },
       { id: "wbs_2", code: "1.1", name: "Child", parentId: "wbs_1", order: 0 },
     ]);
-    expect(result.wbs.activities).toEqual([{ id: "activity_1", code: "A1", wbsId: "wbs_2", name: "Design review", durationWeeks: 2, percentComplete: 40, order: 0, scheduled: false }]);
+    expect(result.wbs.activities).toEqual([{ id: "activity_1", code: "A1", wbsId: "wbs_2", name: "Design review", durationWeeks: 2, percentComplete: 40, actualStart: null, actualFinish: null, order: 0, scheduled: false }]);
     expect(result.blocks).toEqual([
-      { id: "activity_1", taskCode: "A1", label: "Design review", category: "wbs", milestone: false, duration: 2, startIdx: 0, laneId: null, wbsId: "wbs_2", percentComplete: 40, sortOrder: 0, fontSize: null, textColor: null, bold: true },
+      { id: "activity_1", taskCode: "A1", label: "Design review", category: "wbs", milestone: false, duration: 2, startIdx: 0, laneId: null, wbsId: "wbs_2", percentComplete: 40, actualStart: null, actualFinish: null, sortOrder: 0, fontSize: null, textColor: null, bold: true },
     ]);
   });
 

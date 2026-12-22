@@ -5,13 +5,13 @@ import SchedulingInspector, { visibleInspectorTabs } from "./SchedulingInspector
 import { usePersistedBoard } from "./usePersistedBoard";
 import { useStaleWhileRevalidate } from "@/hooks/useStaleWhileRevalidate";
 import {
-  AVG_CHAR_WIDTH_RATIO, BASE_BLOCK_FONT_SIZE_PX, LANE_LABEL_WIDTH_PX, MAX_ZOOM_PX, MIN_ZOOM_PX, MILESTONE_COLOR, RELATIONSHIP_TYPES, ROW_HEIGHT_PX,
-  TEXT_COLOR_OPTIONS, TEXT_SIZE_OPTIONS,
+  ACTIVITY_STATUS_LABELS, AVG_CHAR_WIDTH_RATIO, BASE_BLOCK_FONT_SIZE_PX, LANE_LABEL_WIDTH_PX, MAX_ZOOM_PX, MIN_ZOOM_PX, MILESTONE_COLOR,
+  RELATIONSHIP_TYPES, ROW_HEIGHT_PX, TEXT_COLOR_OPTIONS, TEXT_SIZE_OPTIONS,
   addBlackoutWindow, addBlock, addCalendar, addCustomChip, addDependency, addLane, applyImportedActivities, assignBlockToWbs, blackoutDayRuns,
   blockToChip, calendarById, calendarForLane, chipsByCategory, clampIndex, colorForCategory,
-  computeWeeks, dataDateOffset, dependenciesForBlock, dependencyArrowPoints, deserializeBoardState,
+  computeWeeks, dataDateOffset, deriveActivityStatus, dependenciesForBlock, dependencyArrowPoints, deserializeBoardState,
   deleteLane, emptyHistory, fitBlockFontSizePx, fitWeekWidthPx, laneIndexOf, linkBlocksInOrder, moveBlock,
-  moveBlocksBy, nonWorkingDayRuns, pixelToIndex, recordHistory, redoHistory, removeBlackoutWindow,
+  moveBlocksBy, nonWorkingDayRuns, pixelToIndex, recordHistory, redoHistory, remainingDurationWeeks, removeBlackoutWindow,
   removeBlock, removeCalendar, removeDependency, renameBlock, renameLane, resetBoard, resizeBlock, resizeBlockFromStart,
   serializeBoardState, setBlockTextStyle, setDefaultCalendar, setLaneCalendar, setProjectDates, suggestPredecessors,
   suggestSuccessors, todayISO, undoHistory, validateCustomChipDraft, visibleWeekIndices,
@@ -1444,7 +1444,10 @@ function BlockDetailSheet({ board, block, weeks, progress, onClose }) {
         </p>
       )}
       {progress?.percentComplete != null && (
-        <p className="mt-0.5 text-xs text-slate-500">{progress.percentComplete}% complete</p>
+        <p className="mt-0.5 flex items-center gap-2 text-xs text-slate-500">
+          {progress.percentComplete}% complete
+          <ProgressStatusChip block={block} progress={progress} />
+        </p>
       )}
       <div className="mt-2 grid gap-3 sm:grid-cols-2">
         <LinkList title="Predecessors" dependencies={predecessors} idField="predecessorId" blockById={blockById} />
@@ -1672,6 +1675,24 @@ function flattenWbsNodesForSelect(nodes, parentId = null, depth = 0) {
     .flatMap((node) => [{ id: node.id, name: node.name, depth }, ...flattenWbsNodesForSelect(nodes, node.id, depth + 1)]);
 }
 
+const PROGRESS_STATUS_BADGE_CLASSES = Object.freeze({
+  not_started: "bg-slate-100 text-slate-500",
+  in_progress: "bg-amber-100 text-amber-700",
+  complete: "bg-emerald-100 text-emerald-700",
+});
+
+function ProgressStatusChip({ block, progress }) {
+  const basis = { percentComplete: progress?.percentComplete, actualStart: progress?.actualStart, actualFinish: progress?.actualFinish, milestone: block.milestone };
+  const status = deriveActivityStatus(basis);
+  const remaining = remainingDurationWeeks({ ...basis, duration: block.duration });
+  return (
+    <span className="flex items-center gap-1.5 text-xs font-bold text-slate-600" data-scheduling-progress-status>
+      <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${PROGRESS_STATUS_BADGE_CLASSES[status]}`}>{ACTIVITY_STATUS_LABELS[status]}</span>
+      {remaining > 0 && <span className="text-slate-400">{remaining}wk remaining</span>}
+    </span>
+  );
+}
+
 function DependencyDrawer({ board, block, onClose, onAddDependency, onRemoveDependency, onChangeDuration, onSelectBlock, progress, onUpdateProgress, onAssignWbs, projectId, isOwner, resources, costAccounts }) {
   const [direction, setDirection] = useState("predecessor");
   const [targetId, setTargetId] = useState("");
@@ -1751,6 +1772,11 @@ function DependencyDrawer({ board, block, onClose, onAddDependency, onRemoveDepe
           <input type="date" value={progress?.actualFinish || ""} onChange={(e) => onUpdateProgress({ actualFinish: e.target.value })}
             className="rounded border border-slate-300 px-2 py-1 text-xs" data-scheduling-actual-finish-input />
         </label>
+        {/* Slice 4: status/remaining duration are read-only here -- always derived from the
+            three fields above (never their own editable value), the same derivation Activities
+            and the WBS rollup read, so this drawer can never disagree with either screen about
+            the same block's progress. */}
+        <ProgressStatusChip block={block} progress={progress} />
         {/* Slice 1 (unify activity populations): assigning a WBS element here keeps this SAME
             block -- dates, lane, dependencies, CPM all untouched -- and makes it also appear on
             the Activities/WBS screens. Clearing it (back to "Not WBS-assigned") removes it from

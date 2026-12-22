@@ -2,7 +2,9 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { usePersistedBoard } from "./usePersistedBoard";
-import { addDependency, removeDependency, RELATIONSHIP_TYPES } from "./schedulingBoardState";
+import {
+  ACTIVITY_STATUS_LABELS, addDependency, deriveActivityStatus, remainingDurationWeeks, removeDependency, RELATIONSHIP_TYPES,
+} from "./schedulingBoardState";
 import { addActivity, moveActivity, removeActivity, updateActivity } from "./wbsState";
 import {
   ACTIVITY_COLUMNS, ACTIVITY_STATUS_FILTERS, OPTIONAL_ACTIVITY_COLUMN_KEYS,
@@ -221,7 +223,7 @@ function EditableText({ value, onCommit, className, placeholder, ...rest }) {
 
 // Fields/handlers shared by the desktop table row and the phone card -- kept here once rather
 // than re-derived in each render function below.
-function useActivityRowEditing({ row, onUpdateName, onUpdateCode, onMoveActivity, onDurationChange, onPercentChange }) {
+function useActivityRowEditing({ row, onUpdateName, onUpdateCode, onMoveActivity, onDurationChange, onPercentChange, onActualDateChange }) {
   return {
     code: <EditableText value={row.code} onCommit={(v) => onUpdateCode(row.id, v)} className="w-20 rounded bg-slate-100 px-1.5 py-1 font-mono text-xs font-bold text-slate-600"
       data-scheduling-activity-code-input={row.id} />,
@@ -229,6 +231,21 @@ function useActivityRowEditing({ row, onUpdateName, onUpdateCode, onMoveActivity
       onChange={(e) => onDurationChange(row.id, e.target.value)} className="w-20 rounded border border-slate-300 px-2 py-1 text-sm" />,
     percent: <input type="number" min={0} max={100} value={row.percentComplete}
       onChange={(e) => onPercentChange(row, e.target.value)} className="w-20 rounded border border-slate-300 px-2 py-1 text-sm" data-scheduling-activity-percent-input={row.code} />,
+    // Actual start/finish: always written through the same per-block PATCH route the Gantt
+    // drawer already uses (updateBlockProgress), for a scheduled AND an unscheduled activity
+    // alike -- every unified block gets its own schedule_blocks row once saved (see
+    // schedulingRelationalMapping's section 8, which inserts one row per board.blocks entry
+    // regardless of laneId), and that PATCH route matches by taskCode alone, no laneId
+    // condition. Unlike percentComplete, the whole-board PUT's sync function never board-
+    // sources actual_start/actual_finish for ANY row (they're excluded from its own column
+    // list entirely) -- routing these through the board-jsonb mutate path instead would look
+    // like it saved (React state updates immediately) but silently revert on the next reload,
+    // which is exactly the BUILD_CONTRACT.md #4 failure mode ("save must persist through
+    // reload") this avoids.
+    actualStart: <input type="date" value={row.actualStart || ""} onChange={(e) => onActualDateChange(row, "actualStart", e.target.value)}
+      className="w-36 rounded border border-slate-300 px-2 py-1 text-sm" data-scheduling-activity-actual-start-input={row.code} />,
+    actualFinish: <input type="date" value={row.actualFinish || ""} onChange={(e) => onActualDateChange(row, "actualFinish", e.target.value)}
+      className="w-36 rounded border border-slate-300 px-2 py-1 text-sm" data-scheduling-activity-actual-finish-input={row.code} />,
   };
 }
 
@@ -245,6 +262,24 @@ function StatusBadge({ row }) {
     <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-700" data-scheduling-activity-scheduled-badge>Scheduled</span>
   ) : (
     <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-bold text-slate-500" data-scheduling-activity-unscheduled-badge>Not on Gantt</span>
+  );
+}
+
+// "Scheduled"/"Not on Gantt" above is about Gantt PLACEMENT; this is the separate progress
+// concept slice 4 adds -- not started / in progress / complete, always derived from percent
+// complete + actual start/finish (never a value someone can set directly, so it can't disagree
+// with those fields -- see schedulingBoardState.js's deriveActivityStatus).
+const PROGRESS_STATUS_BADGE_CLASSES = Object.freeze({
+  not_started: "bg-slate-100 text-slate-500",
+  in_progress: "bg-amber-100 text-amber-700",
+  complete: "bg-emerald-100 text-emerald-700",
+});
+
+function ProgressStatusBadge({ row }) {
+  return (
+    <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${PROGRESS_STATUS_BADGE_CLASSES[row.status]}`} data-scheduling-activity-progress-status={row.code}>
+      {ACTIVITY_STATUS_LABELS[row.status]}
+    </span>
   );
 }
 
@@ -266,6 +301,10 @@ function ActivityTableRow({ row, wbsNodes, rows, visibleColumns, isLinksOpen, on
         </td>
         <td className="py-2 pr-3">{fields.duration}</td>
         <td className="py-2 pr-3">{fields.percent}</td>
+        {visibleColumns.has("status") && <td className="py-2 pr-3"><ProgressStatusBadge row={row} /></td>}
+        {visibleColumns.has("actualStart") && <td className="py-2 pr-3">{fields.actualStart}</td>}
+        {visibleColumns.has("actualFinish") && <td className="py-2 pr-3">{fields.actualFinish}</td>}
+        {visibleColumns.has("remainingDuration") && <td className="py-2 pr-3 text-xs text-slate-600" data-scheduling-activity-remaining={row.code}>{row.remainingDurationWeeks}</td>}
         {visibleColumns.has("earlyStart") && <td className="py-2 pr-3 font-mono text-xs text-slate-600">{row.earlyStart || "—"}</td>}
         {visibleColumns.has("earlyFinish") && <td className="py-2 pr-3 font-mono text-xs text-slate-600">{row.earlyFinish || "—"}</td>}
         {visibleColumns.has("totalFloat") && <td className="py-2 pr-3 text-xs text-slate-600">{row.totalFloatDays != null ? `${row.totalFloatDays}d` : "—"}</td>}
@@ -291,7 +330,7 @@ function ActivityTableRow({ row, wbsNodes, rows, visibleColumns, isLinksOpen, on
       </tr>
       {isLinksOpen && (
         <tr className="border-b border-slate-100 bg-slate-50/60">
-          <td colSpan={14} className="px-3 py-3">
+          <td colSpan={18} className="px-3 py-3">
             <DependencyEditor row={row} rows={rows} onAdd={actions.onAddDependency} onRemove={actions.onRemoveDependency} />
           </td>
         </tr>
@@ -320,6 +359,10 @@ function ActivityCard({ row, wbsNodes, rows, visibleColumns, isLinksOpen, onTogg
         </div>
         <div><dt className="text-xs font-bold text-slate-500">Duration (wks)</dt><dd className="mt-0.5">{fields.duration}</dd></div>
         <div><dt className="text-xs font-bold text-slate-500">% Complete</dt><dd className="mt-0.5">{fields.percent}</dd></div>
+        {visibleColumns.has("status") && <div><dt className="text-xs font-bold text-slate-500">Status</dt><dd className="mt-0.5"><ProgressStatusBadge row={row} /></dd></div>}
+        {visibleColumns.has("remainingDuration") && <div><dt className="text-xs font-bold text-slate-500">Remaining (wks)</dt><dd className="mt-0.5 text-xs">{row.remainingDurationWeeks}</dd></div>}
+        {visibleColumns.has("actualStart") && <div><dt className="text-xs font-bold text-slate-500">Actual Start</dt><dd className="mt-0.5">{fields.actualStart}</dd></div>}
+        {visibleColumns.has("actualFinish") && <div><dt className="text-xs font-bold text-slate-500">Actual Finish</dt><dd className="mt-0.5">{fields.actualFinish}</dd></div>}
         {visibleColumns.has("earlyStart") && <div><dt className="text-xs font-bold text-slate-500">Early Start</dt><dd className="mt-0.5 font-mono text-xs">{row.earlyStart || "—"}</dd></div>}
         {visibleColumns.has("earlyFinish") && <div><dt className="text-xs font-bold text-slate-500">Early Finish</dt><dd className="mt-0.5 font-mono text-xs">{row.earlyFinish || "—"}</dd></div>}
         {visibleColumns.has("totalFloat") && <div><dt className="text-xs font-bold text-slate-500">Total Float</dt><dd className="mt-0.5 text-xs">{row.totalFloatDays != null ? `${row.totalFloatDays}d` : "—"}</dd></div>}
@@ -345,7 +388,7 @@ function ActivityCard({ row, wbsNodes, rows, visibleColumns, isLinksOpen, onTogg
 function WbsGroupHeader({ group }) {
   return (
     <tr className="sticky top-0 bg-slate-100" data-scheduling-wbs-group-header={group.code}>
-      <td colSpan={14} className="px-2 py-1.5 text-xs font-black uppercase tracking-wide text-slate-600" style={{ paddingLeft: group.depth * 16 + 8 }}>
+      <td colSpan={18} className="px-2 py-1.5 text-xs font-black uppercase tracking-wide text-slate-600" style={{ paddingLeft: group.depth * 16 + 8 }}>
         {group.code} {group.name} <span className="font-normal normal-case text-slate-400">({group.rows.length})</span>
       </td>
     </tr>
@@ -360,11 +403,21 @@ export default function ActivitiesPage({ projectId }) {
   const [columnChooserOpen, setColumnChooserOpen] = useState(false);
   const [editingLinksId, setEditingLinksId] = useState(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState(null);
-  // Local overrides for a Gantt-placed activity's % complete, layered over board.cpm.byTaskCode's
-  // server-computed value -- same reasoning as SchedulingBoard.jsx's own progressOverrides: this
-  // field lives on schedule_blocks (server-authoritative once Gantt-placed), not the board jsonb,
-  // so editing it here has no commitBoard/undo-history path of its own.
-  const [percentOverrides, setPercentOverrides] = useState({});
+  // Local overrides for whatever of percentComplete/actualStart/actualFinish was last PATCHed
+  // directly for a given taskCode -- same pattern as SchedulingBoard.jsx's own progressOverrides
+  // (slice 4 renames this from the old percentOverrides to cover all three fields, now that
+  // actual start/finish are also edited here, not just percent complete). These three fields
+  // live on schedule_blocks, not the board jsonb (see useActivityRowEditing's actualStart/
+  // actualFinish comment), so editing any of them here has no commitBoard/undo-history path of
+  // its own -- this local shadow state is what makes the edit show immediately, ahead of the
+  // next full reload re-syncing board.blocks from the relational table.
+  const [progressOverrides, setProgressOverrides] = useState({});
+  // Plain-words save confirmation for a progress-field PATCH (percent complete/actual start/
+  // actual finish) -- these bypass the board-jsonb autosave entirely (see above), so without
+  // this they're the one editable thing on this page with NO visible save confirmation at all,
+  // which BUILD_CONTRACT.md's save-confirmation rule doesn't allow. Names the activity, never
+  // its raw taskCode -- same "names not IDs" rule the delete modal already follows.
+  const [progressSaveMessage, setProgressSaveMessage] = useState("");
 
   // Column visibility is a per-project view preference (localStorage), not board data -- loaded
   // after mount so server-rendered markup and the first client render agree (both start from
@@ -376,16 +429,20 @@ export default function ActivitiesPage({ projectId }) {
     setBoard((current) => fn(current));
   }
 
-  async function updateBlockProgress(taskCode, patch) {
-    const previous = percentOverrides[taskCode];
-    setPercentOverrides((current) => ({ ...current, [taskCode]: patch.percentComplete }));
+  async function updateBlockProgress(row, patch) {
+    const taskCode = row.code;
+    const previous = progressOverrides[taskCode];
+    setProgressOverrides((current) => ({ ...current, [taskCode]: { ...current[taskCode], ...patch } }));
     try {
       const response = await fetch(`/api/forge/scheduling/${projectId}/blocks/${encodeURIComponent(taskCode)}`, {
         method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(patch),
       });
       if (!response.ok) throw new Error("Unable to update progress");
+      setProgressSaveMessage(`Saved ${row.name}`);
+      setTimeout(() => setProgressSaveMessage((current) => (current === `Saved ${row.name}` ? "" : current)), 1800);
     } catch {
-      setPercentOverrides((current) => ({ ...current, [taskCode]: previous }));
+      setProgressOverrides((current) => ({ ...current, [taskCode]: previous }));
+      setProgressSaveMessage(`Couldn't save ${row.name} -- try again`);
     }
   }
 
@@ -412,8 +469,15 @@ export default function ActivitiesPage({ projectId }) {
   // a new ownership rule.
   function handlePercentChange(row, value) {
     const parsed = Math.max(0, Math.min(100, Math.round(Number(value)) || 0));
-    if (row.scheduled) updateBlockProgress(row.code, { percentComplete: parsed });
+    if (row.scheduled) updateBlockProgress(row, { percentComplete: parsed });
     else mutate((current) => updateActivity(current, row.id, { percentComplete: parsed }));
+  }
+
+  // Unlike % complete, actual start/finish ALWAYS go through the per-block PATCH route
+  // regardless of row.scheduled -- see useActivityRowEditing's comment on why the board-jsonb
+  // mutate path can't carry these two fields to the relational table at all.
+  function handleActualDateChange(row, field, value) {
+    updateBlockProgress(row, { [field]: value || null });
   }
 
   const actions = {
@@ -422,6 +486,7 @@ export default function ActivitiesPage({ projectId }) {
     onMoveActivity: (id, wbsId) => mutate((current) => moveActivity(current, id, wbsId)),
     onDurationChange: (id, durationWeeks) => mutate((current) => updateActivity(current, id, { durationWeeks })),
     onPercentChange: handlePercentChange,
+    onActualDateChange: handleActualDateChange,
     onDeleteRequest: (id) => setConfirmDeleteId(id),
     onAddDependency: (predecessorId, successorId, relationshipType, lagDays) =>
       mutate((current) => addDependency(current, predecessorId, successorId, relationshipType, lagDays)),
@@ -438,9 +503,17 @@ export default function ActivitiesPage({ projectId }) {
   }
 
   const wbsNodes = flattenWbsNodes(board);
-  const allRows = buildActivityRows(board).map((row) => (
-    row.code in percentOverrides ? { ...row, percentComplete: percentOverrides[row.code] } : row
-  ));
+  // Re-derives status/remainingDurationWeeks after applying an in-flight override, so an edit
+  // shows its correct derived status immediately rather than waiting on the next full reload --
+  // the row's own durationWeeks already collapsed block.milestone away (0 only for a milestone,
+  // see activityViewFromBlock), so that's reconstructed from it rather than carried separately.
+  const allRows = buildActivityRows(board).map((row) => {
+    const override = progressOverrides[row.code];
+    if (!override) return row;
+    const merged = { ...row, ...override };
+    const basis = { percentComplete: merged.percentComplete, actualStart: merged.actualStart, actualFinish: merged.actualFinish, milestone: merged.durationWeeks === 0, duration: merged.durationWeeks };
+    return { ...merged, status: deriveActivityStatus(basis), remainingDurationWeeks: remainingDurationWeeks(basis) };
+  });
   const filteredRows = filterActivityRows(allRows, filters);
   const groups = groupActivityRowsByWbs(board, filteredRows);
   const activityPendingDelete = allRows.find((row) => row.id === confirmDeleteId) || null;
@@ -460,6 +533,11 @@ export default function ActivitiesPage({ projectId }) {
         </div>
         <NavTabs projectId={projectId} active="activities" />
         <div className="flex-1" />
+        {progressSaveMessage && (
+          <span role="status" className={`text-xs font-bold ${progressSaveMessage.startsWith("Couldn't") ? "text-red-400" : "text-emerald-400"}`} data-scheduling-progress-save-message>
+            {progressSaveMessage}
+          </span>
+        )}
         <span role="status" className="min-w-[70px] font-mono text-xs text-emerald-400">{saveStatus}</span>
         {!isOwner && (
           <span title="A shared reference example -- your edits here won't be saved" data-scheduling-readonly-badge
@@ -536,6 +614,10 @@ export default function ActivitiesPage({ projectId }) {
                         <th className="w-1/5 py-2">Activity</th>
                         <th className="py-2">Duration (wks)</th>
                         <th className="py-2">% Complete</th>
+                        {visibleColumns.has("status") && <th className="py-2">Status</th>}
+                        {visibleColumns.has("actualStart") && <th className="py-2">Actual Start</th>}
+                        {visibleColumns.has("actualFinish") && <th className="py-2">Actual Finish</th>}
+                        {visibleColumns.has("remainingDuration") && <th className="py-2">Remaining (wks)</th>}
                         {visibleColumns.has("earlyStart") && <th className="py-2">Early Start</th>}
                         {visibleColumns.has("earlyFinish") && <th className="py-2">Early Finish</th>}
                         {visibleColumns.has("totalFloat") && <th className="py-2">Total Float</th>}

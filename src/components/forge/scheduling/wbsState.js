@@ -5,10 +5,14 @@
 // return the whole `board`, matching the pattern in schedulingBoardState.js -- every
 // function here returns a new board object, never mutates the one it's given.
 import {
-  FIRST_TASK_NUMBER, TASK_NUMBER_STEP, WBS_ACTIVITY_CATEGORY, withDerivedWbsActivities, removeBlock,
+  ACTIVITY_STATUS_LABELS, ACTIVITY_STATUSES, FIRST_TASK_NUMBER, TASK_NUMBER_STEP, WBS_ACTIVITY_CATEGORY,
+  deriveActivityStatus, remainingDurationWeeks, withDerivedWbsActivities, removeBlock,
 } from "./schedulingBoardState";
 
-export const ACTIVITY_STATUSES = Object.freeze(["not_started", "in_progress", "complete"]);
+// Re-exported for backward compatibility with any existing import of these from wbsState.js --
+// schedulingBoardState.js is the canonical home now (slice 4), since activityViewFromBlock and
+// the Gantt drawer both need the same derivation and wbsState.js already imports from there.
+export { ACTIVITY_STATUS_LABELS, ACTIVITY_STATUSES };
 
 // P6 itself doesn't hard-cap WBS depth, but an unbounded outline is easy to lose track of
 // and hard to read once nested past a handful of levels -- 7 (depths 0-6) matches the
@@ -16,7 +20,7 @@ export const ACTIVITY_STATUSES = Object.freeze(["not_started", "in_progress", "c
 export const MAX_WBS_DEPTH = 7;
 
 export function defaultActivityDraft() {
-  return { name: "", durationWeeks: 1, percentComplete: 0 };
+  return { name: "", durationWeeks: 1, percentComplete: 0, actualStart: null, actualFinish: null };
 }
 
 export function wbsChildren(board, parentId = null) {
@@ -143,10 +147,21 @@ export function validReparentTargetIds(board, nodeId) {
 // between a direct Gantt-progress edit and the next full board save) -- not resolved here,
 // and not silently worked around: the rollup reads the existing field, never writes to it or
 // to the relational column.
+// Slice 4 adds a rollup status (not_started only when EVERY activity in the subtree is
+// not_started, complete only when EVERY one is complete, in_progress otherwise -- the same
+// "any started, not all finished" reading a P6 WBS summary row's own status implies) and the
+// subtree's total remaining duration (summed, same unit as each activity's own -- weeks).
+// Both are derived from the same per-activity percentComplete/actualStart/actualFinish this
+// rollup already reads for its weighted % complete, via the single shared derivation in
+// schedulingBoardState.js -- never a second, competing status/remaining calculation.
 export function wbsNodeRollup(board, nodeId) {
   const activities = activitiesInSubtree(board, nodeId);
   if (activities.length === 0) {
-    return Object.freeze({ activityCount: 0, percentComplete: null, earliestStart: null, latestFinish: null });
+    return Object.freeze({
+      activityCount: 0, percentComplete: null, earliestStart: null, latestFinish: null,
+      status: null, statusCounts: Object.freeze({ not_started: 0, in_progress: 0, complete: 0 }),
+      remainingDurationWeeks: null,
+    });
   }
   const totalWeight = activities.reduce((sum, a) => sum + Math.max(a.duration || 0, 0), 0);
   const percentComplete = totalWeight > 0
@@ -154,11 +169,21 @@ export function wbsNodeRollup(board, nodeId) {
     : Math.round(activities.reduce((sum, a) => sum + (a.percentComplete ?? 0), 0) / activities.length);
   const starts = activities.map((a) => board.cpm?.byTaskCode?.[a.taskCode]?.earlyStart).filter(Boolean);
   const finishes = activities.map((a) => board.cpm?.byTaskCode?.[a.taskCode]?.earlyFinish).filter(Boolean);
+  const statusCounts = { not_started: 0, in_progress: 0, complete: 0 };
+  let remainingTotal = 0;
+  for (const activity of activities) {
+    statusCounts[deriveActivityStatus(activity)] += 1;
+    remainingTotal += remainingDurationWeeks(activity);
+  }
+  const status = statusCounts.complete === activities.length ? "complete"
+    : statusCounts.not_started === activities.length ? "not_started" : "in_progress";
   return Object.freeze({
     activityCount: activities.length,
     percentComplete,
     earliestStart: starts.length ? starts.reduce((min, d) => (d < min ? d : min)) : null,
     latestFinish: finishes.length ? finishes.reduce((max, d) => (d > max ? d : max)) : null,
+    status, statusCounts: Object.freeze(statusCounts),
+    remainingDurationWeeks: Math.round(remainingTotal * 10) / 10,
   });
 }
 
@@ -294,7 +319,7 @@ export function addActivity(board, wbsId, { name, durationWeeks = 1 }) {
   const block = Object.freeze({
     id: `activity_${board.nextId}`, taskCode: `A${nextTaskNumber}`, label: trimmed,
     category: WBS_ACTIVITY_CATEGORY, milestone: false, duration: Math.max(1, durationWeeks || 1),
-    startIdx: 0, laneId: null, wbsId, percentComplete: 0,
+    startIdx: 0, laneId: null, wbsId, percentComplete: 0, actualStart: null, actualFinish: null,
     fontSize: null, textColor: null, bold: true,
     sortOrder: nextOrder(board.wbs.activities, (a) => a.wbsId === wbsId),
   });

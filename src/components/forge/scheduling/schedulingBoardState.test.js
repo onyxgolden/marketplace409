@@ -2,10 +2,11 @@ import { afterEach, describe, expect, it } from "vitest";
 import { addWbsNode, addActivity } from "./wbsState";
 import {
   BASE_BLOCK_FONT_SIZE_PX, CALENDAR_PRESETS, HISTORY_LIMIT, MIN_BLOCK_FONT_SIZE_PX, PROJECT_TEMPLATES,
-  addBlock, addBlackoutWindow, addCalendar, addCustomChip, addDependency, addLane, applyImportedActivities, assignBlockToWbs, blackoutDayRuns,
+  activityViewFromBlock, addBlock, addBlackoutWindow, addCalendar, addCustomChip, addDependency, addLane, applyImportedActivities, assignBlockToWbs, blackoutDayRuns,
   blockAnchorPoint, blockToChip, calendarById, calendarForLane, chipsByCategory, computeWeeks,
-  dataDateOffset, deleteLane, defaultBoardState, dependenciesForBlock, dependencyArrowPoints,
+  dataDateOffset, deleteLane, defaultBoardState, dependenciesForBlock, dependencyArrowPoints, deriveActivityStatus,
   deserializeBoardState, emptyHistory, fitBlockFontSizePx, fitWeekWidthPx, generateProjectId, hydrateBoardState,
+  remainingDurationWeeks,
   linkBlocksInOrder, moveBlock, moveBlocksBy, nonWorkingDayRuns, occupiedWeekIndices, parseISODate, projectSummaryFromBoard,
   projectTemplateById, recordHistory, redoHistory, removeBlackoutWindow, removeBlock, removeCalendar,
   removeDependency, renameBlock, renameLane, resetBoard, resizeBlock, resizeBlockFromStart, serializeBoardState,
@@ -434,7 +435,12 @@ describe("hydrateBoardState", () => {
       expect(hydrated.blocks).toHaveLength(1);
       expect(hydrated.blocks[0]).toMatchObject({ id: "activity_1", taskCode: "A1", label: "Design review", wbsId: "wbs_1", laneId: null, percentComplete: 40, duration: 2 });
       // Dual-read: the OLD shape is still there, derived, for any reader that hasn't moved on.
-      expect(hydrated.wbs.activities).toEqual([{ id: "activity_1", code: "A1", wbsId: "wbs_1", name: "Design review", durationWeeks: 2, percentComplete: 40, order: 0, scheduled: false }]);
+      // Slice 4: status/remainingDurationWeeks are always derived onto this same view.
+      expect(hydrated.wbs.activities).toEqual([{
+        id: "activity_1", code: "A1", wbsId: "wbs_1", name: "Design review", durationWeeks: 2,
+        percentComplete: 40, actualStart: null, actualFinish: null, status: "in_progress", remainingDurationWeeks: 1.2,
+        order: 0, scheduled: false,
+      }]);
     });
 
     it("migrating an already-migrated board is a no-op -- idempotent, no duplicate blocks", () => {
@@ -1105,5 +1111,64 @@ describe("undo/redo history", () => {
       current = result.board;
     }
     expect(history.future.length).toBeLessThanOrEqual(HISTORY_LIMIT);
+  });
+});
+
+describe("slice 4: progress fields (status, remaining duration)", () => {
+  describe("deriveActivityStatus", () => {
+    it("is not_started with no percent, no actual start, no actual finish", () => {
+      expect(deriveActivityStatus({ percentComplete: 0, actualStart: null, actualFinish: null })).toBe("not_started");
+      expect(deriveActivityStatus({})).toBe("not_started");
+    });
+    it("is in_progress once percent > 0, even with no actual start set", () => {
+      expect(deriveActivityStatus({ percentComplete: 40, actualStart: null, actualFinish: null })).toBe("in_progress");
+    });
+    it("is in_progress once an actual start is set, even at 0 percent", () => {
+      expect(deriveActivityStatus({ percentComplete: 0, actualStart: "2026-01-05", actualFinish: null })).toBe("in_progress");
+    });
+    it("is complete at 100 percent with no actual finish set", () => {
+      expect(deriveActivityStatus({ percentComplete: 100, actualStart: "2026-01-05", actualFinish: null })).toBe("complete");
+    });
+    it("an actual finish date wins even when percent was left behind at less than 100 -- the stronger, more deliberate signal", () => {
+      expect(deriveActivityStatus({ percentComplete: 90, actualStart: "2026-01-05", actualFinish: "2026-01-10" })).toBe("complete");
+    });
+    it("a milestone has no in-progress state -- jumps straight from not_started to complete", () => {
+      expect(deriveActivityStatus({ percentComplete: 0, actualStart: null, actualFinish: null, milestone: true })).toBe("not_started");
+      expect(deriveActivityStatus({ percentComplete: 0, actualStart: null, actualFinish: "2026-01-10", milestone: true })).toBe("complete");
+    });
+  });
+
+  describe("remainingDurationWeeks", () => {
+    it("is the full duration at 0 percent", () => {
+      expect(remainingDurationWeeks({ duration: 4, percentComplete: 0, actualFinish: null, milestone: false })).toBe(4);
+    });
+    it("is a fraction of the duration proportional to percent remaining", () => {
+      expect(remainingDurationWeeks({ duration: 2, percentComplete: 40, actualFinish: null, milestone: false })).toBe(1.2);
+    });
+    it("is 0 once actualFinish is set, regardless of percent complete", () => {
+      expect(remainingDurationWeeks({ duration: 4, percentComplete: 10, actualFinish: "2026-01-10", milestone: false })).toBe(0);
+    });
+    it("is 0 once percent reaches 100 even with no actualFinish set", () => {
+      expect(remainingDurationWeeks({ duration: 4, percentComplete: 100, actualFinish: null, milestone: false })).toBe(0);
+    });
+    it("is always 0 for a milestone", () => {
+      expect(remainingDurationWeeks({ duration: 0, percentComplete: 0, actualFinish: null, milestone: true })).toBe(0);
+    });
+  });
+
+  describe("activityViewFromBlock", () => {
+    it("carries actualStart/actualFinish through and derives status + remainingDurationWeeks from them, consistently with the standalone helpers", () => {
+      const block = {
+        id: "b1", taskCode: "A1010", wbsId: "wbs_1", label: "Detailed Design", milestone: false,
+        duration: 4, percentComplete: 25, actualStart: "2026-02-02", actualFinish: null, laneId: "lane_1", sortOrder: 0,
+      };
+      const view = activityViewFromBlock(block);
+      expect(view.actualStart).toBe("2026-02-02");
+      expect(view.actualFinish).toBeNull();
+      expect(view.status).toBe(deriveActivityStatus(block));
+      expect(view.status).toBe("in_progress");
+      expect(view.remainingDurationWeeks).toBe(remainingDurationWeeks(block));
+      expect(view.remainingDurationWeeks).toBe(3);
+    });
   });
 });

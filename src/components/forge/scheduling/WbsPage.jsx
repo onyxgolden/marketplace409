@@ -5,9 +5,10 @@ import { usePersistedBoard } from "./usePersistedBoard";
 import { assignBlockToWbs } from "./schedulingBoardState";
 import { flattenWbsNodes } from "./activitiesView";
 import {
-  MAX_WBS_DEPTH, activitiesInSubtree, addWbsNode, blocksForWbsNode, deleteWbsNode, moveActivity, moveWbsNode, renameWbsNode,
-  renameWbsNodeCode, reorderWbsNode, unassignedActivityBlocks, validReparentTargetIds, wbsNodeRollup, wbsSubtreeNodeIds, wbsTree,
+  ACTIVITY_STATUS_LABELS, MAX_WBS_DEPTH, activitiesInSubtree, addWbsNode, blocksForWbsNode, deleteWbsNode, moveActivity, moveWbsNode,
+  renameWbsNode, renameWbsNodeCode, reorderWbsNode, unassignedActivityBlocks, validReparentTargetIds, wbsNodeRollup, wbsSubtreeNodeIds, wbsTree,
 } from "./wbsState";
+import { deriveActivityStatus, remainingDurationWeeks } from "./schedulingBoardState";
 
 function NavTabs({ projectId, active }) {
   const tabs = [
@@ -40,7 +41,10 @@ function RollupChip({ rollup }) {
     ? `${rollup.earliestStart || "—"} \u2192 ${rollup.latestFinish || "—"}` : null;
   return (
     <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-indigo-50 px-2 py-0.5 text-[10px] font-bold text-indigo-700" data-scheduling-wbs-rollup>
-      {rollup.activityCount} activit{rollup.activityCount === 1 ? "y" : "ies"} · {rollup.percentComplete}% complete{dateRange ? ` · ${dateRange}` : ""}
+      {rollup.activityCount} activit{rollup.activityCount === 1 ? "y" : "ies"} · {rollup.percentComplete}% complete
+      {" · "}{ACTIVITY_STATUS_LABELS[rollup.status]}
+      {rollup.remainingDurationWeeks != null && rollup.remainingDurationWeeks > 0 && ` · ${rollup.remainingDurationWeeks}wk remaining`}
+      {dateRange ? ` · ${dateRange}` : ""}
     </span>
   );
 }
@@ -75,14 +79,36 @@ function AssignmentControl({ activity, wbsNodeOptions, onAssign }) {
   );
 }
 
+const STATUS_BADGE_CLASSES = Object.freeze({
+  not_started: "bg-slate-100 text-slate-500",
+  in_progress: "bg-amber-100 text-amber-700",
+  complete: "bg-emerald-100 text-emerald-700",
+});
+
+// Read-only here -- editing percent complete / actual dates happens on the Activities page (and
+// the Gantt drawer, for a placed block), same as before this slice; the WBS outline has always
+// been a summary view of the same unified record, never its own separate edit surface for these
+// fields, so adding one here would be a second place these could drift apart from a single typo.
+function ActivityStatusBadge({ activity }) {
+  const status = deriveActivityStatus(activity);
+  return (
+    <span className={`shrink-0 rounded-full px-1.5 py-0.5 text-[9px] font-bold ${STATUS_BADGE_CLASSES[status]}`} data-scheduling-wbs-activity-status={activity.id}>
+      {ACTIVITY_STATUS_LABELS[status]}
+    </span>
+  );
+}
+
 function ActivityRow({ activity, wbsNodeOptions, onAssign }) {
+  const remaining = remainingDurationWeeks(activity);
   return (
     <li className="flex flex-wrap items-center gap-2 rounded px-2 py-1.5 text-xs" data-scheduling-wbs-activity-row={activity.id}>
       <span className="inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-slate-400" />
       <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 font-mono font-bold text-slate-600">{activity.taskCode}</span>
       <span className="min-w-0 flex-1 truncate font-semibold text-slate-800">{activity.label}</span>
       <ScheduledBadge activity={activity} />
+      <ActivityStatusBadge activity={activity} />
       <span className="shrink-0 text-slate-500">{activity.percentComplete ?? 0}%</span>
+      {remaining > 0 && <span className="shrink-0 text-slate-400" data-scheduling-wbs-activity-remaining={activity.id}>{remaining}wk left</span>}
       <AssignmentControl activity={activity} wbsNodeOptions={wbsNodeOptions} onAssign={onAssign} />
     </li>
   );
