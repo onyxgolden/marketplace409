@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { defaultBoardState } from "./schedulingBoardState";
+import { assignBlockToWbs, defaultBoardState } from "./schedulingBoardState";
 import {
-  MAX_WBS_DEPTH, activitiesForWbsNode, addActivity, addWbsNode, deleteWbsNode, moveActivity, moveWbsNode,
-  removeActivity, renameWbsNodeCode, reorderWbsNode, renameWbsNode, updateActivity, wbsChildren, wbsNodeDepth, wbsTree,
+  MAX_WBS_DEPTH, activitiesForWbsNode, activitiesInSubtree, addActivity, addWbsNode, deleteWbsNode, moveActivity, moveWbsNode,
+  removeActivity, renameWbsNodeCode, reorderWbsNode, renameWbsNode, unassignedActivityBlocks, updateActivity,
+  validReparentTargetIds, wbsChildren, wbsNodeDepth, wbsNodeRollup, wbsTree,
 } from "./wbsState";
 
 function boardWithNode(name = "Site Work") {
@@ -55,15 +56,21 @@ describe("addWbsNode / renameWbsNode", () => {
 });
 
 describe("deleteWbsNode", () => {
-  it("cascades to descendant nodes at any depth and their activities", () => {
+  it("cascades to descendant nodes at any depth, but never deletes their activities -- default resolution unassigns them", () => {
     let board = boardWithNode("Phase 1");
     const phase1 = board.wbs.nodes[0].id;
     board = addWbsNode(board, { name: "Sub-phase", parentId: phase1 });
     const subPhase = board.wbs.nodes[1].id;
     board = addActivity(board, subPhase, { name: "Dig footings", durationWeeks: 2 });
+    const activityId = board.wbs.activities[0].id;
     board = deleteWbsNode(board, phase1);
     expect(board.wbs.nodes).toHaveLength(0);
+    // The node is gone, but the activity record survives, unassigned -- never orphaned
+    // (pointing at a deleted node) and never silently deleted.
     expect(board.wbs.activities).toHaveLength(0);
+    expect(board.blocks).toHaveLength(1);
+    expect(board.blocks.find((b) => b.id === activityId).wbsId).toBeNull();
+    expect(unassignedActivityBlocks(board).map((b) => b.id)).toEqual([activityId]);
   });
   it("leaves unrelated nodes and activities alone", () => {
     let board = boardWithNode("Phase 1");
@@ -74,6 +81,42 @@ describe("deleteWbsNode", () => {
     board = deleteWbsNode(board, phase1);
     expect(board.wbs.nodes).toHaveLength(1);
     expect(board.wbs.activities).toHaveLength(1);
+  });
+  it("a Gantt-placed activity keeps its lane/dependencies when its WBS node is deleted -- only wbsId changes", () => {
+    let board = boardWithNode("Phase 1");
+    const phase1 = board.wbs.nodes[0].id;
+    board = { ...board, lanes: [{ id: "lane_1", name: "Field" }] };
+    board = addActivity(board, phase1, { name: "Excavate" });
+    const activityId = board.wbs.activities[0].id;
+    board = { ...board, blocks: board.blocks.map((b) => (b.id === activityId ? { ...b, laneId: "lane_1", startIdx: 0 } : b)) };
+    board = deleteWbsNode(board, phase1);
+    const survivor = board.blocks.find((b) => b.id === activityId);
+    expect(survivor.wbsId).toBeNull();
+    expect(survivor.laneId).toBe("lane_1");
+  });
+  it("reassign resolution moves every affected activity (direct and from descendant nodes) to the chosen surviving node", () => {
+    let board = boardWithNode("Phase 1");
+    const phase1 = board.wbs.nodes[0].id;
+    board = addWbsNode(board, { name: "Sub-phase", parentId: phase1 });
+    const subPhase = board.wbs.nodes[1].id;
+    board = addWbsNode(board, { name: "Holding" });
+    const holding = board.wbs.nodes[2].id;
+    board = addActivity(board, phase1, { name: "Direct activity" });
+    board = addActivity(board, subPhase, { name: "Nested activity" });
+    board = deleteWbsNode(board, phase1, { mode: "reassign", targetWbsId: holding });
+    expect(board.wbs.nodes).toHaveLength(1);
+    expect(board.wbs.nodes[0].id).toBe(holding);
+    expect(activitiesForWbsNode(board, holding).map((a) => a.name).sort()).toEqual(["Direct activity", "Nested activity"]);
+  });
+  it("refuses a reassign target that doesn't exist, or that is itself being deleted -- never silently orphans", () => {
+    let board = boardWithNode("Phase 1");
+    const phase1 = board.wbs.nodes[0].id;
+    board = addWbsNode(board, { name: "Sub-phase", parentId: phase1 });
+    const subPhase = board.wbs.nodes[1].id;
+    const before = board;
+    expect(deleteWbsNode(board, phase1, { mode: "reassign", targetWbsId: "wbs_missing" })).toBe(before);
+    expect(deleteWbsNode(board, phase1, { mode: "reassign", targetWbsId: subPhase })).toBe(before);
+    expect(deleteWbsNode(board, phase1, { mode: "reassign", targetWbsId: phase1 })).toBe(before);
   });
 });
 
@@ -193,7 +236,7 @@ describe("addActivity / updateActivity / removeActivity", () => {
       expect(board.wbs.activities).toHaveLength(0);
     });
 
-    it("deleteWbsNode removes the unified block entirely (both its WBS assignment and its Gantt placement), not just the WBS side", () => {
+    it("slice 3: deleteWbsNode removes only the WBS node -- the unified block (Gantt placement included) survives, unassigned", () => {
       let board = boardWithNode();
       const wbsId = board.wbs.nodes[0].id;
       board = addActivity(board, wbsId, { name: "Excavate" });
@@ -202,7 +245,9 @@ describe("addActivity / updateActivity / removeActivity", () => {
         blocks: board.blocks.map((b) => (b.id === activityBlockId ? { ...b, laneId: "lane_1", startIdx: 0 } : b)) };
       board = { ...board, dependencies: [] };
       board = deleteWbsNode(board, wbsId);
-      expect(board.blocks).toHaveLength(0);
+      expect(board.blocks).toHaveLength(1);
+      expect(board.blocks[0].laneId).toBe("lane_1");
+      expect(board.blocks[0].wbsId).toBeNull();
       expect(board.wbs.activities).toHaveLength(0);
       expect(board.wbs.nodes).toHaveLength(0);
     });
@@ -293,5 +338,147 @@ describe("WBS depth limit", () => {
     const { board: deepBoard, deepestId } = chainToDepth(board, MAX_WBS_DEPTH - 3);
     const result = moveWbsNode(deepBoard, a, deepestId);
     expect(result).toBe(deepBoard);
+  });
+});
+
+describe("wbsNodeRollup", () => {
+  it("returns a null/zero rollup for a node with no activities anywhere in its subtree", () => {
+    const board = boardWithNode("Empty phase");
+    expect(wbsNodeRollup(board, board.wbs.nodes[0].id)).toEqual({ activityCount: 0, percentComplete: null, earliestStart: null, latestFinish: null });
+  });
+
+  it("rolls up activities assigned directly to the node AND to its descendants", () => {
+    let board = boardWithNode("Phase 1");
+    const phase1 = board.wbs.nodes[0].id;
+    board = addWbsNode(board, { name: "Sub-phase", parentId: phase1 });
+    const subPhase = board.wbs.nodes[1].id;
+    board = addActivity(board, phase1, { name: "Direct", durationWeeks: 2 });
+    board = updateActivity(board, board.wbs.activities[0].id, { percentComplete: 50 });
+    board = addActivity(board, subPhase, { name: "Nested", durationWeeks: 2 });
+    board = updateActivity(board, board.wbs.activities.find((a) => a.name === "Nested").id, { percentComplete: 100 });
+    const rollup = wbsNodeRollup(board, phase1);
+    // Two activities, equal 2-week weight each -> simple average of 50 and 100.
+    expect(rollup.activityCount).toBe(2);
+    expect(rollup.percentComplete).toBe(75);
+    // Neither activity is Gantt-placed, so no CPM dates exist for either.
+    expect(rollup.earliestStart).toBeNull();
+    expect(rollup.latestFinish).toBeNull();
+    // The sub-phase's own rollup only sees its own (one) activity.
+    expect(wbsNodeRollup(board, subPhase)).toMatchObject({ activityCount: 1, percentComplete: 100 });
+  });
+
+  it("weights percent complete by duration, and reads early/late dates from board.cpm.byTaskCode for Gantt-placed activities only", () => {
+    let board = boardWithNode("Phase 1");
+    const phase1 = board.wbs.nodes[0].id;
+    board = { ...board, lanes: [{ id: "lane_1", name: "Field" }] };
+    board = addActivity(board, phase1, { name: "Long task", durationWeeks: 9 });
+    const longId = board.wbs.activities[0].id;
+    board = updateActivity(board, longId, { percentComplete: 10 });
+    board = addActivity(board, phase1, { name: "Short task", durationWeeks: 1 });
+    const shortId = board.wbs.activities.find((a) => a.name === "Short task").id;
+    board = updateActivity(board, shortId, { percentComplete: 90 });
+    board = { ...board, blocks: board.blocks.map((b) => (b.id === shortId ? { ...b, laneId: "lane_1", startIdx: 0, taskCode: "A9000" } : b)) };
+    board = { ...board, cpm: { byTaskCode: { A9000: { earlyStart: "2026-03-02", earlyFinish: "2026-03-06" } } } };
+    const rollup = wbsNodeRollup(board, phase1);
+    // Weighted by duration: (10*9 + 90*1) / 10 = 18.
+    expect(rollup.percentComplete).toBe(18);
+    expect(rollup.earliestStart).toBe("2026-03-02");
+    expect(rollup.latestFinish).toBe("2026-03-06");
+  });
+});
+
+describe("validReparentTargetIds", () => {
+  it("excludes itself, its current parent, and its own descendants", () => {
+    let board = boardWithNode("A");
+    const a = board.wbs.nodes[0].id;
+    board = addWbsNode(board, { name: "B", parentId: a });
+    const b = board.wbs.nodes[1].id;
+    board = addWbsNode(board, { name: "C" });
+    const c = board.wbs.nodes[2].id;
+    const targets = validReparentTargetIds(board, a);
+    expect(targets).not.toContain(a);
+    expect(targets).not.toContain(b); // descendant
+    expect(targets).not.toContain(null); // current parent is already null (top level) -- a no-op
+    expect(targets).toContain(c);
+  });
+
+  it("includes null (top level) as a valid target for a nested node", () => {
+    let board = boardWithNode("A");
+    const a = board.wbs.nodes[0].id;
+    board = addWbsNode(board, { name: "B", parentId: a });
+    const b = board.wbs.nodes[1].id;
+    expect(validReparentTargetIds(board, b)).toContain(null);
+  });
+
+  it("every id it returns actually succeeds when passed to moveWbsNode -- never offers a silently-failing option", () => {
+    let board = boardWithNode("A");
+    const a = board.wbs.nodes[0].id;
+    board = addWbsNode(board, { name: "B" });
+    const b = board.wbs.nodes[1].id;
+    for (const targetId of validReparentTargetIds(board, a)) {
+      const result = moveWbsNode(board, a, targetId);
+      expect(result).not.toBe(board);
+    }
+    expect(validReparentTargetIds(board, a)).toContain(b);
+  });
+
+  it("excludes a target that would push the node's own deepest descendant past MAX_WBS_DEPTH", () => {
+    let board = defaultBoardState();
+    board = addWbsNode(board, { name: "A" });
+    const a = board.wbs.nodes[0].id;
+    board = addWbsNode(board, { name: "B", parentId: a });
+    const b = board.wbs.nodes[1].id;
+    let parentId = null;
+    for (let i = 0; i < MAX_WBS_DEPTH - 1; i += 1) {
+      board = addWbsNode(board, { name: `Deep ${i}`, parentId });
+      parentId = board.wbs.nodes[board.wbs.nodes.length - 1].id;
+    }
+    // a (height 1, carrying b) moved under the deepest chain node (depth MAX_WBS_DEPTH-2) would
+    // push b to depth MAX_WBS_DEPTH -- past the limit.
+    expect(validReparentTargetIds(board, a)).not.toContain(parentId);
+  });
+});
+
+describe("unassignedActivityBlocks", () => {
+  it("returns every block with no WBS assignment, Gantt-placed or not", () => {
+    let board = boardWithNode();
+    const wbsId = board.wbs.nodes[0].id;
+    board = { ...board, lanes: [{ id: "lane_1", name: "Field" }],
+      blocks: [...board.blocks, { id: "b1", taskCode: "A1010", label: "Plain Gantt block", category: "field", milestone: false, duration: 1, startIdx: 0, laneId: "lane_1", wbsId: null, percentComplete: 0 }] };
+    board = addActivity(board, wbsId, { name: "Assigned activity" });
+    expect(unassignedActivityBlocks(board).map((b) => b.label)).toEqual(["Plain Gantt block"]);
+  });
+
+  it("returns an empty list once everything is assigned", () => {
+    let board = boardWithNode();
+    board = addActivity(board, board.wbs.nodes[0].id, { name: "Excavate" });
+    expect(unassignedActivityBlocks(board)).toHaveLength(0);
+  });
+});
+
+describe("assign/unassign an existing block from the WBS screen (schedulingBoardState's assignBlockToWbs)", () => {
+  it("assigning a previously-unassigned Gantt block files it into the WBS and out of the tray", () => {
+    let board = boardWithNode("Phase 1");
+    const phase1 = board.wbs.nodes[0].id;
+    board = { ...board, lanes: [{ id: "lane_1", name: "Field" }],
+      blocks: [...board.blocks, { id: "b1", taskCode: "A1010", label: "Plain Gantt block", category: "field", milestone: false, duration: 1, startIdx: 0, laneId: "lane_1", wbsId: null, percentComplete: 0 }] };
+    board = assignBlockToWbs(board, "b1", phase1);
+    expect(unassignedActivityBlocks(board)).toHaveLength(0);
+    expect(activitiesInSubtree(board, phase1).map((b) => b.id)).toEqual(["b1"]);
+  });
+
+  it("unassigning sends an activity to the tray without deleting it or touching its Gantt placement", () => {
+    let board = boardWithNode("Phase 1");
+    const phase1 = board.wbs.nodes[0].id;
+    board = { ...board, lanes: [{ id: "lane_1", name: "Field" }] };
+    board = addActivity(board, phase1, { name: "Excavate" });
+    const activityId = board.wbs.activities[0].id;
+    board = { ...board, blocks: board.blocks.map((b) => (b.id === activityId ? { ...b, laneId: "lane_1", startIdx: 0 } : b)) };
+    board = assignBlockToWbs(board, activityId, null);
+    expect(board.wbs.activities).toHaveLength(0);
+    const survivor = board.blocks.find((b) => b.id === activityId);
+    expect(survivor).toBeTruthy();
+    expect(survivor.laneId).toBe("lane_1");
+    expect(unassignedActivityBlocks(board).map((b) => b.id)).toEqual([activityId]);
   });
 });

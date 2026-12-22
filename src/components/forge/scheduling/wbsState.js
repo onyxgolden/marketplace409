@@ -27,6 +27,15 @@ export function activitiesForWbsNode(board, wbsId) {
   return board.wbs.activities.filter((activity) => activity.wbsId === wbsId).sort((a, b) => a.order - b.order);
 }
 
+// Every block (Gantt-placed or not) that has never been filed into the WBS -- the Unassigned
+// tray's contents. This is every project activity with no WBS element yet, not just the ones
+// created from the WBS screen itself: a plain Gantt block nobody has WBS-assigned also belongs
+// here, since assigning it from this tray is the concrete action that files it into the
+// breakdown (schedulingBoardState.js's assignBlockToWbs is the mutation that does it).
+export function unassignedActivityBlocks(board) {
+  return board.blocks.filter((block) => block.wbsId == null).sort((a, b) => (a.taskCode || "").localeCompare(b.taskCode || ""));
+}
+
 // Builds a nested tree (each node gets a `children` array of nodes and an `activities`
 // array) for rendering the outline -- a read-only projection, not part of the persisted
 // shape, so callers never need to keep it in sync themselves.
@@ -55,10 +64,93 @@ export function wbsNodeDepth(board, parentId) {
 // How many additional levels hang below this node already (0 for a leaf) -- needed when
 // reparenting: moving a node with its own descendants can push those descendants past the
 // depth limit even if the node itself would still be within it.
-function subtreeHeight(board, nodeId) {
+export function subtreeHeight(board, nodeId) {
   const children = wbsChildren(board, nodeId);
   if (!children.length) return 0;
   return 1 + Math.max(...children.map((child) => subtreeHeight(board, child.id)));
+}
+
+// Every node at any depth below nodeId -- NOT including nodeId itself. Shared by moveWbsNode's
+// cycle guard (can't move a node under its own descendant) and validReparentTargetIds below.
+export function wbsDescendantNodeIds(board, nodeId) {
+  const descendants = new Set();
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const node of board.wbs.nodes) {
+      if (node.id === nodeId || descendants.has(node.id)) continue;
+      if (node.parentId === nodeId || descendants.has(node.parentId)) { descendants.add(node.id); grew = true; }
+    }
+  }
+  return descendants;
+}
+
+// nodeId plus every descendant at any depth -- the whole subtree a node deletion or a rollup
+// needs to consider as one unit.
+export function wbsSubtreeNodeIds(board, nodeId) {
+  return new Set([nodeId, ...wbsDescendantNodeIds(board, nodeId)]);
+}
+
+// Every activity (unified block) assigned anywhere in this node's subtree -- a WBS summary
+// element's rollup and delete-impact both operate over the whole subtree, not just activities
+// assigned directly to this exact node (matching how a P6 WBS summary row rolls up its
+// children too).
+export function activitiesInSubtree(board, nodeId) {
+  const subtreeIds = wbsSubtreeNodeIds(board, nodeId);
+  return board.blocks.filter((block) => subtreeIds.has(block.wbsId));
+}
+
+// Every node a given node could be validly reparented under right now (button-based
+// reorder/reparent, not drag-and-drop) -- excludes itself, its own current parent (a no-op),
+// any of its own descendants (would disconnect that branch from the tree), and any parent that
+// would push the node -- or the deepest of whatever descendants it's carrying with it -- past
+// MAX_WBS_DEPTH. `null` (move to the top level) is included when it's a real, valid move.
+// Every id this returns is guaranteed to actually work if passed to moveWbsNode -- a WBS
+// picker is never allowed to offer an option that silently does nothing.
+export function validReparentTargetIds(board, nodeId) {
+  const node = board.wbs.nodes.find((n) => n.id === nodeId);
+  if (!node) return [];
+  const descendants = wbsDescendantNodeIds(board, nodeId);
+  const height = subtreeHeight(board, nodeId);
+  return [null, ...board.wbs.nodes.map((n) => n.id)].filter((candidateId) => {
+    if (candidateId === nodeId || candidateId === node.parentId) return false;
+    if (candidateId !== null && descendants.has(candidateId)) return false;
+    const newDepth = wbsNodeDepth(board, candidateId) + 1;
+    return newDepth + height < MAX_WBS_DEPTH;
+  });
+}
+
+// Weighted (by duration -- an EVM-style weight, not a literal P6 field; INFERRED, not from a
+// supplied screenshot) roll-up of every activity in a node's subtree: how many activities,
+// their combined % complete, and the earliest/latest dates among whichever of them are
+// Gantt-placed (board.cpm.byTaskCode is the server-computed CPM result -- read-only here,
+// exactly like activitiesView.js's buildActivityRows already reads it for the Activities
+// table). percentComplete reads block.percentComplete -- the SAME field the Activities table
+// itself displays (buildActivityRows -> activityViewFromBlock), not board.cpm's own
+// percentComplete snapshot -- so the WBS rollup and the Activities table can never disagree
+// about the same activity's percent complete. This is a deliberate continuation of slice 1's
+// disclosed percent_complete-ownership limitation (a Gantt-placed, WBS-assigned block's
+// board.percentComplete can lag the server-authoritative schedule_blocks.percent_complete
+// between a direct Gantt-progress edit and the next full board save) -- not resolved here,
+// and not silently worked around: the rollup reads the existing field, never writes to it or
+// to the relational column.
+export function wbsNodeRollup(board, nodeId) {
+  const activities = activitiesInSubtree(board, nodeId);
+  if (activities.length === 0) {
+    return Object.freeze({ activityCount: 0, percentComplete: null, earliestStart: null, latestFinish: null });
+  }
+  const totalWeight = activities.reduce((sum, a) => sum + Math.max(a.duration || 0, 0), 0);
+  const percentComplete = totalWeight > 0
+    ? Math.round(activities.reduce((sum, a) => sum + (a.percentComplete ?? 0) * Math.max(a.duration || 0, 0), 0) / totalWeight)
+    : Math.round(activities.reduce((sum, a) => sum + (a.percentComplete ?? 0), 0) / activities.length);
+  const starts = activities.map((a) => board.cpm?.byTaskCode?.[a.taskCode]?.earlyStart).filter(Boolean);
+  const finishes = activities.map((a) => board.cpm?.byTaskCode?.[a.taskCode]?.earlyFinish).filter(Boolean);
+  return Object.freeze({
+    activityCount: activities.length,
+    percentComplete,
+    earliestStart: starts.length ? starts.reduce((min, d) => (d < min ? d : min)) : null,
+    latestFinish: finishes.length ? finishes.reduce((max, d) => (d > max ? d : max)) : null,
+  });
 }
 
 // Mirrors how a P6-style WBS code is usually built: the next sibling number, dotted onto
@@ -112,27 +204,29 @@ export function renameWbsNodeCode(board, nodeId, code) {
   });
 }
 
-// Cascades to every descendant node (at any depth) and every activity assigned to any of
-// them -- a WBS node standing alone with orphaned children or activities left pointing at
-// a deleted parent would break the tree it's meant to represent. Slice 1: an "activity" is
-// now a block with wbsId set (possibly also Gantt-placed) -- deleting its WBS node deletes
-// the whole unified record, including any dependencies touching it, matching the existing
-// confirm-dialog wording in WbsPage.jsx ("This also deletes N activities under it") exactly.
-export function deleteWbsNode(board, nodeId) {
-  const doomed = new Set([nodeId]);
-  let grew = true;
-  while (grew) {
-    grew = false;
-    for (const node of board.wbs.nodes) {
-      if (!doomed.has(node.id) && doomed.has(node.parentId)) { doomed.add(node.id); grew = true; }
-    }
+// Cascades to every descendant node at any depth -- a WBS node left standing with its parent
+// gone would break the tree it's meant to represent. Slice 3: an activity assigned anywhere in
+// the doomed subtree is NEVER deleted or left pointing at a node that no longer exists --
+// WbsPage.jsx asks the caller to resolve every affected activity first, either to "unassign"
+// (wbsId -> null, the activity survives in the Unassigned tray) or "reassign" (wbsId -> a
+// surviving node the caller picked). The default (no resolution passed) is the always-safe
+// "unassign" -- deleting a WBS node can never silently orphan or silently delete an activity.
+// This intentionally replaces slice 1/2's own cascade-delete-the-activities-too behavior
+// (`deleteWbsNode removes the unified block entirely` in wbsState.test.js's old slice-1
+// coverage) -- this slice's brief explicitly asks for the reassign-or-unassign choice instead.
+export function deleteWbsNode(board, nodeId, resolution = { mode: "unassign" }) {
+  const doomed = wbsSubtreeNodeIds(board, nodeId);
+  if (resolution.mode === "reassign") {
+    const targetId = resolution.targetWbsId;
+    if (targetId == null || doomed.has(targetId) || !board.wbs.nodes.some((n) => n.id === targetId)) return board;
   }
-  const doomedBlockIds = new Set(board.blocks.filter((block) => doomed.has(block.wbsId)).map((block) => block.id));
+  const resolvedWbsId = resolution.mode === "reassign" ? resolution.targetWbsId : null;
   const next = Object.freeze({
     ...board,
     wbs: Object.freeze({ ...board.wbs, nodes: Object.freeze(board.wbs.nodes.filter((node) => !doomed.has(node.id))) }),
-    blocks: Object.freeze(board.blocks.filter((block) => !doomedBlockIds.has(block.id))),
-    dependencies: Object.freeze(board.dependencies.filter((d) => !doomedBlockIds.has(d.predecessorId) && !doomedBlockIds.has(d.successorId))),
+    blocks: Object.freeze(board.blocks.map((block) => (doomed.has(block.wbsId)
+      ? Object.freeze({ ...block, wbsId: resolvedWbsId })
+      : block))),
   });
   return withDerivedWbsActivities(next);
 }
@@ -143,15 +237,7 @@ export function deleteWbsNode(board, nodeId) {
 // node -- or the deepest of whatever descendants it's carrying with it -- past MAX_WBS_DEPTH.
 export function moveWbsNode(board, nodeId, newParentId) {
   if (nodeId === newParentId) return board;
-  const descendants = new Set();
-  let grew = true;
-  while (grew) {
-    grew = false;
-    for (const node of board.wbs.nodes) {
-      if (node.id === nodeId || descendants.has(node.id)) continue;
-      if (node.parentId === nodeId || descendants.has(node.parentId)) { descendants.add(node.id); grew = true; }
-    }
-  }
+  const descendants = wbsDescendantNodeIds(board, nodeId);
   if (newParentId !== null && descendants.has(newParentId)) return board;
   const newDepth = wbsNodeDepth(board, newParentId) + 1;
   if (newDepth + subtreeHeight(board, nodeId) >= MAX_WBS_DEPTH) return board;
