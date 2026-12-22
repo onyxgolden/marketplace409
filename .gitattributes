@@ -5,3 +5,4 @@
 test-fixtures/** -text
 public/pdfjs/wasm/** -text
 supabase/migrations/*.sql text eol=lf
+forge-capture-app/ai-sidecar/model-pack/** -text

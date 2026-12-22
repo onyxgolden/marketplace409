@@ -120,6 +120,301 @@ class TestRegistryStrictness:
         assert not (root / "managed-outputs.json").exists()
 
 
+# --- fix round 30 (blocker): legacy registry migration on publish ------------
+#
+# Real production repro: narration/managed-outputs.json on the actual
+# machine held exactly this row (job_id/output_file/output_sha256/
+# presenter_id/published_at/saved_to_forge/status, version 1, written
+# 2026-11-13, before PR #873/#874's shared store introduced kind/id/
+# destination/content_sha256/transaction_id). publish_output used to bump
+# the whole document to version 2 and re-validate the OLD row under the
+# v2 field rules, which it never satisfied -- "refusing to write an
+# invalid registry: outputs[0].kind must be one of (...)" on every single
+# publish attempt, forever, until someone hand-edited the file. This class
+# proves the fix with the REAL row bytes, not a simplified stand-in.
+
+REAL_LEGACY_ROW = {
+    "job_id": "narr-11f89dc6758134c6",
+    "output_file": "jobs/narr-11f89dc6758134c6/output.mp4",
+    "output_sha256":
+        "42ffac3e55cca31e092eabd833b7baa0da98edfb564a5c608b6e2b27a8b868fe",
+    "presenter_id": PRESENTER,
+    "published_at": None,
+    "saved_to_forge": False,
+    "status": "active",
+}
+
+
+class TestLegacyRegistryMigration:
+    def test_publish_succeeds_with_a_real_legacy_file_present(self, root, auth):
+        write_json(root / "managed-outputs.json",
+                   {"outputs": [dict(REAL_LEGACY_ROW)], "version": 1})
+
+        render = fake_final(root, "job-new")
+        committed = publish_job(root, "job-new", auth, render)
+        assert committed["status"] == "active"
+
+        doc = store.read_registry(root)
+        assert doc["version"] == 2
+
+        migrated = store.find_row(doc, "job", "narr-11f89dc6758134c6")
+        assert migrated is not None
+        # Original v1 fields preserved losslessly (additive, never
+        # rewritten/dropped).
+        assert migrated["job_id"] == "narr-11f89dc6758134c6"
+        assert migrated["output_file"] == "jobs/narr-11f89dc6758134c6/output.mp4"
+        assert migrated["output_sha256"] == REAL_LEGACY_ROW["output_sha256"]
+        assert migrated["published_at"] is None
+        assert migrated["saved_to_forge"] is False
+        # New v2 fields added, lossless migration, no fabricated
+        # transaction_id.
+        assert migrated["kind"] == "job"
+        assert migrated["id"] == "narr-11f89dc6758134c6"
+        assert migrated["destination"] == "jobs/narr-11f89dc6758134c6/output.mp4"
+        assert migrated["content_sha256"] == REAL_LEGACY_ROW["output_sha256"]
+        assert "transaction_id" not in migrated
+
+        new_row = store.find_row(doc, "job", "job-new")
+        assert new_row is not None
+        assert new_row["kind"] == "job"
+        assert new_row.get("transaction_id")
+
+        # A subsequent read (not just the in-memory doc) must also
+        # succeed -- the written bytes themselves are valid, not just
+        # the pre-write in-memory value.
+        store.read_registry(root)
+
+    def test_corrupt_legacy_file_still_holds_and_is_never_silently_migrated(
+            self, root, auth):
+        corrupt_row = dict(REAL_LEGACY_ROW)
+        corrupt_row["output_sha256"] = "not-a-real-hash"
+        write_json(root / "managed-outputs.json",
+                   {"outputs": [corrupt_row], "version": 1})
+        before = (root / "managed-outputs.json").read_bytes()
+
+        render = fake_final(root, "job-new-2")
+        with pytest.raises(store.RegistryError, match="output_sha256"):
+            publish_job(root, "job-new-2", auth, render)
+
+        after = (root / "managed-outputs.json").read_bytes()
+        assert before == after, "a failed migration must never touch the on-disk bytes"
+
+    def test_check_access_for_a_legacy_row_still_works_after_migration(
+            self, root, auth):
+        # Self-consistent synthetic bytes (unlike REAL_LEGACY_ROW, whose
+        # real production mp4 bytes this fixture does not have) so the
+        # live-bytes half of check_access's legacy policy can actually
+        # run end to end, before AND after migration.
+        data = b"legacy job final bytes, pre-dating the shared store"
+        legacy_job_id = "legacy-job-pre-874"
+        out = root / "jobs" / legacy_job_id / "output.mp4"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(data)
+        legacy_row = {
+            "job_id": legacy_job_id,
+            "output_file": f"jobs/{legacy_job_id}/output.mp4",
+            "output_sha256": sha256_bytes(data),
+            "presenter_id": PRESENTER,
+            "published_at": None,
+            "saved_to_forge": False,
+            "status": "active",
+        }
+        write_json(root / "managed-outputs.json",
+                   {"outputs": [legacy_row], "version": 1})
+
+        before = store.check_access(root, kind="job", row_id=legacy_job_id)
+        assert before["allowed"] is True
+        assert before["reason"] == "legacy row + live bytes + consent active"
+
+        render = fake_final(root, "job-new-3")
+        publish_job(root, "job-new-3", auth, render)
+
+        after = store.check_access(root, kind="job", row_id=legacy_job_id)
+        assert after["allowed"] is True
+        assert after["reason"] == "legacy row + live bytes + consent active"
+
+
+# --- fix round 31 (P1): transaction_id required for every current-shaped
+# row except the one explicit migrated-legacy-job shape. FR30's P1
+# finding: a real, committed v2 PPTX row with its transaction_id field
+# removed used to validate fine and check_access then granted access
+# through the weaker legacy policy -- bypassing COMMITTED-intent
+# checking, full identity binding, and live authorization re-check.
+
+def _build_pptx_row(tx="tx-1"):
+    return {"kind": "pptx", "id": "att-1", "presenter_id": PRESENTER,
+            "project_id": "proj-1", "step_id": "step-1",
+            "destination": "PptxVideos/proj-1/takes/step-1/att-1.wav",
+            "content_sha256": "a" * 64, "content_bytes": 10,
+            "status": "active", "transaction_id": tx,
+            "authorization": {}}
+
+
+class TestTransactionIdRequiredOnCurrentRows:
+    def test_pptx_row_missing_transaction_id_is_rejected(self):
+        row = _build_pptx_row()
+        del row["transaction_id"]
+        errors = store.validate_registry_doc({"version": 2, "outputs": [row]})
+        assert any("transaction_id is required" in e for e in errors), errors
+
+    def test_pptx_row_null_transaction_id_is_rejected(self):
+        row = _build_pptx_row()
+        row["transaction_id"] = None
+        errors = store.validate_registry_doc({"version": 2, "outputs": [row]})
+        assert any("transaction_id is required" in e for e in errors), errors
+
+    def test_pptx_row_empty_transaction_id_is_rejected(self):
+        row = _build_pptx_row()
+        row["transaction_id"] = ""
+        errors = store.validate_registry_doc({"version": 2, "outputs": [row]})
+        assert any("transaction_id is required" in e for e in errors), errors
+
+    def test_fresh_job_row_missing_transaction_id_is_rejected_without_migration_marker(self):
+        # A brand-new job-kind row (no migrated_from_legacy marker) gets
+        # NO exemption just because it is kind="job" -- only the exact
+        # migrated-legacy shape is exempt.
+        row = _build_pptx_row()
+        row["kind"] = "job"
+        row["project_id"] = None
+        row["step_id"] = None
+        del row["transaction_id"]
+        errors = store.validate_registry_doc({"version": 2, "outputs": [row]})
+        assert any("transaction_id is required" in e for e in errors), errors
+
+    def test_migrated_legacy_job_row_without_transaction_id_is_accepted(self):
+        row = {"kind": "job", "id": "narr-1", "presenter_id": PRESENTER,
+               "destination": "jobs/narr-1/output.mp4",
+               "content_sha256": "b" * 64, "content_bytes": 4,
+               "status": "active", "migrated_from_legacy": True,
+               "job_id": "narr-1", "output_file": "jobs/narr-1/output.mp4",
+               "output_sha256": "b" * 64}
+        errors = store.validate_registry_doc({"version": 2, "outputs": [row]})
+        assert errors == [], errors
+
+    def test_migrated_marker_on_a_pptx_row_never_exempts_it(self):
+        # Migration only ever produces job-shaped rows (true legacy rows
+        # are always job_id/output_file/output_sha256); a crafted row
+        # claiming the marker on kind="pptx" gets no exemption either --
+        # "especially all PPTX" never skips the transaction_id rule.
+        row = _build_pptx_row()
+        del row["transaction_id"]
+        row["migrated_from_legacy"] = True
+        errors = store.validate_registry_doc({"version": 2, "outputs": [row]})
+        assert any("transaction_id is required" in e for e in errors), errors
+
+    def test_migrated_legacy_row_missing_original_v1_fields_is_rejected(self):
+        row = {"kind": "job", "id": "narr-1", "presenter_id": PRESENTER,
+               "destination": "jobs/narr-1/output.mp4",
+               "content_sha256": "b" * 64, "content_bytes": 4,
+               "status": "active", "migrated_from_legacy": True}
+        errors = store.validate_registry_doc({"version": 2, "outputs": [row]})
+        assert any("output_file is required" in e for e in errors), errors
+        assert any("output_sha256 is required" in e for e in errors), errors
+        assert any("job_id is required" in e for e in errors), errors
+
+
+class TestDamagedModernRowNeverDowngradesToLegacy:
+    """Fix round 31 (P1): reproduces the exact independent controlled
+    check the FR30 review ran -- a real, committed v2 PPTX row with its
+    transaction_id field removed (or set to null) used to validate fine
+    and check_access then granted access through the weaker legacy
+    policy. Now the whole registry HOLDs instead (fail closed, exactly
+    this module's own standing rule: "anything malformed is a HOLD,
+    never a filter or reset") and check_access denies."""
+
+    def _publish_real_pptx_take(self, root, auth):
+        data = b"real pptx take bytes for fr31"
+        wav = root.parent / "PptxVideos" / "proj-fr31" / "takes" / "step-1" / "att-fr31.wav"
+        wav.parent.mkdir(parents=True, exist_ok=True)
+        wav.write_bytes(data)
+        return store.publish_output(
+            root, kind="pptx", row_id="att-fr31", presenter_id=PRESENTER,
+            project_id="proj-fr31", step_id="step-1",
+            destination="PptxVideos/proj-fr31/takes/step-1/att-fr31.wav",
+            content_sha256=sha256_bytes(data), content_bytes=len(data),
+            authorization=auth, write_finals=lambda: None,
+            mark_committed=lambda: None,
+            audit_event={"event": "pptx_output_published"})
+
+    def test_removing_transaction_id_now_holds_the_whole_registry(self, root, auth):
+        self._publish_real_pptx_take(root, auth)
+        before = store.check_access(root, kind="pptx", row_id="att-fr31")
+        assert before["allowed"] is True
+        assert before["reason"] == "committed + live bytes + authorization verified"
+
+        # Tamper exactly as the review's independent controlled check
+        # did: delete only the transaction_id field of the live active
+        # row, nothing else.
+        path = root / "managed-outputs.json"
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        for r in raw["outputs"]:
+            if r.get("kind") == "pptx" and r.get("id") == "att-fr31":
+                del r["transaction_id"]
+        path.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
+
+        with pytest.raises(store.RegistryError, match="transaction_id is required"):
+            store.read_registry(root)
+
+        after = store.check_access(root, kind="pptx", row_id="att-fr31")
+        assert after["allowed"] is False
+        assert "registry HOLD" in after["reason"]
+
+    def test_setting_transaction_id_to_null_also_holds(self, root, auth):
+        self._publish_real_pptx_take(root, auth)
+        path = root / "managed-outputs.json"
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        for r in raw["outputs"]:
+            if r.get("kind") == "pptx" and r.get("id") == "att-fr31":
+                r["transaction_id"] = None
+        path.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
+
+        with pytest.raises(store.RegistryError, match="transaction_id is required"):
+            store.read_registry(root)
+        after = store.check_access(root, kind="pptx", row_id="att-fr31")
+        assert after["allowed"] is False
+
+    def test_recovery_still_finishes_a_pptx_publication_with_a_legacy_row_present(
+            self, root, auth):
+        # "the genuine old row still migrates/publishes and recovery
+        # agrees with normal publication" -- a real legacy job row
+        # coexists with a crashed-then-recovered PPTX publication under
+        # the stricter rule; both must still validate afterward.
+        render = fake_final(root, "job-done-fr31")
+        row_done = {"job_id": "job-done-fr31", "presenter_id": PRESENTER,
+                    "output_file": "jobs/job-done-fr31/output.mp4",
+                    "output_sha256": render["output_sha256"],
+                    "status": "active", "published_at": None,
+                    "saved_to_forge": False}
+        write_json(root / "managed-outputs.json",
+                   {"version": 1, "outputs": [row_done]})
+
+        intent = _drive_pptx_to_state(
+            root, "proj-fr31-recovery", "att-fr31-recovery", "step-1", auth,
+            "REGISTERED")
+        report = store.recover_unresolved_intents(root)
+        assert intent["transaction_id"] in report["committed"]
+
+        doc = store.read_registry(root)  # must not raise: both rows valid
+        new_row = store.find_row(doc, "pptx", "att-fr31-recovery")
+        assert new_row["transaction_id"] == intent["transaction_id"]
+        # The pre-existing legacy row was written directly to the
+        # registry by the test fixture (simulating a row that already
+        # existed before this recovery ran), so it is untouched by this
+        # recovery call and stays in its original raw v1 shape -- it is
+        # not migrated in place unless something rewrites `outputs`
+        # (e.g. a later publish_output/recovery call for a DIFFERENT
+        # identity, which runs `_migrate_legacy_row` over every other
+        # row as it rewrites the list). It must still validate under
+        # the legacy branch (no "kind" key) and still grant access.
+        old_row = store.find_row(doc, "job", "job-done-fr31")
+        assert "kind" not in old_row
+        assert "transaction_id" not in old_row
+        assert store.check_access(
+            root, kind="pptx", row_id="att-fr31-recovery")["allowed"]
+        assert store.check_access(
+            root, kind="job", row_id="job-done-fr31")["allowed"]
+
+
 # --- intent state machine -----------------------------------------------------
 
 class TestIntentStateMachine:

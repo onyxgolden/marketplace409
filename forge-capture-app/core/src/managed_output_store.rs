@@ -351,8 +351,50 @@ fn empty_registry() -> serde_json::Value {
     serde_json::json!({ "version": REGISTRY_SCHEMA_VERSION, "outputs": [] })
 }
 
+/// True when a row carries no `kind` key at all -- the v1 field names
+/// (`job_id`/`output_file`/`output_sha256`) rather than the v2 ones
+/// (`kind`/`id`/`destination`/`content_sha256`).
+///
+/// Fix round 30 (blocker): identity/validation decisions for a row are
+/// made from the ROW'S OWN shape, never the document's top-level
+/// `version` field -- this is what lets a pre-existing v1-shaped row
+/// (preserved losslessly, per this module's own doc comment) keep
+/// validating even after the Python sidecar's `publish_output` bumps
+/// the document to version 2 to add a new row alongside it. Mirrors
+/// `narration-sidecar/managed_output_store.py`'s `_row_is_legacy_shaped`
+/// exactly -- both languages must agree on this.
+fn row_is_legacy_shaped(row: &serde_json::Value) -> bool {
+    row.get("kind").is_none()
+}
+
+/// True ONLY for a row additively migrated from a true v1-shaped legacy
+/// row by the Python sidecar's `_migrate_legacy_row` -- never a
+/// current/modern publication. Requires ALL of: `kind == "job"`, the
+/// explicit `migrated_from_legacy` marker that function sets, and no
+/// `transaction_id` key at all.
+///
+/// Fix round 31 (P1): this is the ONLY row shape allowed to skip the
+/// transaction_id requirement in `validate_registry_doc`. A
+/// current-shaped row (job or pptx) that merely has its transaction_id
+/// removed/emptied/nulled does NOT satisfy this -- it has no migration
+/// marker -- so it fails validation outright instead of silently
+/// downgrading to the weaker legacy access policy in
+/// `check_access_locked` (the exact regression FR30's P1 finding
+/// identified). Rust never sets this marker itself (migration is
+/// performed by the Python sidecar, which writes it to the shared
+/// registry file); this function exists so the Rust reader recognizes
+/// and accepts that marker exactly as the Python validator does.
+/// Mirrors `narration-sidecar/managed_output_store.py`'s
+/// `_row_is_migrated_legacy_job` exactly -- both languages must agree.
+fn row_is_migrated_legacy_job(row_obj: &serde_json::Map<String, serde_json::Value>) -> bool {
+    row_obj.get("kind").and_then(|v| v.as_str()) == Some("job")
+        && row_obj.get("migrated_from_legacy").and_then(|v| v.as_bool()) == Some(true)
+        && !row_obj.contains_key("transaction_id")
+}
+
 fn row_identity(row: &serde_json::Value, version: u64) -> (Option<String>, Option<String>) {
-    if version == 1 {
+    let _ = version; // kept for call-site compatibility; shape decides now.
+    if row_is_legacy_shaped(row) {
         (
             Some("job".to_string()),
             row.get("job_id")
@@ -396,7 +438,13 @@ pub fn validate_registry_doc(doc: &serde_json::Value) -> Vec<String> {
             errors.push(format!("{where_} must be an object"));
             continue;
         };
-        if version == 1 {
+        if row_is_legacy_shaped(row) {
+            // Fix round 30 (blocker): a legacy v1-shaped row is
+            // validated under the v1 field rules by its OWN shape,
+            // never by the document's top-level version -- this is
+            // what lets a pre-existing v1 row keep validating even
+            // after the Python sidecar's `publish_output` bumps the
+            // document to version 2 to add a new row alongside it.
             for field in [
                 "job_id",
                 "presenter_id",
@@ -447,12 +495,41 @@ pub fn validate_registry_doc(doc: &serde_json::Value) -> Vec<String> {
                 Some(h) if is_sha256_hex(h) => {}
                 _ => errors.push(format!("{where_}.content_sha256 must be 64 lowercase hex")),
             }
-            if row_obj
-                .get("transaction_id")
-                .and_then(|v| v.as_str())
-                .is_none_or(|s| s.is_empty())
-            {
-                errors.push(format!("{where_}.transaction_id is required"));
+            // Fix round 31 (P1): transaction_id is required for every
+            // kind-present row EXCEPT the one explicit, narrowly-defined
+            // migrated-legacy-job shape (see `row_is_migrated_legacy_job`)
+            // -- never inferred from mere absence on a current row. This
+            // closes the FR30 regression: a modern row (especially any
+            // kind="pptx" row) with its transaction_id removed, emptied,
+            // or set to explicit null is now rejected outright (HOLD),
+            // never silently downgraded to the weaker legacy access
+            // policy in `check_access_locked`. Both a missing value and
+            // an explicit JSON null are rejected identically -- no
+            // leniency for either shape.
+            if row_is_migrated_legacy_job(row_obj) {
+                if row_obj.contains_key("transaction_id") {
+                    errors.push(format!(
+                        "{where_}.transaction_id must be absent on a migrated-legacy row (never fabricated)"
+                    ));
+                }
+                for field in ["job_id", "output_file", "output_sha256"] {
+                    if row_obj
+                        .get(field)
+                        .and_then(|v| v.as_str())
+                        .is_none_or(|s| s.is_empty())
+                    {
+                        errors.push(format!(
+                            "{where_}.{field} is required on a migrated-legacy row"
+                        ));
+                    }
+                }
+            } else {
+                match row_obj.get("transaction_id").and_then(|v| v.as_str()) {
+                    Some(s) if !s.is_empty() => {}
+                    _ => errors.push(format!(
+                        "{where_}.transaction_id is required and must be a non-empty string"
+                    )),
+                }
             }
             if let Some(auth) = row_obj.get("authorization") {
                 if !auth.is_object() {
@@ -558,7 +635,8 @@ pub fn find_row<'a>(
 }
 
 fn row_content_hash(row: &serde_json::Value, version: u64) -> Option<String> {
-    if version == 1 {
+    let _ = version; // kept for call-site compatibility; shape decides now.
+    if row_is_legacy_shaped(row) {
         row.get("output_sha256")
             .and_then(|v| v.as_str())
             .map(str::to_string)
@@ -999,11 +1077,21 @@ pub fn capture_authorization(root: &Path, presenter_id: &str) -> Result<serde_js
             enrollment.get("status")
         ));
     }
-    let embedding_path = presenter_dir.join("speaker_embedding.json");
-    let embedding_sha = if embedding_path.is_file() {
-        Some(sha256_file_hex(&embedding_path)?)
-    } else {
-        None
+    // The enrollment artifact's filename is engine-defined (OpenVoice wrote
+    // a JSON speaker embedding; Chatterbox writes a binary conditionals
+    // blob) -- read the actual relative path the enrollment record names,
+    // the same way `revocation_plan` already does, rather than hardcoding
+    // one engine's filename.
+    let embedding_sha = match enrollment.get("speaker_embedding_path").and_then(|v| v.as_str()) {
+        Some(rel) if !rel.is_empty() => {
+            let embedding_path = presenter_dir.join(rel);
+            if embedding_path.is_file() {
+                Some(sha256_file_hex(&embedding_path)?)
+            } else {
+                None
+            }
+        }
+        _ => None,
     };
     let mut scope_sorted = scope.clone();
     scope_sorted.sort();
@@ -2442,6 +2530,142 @@ pub fn preview_output_path_with_timeouts(
         ));
     }
     Ok(path)
+}
+
+// Test-only hook fired by `read_verified_output_bytes_with_timeouts`
+// at the exact point between the access gate succeeding and this
+// function's own `std::fs::read` of the destination — the window fix
+// round 32 (P1) closes. Lets a test deterministically simulate a
+// replacement/mutation landing in that window without real threads.
+#[cfg(test)]
+thread_local! {
+    static READ_VERIFIED_OUTPUT_BYTES_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+fn set_read_verified_output_bytes_test_hook(hook: impl FnOnce() + 'static) {
+    READ_VERIFIED_OUTPUT_BYTES_TEST_HOOK.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+}
+
+/// Read a managed output's bytes under the SAME presenter+registry
+/// locks that gate access, with the actual read performed INSIDE that
+/// lock scope and the bytes just read re-hashed against the row's
+/// authorized content hash before they are returned.
+///
+/// Fix round 32 (P1, FR31 review): [`preview_output_path`] does every
+/// gate check — including its own live `sha256_file_hex` of the
+/// destination — under the presenter+registry locks, then returns a
+/// bare `PathBuf` after those locks are dropped at function return. A
+/// caller that then does its own separate `std::fs::read(&path)` (as
+/// `read_narration_take_from_store` did) reads with NO lock held and
+/// no further verification: a replacement or mutation of the
+/// destination landing in that window is served as if it were the
+/// authorized bytes. This function closes that window by never
+/// releasing the gate's locks before the read happens, and by binding
+/// the RETURNED bytes themselves to the authorized hash — not a
+/// second, separate disk read/hash of the path, which would just move
+/// the race rather than close it — so even a mutation this function
+/// cannot itself prevent (a writer that does not honor the lock) is
+/// still caught and refused rather than silently served.
+pub fn read_verified_output_bytes(root: &Path, kind: &str, row_id: &str) -> Result<Vec<u8>, String> {
+    read_verified_output_bytes_with_timeouts(
+        root,
+        kind,
+        row_id,
+        std::time::Duration::from_secs(crate::narration::PRESENTER_LOCK_TIMEOUT_SECS),
+        REGISTRY_LOCK_TIMEOUT,
+    )
+}
+
+/// The timeout-parameterized core of [`read_verified_output_bytes`]:
+/// production callers use the defaults; tests prove the fail-closed
+/// contention with short timeouts instead of waiting them out.
+pub fn read_verified_output_bytes_with_timeouts(
+    root: &Path,
+    kind: &str,
+    row_id: &str,
+    presenter_timeout: std::time::Duration,
+    registry_timeout: std::time::Duration,
+) -> Result<Vec<u8>, String> {
+    if kind != "job" && kind != "pptx" {
+        return Err(format!("unknown kind {kind:?}"));
+    }
+    // Hint read (unlocked): learn which presenter lock to take. Never
+    // trusted for the decision — everything below re-reads and
+    // revalidates under both locks, exactly as preview_output_path does.
+    let hint_doc = read_registry(root)?;
+    let hint_row = find_row(&hint_doc, kind, row_id)
+        .ok_or_else(|| format!("no registry row for ({kind}, {row_id})"))?;
+    let presenter_id = hint_row
+        .get("presenter_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if presenter_id.is_empty() {
+        return Err(format!(
+            "registry row for ({kind}, {row_id}) has no presenter — refusing read"
+        ));
+    }
+    let _plock = crate::narration::acquire_presenter_lock_with_timeout(
+        root,
+        presenter_id,
+        presenter_timeout,
+    )?;
+    let _rlock = acquire_registry_lock_with_timeout(root, registry_timeout)?;
+    let (allowed, reason) = check_access_locked(root, kind, row_id);
+    if !allowed {
+        return Err(format!(
+            "managed-output access denied for ({kind}, {row_id}): {reason}"
+        ));
+    }
+    let doc = read_registry(root)?;
+    let row = find_row(&doc, kind, row_id)
+        .ok_or_else(|| format!("no registry row for ({kind}, {row_id})"))?;
+    if row.get("presenter_id").and_then(|v| v.as_str()) != Some(presenter_id) {
+        return Err(format!(
+            "registry row presenter changed during the read gate for ({kind}, {row_id}) — refusing read"
+        ));
+    }
+    let version = doc
+        .get("version")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(REGISTRY_SCHEMA_VERSION);
+    let expected_hash = row_content_hash(row, version);
+    let destination = row
+        .get("destination")
+        .or_else(|| row.get("output_file"))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| format!("registry row for ({kind}, {row_id}) has no destination"))?;
+    let path = validate_owned_destination(
+        root,
+        destination,
+        kind,
+        row_id,
+        row.get("project_id").and_then(|v| v.as_str()),
+    )?;
+    if !path.is_file() {
+        return Err(format!(
+            "managed output for ({kind}, {row_id}) is not a live file: {}",
+            path.display()
+        ));
+    }
+    #[cfg(test)]
+    READ_VERIFIED_OUTPUT_BYTES_TEST_HOOK.with(|h| {
+        if let Some(hook) = h.borrow_mut().take() {
+            hook();
+        }
+    });
+    // The read happens HERE, still inside the lock scope held by
+    // `_plock`/`_rlock` above: nothing in this function drops them
+    // before the bytes are in hand.
+    let bytes = std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let live_hash = sha256_hex(&bytes);
+    if Some(live_hash.as_str()) != expected_hash.as_deref() {
+        return Err(format!(
+            "managed output for ({kind}, {row_id}) bytes changed during the read gate — refusing to serve"
+        ));
+    }
+    Ok(bytes)
 }
 
 /// Whether a registered output may be accessed. Allowed ONLY when the
@@ -6864,6 +7088,85 @@ mod tests {
         assert!(err.contains("denied"), "unpublished row must deny, got {err}");
     }
 
+    // --- FR32: P1 read_verified_output_bytes binds returned bytes to the
+    // authorized hash, with the read performed inside the gate's own lock
+    // scope (TOCTOU between preview_output_path's gate and a caller's own
+    // separate std::fs::read) --------------------------------------------
+
+    #[test]
+    fn fr32_read_verified_output_bytes_returns_the_committed_bytes() {
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        committed_pptx_as(&root, "take-ok", "tyler-welch", &auth);
+        let wav = root
+            .join("PptxVideos")
+            .join("proj-a")
+            .join("takes")
+            .join("take-ok.wav");
+        let expected = fs::read(&wav).unwrap();
+        let got = read_verified_output_bytes(&root, "pptx", "take-ok").unwrap();
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn fr32_read_verified_output_bytes_denies_same_as_preview_output_path() {
+        // Same gate, same denial — an unpublished row is refused
+        // identically whether the caller asks for the path or the bytes.
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        committed_job_as(&root, "job-a", "tyler-welch", &auth);
+        let mut doc = read_registry(&root).unwrap();
+        for r in doc["outputs"].as_array_mut().unwrap().iter_mut() {
+            if r.get("id").and_then(|v| v.as_str()) == Some("job-a") {
+                r["status"] = serde_json::Value::String("consent_revoked".to_string());
+            }
+        }
+        write_registry(&root, &doc).unwrap();
+        assert!(preview_output_path(&root, "job", "job-a").is_err());
+        let err = read_verified_output_bytes(&root, "job", "job-a").unwrap_err();
+        assert!(err.contains("denied"), "unpublished row must deny, got {err}");
+    }
+
+    #[test]
+    fn fr32_read_verified_output_bytes_rejects_post_gate_replacement() {
+        // The exact FR31-review counterexample: a replacement/mutation of
+        // the destination landing AFTER the access gate's own live-hash
+        // check has already passed, but BEFORE the bytes are actually
+        // read, must not be served as the authorized content. The test
+        // hook fires at that precise point (deterministically, no real
+        // threads needed) -- this is the window `preview_output_path` +
+        // a caller's separate `std::fs::read` left open, which this
+        // function must not reopen.
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        committed_pptx_as(&root, "take-race", "tyler-welch", &auth);
+        let wav = root
+            .join("PptxVideos")
+            .join("proj-a")
+            .join("takes")
+            .join("take-race.wav");
+        set_read_verified_output_bytes_test_hook(move || {
+            fs::write(&wav, b"attacker-controlled replacement bytes").unwrap();
+        });
+        let err = read_verified_output_bytes(&root, "pptx", "take-race").unwrap_err();
+        assert!(
+            err.contains("changed"),
+            "post-gate replacement must be refused, got {err}"
+        );
+    }
+
+    #[test]
+    fn fr32_read_verified_output_bytes_unmutated_path_still_succeeds_after_hook_cleared() {
+        // The hook is a one-shot (`take()`): confirm a prior test's hook
+        // registration cannot leak into an unrelated read and that a
+        // normal, unmutated read still succeeds through the same
+        // function the race test exercises.
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        committed_pptx_as(&root, "take-clean", "tyler-welch", &auth);
+        assert!(read_verified_output_bytes(&root, "pptx", "take-clean").is_ok());
+    }
+
     // --- FR3: P1.1 acceptance audit binds the actual decision ----------
 
     /// The production callback shape with a chosen decision: build a
@@ -9711,5 +10014,191 @@ mod tests {
         assert_eq!(receipt["verdict"], "PASS");
         assert_eq!(accepted_events(&root).len(), 1);
         assert!(accepted_decision(&root, "job", "job-a").is_some());
+    }
+
+    // --- fix round 31 (P1): transaction_id required for every current-shaped
+    // row except the one explicit migrated-legacy-job shape. FR30's P1
+    // finding: a real, committed v2 PPTX row with its transaction_id field
+    // removed used to validate fine and check_access then granted access
+    // through the weaker legacy policy -- bypassing COMMITTED-intent
+    // checking, full identity binding, and live authorization re-check.
+    // Mirrors `narration-sidecar/test_managed_output_store.py`'s
+    // `TestTransactionIdRequiredOnCurrentRows` /
+    // `TestDamagedModernRowNeverDowngradesToLegacy` exactly -- both
+    // languages must agree.
+
+    fn build_pptx_row(tx: Option<&str>) -> serde_json::Value {
+        let mut row = serde_json::json!({
+            "kind": "pptx", "id": "att-1", "presenter_id": "tyler-welch",
+            "project_id": "proj-1", "step_id": "step-1",
+            "destination": "PptxVideos/proj-1/takes/step-1/att-1.wav",
+            "content_sha256": hex_64('a'), "content_bytes": 10,
+            "status": "active", "authorization": {},
+        });
+        if let Some(tx) = tx {
+            row["transaction_id"] = serde_json::Value::String(tx.to_string());
+        }
+        row
+    }
+
+    #[test]
+    fn fr31_pptx_row_missing_transaction_id_is_rejected() {
+        let row = build_pptx_row(None);
+        let errors = validate_registry_doc(&serde_json::json!({
+            "version": 2, "outputs": [row],
+        }));
+        assert!(
+            errors.iter().any(|e| e.contains("transaction_id is required")),
+            "got {errors:?}"
+        );
+    }
+
+    #[test]
+    fn fr31_pptx_row_null_transaction_id_is_rejected() {
+        let mut row = build_pptx_row(Some("tx-1"));
+        row["transaction_id"] = serde_json::Value::Null;
+        let errors = validate_registry_doc(&serde_json::json!({
+            "version": 2, "outputs": [row],
+        }));
+        assert!(
+            errors.iter().any(|e| e.contains("transaction_id is required")),
+            "got {errors:?}"
+        );
+    }
+
+    #[test]
+    fn fr31_pptx_row_empty_transaction_id_is_rejected() {
+        let row = build_pptx_row(Some(""));
+        let errors = validate_registry_doc(&serde_json::json!({
+            "version": 2, "outputs": [row],
+        }));
+        assert!(
+            errors.iter().any(|e| e.contains("transaction_id is required")),
+            "got {errors:?}"
+        );
+    }
+
+    #[test]
+    fn fr31_fresh_job_row_missing_transaction_id_is_rejected_without_migration_marker() {
+        // A brand-new job-kind row (no migrated_from_legacy marker) gets
+        // NO exemption just because it is kind="job" -- only the exact
+        // migrated-legacy shape is exempt.
+        let mut row = build_pptx_row(None);
+        row["kind"] = serde_json::Value::String("job".to_string());
+        row["project_id"] = serde_json::Value::Null;
+        row["step_id"] = serde_json::Value::Null;
+        let errors = validate_registry_doc(&serde_json::json!({
+            "version": 2, "outputs": [row],
+        }));
+        assert!(
+            errors.iter().any(|e| e.contains("transaction_id is required")),
+            "got {errors:?}"
+        );
+    }
+
+    #[test]
+    fn fr31_migrated_legacy_job_row_without_transaction_id_is_accepted() {
+        let row = serde_json::json!({
+            "kind": "job", "id": "narr-1", "presenter_id": "tyler-welch",
+            "destination": "jobs/narr-1/output.mp4",
+            "content_sha256": hex_64('b'), "content_bytes": 4,
+            "status": "active", "migrated_from_legacy": true,
+            "job_id": "narr-1", "output_file": "jobs/narr-1/output.mp4",
+            "output_sha256": hex_64('b'),
+        });
+        let errors = validate_registry_doc(&serde_json::json!({
+            "version": 2, "outputs": [row],
+        }));
+        assert_eq!(errors, Vec::<String>::new(), "got {errors:?}");
+    }
+
+    #[test]
+    fn fr31_migrated_marker_on_a_pptx_row_never_exempts_it() {
+        // Migration only ever produces job-shaped rows (true legacy rows
+        // are always job_id/output_file/output_sha256); a crafted row
+        // claiming the marker on kind="pptx" gets no exemption either --
+        // "especially all PPTX" never skips the transaction_id rule.
+        let mut row = build_pptx_row(None);
+        row["migrated_from_legacy"] = serde_json::Value::Bool(true);
+        let errors = validate_registry_doc(&serde_json::json!({
+            "version": 2, "outputs": [row],
+        }));
+        assert!(
+            errors.iter().any(|e| e.contains("transaction_id is required")),
+            "got {errors:?}"
+        );
+    }
+
+    #[test]
+    fn fr31_migrated_legacy_row_missing_original_v1_fields_is_rejected() {
+        let row = serde_json::json!({
+            "kind": "job", "id": "narr-1", "presenter_id": "tyler-welch",
+            "destination": "jobs/narr-1/output.mp4",
+            "content_sha256": hex_64('b'), "content_bytes": 4,
+            "status": "active", "migrated_from_legacy": true,
+        });
+        let errors = validate_registry_doc(&serde_json::json!({
+            "version": 2, "outputs": [row],
+        }));
+        assert!(errors.iter().any(|e| e.contains("output_file is required")), "got {errors:?}");
+        assert!(errors.iter().any(|e| e.contains("output_sha256 is required")), "got {errors:?}");
+        assert!(errors.iter().any(|e| e.contains("job_id is required")), "got {errors:?}");
+    }
+
+    #[test]
+    fn fr31_removing_transaction_id_from_a_real_committed_pptx_row_now_holds_the_whole_registry() {
+        // Reproduces the exact independent controlled check the FR30
+        // review ran -- a real, committed v2 PPTX row with its
+        // transaction_id field removed used to validate fine and
+        // check_access then granted access through the weaker legacy
+        // policy. Now the whole registry HOLDs instead (fail closed)
+        // and check_access denies.
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let _intent = committed_pptx_as(&root, "take-a", "tyler-welch", &auth);
+        let (allowed, reason) = check_access(&root, "pptx", "take-a");
+        assert!(allowed, "expected allowed before tamper, got {reason}");
+        assert_eq!(reason, "committed + live bytes + authorization verified");
+
+        let path = root.join("managed-outputs.json");
+        let mut doc: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        for row in doc["outputs"].as_array_mut().unwrap() {
+            if row.get("kind").and_then(|v| v.as_str()) == Some("pptx")
+                && row.get("id").and_then(|v| v.as_str()) == Some("take-a")
+            {
+                row.as_object_mut().unwrap().remove("transaction_id");
+            }
+        }
+        fs::write(&path, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+
+        let err = read_registry(&root).unwrap_err();
+        assert!(err.contains("transaction_id is required"), "got {err}");
+        let (allowed, reason) = check_access(&root, "pptx", "take-a");
+        assert!(!allowed);
+        assert!(reason.contains("registry HOLD"), "got {reason}");
+    }
+
+    #[test]
+    fn fr31_setting_transaction_id_to_null_on_a_real_committed_pptx_row_also_holds() {
+        let root = temp_dir();
+        let auth = make_presenter(&root, "tyler-welch");
+        let _intent = committed_pptx_as(&root, "take-a", "tyler-welch", &auth);
+        let path = root.join("managed-outputs.json");
+        let mut doc: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        for row in doc["outputs"].as_array_mut().unwrap() {
+            if row.get("kind").and_then(|v| v.as_str()) == Some("pptx")
+                && row.get("id").and_then(|v| v.as_str()) == Some("take-a")
+            {
+                row["transaction_id"] = serde_json::Value::Null;
+            }
+        }
+        fs::write(&path, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+
+        let err = read_registry(&root).unwrap_err();
+        assert!(err.contains("transaction_id is required"), "got {err}");
+        let (allowed, reason) = check_access(&root, "pptx", "take-a");
+        assert!(!allowed, "got {reason}");
     }
 }

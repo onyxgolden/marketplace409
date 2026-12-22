@@ -9,9 +9,10 @@
 // pptx-render-core.js and pptx-project-core.js and is unit-tested under
 // vitest with no DOM.
 //
-// Slice 1 only: import a .pptx, preview its slides, pick which slides go
-// in, and save that as a project. No narration, no voice, no video
-// assembly, no export — the panel says so plainly at the bottom.
+// Slices 1–3: import a .pptx, preview its slides, pick which slides go
+// in, save that as a project, draft narration, and synthesize narration
+// audio per step (fix round 7: the production synthesis handler lives
+// in pptx-narration-handlers.js). No video assembly, no export yet.
 //
 // The webview never fetches anything: parsing and rendering run locally
 // (Pagus bundle + fflate, vendored under ui/vendor/), and the deck bytes
@@ -41,6 +42,7 @@ import {
   canRevertStep,
   findStep,
   hasUnsavedEditsSinceGeneration,
+  isAudioStale,
   markGenerationFailed,
   requestRegenerate,
   revertStepToOriginal,
@@ -49,6 +51,8 @@ import {
   stepsPendingGeneration,
   undoStepEdit,
 } from "./pptx-narration-core.js";
+import { createPptxSynthesisHandler } from "./pptx-narration-handlers.js";
+import { createTakePlaybackController } from "./pptx-playback-controller.js";
 
 const NARRATION_SOURCE_LABEL = {
   [NARRATION_SOURCE.SPEAKER_NOTES]: "Speaker notes",
@@ -88,8 +92,39 @@ export function mountPptxCreateVideo(deps = {}) {
 
   let manifest = null; // the open project's PptxVideoProjectV1, or null
   let thumbUrls = new Map(); // slide id -> blob: URL for the card picture
+  // Fix round 30 (P2) / fix round 31 (P2, FR30 review): Review-narration
+  // playback. One-player-at-a-time, generation-guarded lifecycle lives in
+  // the extracted, independently-tested `pptx-playback-controller.js` --
+  // see that module's header for the exact races this closes. Cache keys
+  // carry `manifest.id` (the OWNING project at request time), never just
+  // step+attempt, so two different projects' same-shaped keys can never
+  // collide.
+  const playback = createTakePlaybackController({
+    invoke: async (projectId, stepId, attemptId) => {
+      const bytes = await invoke("pptx_video_read_narration_take", {
+        projectId,
+        stepId,
+        attemptId,
+      });
+      const blob = new Blob([new Uint8Array(bytes)], { type: "audio/wav" });
+      return URL.createObjectURL(blob);
+    },
+    createAudio: (url) => new Audio(url),
+    revokeObjectURL: (url) => URL.revokeObjectURL(url),
+  });
   let busy = false;
   let currentAbort = null; // AbortController for the in-flight import, if any
+  // Fix round 7 (integrated review, P1 request correlation): the
+  // production synthesis handler for the open project, created when the
+  // narration view opens and disposed when it closes. Null outside the
+  // narration view (no listener, no dispatch possible there).
+  let synthesisHandler = null;
+  let synthesisVoices = []; // last `pptx_video_list_voices` result
+  // Handler-driven manifest changes (started event, result, cancel)
+  // arrive asynchronously and can land while another save is still in
+  // flight — serialize them so an older revision can never overwrite a
+  // newer one on disk.
+  let saveQueue = Promise.resolve();
 
   root.innerHTML = `
     <div class="pptx-panel">
@@ -138,14 +173,19 @@ export function mountPptxCreateVideo(deps = {}) {
         <div class="row pptx-danger-row">
           <button type="button" id="pptx-delete" class="ghost-btn">Delete this project…</button>
         </div>
-        <p class="pptx-hint">Voice and video export come in later steps.</p>
+        <p class="pptx-hint">Narration audio can be synthesized per step above; video export comes in a later step.</p>
       </div>
       <div id="pptx-narration-view" hidden>
         <div class="row pptx-project-head">
           <button type="button" id="pptx-narration-back" class="ghost-btn">← Back to project</button>
           <span id="pptx-narration-status" class="pptx-hint" role="status" aria-live="polite"></span>
         </div>
-        <p class="pptx-intro">Cover, one paragraph per slide, and an ending — all editable before any voice or video work happens.</p>
+        <p class="pptx-intro">Cover, one paragraph per slide, and an ending — all editable. Pick a voice, then synthesize audio per step.</p>
+        <div class="row pptx-narration-voice-row">
+          <label for="pptx-narration-voice">Voice</label>
+          <select id="pptx-narration-voice" aria-label="Voice for narration synthesis"></select>
+          <span id="pptx-narration-voice-hint" class="pptx-hint"></span>
+        </div>
         <ol id="pptx-narration-steps" class="pptx-narration-steps"></ol>
       </div>
     </div>`;
@@ -193,6 +233,7 @@ export function mountPptxCreateVideo(deps = {}) {
   }
 
   function showList() {
+    playback.reset();
     manifest = null;
     for (const url of thumbUrls.values()) URL.revokeObjectURL(url);
     thumbUrls = new Map();
@@ -496,18 +537,28 @@ export function mountPptxCreateVideo(deps = {}) {
     $("pptx-selection-count").textContent = `${selected} of ${manifest.slides.length} slides selected for the video.`;
   }
 
-  async function saveManifest(statusText) {
+  /** Persists one manifest object — the live `manifest` by default,
+   * or an explicit object for a settlement that belongs to a project
+   * the panel has already left (fix round 9: `onAbandonedManifest`
+   * below). The live `manifest` variable is never touched here, so
+   * saving a settled old-project manifest can never clobber the
+   * project now open. */
+  async function saveManifestObject(manifestObject, statusText) {
     try {
-      const errors = validateProjectManifest(manifest);
+      const errors = validateProjectManifest(manifestObject);
       if (errors.length > 0) throw new Error(errors.join(" "));
       await invoke("pptx_video_save_project", {
-        projectId: manifest.id,
-        manifestJson: JSON.stringify(manifest),
+        projectId: manifestObject.id,
+        manifestJson: JSON.stringify(manifestObject),
       });
       setStatus(statusText, "ok");
     } catch (e) {
       setStatus(`Could not save: ${describePptxFailure(e)}`, "error");
     }
+  }
+
+  async function saveManifest(statusText) {
+    await saveManifestObject(manifest, statusText);
   }
 
   async function onToggleSlide(slideId, checked) {
@@ -591,6 +642,21 @@ export function mountPptxCreateVideo(deps = {}) {
 
   function renderNarrationSteps() {
     const list = $("pptx-narration-steps");
+    // Preserve an in-progress edit: an async synthesis event can land
+    // while the user is typing in another step's textarea, and rebuilding
+    // the list would otherwise wipe keystrokes not yet committed (the
+    // textarea only commits on change). Synthesis events never touch
+    // `currentText`, so restoring the DOM value afterward is safe.
+    const active = document.activeElement;
+    const focusedEdit =
+      active && active.tagName === "TEXTAREA" && list.contains(active)
+        ? {
+            stepId: active.closest("li")?.dataset.stepId,
+            value: active.value,
+            start: active.selectionStart,
+            end: active.selectionEnd,
+          }
+        : null;
     list.innerHTML = "";
     for (const step of manifest.steps) {
       const li = document.createElement("li");
@@ -642,13 +708,83 @@ export function mountPptxCreateVideo(deps = {}) {
         revertBtn.addEventListener("click", () => onRevertStep(step.id));
         actions.appendChild(revertBtn);
       }
+      // Fix round 7 (integrated review, P1 request correlation): the
+      // per-step synthesis controls. Synthesize is disabled while a
+      // request for this step is in flight (the handler owns that
+      // request's token until its terminal outcome lands), while the
+      // step has no text, and while no voice is selected — the handler
+      // itself also refuses those dispatches, so the button state is a
+      // convenience, never the enforcement.
+      const inFlight = step.synthesisRequestToken !== null;
+      const synthBtn = document.createElement("button");
+      synthBtn.type = "button";
+      synthBtn.className = "ghost-btn small";
+      synthBtn.textContent = step.audio ? "Regenerate audio" : "Synthesize";
+      synthBtn.disabled = inFlight || step.currentText.trim().length === 0 || !selectedVoice();
+      synthBtn.addEventListener("click", () => onSynthesizeStep(step.id));
+      actions.appendChild(synthBtn);
+      if (inFlight) {
+        const cancelBtn = document.createElement("button");
+        cancelBtn.type = "button";
+        cancelBtn.className = "ghost-btn small";
+        cancelBtn.textContent = "Cancel";
+        cancelBtn.addEventListener("click", () => onCancelSynthesisStep(step.id));
+        actions.appendChild(cancelBtn);
+      }
+      // Fix round 30 (P2): listen-and-judge needs something to click —
+      // the staged take itself, not a workaround (opening the WAV file
+      // from disk outside the app, per results/claude/
+      // pr872-narration-staging-dec17.md Finding 3). Available whenever
+      // a take exists, including a stale one (judging whether a stale
+      // take still sounds right is a legitimate use, not an error state).
+      if (step.audio) {
+        const playBtn = document.createElement("button");
+        playBtn.type = "button";
+        playBtn.className = "ghost-btn small";
+        // `data-*` identity, not the captured element itself: fix round
+        // 31 (P2) re-queries the live button by this key from every
+        // playback callback, since this list is rebuilt from scratch
+        // (`list.innerHTML = ""` above) and a captured reference can go
+        // stale mid-playback.
+        playBtn.dataset.playStepId = step.id;
+        playBtn.dataset.playAttemptId = step.audio.attemptId;
+        playBtn.textContent = playback.isPlaying(manifest.id, step.id, step.audio.attemptId)
+          ? "Pause"
+          : "Play";
+        playBtn.addEventListener("click", () => onPlayPauseStep(step, playBtn));
+        actions.appendChild(playBtn);
+      }
+
+      const statusP = document.createElement("p");
+      statusP.className = "pptx-hint";
+      if (inFlight) {
+        statusP.textContent = "Synthesizing…";
+      } else if (step.audio) {
+        statusP.textContent = `Audio ready — ${step.audio.durationSec}s, voice ${step.audio.presenterId}${
+          isAudioStale(step) ? " (stale — the text or voice changed since this take)" : ""
+        }`;
+      }
 
       const errorP = document.createElement("p");
       errorP.className = "pptx-hint";
-      if (step.generationError) errorP.textContent = step.generationError;
+      if (step.synthesisError) errorP.textContent = step.synthesisError;
+      else if (step.generationError) errorP.textContent = step.generationError;
 
-      li.append(head, textarea, actions, errorP);
+      li.append(head, textarea, actions, statusP, errorP);
       list.appendChild(li);
+    }
+    if (focusedEdit) {
+      const li = list.querySelector(`li[data-step-id="${focusedEdit.stepId}"]`);
+      const ta = li?.querySelector("textarea");
+      if (ta) {
+        ta.value = focusedEdit.value;
+        ta.focus();
+        try {
+          ta.setSelectionRange(focusedEdit.start, focusedEdit.end);
+        } catch {
+          /* selection restore is best effort */
+        }
+      }
     }
   }
 
@@ -708,6 +844,188 @@ export function mountPptxCreateVideo(deps = {}) {
     setNarrationStatus("");
   }
 
+  /** Queued save for handler-driven manifest changes (see `saveQueue`). */
+  function saveManifestSoon(statusText) {
+    saveQueue = saveQueue.then(() => saveManifest(statusText)).catch(() => {
+      /* saveManifest never rejects; this only keeps the queue alive */
+    });
+    return saveQueue;
+  }
+
+  /** Queued save for a settled manifest that is NOT the live one
+   * (fix round 9) — same queue as the live saves, so an abandoned
+   * settlement for a left project is persisted in order and never
+   * races a live save. */
+  function saveManifestObjectSoon(manifestObject, statusText) {
+    saveQueue = saveQueue.then(() => saveManifestObject(manifestObject, statusText)).catch(() => {
+      /* saveManifestObject never rejects; this only keeps the queue alive */
+    });
+    return saveQueue;
+  }
+
+  /** The voice currently picked in the narration-view select, or "" when
+   * none is available/selected. Read at click time (not cached), so a
+   * voice that becomes unavailable is never synthesized with. */
+  function selectedVoice() {
+    const select = $("pptx-narration-voice");
+    return select && !select.disabled ? select.value || "" : "";
+  }
+
+  /** Populates the narration-view voice select from
+   * `pptx_video_list_voices` (fix round 7: the panel previously had no
+   * voice UI at all). Unavailable voices are shown disabled with their
+   * reason; with no available voice the select disables and every
+   * Synthesize button with it. */
+  async function loadNarrationVoices() {
+    const select = $("pptx-narration-voice");
+    const hint = $("pptx-narration-voice-hint");
+    select.innerHTML = "";
+    try {
+      synthesisVoices = await invoke("pptx_video_list_voices");
+    } catch (e) {
+      synthesisVoices = [];
+      const option = document.createElement("option");
+      option.value = "";
+      option.textContent = "Could not list voices";
+      select.appendChild(option);
+      select.disabled = true;
+      hint.textContent = describePptxFailure(e);
+      return;
+    }
+    const available = synthesisVoices.filter((v) => v.available);
+    if (available.length === 0) {
+      const option = document.createElement("option");
+      option.value = "";
+      option.textContent = synthesisVoices.length === 0 ? "No voices enrolled yet" : "No voices available";
+      select.appendChild(option);
+      select.disabled = true;
+      hint.textContent =
+        synthesisVoices.length === 0
+          ? "Enroll a voice in the Narration tab before synthesizing."
+          : synthesisVoices.map((v) => `${v.displayName}: ${v.unavailableReason || "unavailable"}`).join(" ");
+      return;
+    }
+    select.disabled = false;
+    for (const voice of synthesisVoices) {
+      const option = document.createElement("option");
+      option.value = voice.presenterId;
+      option.textContent = voice.available
+        ? voice.displayName
+        : `${voice.displayName} (${voice.unavailableReason || "unavailable"})`;
+      option.disabled = !voice.available;
+      select.appendChild(option);
+    }
+    select.value = available[0].presenterId;
+    hint.textContent = "";
+  }
+
+  /** Synthesizes one step with the selected voice. Fire-and-forget by
+   * design: the handler applies the started event and the terminal
+   * result through `onManifest` as they land (each saved via
+   * `saveManifestSoon`); only a dispatch-time refusal (unknown step,
+   * missing voice) surfaces here, as a status message. */
+  function onSynthesizeStep(stepId) {
+    if (!synthesisHandler) return;
+    const voice = selectedVoice();
+    if (!voice) {
+      setNarrationStatus("Choose a voice before synthesizing.");
+      return;
+    }
+    const step = findStep(manifest, stepId);
+    if (step.synthesisRequestToken) return; // already in flight
+    synthesisHandler.synthesize(stepId, voice).catch((e) => {
+      setNarrationStatus(describePptxFailure(e));
+    });
+  }
+
+  function onCancelSynthesisStep(stepId) {
+    if (!synthesisHandler) return;
+    synthesisHandler.cancel(stepId);
+  }
+
+  /** The LIVE play button for (stepId, attemptId), re-queried fresh
+   * every time rather than trusting a closure-captured element --
+   * `renderNarrationSteps` rebuilds the step list from scratch
+   * (`list.innerHTML = ""`), so a reference captured when playback
+   * started can point at a detached node by the time an async
+   * callback fires. Returns null if the step/button no longer exists
+   * (step removed, or no longer has a take) -- callers must tolerate
+   * that; there is nothing left to update. */
+  function findPlayButton(stepId, attemptId) {
+    const list = $("pptx-narration-steps");
+    if (!list) return null;
+    return list.querySelector(
+      `button[data-play-step-id="${stepId}"][data-play-attempt-id="${attemptId}"]`,
+    );
+  }
+
+  /** Play/pause the staged take for one step (fix round 30, P2; fix
+   * round 31, P2, FR30 review). Only one take plays at a time; the
+   * generation-guarded lifecycle (serialization, project-switch
+   * invalidation, cache keyed by owning project, stale-response
+   * drop at every await) lives in `pptx-playback-controller.js` --
+   * see that module's header for the exact races this closes. The
+   * WAV bytes come over IPC (`pptx_video_read_narration_take`, not a
+   * direct file:// or asset:// URL — this app's CSP/capabilities
+   * grant neither) and are cached as a blob: URL, which the window
+   * CSP's `media-src 'self' blob:` does allow. */
+  async function onPlayPauseStep(step, playBtn) {
+    const audioInfo = step.audio;
+    if (!audioInfo) return;
+    const owningProjectId = manifest.id;
+    const stepId = step.id;
+    const attemptId = audioInfo.attemptId;
+    if (!playback.isPlaying(owningProjectId, stepId, attemptId)) {
+      // Only the "start a fresh/cached load" path needs a "Loading…"
+      // placeholder; toggling pause on an already-playing take is
+      // handled entirely by the `onPause` callback below.
+      playBtn.disabled = true;
+      playBtn.textContent = "Loading…";
+    }
+    const outcome = await playback.playOrPause({
+      projectId: owningProjectId,
+      stepId,
+      attemptId,
+      isProjectStillOpen: () => manifest !== null && manifest.id === owningProjectId,
+      onPlay: () => {
+        const btn = findPlayButton(stepId, attemptId);
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "Pause";
+        }
+      },
+      onPause: () => {
+        const btn = findPlayButton(stepId, attemptId);
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "Play";
+        }
+      },
+      onEnded: () => {
+        const btn = findPlayButton(stepId, attemptId);
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "Play";
+        }
+      },
+      onError: (e) => {
+        const btn = findPlayButton(stepId, attemptId);
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "Play";
+        }
+        setNarrationStatus(
+          e instanceof Event
+            ? "Could not play this take — the audio file may be missing or damaged."
+            : `Could not play this take: ${describePptxFailure(e)}`,
+        );
+      },
+    });
+    // "ignored-stale": abandoned mid-flight (project closed/switched, or
+    // superseded by a newer play request) -- nothing live to update.
+    void outcome;
+  }
+
   async function openNarrationView() {
     if (!manifest) return;
     projectView.hidden = true;
@@ -718,6 +1036,32 @@ export function mountPptxCreateVideo(deps = {}) {
     }
     renderNarrationSteps();
     await generatePendingDrafts();
+    // Fix round 7 (integrated review, P1 request correlation): the
+    // production synthesis handler, created per project visit — its
+    // started-event listener exists before any dispatch can happen.
+    // Defaults to the real Tauri transport (raw internals); the
+    // handler's manifest callbacks re-render and queue a save for every
+    // outcome it applies.
+    if (synthesisHandler) synthesisHandler.dispose();
+    synthesisHandler = createPptxSynthesisHandler({
+      projectId: manifest.id,
+      getManifest: () => manifest,
+      onManifest: (next) => {
+        manifest = next;
+        renderNarrationSteps();
+        void saveManifestSoon("Narration saved.");
+      },
+      // Fix round 9 (FR8 review, P1 disposal-during-readiness-wait):
+      // a request abandoned before dispatch whose project is no longer
+      // live arrives here as a settled manifest object — persist it (so
+      // its token is cleared in the project it belongs to) but never
+      // adopt it as the live manifest.
+      onAbandonedManifest: (settled) => {
+        void saveManifestObjectSoon(settled, "Narration saved.");
+      },
+    });
+    await loadNarrationVoices();
+    renderNarrationSteps();
   }
 
   // -- Wiring ---------------------------------------------------------------
@@ -769,6 +1113,14 @@ export function mountPptxCreateVideo(deps = {}) {
   $("pptx-delete").addEventListener("click", onDelete);
   $("pptx-review-narration").addEventListener("click", openNarrationView);
   $("pptx-narration-back").addEventListener("click", async () => {
+    // Fix round 31 (P2, FR30 review): leaving the narration view must
+    // stop any playing take -- the cache stays (same project, cheap to
+    // resume if the user comes back), only the live player is dropped.
+    playback.stop();
+    if (synthesisHandler) {
+      synthesisHandler.dispose();
+      synthesisHandler = null;
+    }
     narrationView.hidden = true;
     projectView.hidden = false;
   });

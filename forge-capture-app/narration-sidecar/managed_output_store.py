@@ -380,12 +380,92 @@ def _empty_registry() -> dict:
     return {"version": REGISTRY_SCHEMA_VERSION, "outputs": []}
 
 
+def _row_is_legacy_shaped(row: dict) -> bool:
+    """True when a row carries no ``kind`` key at all -- the v1 field
+    names (``job_id``/``output_file``/``output_sha256``) rather than the
+    v2 ones (``kind``/``id``/``destination``/``content_sha256``).
+
+    Fix round 30 (blocker): identity/validation decisions for a row are
+    made from the ROW'S OWN shape, never the document's top-level
+    ``version`` field. A pre-existing v1-shaped row is preserved
+    losslessly (per this module's own docstring) even after new rows
+    bump the document to version 2 -- ``publish_output`` never rewrites
+    or drops it, just migrates it additively (see
+    ``_migrate_legacy_row``), and this is the one place that recognizes
+    its shape is still legitimate rather than a corrupt v2 row.
+    """
+    return "kind" not in row
+
+
+def _row_is_migrated_legacy_job(row: dict) -> bool:
+    """True ONLY for a row additively migrated from a true v1-shaped
+    legacy row by ``_migrate_legacy_row`` -- never a current/modern
+    publication. Requires ALL of: ``kind == "job"``, the explicit
+    ``migrated_from_legacy`` marker ``_migrate_legacy_row`` sets, and no
+    ``transaction_id`` key at all.
+
+    Fix round 31 (P1): this is the ONLY row shape allowed to skip the
+    transaction_id requirement below. A current-shaped row (job or
+    pptx) that merely has its transaction_id removed/emptied/nulled
+    does NOT satisfy this -- it has no migration marker -- so it fails
+    validation outright instead of silently downgrading to the weaker
+    legacy access policy (the exact regression FR30's P1 finding
+    identified: a damaged modern PPTX row was accepted as "legacy" and
+    granted access through a path that skips COMMITTED-intent checking
+    and full identity binding). PPTX rows can never be migrated-legacy
+    (migration only ever runs on true v1 rows, which are always
+    job-shaped) -- a row claiming kind="pptx" always requires a real
+    transaction_id, no exception, matching the "especially all PPTX"
+    requirement.
+    """
+    return (
+        row.get("kind") == "job"
+        and row.get("migrated_from_legacy") is True
+        and "transaction_id" not in row
+    )
+
+
 def _row_identity(row: dict):
-    """(kind, id) for a row. Legacy v1 rows infer kind='job', id=job_id."""
-    version = row.get("_registry_version", 2)
-    if version == 1:
+    """(kind, id) for a row. Legacy v1-shaped rows infer kind='job',
+    id=job_id, regardless of the document's top-level version."""
+    if _row_is_legacy_shaped(row):
         return ("job", row.get("job_id"))
     return (row.get("kind"), row.get("id"))
+
+
+def _migrate_legacy_row(row: dict) -> dict:
+    """Additively migrates one pre-existing legacy v1-shaped row so it
+    also carries the v2 field names, WITHOUT touching or dropping its
+    original fields and WITHOUT fabricating a ``transaction_id``.
+
+    Fix round 30 (blocker): called on every existing row the moment
+    ``publish_output`` bumps a registry document to version 2 to add a
+    brand-new row alongside it. No publication-intent record exists for
+    a row that predates this store's transaction machinery, so
+    inventing one would be exactly the kind of fabricated data this
+    team's standing rule forbids -- ``transaction_id`` is deliberately
+    left absent. `check_access`/`conflicting_committed_output` already
+    treat "no transaction_id" as the legitimate legacy state (see their
+    docstrings), so leaving it absent here is what keeps those
+    pre-existing access paths working unchanged after migration, not a
+    gap. A row that already carries "kind" is returned unchanged.
+    """
+    if not _row_is_legacy_shaped(row):
+        return row
+    migrated = dict(row)
+    migrated["kind"] = "job"
+    migrated["id"] = row.get("job_id")
+    migrated["destination"] = row.get("output_file")
+    migrated["content_sha256"] = row.get("output_sha256")
+    # Fix round 31 (P1): an explicit, honest provenance marker -- never
+    # a fabricated transaction_id -- is what lets validate_registry_doc
+    # tell a genuinely migrated legacy row apart from a current-shaped
+    # row that merely lacks a transaction_id (the actual FR30 P1
+    # regression). This marker is set ONLY here, on a row this
+    # function itself determined was legacy-shaped; it is never set on
+    # a fresh publication.
+    migrated["migrated_from_legacy"] = True
+    return migrated
 
 
 def validate_registry_doc(doc) -> list:
@@ -408,7 +488,13 @@ def validate_registry_doc(doc) -> list:
         if not isinstance(row, dict):
             errors.append(f"{where} must be an object")
             continue
-        if version == 1:
+        if _row_is_legacy_shaped(row):
+            # Fix round 30 (blocker): a legacy v1-shaped row is validated
+            # under the v1 field rules by its OWN shape, never by the
+            # document's top-level version -- this is what lets a
+            # pre-existing v1 row keep validating even after
+            # publish_output bumps the document to version 2 to add a
+            # new row alongside it.
             for field in ("job_id", "presenter_id", "output_file",
                           "output_sha256", "status"):
                 if not row.get(field):
@@ -431,8 +517,36 @@ def validate_registry_doc(doc) -> list:
                 errors.append(f"{where}.content_sha256 must be 64 lowercase hex")
             if not row.get("content_sha256"):
                 errors.append(f"{where}.content_sha256 is required")
-            if not row.get("transaction_id"):
-                errors.append(f"{where}.transaction_id is required")
+            # Fix round 31 (P1): transaction_id is required for every
+            # kind-present row EXCEPT the one explicit, narrowly-defined
+            # migrated-legacy-job shape (see _row_is_migrated_legacy_job)
+            # -- never inferred from mere absence on a current row. This
+            # closes the FR30 regression: a modern row (especially any
+            # kind="pptx" row) with its transaction_id removed, emptied,
+            # or set to explicit null is now rejected outright (HOLD),
+            # never silently downgraded to the weaker legacy access
+            # policy. Both a missing value and an explicit JSON null are
+            # rejected identically -- no leniency for either shape.
+            if _row_is_migrated_legacy_job(row):
+                if "transaction_id" in row:
+                    errors.append(
+                        f"{where}.transaction_id must be absent on a "
+                        "migrated-legacy row (never fabricated)")
+                # The original v1 fields must still be genuinely present
+                # (additive migration, never dropped) -- a row merely
+                # claiming the migration marker without them is
+                # malformed, not a real migrated legacy row.
+                for field in ("job_id", "output_file", "output_sha256"):
+                    if not row.get(field):
+                        errors.append(
+                            f"{where}.{field} is required on a "
+                            "migrated-legacy row")
+            else:
+                tx_id = row.get("transaction_id")
+                if not isinstance(tx_id, str) or tx_id == "":
+                    errors.append(
+                        f"{where}.transaction_id is required and must be "
+                        "a non-empty string")
             auth = row.get("authorization")
             if auth is not None and not isinstance(auth, dict):
                 errors.append(f"{where}.authorization must be an object")
@@ -511,7 +625,11 @@ def find_row(doc: dict, kind: str, row_id: str):
 
 
 def _row_content_hash(row: dict, version: int):
-    if version == 1:
+    # `version` (the document's top-level field) is accepted for call-site
+    # compatibility but no longer consulted -- the row's OWN shape decides
+    # (fix round 30, blocker: see `_row_is_legacy_shaped`).
+    del version
+    if _row_is_legacy_shaped(row):
         return row.get("output_sha256")
     return row.get("content_sha256")
 
@@ -776,10 +894,17 @@ def capture_authorization(root, presenter_id: str) -> dict:
         raise RegistryError(
             f"enrollment not active for presenter {presenter_id!r}: "
             f"{enrollment.get('status')!r}")
-    embedding_path = presenter_dir / "speaker_embedding.json"
+    # The enrollment artifact's filename is engine-defined (OpenVoice
+    # wrote a JSON speaker embedding; Chatterbox writes a binary
+    # conditionals blob) -- read the actual relative path the
+    # enrollment record names, rather than hardcoding one engine's
+    # filename.
     embedding_sha = None
-    if embedding_path.is_file():
-        embedding_sha = sha256_file(embedding_path)
+    embedding_rel = enrollment.get("speaker_embedding_path")
+    if isinstance(embedding_rel, str) and embedding_rel:
+        embedding_path = presenter_dir / embedding_rel
+        if embedding_path.is_file():
+            embedding_sha = sha256_file(embedding_path)
     return {
         "consent_receipt_version": consent.get("version"),
         "consent_artifact_sha256": expected,
@@ -1366,7 +1491,7 @@ def publish_output(root, *, kind: str, row_id: str, presenter_id: str,
             row["output_file"] = destination
             row["output_sha256"] = content_sha256
         doc["outputs"] = [
-            r for r in doc["outputs"]
+            _migrate_legacy_row(r) for r in doc["outputs"]
             if _row_identity({**r, "_registry_version": version}) != (kind, row_id)
         ]
         doc["outputs"].append(row)
@@ -1854,7 +1979,7 @@ def _recover_intent_locked(root, intent: dict) -> str:
                 new_row["output_file"] = intent["destination"]
                 new_row["output_sha256"] = intent["content_sha256"]
             doc["outputs"] = [
-                r for r in doc["outputs"]
+                _migrate_legacy_row(r) for r in doc["outputs"]
                 if _row_identity({**r, "_registry_version": version})
                 != (kind, row_id)
             ]
