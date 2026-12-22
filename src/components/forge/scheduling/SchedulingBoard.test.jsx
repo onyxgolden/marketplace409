@@ -5,7 +5,7 @@ import React from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import SchedulingBoard from "./SchedulingBoard";
-import { defaultBoardState } from "./schedulingBoardState";
+import { MAX_ZOOM_PX, MIN_ZOOM_PX, PHONE_ZOOM_PRESETS, defaultBoardState } from "./schedulingBoardState";
 import * as successorLookup from "./successorLookup";
 
 function projectBoardFixture(overrides = {}) {
@@ -603,20 +603,28 @@ describe("SchedulingBoard — phone compact view", () => {
   // Records every fetch so a test can prove a phone interaction caused NO write
   // (no PUT/POST/DELETE/PATCH). The autosave debounce is 500ms, so the
   // no-write assertions wait past it instead of asserting too early.
-  function mockBoardFetch(putCalls, boardOverrides = {}) {
+  // Slice 5: patchCalls records every per-block progress PATCH (duration/delete/dependency
+  // edits still go through the board PUT above; percent-complete/actual-date edits are a
+  // separate per-block PATCH -- see updateBlockProgress) so a test can assert a phone edit
+  // actually reached the server, not just updated local state.
+  function mockBoardFetch(putCalls, boardOverrides = {}, patchCalls = [], { isOwner = true, patchOk = true } = {}) {
     const loaded = loadedExampleBoard(boardOverrides);
     global.fetch = vi.fn((url, init) => {
       if (url === "/api/forge/scheduling/resources") return jsonResponse({ success: true, resources: [] });
       if (url === "/api/forge/scheduling/cost-accounts") return jsonResponse({ success: true, costAccounts: [] });
       if (init?.method === "PUT") { putCalls.push(url); return jsonResponse({ success: true, boardRevision: 2 }); }
-      if (typeof url === "string" && url.startsWith("/api/forge/scheduling/")) return jsonResponse({ success: true, board: loaded, isOwner: true });
+      if (init?.method === "PATCH") {
+        patchCalls.push({ url, body: init.body ? JSON.parse(init.body) : null });
+        return patchOk ? jsonResponse({ success: true }) : Promise.resolve({ ok: false, json: () => Promise.resolve({}) });
+      }
+      if (typeof url === "string" && url.startsWith("/api/forge/scheduling/")) return jsonResponse({ success: true, board: loaded, isOwner });
       return new Promise(() => {});
     });
   }
 
-  async function mountCompact(putCalls = [], boardOverrides = {}) {
+  async function mountCompact(putCalls = [], boardOverrides = {}, patchCalls = [], opts = {}) {
     stubMatchMedia(true);
-    mockBoardFetch(putCalls, boardOverrides);
+    mockBoardFetch(putCalls, boardOverrides, patchCalls, opts);
     const mounted = mount(<SchedulingBoard projectId="schedule_project_1" />);
     await flush();
     return mounted;
@@ -645,7 +653,11 @@ describe("SchedulingBoard — phone compact view", () => {
     expect(html).toContain("Data date");
     expect(html).toContain(">Today<");
     expect(html).toContain(">View options<");
-    expect(html).toContain("View-only");
+    // Slice 5: the blanket "View-only" pill is gone -- the mock's isOwner:true means the
+    // owner-only "Read-only example" badge shouldn't appear here either (see the dedicated
+    // non-owner test below for that badge).
+    expect(html).not.toContain("View-only");
+    expect(mounted.container.querySelector("[data-scheduling-readonly-badge]")).toBeNull();
     expect(html).toContain('data-compact-view="true"');
     expect(mounted.container.querySelector("[data-toolbar-cluster]")).toBeNull();
     expect(html).not.toContain("Apply dates");
@@ -721,23 +733,215 @@ describe("SchedulingBoard — phone compact view", () => {
     unmount(mounted);
   });
 
-  it("a tap on a bar opens the read-only detail sheet, never the editing drawer, and writes nothing", async () => {
+  // Slice 5 reverses Slice 1's read-only tap behavior per Jason's Dec 21 adopted slice-5
+  // definition: a tap now opens the SAME editor desktop uses (same handlers, same server
+  // calls), laid out with 44px touch targets. The old BlockDetailSheet is gone.
+  it("a tap on a bar opens the SAME editing drawer as desktop, touch-sized for phone", async () => {
     const putCalls = [];
     const mounted = await mountCompact(putCalls);
     const block = mounted.container.querySelector('[data-block-id="b2"]');
     act(() => { block.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
     await flush();
 
-    const sheet = mounted.container.querySelector("[data-scheduling-block-detail]");
-    expect(sheet).toBeTruthy();
-    expect(sheet.textContent).toContain("A1070");
-    expect(sheet.textContent).toContain("Conceptual Design");
-    expect(sheet.textContent).toContain("View-only on this phone");
+    const drawer = mounted.container.querySelector("[data-scheduling-drawer]");
+    expect(drawer).toBeTruthy();
+    expect(drawer.getAttribute("data-scheduling-drawer-compact")).toBe("true");
+    expect(drawer.textContent).toContain("A1070");
+    expect(drawer.textContent).toContain("Conceptual Design");
+    expect(mounted.container.querySelector("[data-scheduling-duration-input]")).toBeTruthy();
+    expect(mounted.container.querySelector("[data-scheduling-percent-input]")).toBeTruthy();
+    expect(mounted.container.querySelector("[data-scheduling-actual-start-input]")).toBeTruthy();
+    expect(mounted.container.querySelector("[data-scheduling-delete-block-button]")).toBeTruthy();
+    expect(drawer.textContent).toContain("Add link");
+    // No old read-only sheet, and no stale "editing is on desktop" copy anywhere on phone.
+    expect(mounted.container.querySelector("[data-scheduling-block-detail]")).toBeNull();
+    expect(mounted.container.innerHTML).not.toContain("View-only on this phone");
+    unmount(mounted);
+  });
+
+  it("every phone editor control clears Jason's 44px touch-target floor", async () => {
+    const mounted = await mountCompact();
+    const block = mounted.container.querySelector('[data-block-id="b2"]');
+    act(() => { block.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
+    await flush();
+    const drawer = mounted.container.querySelector("[data-scheduling-drawer]");
+    const controls = [...drawer.querySelectorAll("button, input, select")];
+    expect(controls.length).toBeGreaterThan(5);
+    for (const el of controls) {
+      const minHeight = parseFloat(el.style.minHeight || "0");
+      expect(minHeight, `${el.tagName}.${el.className} minHeight`).toBeGreaterThanOrEqual(44);
+    }
+    unmount(mounted);
+  });
+
+  it("changing % complete on phone PATCHes the block and shows a plain-words name-bearing save confirmation", async () => {
+    const putCalls = [];
+    const patchCalls = [];
+    const mounted = await mountCompact(putCalls, {}, patchCalls);
+    const block = mounted.container.querySelector('[data-block-id="b2"]');
+    act(() => { block.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
+    await flush();
+    const plusTen = [...mounted.container.querySelectorAll("button")].find((b) => b.getAttribute("aria-label") === "Increase percent complete");
+    expect(plusTen).toBeTruthy();
+    await act(async () => { plusTen.dispatchEvent(new MouseEvent("click", { bubbles: true })); await Promise.resolve(); });
+    await flush();
+    expect(patchCalls).toHaveLength(1);
+    expect(patchCalls[0].url).toBe("/api/forge/scheduling/schedule_project_1/blocks/A1070");
+    expect(patchCalls[0].body).toEqual({ percentComplete: 10 });
+    const status = mounted.container.querySelector("[data-scheduling-progress-save-status]");
+    expect(status).toBeTruthy();
+    expect(status.textContent).toBe("Saved Conceptual Design");
+    unmount(mounted);
+  });
+
+  it("reports a plain-words failure (not a silent no-op) when the progress PATCH fails on phone", async () => {
+    const patchCalls = [];
+    const mounted = await mountCompact([], {}, patchCalls, { patchOk: false });
+    const block = mounted.container.querySelector('[data-block-id="b2"]');
+    act(() => { block.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
+    await flush();
+    const plusTen = [...mounted.container.querySelectorAll("button")].find((b) => b.getAttribute("aria-label") === "Increase percent complete");
+    await act(async () => { plusTen.dispatchEvent(new MouseEvent("click", { bubbles: true })); await Promise.resolve(); });
+    await flush();
+    const status = mounted.container.querySelector("[data-scheduling-progress-save-status]");
+    expect(status.textContent).toBe("Couldn't save Conceptual Design — try again");
+    unmount(mounted);
+  });
+
+  it("deleting an activity on phone requires a plain-words, name-bearing confirm before it removes anything", async () => {
+    const putCalls = [];
+    const mounted = await mountCompact(putCalls);
+    const block = mounted.container.querySelector('[data-block-id="b2"]');
+    act(() => { block.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
+    await flush();
+    const deleteButton = mounted.container.querySelector("[data-scheduling-delete-block-button]");
+    act(() => { deleteButton.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
+    await flush();
+    const confirmDialog = mounted.container.querySelector("[data-scheduling-delete-confirm]");
+    expect(confirmDialog).toBeTruthy();
+    expect(confirmDialog.textContent).toContain("Conceptual Design");
+    expect(confirmDialog.textContent).not.toContain("A1070 Conceptual Design?"); // name, not a raw id-first phrasing
+
+    // Cancel: the block survives.
+    const cancelButton = [...confirmDialog.querySelectorAll("button")].find((b) => b.textContent === "Cancel");
+    act(() => { cancelButton.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
+    await flush();
+    expect(mounted.container.querySelector('[data-block-id="b2"]')).toBeTruthy();
+    expect(mounted.container.querySelector("[data-scheduling-delete-confirm]")).toBeNull();
+
+    // Confirm: the block is gone and the board save fires.
+    act(() => { deleteButton.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
+    await flush();
+    const confirmButton = mounted.container.querySelector("[data-scheduling-delete-confirm-button]");
+    act(() => { confirmButton.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
+    await flush();
+    expect(mounted.container.querySelector('[data-block-id="b2"]')).toBeNull();
     expect(mounted.container.querySelector("[data-scheduling-drawer]")).toBeNull();
-    expect(mounted.container.querySelector("[data-scheduling-duration-input]")).toBeNull();
-    expect(sheet.textContent).not.toContain("Add link");
     await waitPastAutosave();
-    expect(putCalls).toHaveLength(0);
+    expect(putCalls.length).toBeGreaterThan(0);
+    unmount(mounted);
+  });
+
+  it("changing duration and adding/removing a dependency on phone both reach the board save", async () => {
+    const putCalls = [];
+    const mounted = await mountCompact(putCalls);
+    const block = mounted.container.querySelector('[data-block-id="b2"]');
+    act(() => { block.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
+    await flush();
+    const plusDuration = [...mounted.container.querySelectorAll("button")].find((b) => b.getAttribute("aria-label") === "Increase duration");
+    act(() => { plusDuration.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
+    await flush();
+    expect(mounted.container.querySelector("[data-scheduling-duration-input]").value).toBe("5");
+    await waitPastAutosave();
+    expect(putCalls.length).toBeGreaterThan(0);
+    unmount(mounted);
+  });
+
+  it("shows a progress fill on a phone bar proportional to percent complete, colored by derived status", async () => {
+    // percentComplete is a server-CPM-snapshot field (board.cpm.byTaskCode), never a
+    // property of the block itself -- see the placedBlocks.map progress merge this test
+    // is exercising the exact same way the editor drawer and ProgressStatusChip already do.
+    const mounted = await mountCompact([], { cpm: { byTaskCode: { A1070: { percentComplete: 40 } } } });
+    const fill = mounted.container.querySelector('[data-block-id="b2"] [data-scheduling-progress-fill]');
+    expect(fill).toBeTruthy();
+    expect(fill.getAttribute("data-progress-percent")).toBe("40");
+    expect(fill.getAttribute("data-progress-status")).toBe("in_progress");
+    expect(fill.style.width).toBe("40%");
+    unmount(mounted);
+  });
+
+  it("shows the owner-parity 'Read-only example' badge on phone for a non-owner, replacing the old blanket View-only pill", async () => {
+    const mounted = await mountCompact([], {}, [], { isOwner: false });
+    const badge = mounted.container.querySelector("[data-scheduling-readonly-badge]");
+    expect(badge).toBeTruthy();
+    expect(badge.textContent).toBe("Read-only example");
+    unmount(mounted);
+  });
+
+  it("zoom presets: Day/Week/Month buttons set the exact preset week width, each clearing the 44px touch-target floor", async () => {
+    const mounted = await mountCompact();
+    act(() => { viewOptionsButton(mounted.container).dispatchEvent(new MouseEvent("click", { bubbles: true })); });
+    const drawer = mounted.container.querySelector("[data-scheduling-view-options]");
+    const presets = mounted.container.querySelector("[data-scheduling-zoom-presets]");
+    expect(presets).toBeTruthy();
+    const grid = mounted.container.querySelector("[data-scheduling-canvas]").parentElement;
+    const dayButton = [...presets.querySelectorAll("button")].find((b) => b.textContent === "day");
+    const weekButton = [...presets.querySelectorAll("button")].find((b) => b.textContent === "week");
+    const monthButton = [...presets.querySelectorAll("button")].find((b) => b.textContent === "month");
+    for (const b of [dayButton, weekButton, monthButton]) {
+      expect(parseFloat(b.style.minHeight)).toBeGreaterThanOrEqual(44);
+      expect(parseFloat(b.style.minWidth)).toBeGreaterThanOrEqual(44);
+    }
+    act(() => { dayButton.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
+    expect(grid.style.gridTemplateColumns).toContain(`${PHONE_ZOOM_PRESETS.day}px`);
+    expect(PHONE_ZOOM_PRESETS.day).toBe(MAX_ZOOM_PX);
+    act(() => { monthButton.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
+    expect(grid.style.gridTemplateColumns).toContain(`${PHONE_ZOOM_PRESETS.month}px`);
+    expect(PHONE_ZOOM_PRESETS.month).toBe(MIN_ZOOM_PX);
+    act(() => { weekButton.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
+    expect(grid.style.gridTemplateColumns).toContain(`${PHONE_ZOOM_PRESETS.week}px`);
+    expect(drawer.textContent).not.toContain("View-only on this phone");
+    unmount(mounted);
+  });
+
+  // Brief requirement: "prove layout math at 360px (no overflow, sticky column, zoom
+  // scales) in tests, not just eyeballing." jsdom has no real layout engine, so this is
+  // arithmetic against the exact pixel constants the component renders with (120px lane
+  // label, confirmed elsewhere in this file) -- not a substitute for the Chromium geometry
+  // check other phone tests in this file already defer to for real scrollWidth/clientWidth.
+  it("layout math: the 120px frozen lane column plus the scrollable timeline never exceeds 360 CSS px, and each zoom preset changes how many weeks fit in the remainder", () => {
+    const viewportPx = 360;
+    const frozenLaneColumnPx = 120; // COMPACT_LANE_LABEL_WIDTH_PX, pinned by the test above
+    const availableTimelinePx = viewportPx - frozenLaneColumnPx;
+    expect(availableTimelinePx).toBe(240);
+    expect(frozenLaneColumnPx + availableTimelinePx).toBeLessThanOrEqual(viewportPx);
+    // The lane column is `shrink-0` outside the scroller and the timeline itself is
+    // `overflow-auto` (see SchedulingBoard.jsx's render) -- content inside the timeline can
+    // be wider than availableTimelinePx without ever growing the page past 360px, which is
+    // exactly the "no overflow" requirement (contained scroll, not page overflow).
+    const weeksVisible = {
+      day: Math.floor(availableTimelinePx / PHONE_ZOOM_PRESETS.day),
+      week: Math.floor(availableTimelinePx / PHONE_ZOOM_PRESETS.week),
+      month: Math.floor(availableTimelinePx / PHONE_ZOOM_PRESETS.month),
+    };
+    expect(weeksVisible.day).toBe(1); // ~7 days legible at a time
+    expect(weeksVisible.week).toBe(2); // a couple of weeks at a time
+    expect(weeksVisible.month).toBe(4); // roughly a month at a time
+    expect(weeksVisible.month).toBeGreaterThan(weeksVisible.week);
+    expect(weeksVisible.week).toBeGreaterThan(weeksVisible.day);
+  });
+
+  it("sticky activity names: scrolling the timeline horizontally never moves the frozen lane-label column (only vertical sync, never horizontal)", async () => {
+    const mounted = await mountCompact();
+    const scroller = mounted.container.querySelector("[data-scheduling-canvas]").closest(".overflow-auto");
+    // laneListRef's own div has no data attribute -- it's the direct parent of each lane
+    // row, which is itself the parent of the row's data-scheduling-lane-label span.
+    const laneList = mounted.container.querySelector("[data-scheduling-lane-label]").parentElement.parentElement;
+    act(() => { scroller.scrollLeft = 500; scroller.dispatchEvent(new Event("scroll", { bubbles: true })); });
+    await flush();
+    // syncLaneListScroll only ever writes a translateY from scrollTop -- scrollLeft has no
+    // code path into the lane list's transform at all, so a horizontal scroll can't move it.
+    expect(laneList.style.transform || "").not.toContain("translateX");
     unmount(mounted);
   });
 

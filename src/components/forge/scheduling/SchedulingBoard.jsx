@@ -6,7 +6,7 @@ import { usePersistedBoard } from "./usePersistedBoard";
 import { useStaleWhileRevalidate } from "@/hooks/useStaleWhileRevalidate";
 import {
   ACTIVITY_STATUS_LABELS, AVG_CHAR_WIDTH_RATIO, BASE_BLOCK_FONT_SIZE_PX, LANE_LABEL_WIDTH_PX, MAX_ZOOM_PX, MIN_ZOOM_PX, MILESTONE_COLOR,
-  RELATIONSHIP_TYPES, ROW_HEIGHT_PX, TEXT_COLOR_OPTIONS, TEXT_SIZE_OPTIONS,
+  PHONE_ZOOM_PRESETS, RELATIONSHIP_TYPES, ROW_HEIGHT_PX, TEXT_COLOR_OPTIONS, TEXT_SIZE_OPTIONS,
   addBlackoutWindow, addBlock, addCalendar, addCustomChip, addDependency, addLane, applyImportedActivities, assignBlockToWbs, blackoutDayRuns,
   blockToChip, calendarById, calendarForLane, chipsByCategory, clampIndex, colorForCategory,
   computeWeeks, dataDateOffset, deriveActivityStatus, dependenciesForBlock, dependencyArrowPoints, deserializeBoardState,
@@ -47,6 +47,12 @@ const COMPACT_LANE_LABEL_WIDTH_PX = 120;
 // weekWidth saved from a desktop fit and Fit-to-project are both clamped to it,
 // in local state only, never persisted.
 const COMPACT_MIN_WEEK_WIDTH_PX = 16;
+
+// Phone Gantt slice 5: Jason's touch-target floor for every new or resized interactive
+// control introduced for the phone editor/view-options -- inline style (not a Tailwind
+// class) so a layout-math test can read it straight off the DOM without a real browser's
+// computed-style pass (jsdom has no layout engine).
+const COMPACT_TOUCH_TARGET_PX = 44;
 
 function useCompactView() {
   const [isCompact, setIsCompact] = useState(false);
@@ -211,11 +217,16 @@ export default function SchedulingBoard({ projectId, wbsEnabled = false }) {
   // Continuous view-only changes -- the zoom slider, typing the project name, "Fit to
   // project" -- call setBoard directly instead, so undo stays about content, not every
   // pixel of a drag or keystroke.
-  function commitBoard(updater) {
-    // Phone viewing mode is strictly read-only: no content edit may apply while
-    // compact, even if a mutation control somehow fires. Defense in depth -- the
-    // pointer-entry handlers are gated too, so a drag never starts on a phone.
-    if (isCompactView) return;
+  // Phone Gantt slice 5: most desktop-only write paths (drag move/resize, chip drop,
+  // drag-to-measure, the toolbar's lane/import/reset/text-style controls) stay gated off
+  // on phone -- their own entry points (onMouseDown, onDrop, etc.) are already conditioned
+  // on isCompactView independently of this function, so they never even construct an
+  // updater to pass in here. The tap-a-bar editor (DependencyDrawer, now rendered on phone
+  // too) is the one deliberate exception: duration, dependency add/remove, delete, and WBS
+  // assignment are the brief's explicit "everything editable incl. delete" ask, so those
+  // call sites opt in with allowWhileCompact.
+  function commitBoard(updater, { allowWhileCompact = false } = {}) {
+    if (isCompactView && !allowWhileCompact) return;
     setBoard((current) => {
       const next = typeof updater === "function" ? updater(current) : updater;
       if (next !== current) setHistory((h) => recordHistory(h, current));
@@ -225,9 +236,9 @@ export default function SchedulingBoard({ projectId, wbsEnabled = false }) {
   // Optimistic: applied to progressOverrides immediately, PATCHed in the background. On failure
   // the override is rolled back and a console error logged -- matching this API's established
   // best-effort-with-logging philosophy for everything that isn't the board save itself.
+  // Returns whether the PATCH succeeded, so a caller (the drawer's own plain-words save
+  // confirmation on phone) can report it without re-deriving success from a side effect.
   async function updateBlockProgress(taskCode, patch) {
-    // Phone viewing mode is strictly read-only -- progress edits are writes too.
-    if (isCompactView) return;
     const previous = progressOverrides[taskCode];
     setProgressOverrides((current) => ({ ...current, [taskCode]: { ...current[taskCode], ...patch } }));
     const response = await fetch(`/api/forge/scheduling/${projectId}/blocks/${encodeURIComponent(taskCode)}`, {
@@ -236,11 +247,12 @@ export default function SchedulingBoard({ projectId, wbsEnabled = false }) {
     if (!response.ok) {
       console.error("Unable to update progress for", taskCode);
       setProgressOverrides((current) => ({ ...current, [taskCode]: previous }));
-    } else {
-      // Progress (percent complete / actual dates) feeds the drift report's
-      // completed-item exclusion and actual-date preference -- refresh the badge.
-      refreshDriftBadge();
+      return false;
     }
+    // Progress (percent complete / actual dates) feeds the drift report's
+    // completed-item exclusion and actual-date preference -- refresh the badge.
+    refreshDriftBadge();
+    return true;
   }
   const [showCriticalPath, setShowCriticalPath] = useState(false);
   // Baseline drift badge: read-only count of drifted activities (major count for
@@ -777,8 +789,12 @@ export default function SchedulingBoard({ projectId, wbsEnabled = false }) {
       setSelectedBlockIds((current) => current.filter((id) => !removedIds.has(id)));
     }
   }
+  // Phone Gantt slice 5: this is the SAME delete the desktop bar's hover icon has always
+  // called, with no confirmation (desktop has Undo). The phone editor calls it too, but
+  // only after its own confirm step -- Undo/Redo stay desktop-only (see handleUndo/
+  // handleRedo below), so a phone delete needs a confirm in front of it instead.
   function handleRemoveBlock(block) {
-    commitBoard((current) => removeBlock(current, block.id));
+    commitBoard((current) => removeBlock(current, block.id), { allowWhileCompact: true });
     setSelectedBlockIds((current) => current.filter((id) => id !== block.id));
   }
   function handleRenameBlock(block) {
@@ -900,6 +916,8 @@ export default function SchedulingBoard({ projectId, wbsEnabled = false }) {
           viewOptionsOpen={viewOptionsOpen}
           triggerRef={viewOptionsTriggerRef}
           onGoToDataDate={scrollToDataDate}
+          isOwner={isOwner}
+          saveStatus={saveStatus}
         />
       ) : (
       <div className="flex flex-wrap items-center gap-4 border-b border-slate-200 bg-slate-950 px-4 py-3 text-white">
@@ -1227,11 +1245,16 @@ export default function SchedulingBoard({ projectId, wbsEnabled = false }) {
                 // precomputed nextStartColumnByBlockId lookup (O(1) read);
                 // null means no successor, so the pill is unbounded.
                 const nextStartColumn = nextStartColumnByBlockId.get(block.id) ?? null;
+                // Phone Gantt slice 5: "progress on bars" -- the same merged progress
+                // object the editor drawer reads (server CPM snapshot + any
+                // this-session override), passed down so BlockElement can paint a
+                // percent-complete fill without a second source of truth.
+                const progress = { ...board.cpm?.byTaskCode?.[block.taskCode], ...progressOverrides[block.taskCode] };
                 return (
                   <BlockElement key={block.id} block={block} weekWidth={weekWidth} laneIdx={laneIndexOf(board, block.laneId)}
                     startColumn={startColumn} nextStartColumn={nextStartColumn} onCriticalPath={criticalBlockIds.has(block.id)}
                     selected={selectionIndex !== -1} selectionOrder={selectedBlockIds.length > 1 && selectionIndex !== -1 ? selectionIndex + 1 : null}
-                    readOnly={isCompactView} onSelect={() => setSelectedBlockIds([block.id])}
+                    readOnly={isCompactView} onSelect={() => setSelectedBlockIds([block.id])} progress={progress}
                     onMouseDownMove={(e) => startMoveBlock(e, block)} onMouseDownResize={(e) => startResizeBlock(e, block)}
                     onMouseDownResizeStart={(e) => startResizeBlockFromStart(e, block)}
                     onRename={() => handleRenameBlock(block)} onDelete={() => handleRemoveBlock(block)}
@@ -1266,22 +1289,25 @@ export default function SchedulingBoard({ projectId, wbsEnabled = false }) {
           onLink={handleLinkSelectedInOrder} onClear={() => setSelectedBlockIds([])} />
       )}
       {selectedBlock && (
-        isCompactView ? (
-          <BlockDetailSheet board={board} block={selectedBlock} weeks={weeks}
-            progress={{ ...board.cpm?.byTaskCode?.[selectedBlock.taskCode], ...progressOverrides[selectedBlock.taskCode] }}
-            onClose={() => setSelectedBlockIds([])} />
-        ) : (
+        // Phone Gantt slice 5: a tap now opens the SAME editor desktop uses (duration, %
+        // complete, actual dates, dependency add/remove, WBS assignment, delete) -- never
+        // the old Slice-1 read-only BlockDetailSheet, which is removed. `compact` only
+        // changes layout/touch sizing inside DependencyDrawer; every handler below is the
+        // identical one desktop already wires up, with allowWhileCompact added to the
+        // commitBoard calls this editor itself is responsible for (drag/resize/palette-drop
+        // remain blocked on phone through their own independent gates).
         <DependencyDrawer board={board} block={selectedBlock} onClose={() => setSelectedBlockIds([])}
+          compact={isCompactView}
           onAddDependency={(predecessorId, successorId, relationshipType, lagDays) =>
-            commitBoard((current) => addDependency(current, predecessorId, successorId, relationshipType, lagDays))}
-          onRemoveDependency={(dependencyId) => commitBoard((current) => removeDependency(current, dependencyId))}
-          onChangeDuration={(duration) => commitBoard((current) => resizeBlock(current, selectedBlock.id, duration))}
+            commitBoard((current) => addDependency(current, predecessorId, successorId, relationshipType, lagDays), { allowWhileCompact: true })}
+          onRemoveDependency={(dependencyId) => commitBoard((current) => removeDependency(current, dependencyId), { allowWhileCompact: true })}
+          onChangeDuration={(duration) => commitBoard((current) => resizeBlock(current, selectedBlock.id, duration), { allowWhileCompact: true })}
           onSelectBlock={(id) => setSelectedBlockIds([id])}
           progress={{ ...board.cpm?.byTaskCode?.[selectedBlock.taskCode], ...progressOverrides[selectedBlock.taskCode] }}
           onUpdateProgress={(patch) => updateBlockProgress(selectedBlock.taskCode, patch)}
-          onAssignWbs={(wbsId) => commitBoard((current) => assignBlockToWbs(current, selectedBlock.id, wbsId))}
+          onAssignWbs={(wbsId) => commitBoard((current) => assignBlockToWbs(current, selectedBlock.id, wbsId), { allowWhileCompact: true })}
+          onDeleteBlock={() => handleRemoveBlock(selectedBlock)}
           projectId={projectId} isOwner={isOwner} resources={resources} costAccounts={costAccounts} />
-        )
       )}
       {contextMenu && (
         <div className="fixed inset-0 z-[90]" onClick={() => setContextMenu(null)}
@@ -1303,22 +1329,25 @@ function Field({ label, children }) {
   return <div className="flex flex-col gap-0.5"><label className="text-[10px] font-bold uppercase tracking-wide text-slate-400">{label}</label>{children}</div>;
 }
 
-// Phone header (Slice 1, layout fixed Slice 3): project identity + date range +
-// data date, with the controls on their own row. The name used to share one row
-// with View-only / Today / View options, which truncated "New Construction" to
-// "New Co..." -- it now gets the full width and wraps at word boundaries, so a
-// project name is never cut mid-word on a phone. The name is text, not an input,
-// and the date form stays on desktop -- nothing here writes.
-function CompactHeader({ projectName, startDate, endDate, onOpenViewOptions, viewOptionsOpen, triggerRef, onGoToDataDate }) {
+// Phone header (Slice 1, layout fixed Slice 3; Slice 5: tapping a bar now opens a real
+// editor, so the blanket "View-only" pill would be a lie -- it's replaced by the exact
+// same "Read-only example" badge and Saving…/Saved status desktop already shows, both
+// conditioned on the same isOwner/saveStatus desktop reads). The name is text, not an
+// input, and the date form stays on desktop -- nothing in the header itself writes.
+function CompactHeader({ projectName, startDate, endDate, onOpenViewOptions, viewOptionsOpen, triggerRef, onGoToDataDate, isOwner, saveStatus }) {
   return (
     <div className="shrink-0 border-b border-slate-200 bg-slate-950 px-3 py-2 text-white" data-scheduling-compact-header>
       <h1 className="text-sm leading-tight font-black" title={projectName}>{projectName}</h1>
-      <div className="mt-1.5 flex items-center gap-2">
-        <span className="shrink-0 rounded-full bg-slate-800 px-2 py-0.5 text-[10px] font-bold text-slate-300">View-only</span>
-        <button type="button" onClick={onGoToDataDate} title="Scroll the timeline to today"
-          className="shrink-0 rounded border border-slate-700 px-2.5 py-1 text-xs font-bold">Today</button>
+      <div className="mt-1.5 flex flex-wrap items-center gap-2">
+        {!isOwner && (
+          <span title="A shared reference example -- your edits here won't be saved" data-scheduling-readonly-badge
+            className="shrink-0 rounded-full bg-amber-900/60 px-2.5 py-1 text-[10px] font-bold text-amber-200">Read-only example</span>
+        )}
+        <button type="button" onClick={onGoToDataDate} title="Scroll the timeline to today" style={{ minHeight: COMPACT_TOUCH_TARGET_PX }}
+          className="shrink-0 rounded border border-slate-700 px-3 text-xs font-bold">Today</button>
         <button ref={triggerRef} type="button" onClick={onOpenViewOptions} aria-expanded={viewOptionsOpen} aria-controls="scheduling-view-options"
-          className="shrink-0 rounded border border-slate-700 px-2.5 py-1 text-xs font-bold">View options</button>
+          style={{ minHeight: COMPACT_TOUCH_TARGET_PX }} className="shrink-0 rounded border border-slate-700 px-3 text-xs font-bold">View options</button>
+        {saveStatus && <span role="status" className="shrink-0 font-mono text-[11px] text-emerald-400">{saveStatus}</span>}
       </div>
       <p className="mt-1 truncate text-[11px] text-slate-400">
         {formatWeek(startDate)} – {formatWeek(endDate)} · Data date {formatWeek(todayISO())}
@@ -1327,11 +1356,11 @@ function CompactHeader({ projectName, startDate, endDate, onOpenViewOptions, vie
   );
 }
 
-// Phone view-options drawer (Slice 1): the only phone controls are view-only --
-// zoom, Fit to project, hide empty weeks, critical path, back to Projects. A
-// bottom sheet over the board; Escape or Close dismisses it and returns focus to
-// the trigger. Zoom/fit write local state only (see handleFitToProject) -- never
-// a board save.
+// Phone view-options drawer (Slice 1; Slice 5 adds button zoom): these controls are still
+// view-only -- zoom, Fit to project, hide empty weeks, critical path, back to Projects.
+// Editing an activity now happens by tapping its bar, not from here. A bottom sheet over
+// the board; Escape or Close dismisses it and returns focus to the trigger. Every control
+// here writes local state only (see handleFitToProject) -- never a board save.
 function CompactViewOptions({ weekWidth, onZoomChange, onFit, hideEmptyWeeks, onHideEmptyWeeksChange, showCriticalPath, onShowCriticalPathChange, onClose, triggerRef }) {
   const panelRef = useRef(null);
   useEffect(() => {
@@ -1364,97 +1393,46 @@ function CompactViewOptions({ weekWidth, onZoomChange, onFit, hideEmptyWeeks, on
         className="fixed inset-x-0 bottom-0 z-50 rounded-t-2xl border border-slate-200 bg-white p-4 shadow-xl">
         <div className="flex items-center justify-between gap-3">
           <h2 className="text-sm font-black">View options</h2>
-          <button type="button" onClick={onClose} className="rounded border border-slate-300 px-2.5 py-1 text-xs font-bold">Close ✕</button>
+          <button type="button" onClick={onClose} style={{ minHeight: COMPACT_TOUCH_TARGET_PX, minWidth: COMPACT_TOUCH_TARGET_PX }}
+            className="rounded border border-slate-300 px-2.5 text-xs font-bold">Close ✕</button>
         </div>
-        <p className="mt-1 text-xs text-slate-500">View-only on this phone — editing is available on desktop.</p>
+        <p className="mt-1 text-xs text-slate-500">These settings only change what you see — tap a bar on the chart to edit an activity.</p>
         <div className="mt-3 flex flex-col gap-3">
-          <label className="flex items-center gap-2 text-xs font-bold text-slate-600">
-            Zoom
-            <input type="range" min={MIN_ZOOM_PX} max={MAX_ZOOM_PX} value={weekWidth}
-              onChange={(e) => onZoomChange(Number(e.target.value))} className="min-w-0 flex-1" />
-            <span className="font-mono text-slate-500">{weekWidth}px</span>
-          </label>
+          <div>
+            <p className="text-[10px] font-bold uppercase tracking-wide text-slate-500">Zoom</p>
+            <div className="mt-1.5 flex items-center gap-2" data-scheduling-zoom-presets>
+              {Object.entries(PHONE_ZOOM_PRESETS).map(([presetName, presetWidth]) => (
+                <button key={presetName} type="button" onClick={() => onZoomChange(presetWidth)} aria-pressed={weekWidth === presetWidth}
+                  style={{ minHeight: COMPACT_TOUCH_TARGET_PX, minWidth: COMPACT_TOUCH_TARGET_PX }}
+                  className={`flex-1 rounded-lg border px-3 text-sm font-bold capitalize ${weekWidth === presetWidth ? "border-sky-600 bg-sky-50 text-sky-800" : "border-slate-300 text-slate-700"}`}>
+                  {presetName}
+                </button>
+              ))}
+            </div>
+            <label className="mt-2 flex items-center gap-2 text-xs font-bold text-slate-600">
+              Fine-tune
+              <input type="range" min={MIN_ZOOM_PX} max={MAX_ZOOM_PX} value={weekWidth}
+                onChange={(e) => onZoomChange(Number(e.target.value))} className="min-w-0 flex-1" style={{ minHeight: COMPACT_TOUCH_TARGET_PX }} />
+              <span className="font-mono text-slate-500">{weekWidth}px</span>
+            </label>
+          </div>
           <div className="flex flex-wrap items-center gap-2">
-            <button type="button" onClick={onFit} className="rounded border border-slate-300 px-3 py-1.5 text-xs font-bold">Fit to project</button>
-            <label className="flex items-center gap-1.5 text-xs font-bold text-slate-600">
-              <input type="checkbox" checked={hideEmptyWeeks} onChange={(e) => onHideEmptyWeeksChange(e.target.checked)} />
+            <button type="button" onClick={onFit} style={{ minHeight: COMPACT_TOUCH_TARGET_PX }} className="rounded border border-slate-300 px-3 text-xs font-bold">Fit to project</button>
+            <label className="flex items-center gap-1.5 text-xs font-bold text-slate-600" style={{ minHeight: COMPACT_TOUCH_TARGET_PX }}>
+              <input type="checkbox" checked={hideEmptyWeeks} onChange={(e) => onHideEmptyWeeksChange(e.target.checked)} style={{ width: 20, height: 20 }} />
               Hide empty weeks
             </label>
-            <label className="flex items-center gap-1.5 text-xs font-bold text-slate-600">
-              <input type="checkbox" checked={showCriticalPath} onChange={(e) => onShowCriticalPathChange(e.target.checked)} />
+            <label className="flex items-center gap-1.5 text-xs font-bold text-slate-600" style={{ minHeight: COMPACT_TOUCH_TARGET_PX }}
+              title="Real CPM: calendars, lag, relationship types and constraints all factored in. Highlights every block on a critical path, not just one.">
+              <input type="checkbox" checked={showCriticalPath} onChange={(e) => onShowCriticalPathChange(e.target.checked)} style={{ width: 20, height: 20 }} />
               Critical path
             </label>
           </div>
-          <Link href="/forge/scheduling" className="rounded-lg bg-slate-950 px-3 py-2 text-center text-sm font-bold text-white">← Back to Projects</Link>
+          <Link href="/forge/scheduling" style={{ minHeight: COMPACT_TOUCH_TARGET_PX }}
+            className="flex items-center justify-center rounded-lg bg-slate-950 px-3 text-center text-sm font-bold text-white">← Back to Projects</Link>
         </div>
       </div>
     </>
-  );
-}
-
-// Plain-text dependency list for the phone detail sheet (module level, not
-// nested in BlockDetailSheet: a component defined inside a render is a new
-// component type on every render and remounts its subtree).
-function LinkList({ title, dependencies, idField, blockById }) {
-  return (
-    <div>
-      <p className="text-[10px] font-bold uppercase tracking-wide text-slate-500">{title}</p>
-      {dependencies.length === 0 ? <p className="mt-1 text-xs text-slate-400">None yet.</p> : (
-        <ul className="mt-1 flex flex-col gap-1">
-          {dependencies.map((dependency) => {
-            const linked = blockById(dependency[idField]);
-            if (!linked) return null;
-            return (
-              <li key={dependency.id} className="rounded border border-slate-200 px-2 py-1 text-xs">
-                <span className="font-mono text-slate-500">{linked.taskCode}</span> {linked.label} · {dependency.relationshipType}{dependency.lagDays ? ` +${dependency.lagDays}d` : ""}
-              </li>
-            );
-          })}
-        </ul>
-      )}
-    </div>
-  );
-}
-
-// Phone read-only block detail (Slice 1): what a tap on a bar shows instead of
-// the desktop DependencyDrawer. No inputs, no add/remove actions, no resource
-// panel -- dates, duration, progress, and links as plain text only.
-function BlockDetailSheet({ board, block, weeks, progress, onClose }) {
-  const { predecessors, successors } = dependenciesForBlock(board, block.id);
-  const blockById = (id) => board.blocks.find((candidate) => candidate.id === id);
-  const startIso = weeks[block.startIdx];
-  const endWeekIdx = Math.min(block.startIdx + Math.max(0, block.duration - 1), weeks.length - 1);
-  const endIso = weeks[endWeekIdx];
-  const endDateIso = endIso ? new Date(Date.parse(endIso) + 6 * 86400000).toISOString().slice(0, 10) : null;
-  return (
-    <div className="max-h-64 shrink-0 overflow-y-auto border-t border-slate-200 bg-white p-4" data-scheduling-block-detail>
-      <div className="flex items-center justify-between gap-3">
-        <h3 className="min-w-0 truncate text-sm font-black"><span className="mr-2 font-mono text-slate-500">{block.taskCode}</span>{block.label}</h3>
-        <button type="button" onClick={onClose} className="shrink-0 text-xs font-bold text-slate-400 hover:text-slate-700">Close ✕</button>
-      </div>
-      <p className="mt-1 text-xs text-slate-600">
-        {block.milestone ? "Milestone · 0 duration" : `Duration ${block.duration} wk`}
-        {startIso && endDateIso && <> · {formatWeek(startIso)} – {formatWeek(endDateIso)}</>}
-      </p>
-      {progress?.earlyStart && progress?.earlyFinish && (
-        <p className="mt-0.5 text-xs text-slate-500">
-          CPM: {progress.earlyStart} &rarr; {progress.earlyFinish}
-          {progress.totalFloatDays != null && ` · ${progress.totalFloatDays}d float`}
-          {progress.isCritical && " · critical"}
-        </p>
-      )}
-      {progress?.percentComplete != null && (
-        <p className="mt-0.5 flex items-center gap-2 text-xs text-slate-500">
-          {progress.percentComplete}% complete
-          <ProgressStatusChip block={block} progress={progress} />
-        </p>
-      )}
-      <div className="mt-2 grid gap-3 sm:grid-cols-2">
-        <LinkList title="Predecessors" dependencies={predecessors} idField="predecessorId" blockById={blockById} />
-        <LinkList title="Successors" dependencies={successors} idField="successorId" blockById={blockById} />
-      </div>
-      <p className="mt-3 text-[11px] text-slate-400">View-only on this phone — editing is available on desktop.</p>
-    </div>
   );
 }
 
@@ -1577,9 +1555,16 @@ function MultiSelectLinkBar({ board, selectedBlockIds, onLink, onClear }) {
   );
 }
 
-function BlockElement({ block, weekWidth, laneIdx, startColumn, nextStartColumn, selected, selectionOrder, onCriticalPath, onMouseDownMove, onMouseDownResize, onMouseDownResizeStart, onRename, onDelete, onContextMenu, readOnly, onSelect }) {
+function BlockElement({ block, weekWidth, laneIdx, startColumn, nextStartColumn, selected, selectionOrder, onCriticalPath, onMouseDownMove, onMouseDownResize, onMouseDownResizeStart, onRename, onDelete, onContextMenu, readOnly, onSelect, progress }) {
   const selectedRing = selected ? "ring-2 ring-sky-500 ring-offset-1" : "";
   const criticalBorder = onCriticalPath ? "border-red-600" : "border-slate-900";
+  // Phone Gantt slice 5: "progress visible on bars" -- the same percent-complete/actual-date
+  // fields the editor drawer and ProgressStatusChip already derive status from, painted
+  // directly on the bar/diamond so progress reads at a glance without opening the editor.
+  // Desktop keeps its existing chrome untouched (gated on readOnly, i.e. compact-only) --
+  // this is additive to the phone Gantt this slice is about, not a desktop redesign.
+  const progressStatus = readOnly ? deriveActivityStatus({ percentComplete: progress?.percentComplete, actualStart: progress?.actualStart, actualFinish: progress?.actualFinish, milestone: block.milestone }) : null;
+  const progressPercent = Math.max(0, Math.min(100, Number(progress?.percentComplete) || 0));
   function handleContextMenu(event) {
     event.preventDefault();
     // Phone viewing mode has no context menu -- a long-press must never copy or
@@ -1591,7 +1576,9 @@ function BlockElement({ block, weekWidth, laneIdx, startColumn, nextStartColumn,
       <div data-block-id={block.id} onMouseDown={readOnly ? undefined : onMouseDownMove} onClick={readOnly ? onSelect : undefined} onContextMenu={handleContextMenu}
         className={`group absolute flex items-center justify-center ${readOnly ? "cursor-pointer" : "cursor-grab"}`}
         style={{ left: startColumn * weekWidth, top: laneIdx * ROW_HEIGHT_PX, width: weekWidth, height: ROW_HEIGHT_PX }}>
-        <div className={`h-5 w-5 rotate-45 rounded-[1px] border-2 ${criticalBorder} shadow ${selectedRing}`} style={{ background: MILESTONE_COLOR }} />
+        <div data-scheduling-progress-fill data-progress-status={progressStatus || undefined}
+          className={`h-5 w-5 rotate-45 rounded-[1px] border-2 ${criticalBorder} shadow ${selectedRing}`}
+          style={{ background: progressStatus === "complete" ? PROGRESS_FILL_COLORS.complete : MILESTONE_COLOR }} />
         <div onDoubleClick={readOnly ? undefined : onRename} className="absolute left-[26px] rounded bg-white/85 px-1 whitespace-nowrap"
           style={{ fontSize: `${block.fontSize || 11}px`, fontWeight: block.bold ? 700 : 400, color: block.textColor || "#1e293b" }}>
           <span className="mr-1 font-mono opacity-70">{block.taskCode}</span>{block.label}
@@ -1652,6 +1639,12 @@ function BlockElement({ block, weekWidth, laneIdx, startColumn, nextStartColumn,
       </>
       )}
       {selectionOrder && <SelectionOrderBadge order={selectionOrder} />}
+      {readOnly && (
+        <div className="pointer-events-none absolute inset-x-0 bottom-0 h-[3px] overflow-hidden rounded-b-md bg-black/10" data-scheduling-progress-fill-track>
+          <div data-scheduling-progress-fill data-progress-status={progressStatus} data-progress-percent={progressPercent}
+            className="h-full" style={{ width: `${progressPercent}%`, background: PROGRESS_FILL_COLORS[progressStatus] }} />
+        </div>
+      )}
       {!readOnly && (
       <span data-role="delete" onClick={(e) => { e.stopPropagation(); onDelete(); }}
         className="absolute -top-1.5 -right-1.5 hidden h-4 w-4 cursor-pointer rounded-full bg-slate-800 text-center text-[11px] leading-4 text-white group-hover:block">✕</span>
@@ -1659,6 +1652,12 @@ function BlockElement({ block, weekWidth, laneIdx, startColumn, nextStartColumn,
     </div>
   );
 }
+
+const PROGRESS_FILL_COLORS = Object.freeze({
+  not_started: "#94a3b8",
+  in_progress: "#f59e0b",
+  complete: "#10b981",
+});
 
 function SelectionOrderBadge({ order }) {
   return (
@@ -1693,24 +1692,51 @@ function ProgressStatusChip({ block, progress }) {
   );
 }
 
-function DependencyDrawer({ board, block, onClose, onAddDependency, onRemoveDependency, onChangeDuration, onSelectBlock, progress, onUpdateProgress, onAssignWbs, projectId, isOwner, resources, costAccounts }) {
+function DependencyDrawer({ board, block, onClose, onAddDependency, onRemoveDependency, onChangeDuration, onSelectBlock, progress, onUpdateProgress, onAssignWbs, onDeleteBlock, compact, projectId, isOwner, resources, costAccounts }) {
   const [direction, setDirection] = useState("predecessor");
   const [targetId, setTargetId] = useState("");
   const [relationshipType, setRelationshipType] = useState("FS");
   const [lagDays, setLagDays] = useState(0);
   const [durationDraft, setDurationDraft] = useState(String(block.duration));
   const [percentDraft, setPercentDraft] = useState(String(progress?.percentComplete ?? 0));
+  // Phone Gantt slice 5: percent-complete/actual-date edits are a direct relational PATCH
+  // with no board-jsonb round-trip (see updateBlockProgress in the parent), so they never
+  // reach the board-wide Saving…/Saved indicator -- confirmed pre-existing gap, carried
+  // forward on desktop (see slice 4's result notes). On phone, where this drawer is now the
+  // ONLY way to make this edit, Jason's plain-words-confirmation rule applies directly, so
+  // this reports success/failure by name here. compact-gated so desktop's existing,
+  // already-disclosed behavior doesn't change.
+  const [progressSaveStatus, setProgressSaveStatus] = useState("");
+  const progressSaveTimerRef = useRef(null);
+  // Phone Gantt slice 5: delete has no Undo safety net on phone (handleUndo/handleRedo stay
+  // desktop-only), so the editor's own Delete button confirms by name first. Desktop's
+  // existing hover-icon delete (BlockElement) is unaffected -- it keeps relying on Ctrl+Z,
+  // exactly as before.
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
 
   useEffect(() => setDurationDraft(String(block.duration)), [block.id, block.duration]);
   // Syncs the draft input when a different block is selected or its saved percent complete
   // changes elsewhere (e.g. another tab) -- matches the existing durationDraft sync effect above.
   // eslint-disable-next-line react-hooks/set-state-in-effect
   useEffect(() => setPercentDraft(String(progress?.percentComplete ?? 0)), [block.id, progress?.percentComplete]);
+  useEffect(() => () => clearTimeout(progressSaveTimerRef.current), []);
 
-  function commitPercent() {
-    const parsed = Math.max(0, Math.min(100, Math.round(Number(percentDraft)) || 0));
-    if (parsed !== (progress?.percentComplete ?? 0)) onUpdateProgress({ percentComplete: parsed });
+  function reportProgressSave(ok) {
+    if (!compact) return;
+    setProgressSaveStatus(ok ? `Saved ${block.label}` : `Couldn't save ${block.label} — try again`);
+    clearTimeout(progressSaveTimerRef.current);
+    progressSaveTimerRef.current = setTimeout(() => setProgressSaveStatus(""), 2500);
+  }
+
+  async function commitPercent(nextValue) {
+    const parsed = Math.max(0, Math.min(100, Math.round(Number(nextValue ?? percentDraft)) || 0));
     setPercentDraft(String(parsed));
+    if (parsed === (progress?.percentComplete ?? 0)) return;
+    reportProgressSave(await onUpdateProgress({ percentComplete: parsed }));
+  }
+
+  async function handleActualDateChange(field, value) {
+    reportProgressSave(await onUpdateProgress({ [field]: value }));
   }
 
   const { predecessors, successors } = dependenciesForBlock(board, block.id);
@@ -1728,10 +1754,188 @@ function DependencyDrawer({ board, block, onClose, onAddDependency, onRemoveDepe
     setTargetId("");
   }
 
-  function commitDuration() {
-    const parsed = Math.max(1, Number(durationDraft) || 1);
-    if (parsed !== block.duration) onChangeDuration(parsed);
+  function commitDuration(nextValue) {
+    const parsed = Math.max(1, Number(nextValue ?? durationDraft) || 1);
     setDurationDraft(String(parsed));
+    if (parsed !== block.duration) onChangeDuration(parsed);
+  }
+
+  // Phone Gantt slice 5: same state, same handlers, same server calls as the desktop
+  // return below -- this branch only changes layout and control sizing so every tap
+  // target clears Jason's 44px floor (COMPACT_TOUCH_TARGET_PX), per the brief. Resources
+  // & costs (BlockResourcesPanel) are the one capability NOT carried over here: it's a
+  // dense, owner-only cost-entry grid the brief's touch-target rule would otherwise force
+  // a rushed rework of, so it's marked unavailable (BUILD_CONTRACT §4) rather than shipped
+  // half-sized -- open the project on desktop for that panel.
+  if (compact) {
+    return (
+      <div className="max-h-[70dvh] shrink-0 overflow-y-auto border-t border-slate-200 bg-white p-4" data-scheduling-drawer data-scheduling-drawer-compact>
+        <div className="flex items-start justify-between gap-3">
+          <div className="min-w-0">
+            <h3 className="truncate text-base font-black"><span className="mr-2 font-mono text-slate-500">{block.taskCode}</span>{block.label}</h3>
+            <div className="mt-1"><ProgressStatusChip block={block} progress={progress} /></div>
+          </div>
+          <button type="button" onClick={onClose} style={{ minHeight: COMPACT_TOUCH_TARGET_PX, minWidth: COMPACT_TOUCH_TARGET_PX }}
+            className="shrink-0 rounded border border-slate-300 text-sm font-bold text-slate-600">Close ✕</button>
+        </div>
+
+        {block.milestone ? (
+          <p className="mt-3 text-xs font-bold uppercase tracking-wide text-slate-500">Milestone · 0 duration</p>
+        ) : (
+          <div className="mt-3">
+            <p className="text-[10px] font-bold uppercase tracking-wide text-slate-500">Duration (weeks)</p>
+            <div className="mt-1.5 flex items-center gap-2">
+              <button type="button" onClick={() => commitDuration(Number(durationDraft) - 1)} style={{ minHeight: COMPACT_TOUCH_TARGET_PX, minWidth: COMPACT_TOUCH_TARGET_PX }}
+                className="rounded-lg border border-slate-300 text-lg font-black text-slate-700" aria-label="Decrease duration">−</button>
+              <input type="number" min={1} inputMode="numeric" value={durationDraft} onChange={(e) => setDurationDraft(e.target.value)}
+                onBlur={() => commitDuration()} style={{ minHeight: COMPACT_TOUCH_TARGET_PX }}
+                className="w-20 flex-1 rounded border border-slate-300 px-3 text-center text-base" data-scheduling-duration-input />
+              <button type="button" onClick={() => commitDuration(Number(durationDraft) + 1)} style={{ minHeight: COMPACT_TOUCH_TARGET_PX, minWidth: COMPACT_TOUCH_TARGET_PX }}
+                className="rounded-lg border border-slate-300 text-lg font-black text-slate-700" aria-label="Increase duration">+</button>
+            </div>
+          </div>
+        )}
+
+        <div className="mt-3">
+          <p className="text-[10px] font-bold uppercase tracking-wide text-slate-500">% complete</p>
+          <div className="mt-1.5 flex items-center gap-2">
+            <button type="button" onClick={() => commitPercent(Math.max(0, Number(percentDraft) - 10))}
+              style={{ minHeight: COMPACT_TOUCH_TARGET_PX, minWidth: COMPACT_TOUCH_TARGET_PX }}
+              className="rounded-lg border border-slate-300 text-base font-black text-slate-700" aria-label="Decrease percent complete">−10</button>
+            <input type="number" min={0} max={100} inputMode="numeric" value={percentDraft} onChange={(e) => setPercentDraft(e.target.value)}
+              onBlur={() => commitPercent()} style={{ minHeight: COMPACT_TOUCH_TARGET_PX }}
+              className="w-20 flex-1 rounded border border-slate-300 px-3 text-center text-base" data-scheduling-percent-input />
+            <button type="button" onClick={() => commitPercent(Math.min(100, Number(percentDraft) + 10))}
+              style={{ minHeight: COMPACT_TOUCH_TARGET_PX, minWidth: COMPACT_TOUCH_TARGET_PX }}
+              className="rounded-lg border border-slate-300 text-base font-black text-slate-700" aria-label="Increase percent complete">+10</button>
+          </div>
+        </div>
+
+        <div className="mt-3 grid grid-cols-2 gap-2">
+          <label className="flex flex-col gap-1 text-xs font-bold text-slate-600">
+            Actual start
+            <input type="date" value={progress?.actualStart || ""} onChange={(e) => handleActualDateChange("actualStart", e.target.value)}
+              style={{ minHeight: COMPACT_TOUCH_TARGET_PX }} className="rounded border border-slate-300 px-2 text-sm" data-scheduling-actual-start-input />
+          </label>
+          <label className="flex flex-col gap-1 text-xs font-bold text-slate-600">
+            Actual finish
+            <input type="date" value={progress?.actualFinish || ""} onChange={(e) => handleActualDateChange("actualFinish", e.target.value)}
+              style={{ minHeight: COMPACT_TOUCH_TARGET_PX }} className="rounded border border-slate-300 px-2 text-sm" data-scheduling-actual-finish-input />
+          </label>
+        </div>
+        {progressSaveStatus && <p role="status" className="mt-1.5 text-xs font-bold text-emerald-700" data-scheduling-progress-save-status>{progressSaveStatus}</p>}
+        {progress?.earlyStart && (
+          <p className="mt-1.5 text-[11px] text-slate-400">
+            CPM: {progress.earlyStart} &rarr; {progress.earlyFinish}
+            {progress.totalFloatDays != null && ` · ${progress.totalFloatDays}d float`}
+            {progress.isCritical && " · critical"}
+          </p>
+        )}
+
+        {board.wbs.nodes.length > 0 && (
+          <label className="mt-3 flex flex-col gap-1 text-xs font-bold text-slate-600">
+            WBS element
+            <select value={block.wbsId || ""} onChange={(e) => onAssignWbs(e.target.value || null)}
+              style={{ minHeight: COMPACT_TOUCH_TARGET_PX }} className="rounded border border-slate-300 px-2 text-sm" data-scheduling-wbs-assign-select>
+              <option value="">Not WBS-assigned</option>
+              {flattenWbsNodesForSelect(board.wbs.nodes).map((node) => (
+                <option key={node.id} value={node.id}>{"— ".repeat(node.depth)}{node.name}</option>
+              ))}
+            </select>
+          </label>
+        )}
+
+        {isOwner && (
+          <p className="mt-3 rounded-lg bg-slate-50 p-2.5 text-[11px] text-slate-500" data-scheduling-resources-unavailable-phone>
+            Resources &amp; costs aren&apos;t shown on phone yet — open this project on desktop to manage them.
+          </p>
+        )}
+
+        <div className="mt-3 grid gap-3">
+          <CompactDependencyList title="Predecessors" dependencies={predecessors} blockById={blockById} idField="predecessorId" onRemove={onRemoveDependency} onGoTo={onSelectBlock} />
+          <CompactDependencyList title="Successors" dependencies={successors} blockById={blockById} idField="successorId" onRemove={onRemoveDependency} onGoTo={onSelectBlock} />
+        </div>
+
+        {(suggestions.length > 0 || successorSuggestions.length > 0) && (
+          <div className="mt-3 flex flex-col gap-2">
+            {suggestions.length > 0 && (
+              <div>
+                <p className="text-[10px] font-bold uppercase tracking-wide text-slate-500">Suggested predecessors</p>
+                <div className="mt-1.5 flex flex-col gap-1.5">
+                  {suggestions.map((candidate) => (
+                    <button key={candidate.id} type="button" onClick={() => onAddDependency(candidate.id, block.id, "FS", 0)}
+                      style={{ minHeight: COMPACT_TOUCH_TARGET_PX }}
+                      className="rounded-lg border border-emerald-300 bg-emerald-50 px-3 text-left text-sm font-bold text-emerald-800">
+                      + {candidate.taskCode} {candidate.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+            {successorSuggestions.length > 0 && (
+              <div>
+                <p className="text-[10px] font-bold uppercase tracking-wide text-slate-500">Suggested successors</p>
+                <div className="mt-1.5 flex flex-col gap-1.5">
+                  {successorSuggestions.map((candidate) => (
+                    <button key={candidate.id} type="button" onClick={() => onAddDependency(block.id, candidate.id, "FS", 0)}
+                      style={{ minHeight: COMPACT_TOUCH_TARGET_PX }}
+                      className="rounded-lg border border-emerald-300 bg-emerald-50 px-3 text-left text-sm font-bold text-emerald-800">
+                      + {candidate.taskCode} {candidate.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        <div className="mt-3 flex flex-col gap-2 rounded-lg bg-slate-50 p-2.5">
+          <p className="text-[10px] font-bold uppercase tracking-wide text-slate-500">Add a link</p>
+          <select value={direction} onChange={(e) => setDirection(e.target.value)} style={{ minHeight: COMPACT_TOUCH_TARGET_PX }} className="rounded border border-slate-300 px-2 text-sm">
+            <option value="predecessor">Predecessor of this</option>
+            <option value="successor">Successor of this</option>
+          </select>
+          <select value={targetId} onChange={(e) => setTargetId(e.target.value)} style={{ minHeight: COMPACT_TOUCH_TARGET_PX }} className="rounded border border-slate-300 px-2 text-sm">
+            <option value="">Select a block…</option>
+            {candidates.map((candidate) => <option key={candidate.id} value={candidate.id}>{candidate.taskCode} {candidate.label}</option>)}
+          </select>
+          <div className="flex gap-2">
+            <select value={relationshipType} onChange={(e) => setRelationshipType(e.target.value)} style={{ minHeight: COMPACT_TOUCH_TARGET_PX }}
+              className="flex-1 rounded border border-slate-300 px-2 text-sm">
+              {RELATIONSHIP_TYPES.map((type) => <option key={type} value={type}>{type}</option>)}
+            </select>
+            <input type="number" value={lagDays} onChange={(e) => setLagDays(e.target.value)} placeholder="Lag days"
+              style={{ minHeight: COMPACT_TOUCH_TARGET_PX }} className="w-24 rounded border border-slate-300 px-2 text-center text-sm" />
+          </div>
+          <button type="button" onClick={handleAdd} disabled={!targetId} style={{ minHeight: COMPACT_TOUCH_TARGET_PX }}
+            className="rounded-lg bg-slate-950 text-sm font-bold text-white disabled:opacity-50" data-scheduling-add-link-button>Add link</button>
+        </div>
+
+        <button type="button" onClick={() => setConfirmingDelete(true)} style={{ minHeight: COMPACT_TOUCH_TARGET_PX }}
+          className="mt-4 w-full rounded-lg border-2 border-red-600 text-sm font-bold text-red-700" data-scheduling-delete-block-button>
+          Delete this activity
+        </button>
+
+        {confirmingDelete && (
+          <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/50 p-4" onClick={() => setConfirmingDelete(false)} data-scheduling-delete-confirm>
+            <div className="w-full max-w-sm rounded-2xl bg-white p-5 shadow-xl" onClick={(e) => e.stopPropagation()}>
+              <h3 className="text-sm font-black text-slate-950">Delete &quot;{block.label}&quot;?</h3>
+              <p className="mt-2 text-sm text-slate-600">
+                This removes {block.taskCode} from the Gantt chart and any predecessor/successor links to or from it. This can&apos;t be undone.
+              </p>
+              <div className="mt-4 flex flex-col gap-2">
+                <button type="button" onClick={() => { setConfirmingDelete(false); onDeleteBlock(); }} style={{ minHeight: COMPACT_TOUCH_TARGET_PX }}
+                  className="rounded-lg bg-red-600 text-sm font-bold text-white" data-scheduling-delete-confirm-button>
+                  Delete {block.label}
+                </button>
+                <button type="button" onClick={() => setConfirmingDelete(false)} style={{ minHeight: COMPACT_TOUCH_TARGET_PX }}
+                  className="rounded-lg border border-slate-300 text-sm font-bold text-slate-700">Cancel</button>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    );
   }
 
   return (
@@ -1745,7 +1949,7 @@ function DependencyDrawer({ board, block, onClose, onAddDependency, onRemoveDepe
             <label className="flex items-center gap-1.5 text-xs font-bold text-slate-600">
               Duration
               <input type="number" min={1} value={durationDraft} onChange={(e) => setDurationDraft(e.target.value)}
-                onBlur={commitDuration}
+                onBlur={() => commitDuration()}
                 onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); commitDuration(); e.currentTarget.blur(); } }}
                 className="w-16 rounded border border-slate-300 px-2 py-1 text-xs" data-scheduling-duration-input />
               wk
@@ -1758,7 +1962,7 @@ function DependencyDrawer({ board, block, onClose, onAddDependency, onRemoveDepe
         <label className="flex items-center gap-1.5 text-xs font-bold text-slate-600">
           % complete
           <input type="number" min={0} max={100} value={percentDraft} onChange={(e) => setPercentDraft(e.target.value)}
-            onBlur={commitPercent}
+            onBlur={() => commitPercent()}
             onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); commitPercent(); e.currentTarget.blur(); } }}
             className="w-16 rounded border border-slate-300 px-2 py-1 text-xs" data-scheduling-percent-input />
         </label>
@@ -2016,6 +2220,39 @@ function DependencyList({ title, dependencies, blockById, idField, onRemove, onG
                   <span className="text-slate-400">Deleted block · {dependency.relationshipType}{dependency.lagDays ? ` +${dependency.lagDays}d` : ""}</span>
                 )}
                 <button type="button" onClick={() => onRemove(dependency.id)} title="Remove this relationship" className="font-bold text-slate-400 hover:text-red-600">✕</button>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+// Phone Gantt slice 5: same data/handlers as DependencyList above, laid out as full-width
+// 44px rows instead of a dense inline list so "Go to this block" and "Remove" both clear
+// the touch-target floor.
+function CompactDependencyList({ title, dependencies, blockById, idField, onRemove, onGoTo }) {
+  return (
+    <div>
+      <p className="text-[10px] font-bold uppercase tracking-wide text-slate-500">{title}</p>
+      {dependencies.length === 0 ? <p className="mt-1 text-xs text-slate-400">None yet.</p> : (
+        <ul className="mt-1.5 flex flex-col gap-1.5">
+          {dependencies.map((dependency) => {
+            const linked = blockById(dependency[idField]);
+            return (
+              <li key={dependency.id} className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 px-2">
+                {linked ? (
+                  <button type="button" onClick={() => onGoTo(linked.id)} title="Go to this block" style={{ minHeight: COMPACT_TOUCH_TARGET_PX }}
+                    className="min-w-0 flex-1 truncate py-1 text-left text-sm font-bold">
+                    <span className="font-mono text-slate-500">{linked.taskCode}</span> {linked.label} · {dependency.relationshipType}{dependency.lagDays ? ` +${dependency.lagDays}d` : ""}
+                  </button>
+                ) : (
+                  <span className="min-w-0 flex-1 truncate py-1 text-sm text-slate-400">Deleted block · {dependency.relationshipType}{dependency.lagDays ? ` +${dependency.lagDays}d` : ""}</span>
+                )}
+                <button type="button" onClick={() => onRemove(dependency.id)} title="Remove this relationship"
+                  style={{ minHeight: COMPACT_TOUCH_TARGET_PX, minWidth: COMPACT_TOUCH_TARGET_PX }}
+                  className="shrink-0 text-base font-bold text-slate-400">✕</button>
               </li>
             );
           })}
