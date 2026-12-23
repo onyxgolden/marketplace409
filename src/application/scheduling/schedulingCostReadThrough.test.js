@@ -1,0 +1,233 @@
+// Scheduling slice 6 — application service tests. Supabase-shaped chain mock, same shape as
+// work-management/changeOrders.test.js. The fixture-fidelity test below runs the REAL
+// getChangeOrderSummary (src/application/work-management/changeOrders.js) against a realistic
+// control-estimate + change-order snapshot — never a hand-rolled stand-in for that math — and
+// proves the project total this service returns reconciles to the cent against the sum of what
+// that function itself reports as each package's runningContractPriceCents.
+
+import { describe, expect, it, vi } from "vitest";
+import {
+  assignBlockToPackage,
+  getProjectCostReadThrough,
+  listAssignablePackages,
+  unassignBlock,
+} from "./schedulingCostReadThrough.js";
+import {
+  validateChangeOrderCreateInput,
+  validateControlEstimateInput,
+} from "@/domains/work-management/changeOrders";
+
+function mockDb(chains = [], rpcResults = []) {
+  const queue = [...chains];
+  const rpcQueue = [...rpcResults];
+  return {
+    from: vi.fn(() => {
+      if (queue.length === 0) throw new Error("mockDb: from() called more times than chains queued");
+      return queue.shift();
+    }),
+    rpc: vi.fn(async () => {
+      if (rpcQueue.length === 0) throw new Error("mockDb: rpc() called more times than results queued");
+      return rpcQueue.shift();
+    }),
+  };
+}
+
+function chain(result = { data: null, error: null }) {
+  const node = {
+    select: vi.fn(() => node), eq: vi.fn(() => node), order: vi.fn(() => node),
+    in: vi.fn(() => node), delete: vi.fn(() => node), upsert: vi.fn(() => node),
+    single: vi.fn(async () => result), maybeSingle: vi.fn(async () => result),
+    then: (resolve) => resolve(result),
+  };
+  return node;
+}
+
+const OWNER = "owner_1";
+
+const BLOCKS = [
+  { id: "blk_1", task_code: "A1010", label: "Foundation", wbs_node_id: "wbs_structural", start_date: "2026-01-30", duration_days: 5 },
+  { id: "blk_2", task_code: "A1020", label: "Framing", wbs_node_id: "wbs_structural", start_date: "2026-06-01", duration_days: 10 },
+  { id: "blk_3", task_code: "A1030", label: "Electrical rough-in", wbs_node_id: "wbs_mep", start_date: "2026-02-01", duration_days: 3 },
+];
+const WBS_NODES = [
+  { id: "wbs_structural", parent_id: "wbs_root", name: "Structural", code: "1" },
+  { id: "wbs_mep", parent_id: "wbs_root", name: "MEP", code: "2" },
+  { id: "wbs_root", parent_id: null, name: "Project", code: "0" },
+];
+
+function estimateSnapshot({ currentCents, approvedChangeOrderCents }) {
+  return {
+    packageStatus: "in_progress",
+    estimate: {
+      id: "est_1", work_package_id: null,
+      original_control_estimate_cents: currentCents, current_estimate_cents: currentCents,
+      contingency_cents: 0, version: 1, created_at: "t0", updated_at: "t0",
+    },
+    changeOrders: approvedChangeOrderCents == null ? [] : [{
+      id: "co_1", work_package_id: null, change_order_number: 1, type: "bust",
+      description: "Field change", status: "approved",
+      estimated_cost_cents: approvedChangeOrderCents, approved_cost_cents: approvedChangeOrderCents,
+      actual_cost_cents: null, cost_code: null, afe_no: null, reference_contract_no: null,
+      reference_po_number: null, initiator_name: null, schedule_impact_days: null,
+      schedule_impact_note: null, po_number: null, denial_reason: null,
+      linked_step_id: null, linked_drawing_id: null, linked_takeoff_line_id: null,
+      version: 2, retired_at: null, retired_by: null, created_by: "u", updated_by: "u",
+      created_at: "t0", updated_at: "t0",
+    }],
+    craftRates: [], craftHours: [], stepsWithoutCraftHours: 0,
+  };
+}
+
+describe("getProjectCostReadThrough", () => {
+  it("fixture fidelity: the two packages' figures are legitimate inputs the real creation flow would accept", () => {
+    // This sandbox has no live Supabase connection (no migration test in this repo runs against a
+    // real database either -- every one is a static-SQL-string assertion, and every application
+    // test mocks `db`), so a literal row in the real seeded Example project is not reachable here.
+    // This is the available substitute: the fixture's own numbers are run through the REAL
+    // validators the control-estimate and change-order creation flows enforce, proving they are
+    // not arbitrary -- they are what createWorkPackage/setControlEstimate/createChangeOrder would
+    // actually accept, before the snapshot below feeds them into the real getChangeOrderSummary.
+    expect(validateControlEstimateInput({ originalCents: 250001, currentCents: 250001, contingencyCents: 0, reason: "Initial estimate" }).ok).toBe(true);
+    expect(validateControlEstimateInput({ originalCents: 100000, currentCents: 100000, contingencyCents: 0, reason: "Initial estimate" }).ok).toBe(true);
+    expect(validateChangeOrderCreateInput({ type: "bust", description: "Field change", estimatedCostCents: 50000 }).ok).toBe(true);
+  });
+
+  it("reconciles the project total exactly against the real getChangeOrderSummary math for two packages, split across three blocks", async () => {
+    const assignmentsRows = [
+      { id: "schedwpa_blk_1", block_id: "blk_1", work_package_id: "pkg_struct", created_at: "t0", updated_at: "t0" },
+      { id: "schedwpa_blk_2", block_id: "blk_2", work_package_id: "pkg_struct", created_at: "t0", updated_at: "t0" },
+      { id: "schedwpa_blk_3", block_id: "blk_3", work_package_id: "pkg_mep", created_at: "t0", updated_at: "t0" },
+    ];
+    const titleRows = [
+      { id: "pkg_struct", title: "Structural Package" },
+      { id: "pkg_mep", title: "MEP Package" },
+    ];
+    // pkg_struct: $2,500.01 current estimate, no change orders -> running contract price 250001.
+    // pkg_mep: $1,000.00 current estimate + one $500.00 approved change order -> 150000.
+    const db = mockDb(
+      [
+        chain({ data: assignmentsRows, error: null }), // listProjectAssignments
+        chain({ data: titleRows, error: null }), // package titles
+        chain({ data: { id: "pkg_struct", status: "in_progress" }, error: null }), // requirePackage(pkg_struct)
+        chain({ data: { id: "pkg_mep", status: "in_progress" }, error: null }), // requirePackage(pkg_mep)
+      ],
+      [
+        { data: estimateSnapshot({ currentCents: 250001, approvedChangeOrderCents: null }), error: null },
+        { data: estimateSnapshot({ currentCents: 100000, approvedChangeOrderCents: 50000 }), error: null },
+      ],
+    );
+
+    const response = await getProjectCostReadThrough(db, { ownerId: OWNER, blocks: BLOCKS, wbsNodes: WBS_NODES });
+    expect(response.ok).toBe(true);
+    expect(response.notApplied).toBe(false);
+
+    const expectedTotal = 250001 /* pkg_struct */ + 150000 /* pkg_mep */;
+    expect(response.result.projectTotalCents).toBe(expectedTotal);
+    // Every activity's cost sums to the same total -- no drift introduced by the per-package split.
+    const activitySum = response.result.byActivity.reduce((sum, row) => sum + row.costCents, 0);
+    expect(activitySum).toBe(expectedTotal);
+
+    // pkg_struct's odd total (250001) split across its 2 blocks -- exact, one gets the extra cent.
+    const structShares = response.result.byActivity
+      .filter((row) => row.workPackageId === "pkg_struct").map((row) => row.costCents).sort();
+    expect(structShares).toEqual([125000, 125001]);
+    expect(response.result.byActivity.find((row) => row.blockId === "blk_3").costCents).toBe(150000);
+
+    // WBS rollup: Structural holds both structural blocks' full split, MEP holds its one block, root holds both.
+    const byNode = Object.fromEntries(response.result.byWbsNode.map((row) => [row.wbsNodeId, row.costCents]));
+    expect(byNode.wbs_structural).toBe(250001);
+    expect(byNode.wbs_mep).toBe(150000);
+    expect(byNode.wbs_root).toBe(expectedTotal);
+
+    // Plain-words labels, not raw ids, for the UI.
+    expect(response.result.byActivity.find((row) => row.blockId === "blk_1").workPackageTitle).toBe("Structural Package");
+
+    expect(response.result.incomplete).toBe(false);
+  });
+
+  it("reports notApplied before the migration, with no rollup error", async () => {
+    const db = mockDb([chain({ data: null, error: { code: "42P01", message: "relation does not exist" } })], []);
+    const response = await getProjectCostReadThrough(db, { ownerId: OWNER, blocks: BLOCKS, wbsNodes: WBS_NODES });
+    expect(response.ok).toBe(true);
+    expect(response.notApplied).toBe(true);
+    expect(response.result.projectTotalCents).toBe(0);
+  });
+
+  it("flags incomplete, never a fabricated total, when a linked package has no control estimate yet", async () => {
+    const db = mockDb(
+      [
+        chain({ data: [{ id: "a1", block_id: "blk_1", work_package_id: "pkg_struct", created_at: "t0", updated_at: "t0" }], error: null }),
+        chain({ data: [{ id: "pkg_struct", title: "Structural Package" }], error: null }),
+        chain({ data: { id: "pkg_struct", status: "draft" }, error: null }),
+      ],
+      [{ data: estimateSnapshot({ currentCents: null, approvedChangeOrderCents: null }), error: null }],
+    );
+    const response = await getProjectCostReadThrough(db, { ownerId: OWNER, blocks: BLOCKS, wbsNodes: WBS_NODES });
+    expect(response.result.incomplete).toBe(true);
+    expect(response.result.projectTotalCents).toBe(0);
+  });
+
+  it("returns an empty rollup with no DB calls when the project has no blocks", async () => {
+    const db = mockDb([], []);
+    const response = await getProjectCostReadThrough(db, { ownerId: OWNER, blocks: [], wbsNodes: [] });
+    expect(response.result.projectTotalCents).toBe(0);
+    expect(db.from).not.toHaveBeenCalled();
+  });
+});
+
+describe("listAssignablePackages", () => {
+  it("lists plain-words package titles for the picker", async () => {
+    const db = mockDb([chain({ data: [{ id: "pkg_1", code: "WP-0001", title: "Foundation Package" }], error: null })], []);
+    const result = await listAssignablePackages(db, { ownerId: OWNER });
+    expect(result.packages).toEqual([{ id: "pkg_1", code: "WP-0001", title: "Foundation Package" }]);
+  });
+});
+
+describe("assignBlockToPackage", () => {
+  it("links a block to a package — one upsert, no cost write", async () => {
+    const db = mockDb([
+      chain({ data: { id: "blk_1" }, error: null }), // block lookup
+      chain({ data: { id: "pkg_struct" }, error: null }), // package lookup
+      chain({ data: { id: "schedwpa_blk_1", block_id: "blk_1", work_package_id: "pkg_struct", created_at: "t0", updated_at: "t1" }, error: null }), // upsert
+    ]);
+    const result = await assignBlockToPackage(db, { ownerId: OWNER, blockId: "blk_1", workPackageId: "pkg_struct" });
+    expect(result.ok).toBe(true);
+    expect(result.assignment.workPackageId).toBe("pkg_struct");
+  });
+
+  it("404s when the block does not belong to the owner", async () => {
+    const db = mockDb([chain({ data: null, error: null })]);
+    const result = await assignBlockToPackage(db, { ownerId: OWNER, blockId: "blk_missing", workPackageId: "pkg_struct" });
+    expect(result).toEqual({ ok: false, httpStatus: 404, error: "Activity not found." });
+  });
+
+  it("404s when the package does not belong to the owner", async () => {
+    const db = mockDb([chain({ data: { id: "blk_1" }, error: null }), chain({ data: null, error: null })]);
+    const result = await assignBlockToPackage(db, { ownerId: OWNER, blockId: "blk_1", workPackageId: "pkg_missing" });
+    expect(result).toEqual({ ok: false, httpStatus: 404, error: "Work package not found." });
+  });
+
+  it("503s before the migration is applied", async () => {
+    const db = mockDb([
+      chain({ data: { id: "blk_1" }, error: null }),
+      chain({ data: { id: "pkg_struct" }, error: null }),
+      chain({ data: null, error: { code: "42P01", message: "relation does not exist" } }),
+    ]);
+    const result = await assignBlockToPackage(db, { ownerId: OWNER, blockId: "blk_1", workPackageId: "pkg_struct" });
+    expect(result.httpStatus).toBe(503);
+  });
+});
+
+describe("unassignBlock", () => {
+  it("unlinks a block", async () => {
+    const db = mockDb([chain({ data: null, error: null })]);
+    const result = await unassignBlock(db, { ownerId: OWNER, blockId: "blk_1" });
+    expect(result).toEqual({ ok: true });
+  });
+
+  it("503s before the migration is applied", async () => {
+    const db = mockDb([chain({ data: null, error: { code: "42P01", message: "relation does not exist" } })]);
+    const result = await unassignBlock(db, { ownerId: OWNER, blockId: "blk_1" });
+    expect(result.httpStatus).toBe(503);
+  });
+});

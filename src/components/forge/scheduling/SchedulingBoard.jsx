@@ -988,6 +988,11 @@ export default function SchedulingBoard({ projectId, wbsEnabled = false }) {
             {wbsEnabled && (
               <Link href={`/forge/scheduling/${projectId}/wbs`} className="block rounded-lg px-3 py-2 text-left text-sm font-bold hover:bg-slate-100">WBS</Link>
             )}
+            {isOwner && (
+              // Cost data is owner/co-owner-only, same as the scheduling:resources/scheduling:cost-accounts
+              // fetches above -- a read-only viewer of the shared example project never sees this link.
+              <Link href={`/forge/scheduling/${projectId}/cost`} className="block rounded-lg px-3 py-2 text-left text-sm font-bold hover:bg-slate-100">Cost</Link>
+            )}
             <div className="my-1 border-t border-slate-200" />
             <button type="button" onClick={handleExport} className="block w-full rounded-lg px-3 py-2 text-left text-sm font-bold hover:bg-slate-100">Export JSON</button>
             <label className="block cursor-pointer rounded-lg px-3 py-2 text-left text-sm font-bold hover:bg-slate-100">
