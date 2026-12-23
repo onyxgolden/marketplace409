@@ -25,8 +25,6 @@ create table if not exists schedule_work_package_assignments (
     work_package_id text not null,
     created_at timestamptz not null default now(),
     updated_at timestamptz not null default now(),
-    created_by text,
-    updated_by text,
     primary key (owner_id, id),
     unique (owner_id, block_id),
     foreign key (owner_id, block_id) references schedule_blocks(owner_id, id) on delete cascade,
