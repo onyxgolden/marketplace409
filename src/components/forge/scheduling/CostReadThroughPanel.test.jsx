@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import React from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { clearSWRCache } from "../../../hooks/swrCache";
 import CostReadThroughPanel from "./CostReadThroughPanel";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
@@ -47,6 +48,7 @@ describe("CostReadThroughPanel", () => {
   let mounted;
 
   beforeEach(() => {
+    clearSWRCache();
     fetchMock = vi.fn(() => Promise.resolve({ ok: true, json: () => Promise.resolve(RESPONSE) }));
     vi.stubGlobal("fetch", fetchMock);
   });
@@ -119,7 +121,7 @@ describe("CostReadThroughPanel", () => {
     fetchMock.mockResolvedValueOnce({ ok: true, json: () => Promise.resolve({ ...RESPONSE, notApplied: true }) });
     mounted = mount(<CostReadThroughPanel projectId="p1" />);
     await flush();
-    expect(mounted.container.textContent).toContain("isn't available yet");
+    expect(mounted.container.textContent).toContain("is not available yet");
   });
 
   it("shows an error when the rollup cannot be computed", async () => {

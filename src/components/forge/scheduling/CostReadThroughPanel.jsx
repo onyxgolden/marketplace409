@@ -10,8 +10,10 @@
 // touch targets (COMPACT_TOUCH_TARGET_PX elsewhere in this folder), and plain-words labels
 // (activity labels and package titles, never raw ids) throughout.
 
-import { useCallback, useEffect, useState } from "react";
+import { useState } from "react";
 import Link from "next/link";
+import { useStaleWhileRevalidate } from "@/hooks/useStaleWhileRevalidate";
+import { ForgeErrorState, ForgeLoadingState } from "@/components/forge/ForgeStates";
 import { formatCents } from "@/domains/work-management/packageCosts";
 
 const TOUCH_TARGET_PX = 44;
@@ -25,23 +27,20 @@ function formatMonth(monthKey) {
   return new Date(Date.UTC(year, month - 1, 1)).toLocaleDateString("en-US", { month: "short", year: "numeric", timeZone: "UTC" });
 }
 
+async function fetchCostReadThrough(projectId) {
+  const response = await fetch(`/api/forge/scheduling/${projectId}/cost-readthrough`);
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(body.error || "Unable to load cost data.");
+  return body;
+}
+
 export default function CostReadThroughPanel({ projectId }) {
-  const [state, setState] = useState({ loading: true, error: null, data: null });
   const [pendingTaskCode, setPendingTaskCode] = useState(null);
-
-  const load = useCallback(async () => {
-    setState((prev) => ({ ...prev, loading: true, error: null }));
-    try {
-      const response = await fetch(`/api/forge/scheduling/${projectId}/cost-readthrough`);
-      const body = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(body.error || "Unable to load cost data.");
-      setState({ loading: false, error: null, data: body });
-    } catch (error) {
-      setState({ loading: false, error: error.message || "Unable to load cost data.", data: null });
-    }
-  }, [projectId]);
-
-  useEffect(() => { load(); }, [load]);
+  const { data, error, isLoading, refresh } = useStaleWhileRevalidate(
+    projectId ? `scheduling:cost-readthrough:${projectId}` : null,
+    () => fetchCostReadThrough(projectId),
+    { ttlMs: 10_000 },
+  );
 
   async function handleAssign(taskCode, workPackageId) {
     setPendingTaskCode(taskCode);
@@ -53,16 +52,19 @@ export default function CostReadThroughPanel({ projectId }) {
       } else {
         await fetch(`/api/forge/scheduling/${projectId}/cost-readthrough/assignments/${taskCode}`, { method: "DELETE" });
       }
-      await load();
+      await refresh();
     } finally {
       setPendingTaskCode(null);
     }
   }
 
-  if (state.loading) return <div className="p-4 text-sm text-slate-500">Loading cost data…</div>;
-  if (state.error) return <div className="p-4 text-sm font-bold text-red-700">{state.error}</div>;
+  if (!data && isLoading) return <ForgeLoadingState label="Loading cost data…" />;
+  if (!data && error) {
+    return <ForgeErrorState title="Cost data is unavailable" detail={error} onRetry={refresh} />;
+  }
+  if (!data) return null;
 
-  const { rollup, assignablePackages, notApplied } = state.data;
+  const { rollup, assignablePackages, notApplied } = data;
 
   return (
     <div className="flex flex-col gap-4 p-3 sm:p-4" data-cost-readthrough-panel>
@@ -81,13 +83,13 @@ export default function CostReadThroughPanel({ projectId }) {
 
       {notApplied && (
         <div className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm font-bold text-amber-900">
-          Cost read-through isn't available yet — the database change for this feature hasn't been applied.
+          Cost read-through is not available yet — the database change for this feature has not been applied.
         </div>
       )}
 
       {rollup.incomplete && (
         <div className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">
-          Some assigned work packages have no control estimate yet, so the totals below don't include them.
+          Some assigned work packages have no control estimate yet, so the totals below leave them out.
         </div>
       )}
 
