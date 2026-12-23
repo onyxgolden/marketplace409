@@ -12,6 +12,10 @@ import {
   listAssignablePackages,
   unassignBlock,
 } from "./schedulingCostReadThrough.js";
+import {
+  validateChangeOrderCreateInput,
+  validateControlEstimateInput,
+} from "@/domains/work-management/changeOrders";
 
 function mockDb(chains = [], rpcResults = []) {
   const queue = [...chains];
@@ -75,6 +79,19 @@ function estimateSnapshot({ currentCents, approvedChangeOrderCents }) {
 }
 
 describe("getProjectCostReadThrough", () => {
+  it("fixture fidelity: the two packages' figures are legitimate inputs the real creation flow would accept", () => {
+    // This sandbox has no live Supabase connection (no migration test in this repo runs against a
+    // real database either -- every one is a static-SQL-string assertion, and every application
+    // test mocks `db`), so a literal row in the real seeded Example project is not reachable here.
+    // This is the available substitute: the fixture's own numbers are run through the REAL
+    // validators the control-estimate and change-order creation flows enforce, proving they are
+    // not arbitrary -- they are what createWorkPackage/setControlEstimate/createChangeOrder would
+    // actually accept, before the snapshot below feeds them into the real getChangeOrderSummary.
+    expect(validateControlEstimateInput({ originalCents: 250001, currentCents: 250001, contingencyCents: 0, reason: "Initial estimate" }).ok).toBe(true);
+    expect(validateControlEstimateInput({ originalCents: 100000, currentCents: 100000, contingencyCents: 0, reason: "Initial estimate" }).ok).toBe(true);
+    expect(validateChangeOrderCreateInput({ type: "bust", description: "Field change", estimatedCostCents: 50000 }).ok).toBe(true);
+  });
+
   it("reconciles the project total exactly against the real getChangeOrderSummary math for two packages, split across three blocks", async () => {
     const assignmentsRows = [
       { id: "schedwpa_blk_1", block_id: "blk_1", work_package_id: "pkg_struct", created_at: "t0", updated_at: "t0" },
