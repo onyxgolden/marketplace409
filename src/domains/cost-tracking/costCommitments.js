@@ -15,12 +15,15 @@
 //   * Remaining exposure = committed - invoiced while open/partially
 //     invoiced, and 0 once closed (remainder released, not forecast).
 //
-// Forecast EAC per budget line = actual + remaining commitment + ETC.
-// ETC is a manual placeholder 0 until rate-table projection lands; it is
-// carried as its own field (etcManual) and labeled in the UI, never
-// silently folded in. This assumes invoiced amounts are also recorded as
-// actual transactions -- remaining exposure excludes invoiced precisely so
-// invoiced cost is counted once, through actuals.
+// Forecast EAC per budget line: when a pinned rate-table (or manual
+// override) projection covers the line, EAC = actual + ETC -- the ETC is
+// the full remaining-work estimate, so adding remaining commitment on top
+// would double-count the committed remainder. With no projection in
+// scope, EAC = actual + remaining commitment and ETC is 0, labeled
+// etcSource "none" in the UI (never a silent placeholder). This assumes
+// invoiced amounts are also recorded as actual transactions -- remaining
+// exposure excludes invoiced precisely so invoiced cost is counted once,
+// through actuals. Decision flagged for cross-review.
 //
 // Scope rule is the budget scope rule (costBudgets.js): a budget line with
 // no work package covers every transaction/commitment for that project +
@@ -248,13 +251,34 @@ function commitmentTotals(commitments) {
   };
 }
 
-function forecastFields({ budgetAmount, actualAmount, remainingCommitment }) {
-  const etcManual = 0; // placeholder until rate-table projection lands
-  const forecastEac = round2(actualAmount + remainingCommitment + etcManual);
+// ETC in scope from pinned projections (latest per remaining-work header,
+// scope-matched like transactions/commitments). etcManual is the manual-
+// override portion; etcSource: none | rate_table | manual_override | mixed.
+function etcTotals(projections) {
+  const etcAmount = round2((projections || []).reduce((sum, p) => sum + num(p.etc_amount), 0));
+  const etcManual = round2((projections || [])
+    .filter((p) => p.etc_source === "manual_override")
+    .reduce((sum, p) => sum + num(p.etc_amount), 0));
+  const sources = new Set((projections || []).map((p) => p.etc_source));
+  return {
+    etcAmount,
+    etcManual,
+    etcSource: !projections || projections.length === 0
+      ? "none"
+      : sources.size > 1 ? "mixed" : [...sources][0],
+    projectionCount: (projections || []).length,
+  };
+}
+
+function forecastFields({ budgetAmount, actualAmount, remainingCommitment, projections = [] }) {
+  const etc = etcTotals(projections);
+  const forecastEac = etc.projectionCount > 0
+    ? round2(actualAmount + etc.etcAmount)
+    : round2(actualAmount + remainingCommitment);
   const varianceAmount = round2(budgetAmount - forecastEac);
   const budgetVsActualVarianceAmount = round2(budgetAmount - actualAmount);
   return {
-    etcManual,
+    ...etc,
     forecastEac,
     varianceAmount,
     variancePct: budgetAmount === 0 ? null : round2((varianceAmount / budgetAmount) * 100),
@@ -285,7 +309,7 @@ function hasOverlappingBudgetLines(budgetLines) {
 // there is never hidden). Lines keep every computeBudgetVariance field;
 // varianceAmount/Pct now mean budget - forecast EAC, with the old
 // budget-vs-actual figures preserved under budgetVsActual*.
-export function computeCostVarianceEac(budgetLines, transactions, commitments) {
+export function computeCostVarianceEac(budgetLines, transactions, commitments, projections = []) {
   const lines = computeBudgetVariance(budgetLines, transactions).map((line) => {
     const scoped = (commitments || []).filter((c) => commitmentInBudgetScope(line, c));
     const totals = commitmentTotals(scoped);
@@ -296,6 +320,7 @@ export function computeCostVarianceEac(budgetLines, transactions, commitments) {
         budgetAmount: line.budget_amount,
         actualAmount: line.actualAmount,
         remainingCommitment: totals.remainingCommitment,
+        projections: (projections || []).filter((p) => commitmentInBudgetScope(line, p)),
       }),
     };
   });
@@ -308,7 +333,13 @@ export function computeCostVarianceEac(budgetLines, transactions, commitments) {
     committedAmount: sum("committedAmount"),
     invoicedAmount: sum("invoicedAmount"),
     remainingCommitment: sum("remainingCommitment"),
+    etcAmount: sum("etcAmount"),
     etcManual: sum("etcManual"),
+    etcSource: lines.some((line) => line.etcSource === "mixed")
+      || new Set(lines.filter((line) => line.projectionCount > 0).map((line) => line.etcSource)).size > 1
+      ? "mixed"
+      : (lines.find((line) => line.projectionCount > 0)?.etcSource || "none"),
+    projectionCount: lines.reduce((total, line) => total + num(line.projectionCount), 0),
     forecastEac: sum("forecastEac"),
     mayDoubleCount: hasOverlappingBudgetLines(budgetLines),
   };
@@ -337,6 +368,7 @@ export function computeCostVarianceEac(budgetLines, transactions, commitments) {
         actualAmount: 0,
         transactionCount: 0,
         commitments: [],
+        projections: [],
       });
     }
     return scopes.get(key);
@@ -351,7 +383,11 @@ export function computeCostVarianceEac(budgetLines, transactions, commitments) {
     if (covered(commitment)) continue;
     scopeFor(commitment).commitments.push(commitment);
   }
-  const unbudgetedScopes = [...scopes.values()].map(({ commitments: scoped, ...scope }) => {
+  for (const projection of projections || []) {
+    if (covered(projection)) continue;
+    scopeFor(projection).projections.push(projection);
+  }
+  const unbudgetedScopes = [...scopes.values()].map(({ commitments: scoped, projections: scopedProjections, ...scope }) => {
     const commitmentSums = commitmentTotals(scoped);
     return {
       ...scope,
@@ -360,6 +396,7 @@ export function computeCostVarianceEac(budgetLines, transactions, commitments) {
         budgetAmount: 0,
         actualAmount: scope.actualAmount,
         remainingCommitment: commitmentSums.remainingCommitment,
+        projections: scopedProjections,
       }),
     };
   });
@@ -371,7 +408,7 @@ export function computeCostVarianceEac(budgetLines, transactions, commitments) {
 // budget is the sum of that code's budget lines, actuals/commitments are
 // every row for the code. mayDoubleCount flags the whole-code + packaged
 // budget overlap, where the budget sum counts packaged scope twice.
-export function computeVarianceByCostCode(budgetLines, transactions, commitments) {
+export function computeVarianceByCostCode(budgetLines, transactions, commitments, projections = []) {
   const groups = new Map();
   const groupFor = (projectId, costCodeId) => {
     const key = `${projectId} ${costCodeId}`;
@@ -384,6 +421,7 @@ export function computeVarianceByCostCode(budgetLines, transactions, commitments
         actualAmount: 0,
         transactionCount: 0,
         commitments: [],
+        projections: [],
         lines: [],
       });
     }
@@ -403,7 +441,10 @@ export function computeVarianceByCostCode(budgetLines, transactions, commitments
   for (const commitment of commitments || []) {
     groupFor(commitment.project_id, commitment.cost_code_id).commitments.push(commitment);
   }
-  return [...groups.values()].map(({ commitments: scoped, lines, ...group }) => {
+  for (const projection of projections || []) {
+    groupFor(projection.project_id, projection.cost_code_id).projections.push(projection);
+  }
+  return [...groups.values()].map(({ commitments: scoped, projections: scopedProjections, lines, ...group }) => {
     const commitmentSums = commitmentTotals(scoped);
     return {
       ...group,
@@ -413,6 +454,7 @@ export function computeVarianceByCostCode(budgetLines, transactions, commitments
         budgetAmount: group.budget_amount,
         actualAmount: group.actualAmount,
         remainingCommitment: commitmentSums.remainingCommitment,
+        projections: scopedProjections,
       }),
     };
   });

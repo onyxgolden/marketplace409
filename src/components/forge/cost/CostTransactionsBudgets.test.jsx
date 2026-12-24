@@ -26,14 +26,16 @@ const BUDGETS = [
     id: "b1", project_id: "p1", cost_code_id: "cc1", work_package_id: null,
     budget_amount: 1000, budget_hours: 80, actualAmount: 500, actualHours: 40,
     committedAmount: 400, invoicedAmount: 100, remainingCommitment: 300,
-    etcManual: 0, forecastEac: 800, varianceAmount: 200, variancePct: 20,
+    etcAmount: 0, etcManual: 0, etcSource: "none", projectionCount: 0,
+    forecastEac: 800, varianceAmount: 200, variancePct: 20,
     budgetVsActualVarianceAmount: 500, budgetVsActualVariancePct: 50,
     transactionCount: 1, commitmentCount: 1,
   },
 ];
 const TOTALS = {
   lineCount: 1, budgetAmount: 1000, actualAmount: 500, committedAmount: 400,
-  invoicedAmount: 100, remainingCommitment: 300, etcManual: 0,
+  invoicedAmount: 100, remainingCommitment: 300, etcAmount: 0, etcManual: 0,
+  etcSource: "none", projectionCount: 0,
   forecastEac: 800, varianceAmount: 200, variancePct: 20, mayDoubleCount: false,
 };
 const UNBUDGETED = [
@@ -111,7 +113,7 @@ describe("CostTransactionsSection + CostCommitmentsSection + CostBudgetsSection"
     expect(text).toContain("Actual $500.00");
     expect(text).toContain("Remaining commitment $300.00");
     expect(text).toContain("Forecast EAC $800.00");
-    expect(text).toContain("ETC not yet included");
+    expect(text).toContain("no ETC projection yet");
     expect(text).toContain("Variance $200.00 (20%)");
     expect(text).toContain("Budget vs actual variance $500.00 (50%)");
     expect(text).toContain("Totals (1 budget line)");

@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { validateCostBudgetInput } from "@/domains/cost-tracking/costBudgets";
 import { computeCostVarianceEac, computeVarianceByCostCode } from "@/domains/cost-tracking/costCommitments";
+import { latestProjectionsByRemaining } from "@/domains/cost-tracking/costProjection";
 import {
   FK_VIOLATION,
   UNIQUE_VIOLATION,
@@ -13,8 +14,9 @@ import {
 
 // FORGE Cost Tracking -- budget lines with full variance (route /forge/cost).
 // GET returns each budget line enriched with actuals (cost_transactions),
-// commitments (committed/invoiced/remaining exposure), forecast EAC =
-// actual + remaining commitment + ETC manual placeholder 0, and variance
+// commitments (committed/invoiced/remaining exposure), forecast EAC
+// (actual + pinned-projection ETC when one covers the line, else actual
+// + remaining commitment), and variance
 // $ / % vs forecast (budget-vs-actual kept alongside), plus rollup totals,
 // unbudgeted scopes, and per-cost-code variance. Domain compute in
 // costCommitments.js; scope rule in costBudgets.js. If the commitments
@@ -62,15 +64,46 @@ export async function GET(request) {
       throw commitmentError;
     }
 
+    // Latest pinned projection per remaining-work header, scope-joined.
+    // If the rates/projection migration is not applied yet, budgets still
+    // read (ETC source "not_applied") instead of the whole section 503ing
+    // -- earlier migrations may land first. Flagged for cross-review.
+    let projections = [];
+    let etcNotApplied = false;
+    const { data: remainingRows, error: remainingError } = await authenticated.supabaseClient
+      .from("cost_remaining_work")
+      .select("id, project_id, cost_code_id, work_package_id")
+      .eq("owner_id", authenticated.effectiveOwnerId);
+    if (remainingError && !isMissingTable(remainingError)) throw remainingError;
+    if (remainingError) {
+      etcNotApplied = true;
+    } else {
+      const { data: projectionRows, error: projectionError } = await authenticated.supabaseClient
+        .from("cost_projections")
+        .select("id, remaining_work_id, etc_amount, etc_source, created_at")
+        .eq("owner_id", authenticated.effectiveOwnerId);
+      if (projectionError && !isMissingTable(projectionError)) throw projectionError;
+      if (projectionError) {
+        etcNotApplied = true;
+      } else {
+        const scopeById = new Map((remainingRows || []).map((row) => [row.id, row]));
+        projections = latestProjectionsByRemaining(projectionRows || [])
+          .filter((projection) => scopeById.has(projection.remaining_work_id))
+          .map((projection) => ({ ...projection, ...scopeById.get(projection.remaining_work_id), id: projection.id }))
+          .filter((projection) => !projectId || projection.project_id === projectId);
+      }
+    }
+
     const { lines, totals, unbudgetedScopes } = computeCostVarianceEac(
-      budgets || [], transactions || [], commitments || [],
+      budgets || [], transactions || [], commitments || [], projections,
     );
     return NextResponse.json({
       success: true,
       budgets: lines,
       totals,
       unbudgetedScopes,
-      byCostCode: computeVarianceByCostCode(budgets || [], transactions || [], commitments || []),
+      etcNotApplied,
+      byCostCode: computeVarianceByCostCode(budgets || [], transactions || [], commitments || [], projections),
     });
   } catch (error) {
     console.error("Cost budget list error", error);

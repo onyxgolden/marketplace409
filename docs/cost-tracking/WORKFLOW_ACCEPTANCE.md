@@ -41,3 +41,28 @@
     budget line is called out, not hidden.
 17. Co-owner sees the same commitments; stranger/anon see nothing; a
     project/code/package with commitments cannot be deleted underneath.
+
+## Rate tables + projection (Dec 24, stacked on #897)
+
+18. Owner adds a company rate table (effective date), then manpower
+    (craft ST/OT/DT, per diem, burden/markup), equipment (type,
+    operated/bare, tiers, minimum, delivery/pickup/unload/reload, fuel,
+    operator), and material (unit price, markup/tax/freight) rates;
+    duplicate craft/type/material in one version refused in plain words.
+19. Owner adds remaining work (project + cost code, craft hours ST/OT/DT
+    + per-diem days, equipment planned days + operating hours, material
+    quantities) and runs a projection: ETC pins with the rate-table
+    version named; editing rates afterward does not move the pinned ETC.
+20. Equipment ETC uses the cheapest tier combination (6 days can bill as
+    1 week), enforces minimums, adds delivery/pickup/unload/reload +
+    fuel + operator; operator already in manpower adds $0 (no double
+    count); bare adds no operator.
+21. A craft/type/material missing from the table refuses the projection
+    in plain words (never silent $0); a manual ETC override pins labeled
+    manual with the computed figure alongside.
+22. Budget forecast EAC = actual + ETC where a projection covers the
+    line (remaining commitment shown, not double-counted); no projection
+    = actual + remaining commitment, labeled.
+23. Co-owner sees the same tables/work/projections; stranger/anon see
+    nothing; a table or remaining-work record with pinned projections
+    cannot be deleted underneath them.

@@ -37,6 +37,8 @@ export async function checkReferences(authenticated, value) {
     ["project_id", "forge_projects", "That project was not found."],
     ["cost_code_id", "cost_codes", "That cost code was not found."],
     ["work_package_id", "forge_work_packages", "That work package was not found."],
+    ["rate_table_id", "cost_rate_tables", "That rate table was not found."],
+    ["remaining_work_id", "cost_remaining_work", "That remaining-work record was not found."],
   ];
   for (const [field, table, message] of checks) {
     if (!(field in value) || !value[field]) continue;
@@ -58,3 +60,6 @@ export async function checkReferences(authenticated, value) {
 export function money(amount) {
   return new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" }).format(Number(amount) || 0);
 }
+
+export const FK_RESTRICT_MESSAGE =
+  "That record is still in use by other cost records. Delete or move those first, then try again.";

@@ -33,9 +33,10 @@
   agree; everything editable incl. delete.
 - Remaining exposure = committed - invoiced while open/partially invoiced,
   0 once closed (unspent remainder released, not forecast).
-- Forecast EAC per budget line = actual + remaining commitment + ETC.
-  ETC is a manual placeholder 0 (`etcManual`, labeled in UI "ETC not yet
-  included — rate-table projection coming") until rate tables land. This
+- Forecast EAC per budget line: actual + pinned-projection ETC where a
+  projection covers the line (ETC is the full remaining-work estimate;
+  adding remaining commitment would double-count), else actual +
+  remaining commitment with ETC 0 labeled `etcSource: "none"`. This
   assumes invoiced amounts are also recorded as actual transactions, so
   invoiced cost counts once (through actuals) and remaining exposure
   excludes it. Variance $/% = budget - forecast EAC; budget-vs-actual
@@ -45,3 +46,37 @@
   Actuals/commitments with no covering budget line surface as
   `unbudgetedScopes` (budget 0) instead of hiding; `byCostCode` groups
   variance per project+cost code ignoring work package.
+- `cost_rate_tables` (20261224150000, file-only): one row = one company's
+  effective-dated rate version, unique (owner, company, effective_date).
+  `cost_manpower_rates` per craft (ST required; OT/DT blank derive
+  1.5x/2x ST; billing = base x (1+burden%) x (1+markup%); per diem/day).
+  `cost_equipment_rates` per type + operated/bare (at least one of
+  hourly/daily/weekly/monthly priced; minimum rental days; delivery/
+  pickup/unload/reload each end; fuel type/burn/price; operator craft +
+  optional explicit operator $/hr). `cost_material_rates` per material
+  (unit price, markup %, tax % on material+markup, freight/unit untaxed).
+  Rate lines cascade with their table; craft/type/material matching is
+  case-insensitive and case-only duplicates are refused by the API.
+- `cost_remaining_work` + manpower/equipment/material lines: remaining
+  ST/OT/DT hours + per-diem man-days, planned rental days/hours +
+  operating hours per unit, remaining material quantities, per project +
+  cost code (+ work package). Header carries optional rate table, company
+  (effective-date pick), as-of date, remaining quantity, and a manual ETC
+  override (labeled manual; wins over computed, computed kept alongside).
+  Lines cascade with the header.
+- `cost_projections`: pinned snapshot (rate table id + copied company/
+  name/effective date, as-of, ETC, source rate_table/manual_override,
+  breakdown + rate snapshot jsonb). Later rate edits never reprice it;
+  reprice = new projection; delete + rerun is the edit path. A rate-table
+  projection must name its table; manual may stand alone. Unpriced lines
+  (missing craft/type/material, operated unit with no operator rate)
+  refuse the pin instead of pricing $0, unless a manual override carries
+  the ETC (warnings still reported). Operator cost: operated only, $0
+  when operator hours are already in the manpower lines. Rental pricing:
+  month=30d/week=7d, planned days round up, minimum floors billable days,
+  cheapest covering combination (over-cover allowed), hourly competes
+  when planned hours given and minimum <= 1 day. Table/remaining deletes
+  RESTRICT while pinned projections reference them.
+- Budgets GET reads latest projection per remaining-work header; if the
+  rates migration is not applied yet it still serves budgets with
+  `etcNotApplied: true` instead of 503ing the whole section.

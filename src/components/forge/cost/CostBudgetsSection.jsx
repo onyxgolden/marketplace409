@@ -2,8 +2,8 @@
 
 // FORGE Cost Tracking -- budget lines + full variance section of
 // /forge/cost. Each line shows budget, committed, actual, remaining
-// commitment, forecast EAC (actual + remaining commitment + ETC manual
-// placeholder $0, labeled), and variance $ / % vs forecast with
+// commitment, forecast EAC (actual + pinned ETC where a projection
+// covers the line, else actual + remaining commitment), and variance
 // budget-vs-actual alongside -- all computed server-side. Rollup totals
 // and unbudgeted scopes render below the lines. Every budget change
 // records a revision (DB trigger); History reads it back.
@@ -42,6 +42,13 @@ export default function CostBudgetsSection({ costCodes, projects }) {
   const loadError = error ? error.message || String(error) : null;
   const notApplied = Boolean(loadError && /not been applied/.test(loadError));
 
+  const etcLabel = (row) => {
+    if (data?.etcNotApplied) return "ETC not available yet — rate-table database change not applied";
+    if (!row.projectionCount) return "no ETC projection yet — forecast uses remaining commitment";
+    if (row.etcSource === "manual_override") return `ETC ${money(row.etcAmount)} (manual override)`;
+    if (row.etcSource === "mixed") return `ETC ${money(row.etcAmount)} (rate-table + manual override)`;
+    return `ETC ${money(row.etcAmount)} (rate-table projection)`;
+  };
   const codeLabel = (id) => {
     const code = (costCodes || []).find((entry) => entry.id === id);
     return code ? `${code.code} ${code.name}` : id;
@@ -140,8 +147,8 @@ export default function CostBudgetsSection({ costCodes, projects }) {
         <h2 className="text-lg font-bold text-slate-950">Budgets, forecast &amp; variance</h2>
         <p className="text-sm text-slate-600">
           One budget per project + cost code (add a work package to narrow it). Forecast EAC is
-          actual + remaining commitment. Variance is budget minus forecast — positive means
-          forecast under budget. ETC not yet included — rate-table projection coming.
+          actual + ETC where a pinned projection covers the line, otherwise actual + remaining
+          commitment. Variance is budget minus forecast — positive means forecast under budget.
         </p>
       </div>
 
@@ -267,7 +274,7 @@ export default function CostBudgetsSection({ costCodes, projects }) {
                   <div className="break-words text-sm text-slate-700">
                     Forecast EAC {money(budget.forecastEac)}{" "}
                     <span className="text-xs text-slate-500">
-                      (ETC {money(budget.etcManual)} — ETC not yet included, rate-table projection coming)
+                      ({etcLabel(budget)})
                     </span>{" "}
                     ·{" "}
                     <span className={budget.varianceAmount < 0 ? "font-bold text-red-700" : "font-bold text-slate-950"}>
@@ -333,7 +340,7 @@ export default function CostBudgetsSection({ costCodes, projects }) {
               </span>
             </div>
             <div className="text-xs text-slate-500">
-              ETC {money(totals.etcManual)} — ETC not yet included, rate-table projection coming.
+              {etcLabel(totals)}.
               {totals.mayDoubleCount
                 ? " Heads up: a whole-cost-code budget overlaps packaged budget lines, so these totals may double-count the packaged scope."
                 : ""}

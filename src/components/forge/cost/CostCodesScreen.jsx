@@ -12,6 +12,8 @@ import { COST_TYPES, COST_TYPE_LABELS, descendantIds } from "@/domains/cost-trac
 import CostTransactionsSection from "./CostTransactionsSection";
 import CostBudgetsSection from "./CostBudgetsSection";
 import CostCommitmentsSection from "./CostCommitmentsSection";
+import CostRatesSection from "./CostRatesSection";
+import CostProjectionSection from "./CostProjectionSection";
 
 const TOUCH_TARGET_PX = 44;
 const EMPTY_FORM = { code: "", name: "", costType: "other", parentId: "", unitOfMeasure: "" };
@@ -125,9 +127,9 @@ export default function CostCodesScreen() {
       <div>
         <h1 className="text-xl font-bold text-slate-950">Cost Tracking</h1>
         <p className="text-sm text-slate-600">
-          Your cost code tree, actual transactions, commitments, and budgets with forecast
-          variance. Add codes under codes to build the breakdown — labor, material, equipment,
-          subcontract.
+          Your cost code tree, actual transactions, commitments, budgets with forecast
+          variance, company rate tables, and remaining-work projections (ETC/EAC). Add codes
+          under codes to build the breakdown — labor, material, equipment, subcontract.
         </p>
       </div>
 
@@ -253,6 +255,8 @@ export default function CostCodesScreen() {
       <CostTransactionsSection costCodes={costCodes || []} projects={projects} />
       <CostCommitmentsSection costCodes={costCodes || []} projects={projects} />
       <CostBudgetsSection costCodes={costCodes || []} projects={projects} />
+      <CostRatesSection />
+      <CostProjectionSection costCodes={costCodes || []} projects={projects} />
     </div>
   );
 }

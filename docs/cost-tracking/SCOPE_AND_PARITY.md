@@ -20,14 +20,19 @@ Vision adapter (rental documents) when structured extraction lands.
   exposure; no over-invoicing; status must agree with amounts; closed
   releases the remainder) — built Dec 24 stacked on #897, migration
   file-only (20261224140000).
-- [x] Variance: budget vs committed vs actual vs forecast EAC (actual +
-  remaining commitment + ETC manual placeholder 0, labeled) with variance
-  $/% vs forecast, budget-vs-actual alongside, rollup totals
+- [x] Variance: budget vs committed vs actual vs forecast EAC with
+  variance $/% vs forecast, budget-vs-actual alongside, rollup totals
   (mayDoubleCount flagged on whole-code + packaged overlap), unbudgeted
-  scopes, and per-cost-code grouping — built Dec 24. Rate-based ETC
-  replaces the placeholder when rate tables land.
-- [ ] Rate tables per company + rate-based projection (ETC/EAC, pinned
-  rate-table version) — addendum Dec 23 23:33.
+  scopes, and per-cost-code grouping — built Dec 24.
+- [x] Rate tables per company (effective-dated versions; manpower
+  ST/OT/DT + per diem + burden/markup, equipment tiers/minimums/
+  delivery/pickup/unload/reload/fuel/operator, material markup/tax/
+  freight) + remaining-work inputs + pinned rate-based projection
+  (ETC; EAC = actual + ETC where a projection covers the line, else
+  actual + remaining commitment; manual ETC override labeled) — built
+  Dec 24 stacked on #897, migration file-only (20261224150000).
+  Addenda Dec 23 23:33/23:44/23:46 (projection half; daily-log half
+  still queued below).
 - [ ] Daily manpower/equipment logs, weekly report, estimate-vs-billed
   reconciliation — addenda Dec 23 23:40/23:44/23:46 (rental tiers,
   minimums, delivery/pickup/unload/reload, fuel/operator).
