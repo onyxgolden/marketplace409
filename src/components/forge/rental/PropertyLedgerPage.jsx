@@ -6,6 +6,7 @@ import { useStaleWhileRevalidate } from "@/hooks/useStaleWhileRevalidate";
 import { ForgeLoadingState } from "@/components/forge/ForgeStates";
 import TransactionForm from "./TransactionForm";
 import CorrectPaymentDialog from "./CorrectPaymentDialog";
+import { invalidateRentalDashboardPayload } from "./useRentalDashboardPayload";
 import { formatPackageCode } from "@/domains/work-management/workPackage.js";
 
 // Every ledger row has an edit path (Jason, 2026-11-02: any transaction on
@@ -155,6 +156,9 @@ export default function PropertyLedgerPage({ propertyId, propertyLabel, properti
       setDetailEntry(null);
       setNotice("✓ Transaction deleted.");
       refresh();
+      // Confirmed financial-event delete (a Summary input): drop the cached
+      // dashboard payload so the next read refetches (FR1 P1.3).
+      invalidateRentalDashboardPayload();
     } catch (caught) {
       setEditError(caught.message);
     }
@@ -485,12 +489,12 @@ export default function PropertyLedgerPage({ propertyId, propertyLabel, properti
       )}
 
       {correctPaymentId && (
-        <CorrectPaymentDialog paymentId={correctPaymentId} onClose={() => setCorrectPaymentId(null)} onDone={() => refresh()} />
+        <CorrectPaymentDialog paymentId={correctPaymentId} onClose={() => setCorrectPaymentId(null)} onDone={() => { refresh(); invalidateRentalDashboardPayload(); }} />
       )}
 
       {editingContractor && (
         <ContractorPaymentEditForm entry={editingContractor} onClose={() => setEditingContractor(null)}
-          onSaved={() => { setEditingContractor(null); setNotice("✓ Contractor payment updated."); refresh(); }} />
+          onSaved={() => { setEditingContractor(null); setNotice("✓ Contractor payment updated."); refresh(); invalidateRentalDashboardPayload(); }} />
       )}
 
       {editingEvent && (

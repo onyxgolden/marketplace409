@@ -1,10 +1,10 @@
 // @vitest-environment jsdom
 import { act } from "react";
 import { createRoot } from "react-dom/client";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import RentalTodaysPrioritiesPanel from "./RentalTodaysPrioritiesPanel";
 import { resetRentalSummaryClient } from "../rentalSummaryClient";
-import { RENTAL_DASHBOARD_PAYLOAD_SWR_KEY } from "../useRentalDashboardPayload";
+import { getRentalDashboardPayloadSwrKey } from "../useRentalDashboardPayload";
 import { clearSWRCache, fetchWithDedupe, setCacheIdentity } from "../../../../hooks/swrCache";
 
 function rentalBody(overrides = {}) {
@@ -28,7 +28,16 @@ function rentalBody(overrides = {}) {
 }
 
 function reportBody(overrides = {}) {
-  return { report: { summary: { overdueBalanceCents: 0, externallyManagedCents: 0, externallyManagedChargeCount: 0, monthlyScheduledCents: 0, collectedCents: 0, ...overrides } } };
+  // FR2 (P1.3): the reports half carries the same provenance as the
+  // summary (the client validates the two halves agree). actingUserId /
+  // canonicalOwnerId overrides apply at the top level; every other
+  // override is a summary field, as before.
+  const { actingUserId = "user_1", canonicalOwnerId = "owner_1", ...summaryOverrides } = overrides;
+  return {
+    report: { summary: { overdueBalanceCents: 0, externallyManagedCents: 0, externallyManagedChargeCount: 0, monthlyScheduledCents: 0, collectedCents: 0, ...summaryOverrides } },
+    actingUserId,
+    canonicalOwnerId,
+  };
 }
 
 function stubFetch(sequence) {
@@ -75,6 +84,12 @@ async function flush() {
 
 describe("RentalTodaysPrioritiesPanel", () => {
   let mounted;
+  // FR2 (P1.3): the shared client validates the response's acting user
+  // against the trusted actor, so the test session signs in as the
+  // stub's user — the same precondition the SWRIdentityBridge provides
+  // in production (it sets the identity from the session before any
+  // consumer mounts). The identity-switch tests override this per test.
+  beforeEach(() => { setCacheIdentity("user_1"); });
   // The session now initializes through the shared SWR cache (same key the
   // Overview panel uses), which persists to localStorage -- clear it between
   // tests so each test's fetch stub stays authoritative.
@@ -231,7 +246,7 @@ describe("RentalTodaysPrioritiesPanel", () => {
       reports: { available: true, report: reportBody().report, error: "" },
     };
     await act(async () => {
-      await fetchWithDedupe(RENTAL_DASHBOARD_PAYLOAD_SWR_KEY, async () => staleRaw);
+      await fetchWithDedupe(getRentalDashboardPayloadSwrKey(), async () => staleRaw);
     });
     await flush();
     // The stale write must not initialize a session over the restart: still
@@ -248,7 +263,9 @@ describe("RentalTodaysPrioritiesPanel", () => {
     let identity = "user_1";
     const fetch = vi.fn(async (url) => {
       if (String(url).includes("/api/rental/reports")) {
-        return { ok: true, json: async () => reportBody() };
+        // The server answers for the CURRENT session: after the switch
+        // the reports provenance is user_2, matching the user_2 summary.
+        return { ok: true, json: async () => reportBody({ actingUserId: identity }) };
       }
       // user_1 has a vacancy; user_2's unit is leased -- the visible session must change.
       const vacant = identity === "user_1";
@@ -287,7 +304,8 @@ describe("RentalTodaysPrioritiesPanel", () => {
     const pendingRental = [];
     const fetch = vi.fn(async (url) => {
       if (String(url).includes("/api/rental/reports")) {
-        return { ok: true, json: async () => reportBody() };
+        // The server answers for the CURRENT session.
+        return { ok: true, json: async () => reportBody({ actingUserId: identity }) };
       }
       const body = identity === "user_1"
         ? rentalBody({
@@ -355,11 +373,11 @@ describe("RentalTodaysPrioritiesPanel", () => {
         const ok = reportsOk;
         if (deferReports) {
           return new Promise((resolve) => { pendingReports.push(() => resolve(ok
-            ? { ok: true, json: async () => reportBody() }
+            ? { ok: true, json: async () => reportBody({ actingUserId: identity }) }
             : { ok: false, json: async () => ({ error: "Reports service unavailable." }) })); });
         }
         return ok
-          ? { ok: true, json: async () => reportBody() }
+          ? { ok: true, json: async () => reportBody({ actingUserId: identity }) }
           : { ok: false, json: async () => ({ error: "Reports service unavailable." }) };
       }
       const body = identity === "user_1"

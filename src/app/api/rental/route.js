@@ -224,7 +224,12 @@ export async function GET(request) {
         // category, and the NOI/capitalization flags on top of the chart's
         // existing projection. Retain every previously selected column — the
         // Portfolio performance chart reads the same rows.
+        // FR3 (Slice 2B P1.1): id-ordered — the oracle's first-seen category
+        // order follows the fetched row order, and the SQL aggregate defines
+        // firstSeen as min(id); without an explicit order the two can diverge
+        // (PostgreSQL row order without ORDER BY is unspecified).
         columns: "event_date, amount, transaction_kind, source_system, status, is_deleted, business_scope, property_id, normalized_category, affects_noi, capitalized",
+        order: "id",
       }).then((data) => ({ data, error: null })).catch((caught) => ({ data: null, error: caught })),
       authenticated.supabaseClient.from("rental_conversations").select("id, tenant_id, work_order_id, last_message_at, last_message_body, last_message_sender_type, owner_last_read_at, tenant_last_read_at").order("last_message_at",{ascending:false}),
       // Unapplied overpayment credits, for per-lease balance display only: the

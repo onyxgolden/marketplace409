@@ -9,17 +9,29 @@
 // that misclassified row would insert a real duplicate financial_events row under a new
 // (rentec_api, composite id) that the database's own uniqueness constraint has no way to catch,
 // because it never collides with the legacy row's completely different source_record_id format.
+//
+// FR3 (Slice 2B P1.1): the row ORDER of a paginated read without ORDER BY is
+// unspecified in PostgreSQL/PostgREST — page boundaries can move between reads, and
+// the Summary oracle's first-seen category order follows whatever order the pages
+// happened to return. The Slice 2B SQL aggregate defines firstSeen as min(id), so
+// the legacy oracle only agrees with the aggregate when the legacy read is itself
+// id-ordered. Pass { order: "id" } for reads whose consumers depend on row order
+// (the two Summary oracle call sites); the option is opt-in so every other caller
+// keeps its existing behavior byte-identically (their builders sort internally).
+// Ordering by id works even when id is not among the selected columns —
+// PostgREST orders server-side on the column regardless of the select list.
 const PAGE_SIZE = 1000;
 
-export async function fetchAllOwnerFinancialEvents(database, ownerId, { columns } = {}) {
+export async function fetchAllOwnerFinancialEvents(database, ownerId, { columns, order } = {}) {
   const select = columns || "id, event_date, description, amount, transaction_kind, normalized_category, property_id, source_system, source_record_id, status, is_deleted";
   const rows = [];
   for (let start = 0; ; start += PAGE_SIZE) {
-    const { data, error } = await database
+    let query = database
       .from("financial_events")
       .select(select)
-      .eq("owner_id", ownerId)
-      .range(start, start + PAGE_SIZE - 1);
+      .eq("owner_id", ownerId);
+    if (order != null) query = query.order(order, { ascending: true });
+    const { data, error } = await query.range(start, start + PAGE_SIZE - 1);
     if (error) throw error;
     const page = data || [];
     rows.push(...page);
