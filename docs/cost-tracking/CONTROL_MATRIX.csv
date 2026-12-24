@@ -1,0 +1,7 @@
+control,surface,action,gate,evidence
+cost-code-create,/forge/cost form,POST /api/forge/cost/codes,auth + RLS has_workspace_access,route.test.js + costCodes.migration.test.js
+cost-code-edit,/forge/cost Edit,PATCH /api/forge/cost/codes/[codeId],auth + RLS; cycle refused API + DB trigger,route.test.js + migration cycle test
+cost-code-delete,/forge/cost Delete,DELETE /api/forge/cost/codes/[codeId],auth + RLS; RESTRICT while children exist,route.test.js + migration delete test
+cost-code-list,/forge/cost tree,GET /api/forge/cost/codes,auth + RLS owner/co-owner only; anon revoked,route.test.js + migration RLS/anon tests
+production-migration,supabase/migrations/20261224120000_forge_cost_codes.sql,apply to production,Jason separate word required (money-adjacent),not applied in this lane
+app-entitlement,forge_check_app_access,cost appKey,not built - auth+RLS only until entitlement slice,flagged for cross-review
