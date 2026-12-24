@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
-import { computeBudgetVariance, validateCostBudgetInput } from "@/domains/cost-tracking/costBudgets";
+import { validateCostBudgetInput } from "@/domains/cost-tracking/costBudgets";
+import { computeCostVarianceEac, computeVarianceByCostCode } from "@/domains/cost-tracking/costCommitments";
 import {
   FK_VIOLATION,
   UNIQUE_VIOLATION,
@@ -10,11 +11,16 @@ import {
   notAppliedResponse,
 } from "../costRouteShared";
 
-// FORGE Cost Tracking -- budget lines with variance (route /forge/cost).
-// GET returns each budget line enriched with actuals summed from
-// cost_transactions and variance $ / % (domain compute, scope rule in
-// costBudgets.js). Optional ?projectId= filter. POST creates one line;
-// the DB trigger records the first revision.
+// FORGE Cost Tracking -- budget lines with full variance (route /forge/cost).
+// GET returns each budget line enriched with actuals (cost_transactions),
+// commitments (committed/invoiced/remaining exposure), forecast EAC =
+// actual + remaining commitment + ETC manual placeholder 0, and variance
+// $ / % vs forecast (budget-vs-actual kept alongside), plus rollup totals,
+// unbudgeted scopes, and per-cost-code variance. Domain compute in
+// costCommitments.js; scope rule in costBudgets.js. If the commitments
+// table is not applied yet the whole read is 503 notApplied, consistent
+// with the other cost tables. Optional ?projectId= filter. POST creates
+// one line; the DB trigger records the first revision.
 
 export async function GET(request) {
   try {
@@ -45,9 +51,26 @@ export async function GET(request) {
       throw txnError;
     }
 
+    let commitmentQuery = authenticated.supabaseClient
+      .from("cost_commitments")
+      .select("project_id, cost_code_id, work_package_id, committed_amount, invoiced_amount, status")
+      .eq("owner_id", authenticated.effectiveOwnerId);
+    if (projectId) commitmentQuery = commitmentQuery.eq("project_id", projectId);
+    const { data: commitments, error: commitmentError } = await commitmentQuery;
+    if (commitmentError) {
+      if (isMissingTable(commitmentError)) return notAppliedResponse();
+      throw commitmentError;
+    }
+
+    const { lines, totals, unbudgetedScopes } = computeCostVarianceEac(
+      budgets || [], transactions || [], commitments || [],
+    );
     return NextResponse.json({
       success: true,
-      budgets: computeBudgetVariance(budgets || [], transactions || []),
+      budgets: lines,
+      totals,
+      unbudgetedScopes,
+      byCostCode: computeVarianceByCostCode(budgets || [], transactions || [], commitments || []),
     });
   } catch (error) {
     console.error("Cost budget list error", error);

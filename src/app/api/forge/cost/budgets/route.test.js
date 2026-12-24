@@ -76,6 +76,11 @@ const seed = () => ({
     { owner_id: OWNER, project_id: "p1", cost_code_id: "cc1", work_package_id: null, amount: 200, quantity: null, man_hours: null },
     { owner_id: "someone_else", project_id: "p1", cost_code_id: "cc1", work_package_id: null, amount: 9999 },
   ],
+  cost_commitments: [
+    { owner_id: OWNER, project_id: "p1", cost_code_id: "cc1", work_package_id: "wp1", committed_amount: 400, invoiced_amount: 100, status: "partially_invoiced" },
+    { owner_id: OWNER, project_id: "p1", cost_code_id: "cc2", work_package_id: null, committed_amount: 250, invoiced_amount: 0, status: "open" },
+    { owner_id: "someone_else", project_id: "p1", cost_code_id: "cc1", work_package_id: null, committed_amount: 9999, invoiced_amount: 0, status: "open" },
+  ],
   cost_budget_revisions: [
     { owner_id: OWNER, id: "r1", budget_line_id: "b1", changed_by: OWNER, reason: "Original", old_values: null, new_values: { budget_amount: 1000 } },
     { owner_id: "someone_else", id: "r_x", budget_line_id: "b1", changed_by: "someone_else", reason: "Not yours" },
@@ -98,16 +103,34 @@ const validBody = { projectId: "p1", costCodeId: "cc1", budgetAmount: 5000 };
 describe("GET /api/forge/cost/budgets", () => {
   beforeEach(() => vi.clearAllMocks());
 
-  it("returns owner budgets with actuals and variance (no-WP line covers packaged actuals)", async () => {
+  it("returns owner budgets with actuals, commitments, EAC and variance (no-WP line covers packaged rows)", async () => {
     const { client } = makeClient(seed());
     auth(client);
     const response = await GET(request("GET"));
     expect(response.status).toBe(200);
     const body = await response.json();
     expect(body.budgets).toHaveLength(1);
+    // Actual 500 + remaining commitment 300 (400 committed - 100 invoiced)
+    // + ETC 0 = forecast EAC 800; variance vs forecast 200 (20%), while
+    // budget-vs-actual stays 500 (50%).
     expect(body.budgets[0]).toMatchObject({
       id: "b1", budget_amount: 1000, actualAmount: 500, actualHours: 24,
-      varianceAmount: 500, variancePct: 50, transactionCount: 2,
+      committedAmount: 400, invoicedAmount: 100, remainingCommitment: 300,
+      etcManual: 0, forecastEac: 800, varianceAmount: 200, variancePct: 20,
+      budgetVsActualVarianceAmount: 500, budgetVsActualVariancePct: 50,
+      transactionCount: 2, commitmentCount: 1,
+    });
+    expect(body.totals).toMatchObject({
+      budgetAmount: 1000, forecastEac: 800, varianceAmount: 200, mayDoubleCount: false,
+    });
+    // cc2 commitment has no budget line: surfaced, not hidden.
+    expect(body.unbudgetedScopes).toHaveLength(1);
+    expect(body.unbudgetedScopes[0]).toMatchObject({
+      cost_code_id: "cc2", budget_amount: 0, committedAmount: 250,
+      forecastEac: 250, variancePct: null,
+    });
+    expect(body.byCostCode.find((row) => row.cost_code_id === "cc1")).toMatchObject({
+      budget_amount: 1000, forecastEac: 800, varianceAmount: 200,
     });
   });
 

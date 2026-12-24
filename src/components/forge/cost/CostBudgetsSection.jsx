@@ -1,9 +1,12 @@
 "use client";
 
-// FORGE Cost Tracking -- budget lines + variance section of /forge/cost.
-// Each line shows budget vs actual (summed server-side from transactions)
-// and variance $ / %. Every change records a revision (DB trigger); the
-// History button reads that append-only history back.
+// FORGE Cost Tracking -- budget lines + full variance section of
+// /forge/cost. Each line shows budget, committed, actual, remaining
+// commitment, forecast EAC (actual + remaining commitment + ETC manual
+// placeholder $0, labeled), and variance $ / % vs forecast with
+// budget-vs-actual alongside -- all computed server-side. Rollup totals
+// and unbudgeted scopes render below the lines. Every budget change
+// records a revision (DB trigger); History reads it back.
 
 import { useState } from "react";
 import { useStaleWhileRevalidate } from "@/hooks/useStaleWhileRevalidate";
@@ -34,6 +37,8 @@ export default function CostBudgetsSection({ costCodes, projects }) {
     { ttlMs: 10_000 },
   );
   const budgets = data ? data.budgets || [] : null;
+  const totals = data ? data.totals || null : null;
+  const unbudgetedScopes = data ? data.unbudgetedScopes || [] : [];
   const loadError = error ? error.message || String(error) : null;
   const notApplied = Boolean(loadError && /not been applied/.test(loadError));
 
@@ -132,10 +137,11 @@ export default function CostBudgetsSection({ costCodes, projects }) {
   return (
     <section className="flex flex-col gap-4" data-cost-budgets-section>
       <div>
-        <h2 className="text-lg font-bold text-slate-950">Budgets &amp; variance</h2>
+        <h2 className="text-lg font-bold text-slate-950">Budgets, forecast &amp; variance</h2>
         <p className="text-sm text-slate-600">
-          One budget per project + cost code (add a work package to narrow it). Variance is
-          budget minus actual — positive means money remaining.
+          One budget per project + cost code (add a work package to narrow it). Forecast EAC is
+          actual + remaining commitment. Variance is budget minus forecast — positive means
+          forecast under budget. ETC not yet included — rate-table projection coming.
         </p>
       </div>
 
@@ -233,7 +239,7 @@ export default function CostBudgetsSection({ costCodes, projects }) {
       </form>
 
       <div className="rounded-xl border border-slate-200 bg-white p-4">
-        <h3 className="mb-2 text-base font-bold text-slate-950">Budget vs actual</h3>
+        <h3 className="mb-2 text-base font-bold text-slate-950">Budget vs committed vs actual vs forecast</h3>
         {(budgets === null || isLoading) && !loadError && (
           <p className="text-sm text-slate-600">Loading budgets…</p>
         )}
@@ -252,13 +258,27 @@ export default function CostBudgetsSection({ costCodes, projects }) {
                     {projectLabel(budget.project_id)}
                     {budget.work_package_id ? ` · package ${budget.work_package_id}` : ""}
                     {` · ${budget.transactionCount} transaction${budget.transactionCount === 1 ? "" : "s"}`}
+                    {budget.commitmentCount ? ` · ${budget.commitmentCount} commitment${budget.commitmentCount === 1 ? "" : "s"}` : ""}
                   </div>
                   <div className="break-words text-sm text-slate-700">
-                    Budget {money(budget.budget_amount)} · Actual {money(budget.actualAmount)} ·{" "}
+                    Budget {money(budget.budget_amount)} · Committed {money(budget.committedAmount)} ·{" "}
+                    Actual {money(budget.actualAmount)} · Remaining commitment {money(budget.remainingCommitment)}
+                  </div>
+                  <div className="break-words text-sm text-slate-700">
+                    Forecast EAC {money(budget.forecastEac)}{" "}
+                    <span className="text-xs text-slate-500">
+                      (ETC {money(budget.etcManual)} — ETC not yet included, rate-table projection coming)
+                    </span>{" "}
+                    ·{" "}
                     <span className={budget.varianceAmount < 0 ? "font-bold text-red-700" : "font-bold text-slate-950"}>
                       Variance {money(budget.varianceAmount)}
                       {budget.variancePct === null ? "" : ` (${budget.variancePct}%)`}
                     </span>
+                  </div>
+                  <div className="break-words text-xs text-slate-500">
+                    Budget vs actual variance {money(budget.budgetVsActualVarianceAmount)}
+                    {budget.budgetVsActualVariancePct === null ? "" : ` (${budget.budgetVsActualVariancePct}%)`}
+                    {` · invoiced on commitments ${money(budget.invoicedAmount)}`}
                   </div>
                   {(budget.budget_hours || budget.actualHours) ? (
                     <div className="text-xs text-slate-500">
@@ -300,6 +320,44 @@ export default function CostBudgetsSection({ costCodes, projects }) {
             </li>
           ))}
         </ul>
+        {totals && budgets !== null && budgets.length > 0 && (
+          <div className="mt-3 rounded-lg bg-slate-50 p-3 text-sm text-slate-700">
+            <div className="font-bold text-slate-950">Totals ({totals.lineCount} budget line{totals.lineCount === 1 ? "" : "s"})</div>
+            <div className="break-words">
+              Budget {money(totals.budgetAmount)} · Committed {money(totals.committedAmount)} ·{" "}
+              Actual {money(totals.actualAmount)} · Remaining commitment {money(totals.remainingCommitment)} ·{" "}
+              Forecast EAC {money(totals.forecastEac)} ·{" "}
+              <span className={totals.varianceAmount < 0 ? "font-bold text-red-700" : "font-bold text-slate-950"}>
+                Variance {money(totals.varianceAmount)}
+                {totals.variancePct === null ? "" : ` (${totals.variancePct}%)`}
+              </span>
+            </div>
+            <div className="text-xs text-slate-500">
+              ETC {money(totals.etcManual)} — ETC not yet included, rate-table projection coming.
+              {totals.mayDoubleCount
+                ? " Heads up: a whole-cost-code budget overlaps packaged budget lines, so these totals may double-count the packaged scope."
+                : ""}
+            </div>
+          </div>
+        )}
+        {unbudgetedScopes.length > 0 && (
+          <div className="mt-3 rounded-lg border border-amber-300 bg-amber-50 p-3">
+            <div className="text-sm font-bold text-amber-900">
+              Spending with no budget line covering it
+            </div>
+            <ul className="flex flex-col">
+              {unbudgetedScopes.map((scope) => (
+                <li key={`${scope.project_id}-${scope.cost_code_id}-${scope.work_package_id || ""}`}
+                  className="break-words py-1 text-sm text-amber-900">
+                  {codeLabel(scope.cost_code_id)} · {projectLabel(scope.project_id)}
+                  {scope.work_package_id ? ` · package ${scope.work_package_id}` : ""}
+                  {` — actual ${money(scope.actualAmount)}, committed ${money(scope.committedAmount)}, `}
+                  {`remaining ${money(scope.remainingCommitment)}, forecast EAC ${money(scope.forecastEac)}`}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
       </div>
     </section>
   );

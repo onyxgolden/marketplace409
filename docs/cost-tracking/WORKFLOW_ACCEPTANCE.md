@@ -25,3 +25,19 @@
 11. A second budget for the same project+code+package is refused (409).
 12. Co-owner sees the same rows; stranger/anon see nothing; a project/code/
     package with cost history cannot be deleted underneath it.
+
+## Commitments + forecast EAC (Dec 24, stacked on #897)
+
+13. Owner adds a PO commitment (project + cost code + committed amount);
+    list shows committed, invoiced, remaining; plain-words confirmation.
+14. Invoicing past the committed amount is refused in plain words
+    (change order first); status must match invoicing (Open with
+    invoicing, Partially invoiced at $0 or in full all refused).
+15. Closing a commitment early releases its remainder (remaining $0);
+    reopening works when amounts agree; edit/delete work.
+16. Budget list shows committed, remaining commitment, forecast EAC
+    (actual + remaining, ETC $0 labeled not-yet-included), variance vs
+    forecast and budget-vs-actual; totals roll up; spend with no covering
+    budget line is called out, not hidden.
+17. Co-owner sees the same commitments; stranger/anon see nothing; a
+    project/code/package with commitments cannot be deleted underneath.

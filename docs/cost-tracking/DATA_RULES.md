@@ -23,3 +23,25 @@
   no update/delete grant or policy. Deleting a budget line cascades its
   revisions. Work-package picker is an optional ID field until an
   owner-wide package list endpoint exists (list route is project-scoped).
+- `cost_commitments` (20261224140000, file-only): PO/subcontract against
+  project + cost code (+ optional work package), same composite FKs /
+  RESTRICT / RLS shape. No over-invoicing (`invoiced_amount <=
+  committed_amount`; a change order raises committed first). Status must
+  agree with amounts, in DB check and domain alike: open => invoiced 0;
+  partially_invoiced => 0 < invoiced < committed; closed => any invoiced
+  <= committed. Reopening a closed commitment is allowed when amounts
+  agree; everything editable incl. delete.
+- Remaining exposure = committed - invoiced while open/partially invoiced,
+  0 once closed (unspent remainder released, not forecast).
+- Forecast EAC per budget line = actual + remaining commitment + ETC.
+  ETC is a manual placeholder 0 (`etcManual`, labeled in UI "ETC not yet
+  included — rate-table projection coming") until rate tables land. This
+  assumes invoiced amounts are also recorded as actual transactions, so
+  invoiced cost counts once (through actuals) and remaining exposure
+  excludes it. Variance $/% = budget - forecast EAC; budget-vs-actual
+  variance kept alongside (`budgetVsActualVariance*`); % null at zero
+  budget. Rollup totals sum the budget lines as presented and flag
+  `mayDoubleCount` when a whole-code line overlaps packaged lines.
+  Actuals/commitments with no covering budget line surface as
+  `unbudgetedScopes` (budget 0) instead of hiding; `byCostCode` groups
+  variance per project+cost code ignoring work package.

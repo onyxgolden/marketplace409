@@ -16,10 +16,16 @@ Vision adapter (rental documents) when structured extraction lands.
   — built Dec 24 stacked on PR #897, migration file-only.
 - [x] Budget lines per project+cost code (+ optional work package) with
   trigger-recorded append-only revision history — built Dec 24, file-only.
-- [ ] Commitments (PO/subcontract, committed, invoiced-to-date, remaining).
-- [~] Variance: budget vs actual $ and % built Dec 24 (domain compute;
-  no-work-package budget covers all actuals for project+code). Committed
-  and forecast EAC remain queued with commitments/rates.
+- [x] Commitments (PO/subcontract, committed, invoiced-to-date, remaining
+  exposure; no over-invoicing; status must agree with amounts; closed
+  releases the remainder) — built Dec 24 stacked on #897, migration
+  file-only (20261224140000).
+- [x] Variance: budget vs committed vs actual vs forecast EAC (actual +
+  remaining commitment + ETC manual placeholder 0, labeled) with variance
+  $/% vs forecast, budget-vs-actual alongside, rollup totals
+  (mayDoubleCount flagged on whole-code + packaged overlap), unbudgeted
+  scopes, and per-cost-code grouping — built Dec 24. Rate-based ETC
+  replaces the placeholder when rate tables land.
 - [ ] Rate tables per company + rate-based projection (ETC/EAC, pinned
   rate-table version) — addendum Dec 23 23:33.
 - [ ] Daily manpower/equipment logs, weekly report, estimate-vs-billed
