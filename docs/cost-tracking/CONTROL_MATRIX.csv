@@ -5,3 +5,8 @@ cost-code-delete,/forge/cost Delete,DELETE /api/forge/cost/codes/[codeId],auth +
 cost-code-list,/forge/cost tree,GET /api/forge/cost/codes,auth + RLS owner/co-owner only; anon revoked,route.test.js + migration RLS/anon tests
 production-migration,supabase/migrations/20261224120000_forge_cost_codes.sql,apply to production,Jason separate word required (money-adjacent),not applied in this lane
 app-entitlement,forge_check_app_access,cost appKey,not built - auth+RLS only until entitlement slice,flagged for cross-review
+cost-transaction-crud,/forge/cost Transactions section,GET/POST /api/forge/cost/transactions + PATCH/DELETE [transactionId],auth + RLS has_workspace_access; composite FKs RESTRICT,transactions route.test.js + costTransactionsBudgets.migration.test.js
+cost-budget-crud,/forge/cost Budgets section,GET/POST /api/forge/cost/budgets + PATCH/DELETE [budgetId],auth + RLS; unique scope 409,budgets route.test.js + migration unique test
+cost-budget-variance,/forge/cost Budgets section,GET /api/forge/cost/budgets (domain compute),auth + RLS owner filter on budgets and transactions,costBudgets.test.js + budgets route.test.js
+cost-budget-revisions,/forge/cost History button,GET /api/forge/cost/budgets/[budgetId]/revisions,append-only: trigger writes; authenticated select+insert only,migration revision/immutability tests
+production-migration-transactions-budgets,supabase/migrations/20261224130000_forge_cost_transactions_budgets.sql,apply to production,Jason separate word required (money-adjacent),not applied in this lane

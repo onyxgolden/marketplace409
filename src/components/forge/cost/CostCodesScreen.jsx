@@ -9,6 +9,8 @@
 import { useState } from "react";
 import { useStaleWhileRevalidate } from "@/hooks/useStaleWhileRevalidate";
 import { COST_TYPES, COST_TYPE_LABELS, descendantIds } from "@/domains/cost-tracking/costCodes";
+import CostTransactionsSection from "./CostTransactionsSection";
+import CostBudgetsSection from "./CostBudgetsSection";
 
 const TOUCH_TARGET_PX = 44;
 const EMPTY_FORM = { code: "", name: "", costType: "other", parentId: "", unitOfMeasure: "" };
@@ -34,6 +36,24 @@ export default function CostCodesScreen() {
     { ttlMs: 10_000 },
   );
   const costCodes = data ? data.costCodes || [] : null;
+  // Project picker source: the shared client -> site -> project selector.
+  // If it fails, the sections still render (project labels fall back to ids).
+  const { data: hierarchyData } = useStaleWhileRevalidate(
+    "cost:projects",
+    () => api("/api/forge/hierarchy"),
+    { ttlMs: 60_000 },
+  );
+  const projects = [];
+  for (const client of hierarchyData?.selector?.clients || []) {
+    for (const site of client.sites || []) {
+      for (const project of site.projects || []) {
+        projects.push({
+          id: project.id,
+          label: `${project.projectCode ? `${project.projectCode} — ` : ""}${project.name} (${client.name} / ${site.name})`,
+        });
+      }
+    }
+  }
   const loadError = error ? error.message || String(error) : null;
   const notApplied = Boolean(loadError && /not been applied/.test(loadError));
   const load = refresh;
@@ -104,8 +124,8 @@ export default function CostCodesScreen() {
       <div>
         <h1 className="text-xl font-bold text-slate-950">Cost Tracking</h1>
         <p className="text-sm text-slate-600">
-          Your cost code tree. Add codes under codes to build the breakdown — labor, material,
-          equipment, subcontract. Budgets, actuals, and projections build on this tree next.
+          Your cost code tree, actual transactions, and budgets with variance. Add codes under
+          codes to build the breakdown — labor, material, equipment, subcontract.
         </p>
       </div>
 
@@ -227,6 +247,9 @@ export default function CostCodesScreen() {
           ))}
         </ul>
       </div>
+
+      <CostTransactionsSection costCodes={costCodes || []} projects={projects} />
+      <CostBudgetsSection costCodes={costCodes || []} projects={projects} />
     </div>
   );
 }

@@ -7,8 +7,19 @@
 - Cycle prevention is a DB trigger (ancestor walk), not only API validation.
 - RLS forced; policy `has_workspace_access(owner_id)` for authenticated;
   anon/public revoked explicitly (default privileges grant broadly here).
-- No dollar figures in slice 1. Transactions/budgets/rates carry money in
-  later slices; production migration for any of them needs Jason's word.
-- Work Package Builder stays cost book of record for packages; Cost Tracking
-  transactions will FK to it (exact target settled in the transactions slice
-  against the live schema).
+- `cost_transactions`: project + cost code required, work package optional;
+  composite FKs (owner_id, project_id) -> forge_projects,
+  (owner_id, cost_code_id) -> cost_codes, (owner_id, work_package_id) ->
+  forge_work_packages, all ON DELETE RESTRICT (cross-owner refs impossible).
+  Negative amount = credit; quantity/man-hours >= 0; tags text[];
+  attachments jsonb metadata array. Production migration needs Jason's word.
+- `cost_budget_lines`: one line per owner+project+cost code+work package
+  (unique index coalesces null work package). Budget amount/quantity/hours
+  >= 0. Variance computed in domain: a line with no work package covers all
+  transactions for that project+code; variance % null when budget is zero.
+- `cost_budget_revisions`: append-only history written by DB trigger on
+  budget insert/update (old/new jsonb, actor from updated_by/created_by,
+  reason from revision_reason). Authenticated gets select+insert only —
+  no update/delete grant or policy. Deleting a budget line cascades its
+  revisions. Work-package picker is an optional ID field until an
+  owner-wide package list endpoint exists (list route is project-scoped).

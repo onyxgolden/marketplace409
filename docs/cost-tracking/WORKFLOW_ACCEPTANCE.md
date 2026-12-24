@@ -13,3 +13,15 @@
 6. 360px: single column, 44px targets, no horizontal table.
 7. Before the migration is applied, the screen shows the not-applied banner
    instead of erroring.
+
+## Transactions + budgets (Dec 24, stacked on #897)
+
+8. Owner records a transaction (project + cost code + date + amount);
+   plain-words "Saved $… cost transaction…" confirmation; edit/delete work.
+9. Owner adds a budget for project+cost code; the list shows budget, actual
+   summed from transactions, and variance $ and % (blank % at zero budget).
+10. Editing the budget with a reason appends History (old → new, reason);
+    history cannot be edited or deleted from the app.
+11. A second budget for the same project+code+package is refused (409).
+12. Co-owner sees the same rows; stranger/anon see nothing; a project/code/
+    package with cost history cannot be deleted underneath it.
