@@ -1,0 +1,69 @@
+{
+  "schemaVersion": "1.0",
+  "sessionId": "forge-session-20261203-083051281",
+  "sessionDate": "2026-12-03",
+  "phase": {
+    "identifier": "REVIEW_REQUIRED",
+    "title": "REVIEW_REQUIRED",
+    "status": "incomplete"
+  },
+  "objective": {
+    "startingObjective": "REVIEW_REQUIRED",
+    "endingObjective": "REVIEW_REQUIRED"
+  },
+  "repository": {
+    "head": "958bced3ac992d3acaaca0b5443467c42eb39b6a",
+    "originMain": "958bced3ac992d3acaaca0b5443467c42eb39b6a",
+    "branch": "main",
+    "workingTreeClean": true,
+    "implementationCommit": null,
+    "governanceCommit": null
+  },
+  "work": {
+    "delivered": [],
+    "modifiedFiles": [],
+    "knownWarnings": []
+  },
+  "validation": {
+    "focusedTests": {
+      "status": "passing",
+      "command": "npx vitest run scripts/governance/__tests__/collectSessionEvidence.test.mjs",
+      "summary": "RUN  v4.1.9 /home/runner/work/marketplace409/marketplace409\n\n ✓ scripts/governance/__tests__/collectSessionEvidence.test.mjs (11 tests) 899ms\n\n Test Files  1 passed (1)\n      Tests  11 passed (11)\n   Start at  08:30:49\n   Duration  1.05s (transform 27ms, setup 19ms, import 22ms, tests 899ms, environment 0ms)"
+    },
+    "fullTests": {
+      "status": "not-run",
+      "command": null,
+      "summary": null
+    },
+    "productionBuild": {
+      "status": "not-run",
+      "command": null,
+      "summary": null
+    }
+  },
+  "completion": {
+    "workComplete": false,
+    "supportedByEvidence": false,
+    "incompleteReason": "The repository evidence collector does not infer session completion. Human review is required."
+  },
+  "nextSession": {
+    "objective": "REVIEW_REQUIRED",
+    "startingInspection": "REVIEW_REQUIRED"
+  },
+  "evidence": {
+    "capturedAt": "2026-12-03T08:30:51.281Z",
+    "latestCommit": {
+      "hash": "958bced3ac992d3acaaca0b5443467c42eb39b6a",
+      "subject": "Capture: owned Windows process lifecycle (Job Object) for PPTX slice 3 (#874)",
+      "committedAt": "2026-12-02T22:22:29-06:00"
+    },
+    "headMatchesOriginMain": true,
+    "gitStatus": [],
+    "selectedValidationArtifact": {
+      "path": "governance/validation/forge-validation-20261203-083049.json",
+      "validationId": "forge-validation-20261203-083049",
+      "completedAt": "2026-12-03T08:30:51.093Z",
+      "repositoryHead": "958bced3ac992d3acaaca0b5443467c42eb39b6a"
+    }
+  }
+}
