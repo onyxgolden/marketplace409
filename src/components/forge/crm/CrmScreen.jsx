@@ -1,15 +1,19 @@
 "use client";
 
-// FORGE CRM slices 1-2 -- contacts + companies + deals/pipeline (/forge/crm).
-// 360px-usable, 44px touch targets, plain-words save/delete confirmations.
-// Everything is editable incl. delete; deleting a company keeps its people
-// and deals (links cleared). Pipeline: stage columns on wide screens, stage
-// picker + grouped list at 360px; move via select/buttons. Activities/tasks
-// and tags/import/linkage are later slices.
+// FORGE CRM slices 1-3 -- contacts + companies + deals + activities/tasks
+// (/forge/crm). 360px-usable, 44px touch targets, plain-words confirmations.
+// Everything is editable incl. delete; deleting a company keeps its people,
+// deals, and history (links cleared). Pipeline: stage columns wide, stage
+// picker + grouped list at 360px. One activity timeline (call/email/meeting/
+// note/task) with per-record history, a tasks view (overdue/today/upcoming/
+// completed), and last-contacted (latest call/email/meeting) on contacts and
+// companies. Tags/import/linkage are slice 4.
 
 import { useState } from "react";
 import { useStaleWhileRevalidate } from "@/hooks/useStaleWhileRevalidate";
 import {
+  ACTIVITY_TYPES,
+  ACTIVITY_TYPE_LABELS,
   COMPANY_KINDS,
   COMPANY_KIND_LABELS,
   CONTACT_RELATIONSHIPS,
@@ -17,11 +21,13 @@ import {
   DEAL_STAGES,
   DEAL_STAGE_LABELS,
   contactDisplayName,
+  filterActivities,
   filterCompanies,
   filterContacts,
   filterDeals,
   formatMoney,
   pipelineTotals,
+  taskBuckets,
 } from "@/domains/crm/crm";
 
 const TOUCH_TARGET_PX = 44;
@@ -34,6 +40,36 @@ const EMPTY_DEAL = {
   title: "", stage: "lead", value: "", probability: "", expectedClose: "",
   companyId: "", contactId: "", notes: "",
 };
+const EMPTY_ACTIVITY = {
+  type: "note", subject: "", body: "", contactId: "", companyId: "",
+  dealId: "", occurredAt: "", dueAt: "",
+};
+
+function toLocalInput(iso) {
+  if (!iso) return "";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "";
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}` +
+    `T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+function formatWhen(iso) {
+  if (!iso) return "";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "";
+  return date.toLocaleString("en-US", {
+    month: "short", day: "numeric", year: "numeric",
+    hour: "numeric", minute: "2-digit",
+  });
+}
+function formatDay(iso) {
+  if (!iso) return "";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "";
+  return date.toLocaleDateString("en-US", {
+    month: "short", day: "numeric", year: "numeric",
+  });
+}
 
 async function api(path, options = {}) {
   const response = await fetch(path, {
@@ -57,6 +93,9 @@ export default function CrmScreen() {
   const [dealForm, setDealForm] = useState(EMPTY_DEAL);
   const [editingDealId, setEditingDealId] = useState(null);
   const [stageFilter, setStageFilter] = useState("all");
+  const [activityForm, setActivityForm] = useState(EMPTY_ACTIVITY);
+  const [editingActivityId, setEditingActivityId] = useState(null);
+  const [historyKey, setHistoryKey] = useState(null);
 
   const companiesQuery = useStaleWhileRevalidate(
     "crm:companies",
@@ -73,9 +112,20 @@ export default function CrmScreen() {
     () => api("/api/forge/crm/deals"),
     { ttlMs: 10_000 },
   );
+  const activitiesQuery = useStaleWhileRevalidate(
+    "crm:activities",
+    () => api("/api/forge/crm/activities"),
+    { ttlMs: 10_000 },
+  );
   const companies = companiesQuery.data ? companiesQuery.data.companies || [] : null;
   const contacts = contactsQuery.data ? contactsQuery.data.contacts || [] : null;
   const deals = dealsQuery.data ? dealsQuery.data.deals || [] : null;
+  const activities = activitiesQuery.data ? activitiesQuery.data.activities || [] : null;
+  // Activities failing (e.g. slice 3 migration not applied yet) must not
+  // break contacts/companies/deals -- it is reported in its own tabs.
+  const activityError = activitiesQuery.error
+    ? (activitiesQuery.error.message || String(activitiesQuery.error))
+    : null;
   const loadError =
     (companiesQuery.error && (companiesQuery.error.message || String(companiesQuery.error))) ||
     (contactsQuery.error && (contactsQuery.error.message || String(contactsQuery.error))) ||
@@ -84,7 +134,10 @@ export default function CrmScreen() {
   const notApplied = Boolean(loadError && /not been applied/.test(loadError));
 
   async function reload() {
-    await Promise.all([companiesQuery.refresh(), contactsQuery.refresh(), dealsQuery.refresh()]);
+    await Promise.all([
+      companiesQuery.refresh(), contactsQuery.refresh(),
+      dealsQuery.refresh(), activitiesQuery.refresh(),
+    ]);
   }
 
   function resetCompanyForm() {
@@ -98,6 +151,10 @@ export default function CrmScreen() {
   function resetDealForm() {
     setEditingDealId(null);
     setDealForm(EMPTY_DEAL);
+  }
+  function resetActivityForm() {
+    setEditingActivityId(null);
+    setActivityForm(EMPTY_ACTIVITY);
   }
 
   function startEditCompany(company) {
@@ -273,6 +330,96 @@ export default function CrmScreen() {
     }
   }
 
+  function startEditActivity(activity) {
+    setEditingActivityId(activity.id);
+    setActivityForm({
+      type: activity.type, subject: activity.subject, body: activity.body || "",
+      contactId: activity.contact_id || "", companyId: activity.company_id || "",
+      dealId: activity.deal_id || "",
+      occurredAt: toLocalInput(activity.occurred_at),
+      dueAt: toLocalInput(activity.due_at),
+    });
+    setNotice(null);
+    setTab("activity");
+  }
+
+  function logFor(links) {
+    setEditingActivityId(null);
+    setActivityForm({ ...EMPTY_ACTIVITY, ...links });
+    setNotice(null);
+    setTab("activity");
+  }
+
+  async function submitActivity(event) {
+    event.preventDefault();
+    setBusy(true);
+    setNotice(null);
+    try {
+      const isTask = activityForm.type === "task";
+      const payload = {
+        type: activityForm.type,
+        subject: activityForm.subject,
+        body: activityForm.body,
+        contactId: activityForm.contactId || null,
+        companyId: activityForm.companyId || null,
+        dealId: activityForm.dealId || null,
+        occurredAt: !isTask && activityForm.occurredAt
+          ? new Date(activityForm.occurredAt).toISOString() : undefined,
+        dueAt: isTask && activityForm.dueAt
+          ? new Date(activityForm.dueAt).toISOString() : undefined,
+      };
+      const body = editingActivityId
+        ? await api(`/api/forge/crm/activities/${editingActivityId}`, {
+            method: "PATCH", body: JSON.stringify(payload),
+          })
+        : await api("/api/forge/crm/activities", {
+            method: "POST", body: JSON.stringify(payload),
+          });
+      setNotice(body.message || "Saved.");
+      resetActivityForm();
+      await reload();
+    } catch (error) {
+      setNotice(error.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function toggleTaskComplete(activity) {
+    setBusy(true);
+    setNotice(null);
+    try {
+      const body = await api(`/api/forge/crm/activities/${activity.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ completed: !activity.completed_at }),
+      });
+      setNotice(body.message || "Saved.");
+      await reload();
+    } catch (error) {
+      setNotice(error.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function deleteActivity(activity) {
+    if (!window.confirm(
+      `Delete ${ACTIVITY_TYPE_LABELS[activity.type].toLowerCase()} ${activity.subject}?`,
+    )) return;
+    setBusy(true);
+    setNotice(null);
+    try {
+      const body = await api(`/api/forge/crm/activities/${activity.id}`, { method: "DELETE" });
+      setNotice(body.message || "Deleted.");
+      if (editingActivityId === activity.id) resetActivityForm();
+      await reload();
+    } catch (error) {
+      setNotice(error.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   const inputClass = "w-full rounded-lg border border-slate-300 px-3 py-2 text-base";
   const labelClass = "block text-sm font-bold text-slate-700";
   function renderDealCard(deal) {
@@ -315,8 +462,87 @@ export default function CrmScreen() {
             style={{ minHeight: TOUCH_TARGET_PX }}>
             Delete
           </button>
+          {historyButtons(`deal:${deal.id}`, {
+            dealId: deal.id, companyId: deal.company_id || "",
+            contactId: deal.contact_id || "",
+          })}
+        </div>
+        {renderHistory(`deal:${deal.id}`, { dealId: deal.id })}
+      </li>
+    );
+  }
+
+  function renderActivityCard(activity) {
+    const isTask = activity.type === "task";
+    const links = [activity.contactName, activity.companyName, activity.dealTitle]
+      .filter(Boolean).join(" · ");
+    return (
+      <li key={activity.id} className="flex flex-col gap-1 rounded-lg border border-slate-200 bg-white p-3">
+        <div className="break-words font-bold text-slate-950">
+          {ACTIVITY_TYPE_LABELS[activity.type]}: {activity.subject}
+          {isTask && activity.completed_at ? " (done)" : ""}
+        </div>
+        <div className="break-words text-xs text-slate-500">
+          {isTask
+            ? `Due ${formatWhen(activity.due_at)}${activity.completed_at ? ` · done ${formatWhen(activity.completed_at)}` : ""}`
+            : formatWhen(activity.occurred_at)}
+          {links ? ` · ${links}` : ""}
+        </div>
+        {activity.body && (
+          <div className="break-words text-sm text-slate-700">{activity.body}</div>
+        )}
+        <div className="flex flex-wrap gap-2">
+          {isTask && (
+            <button type="button" onClick={() => toggleTaskComplete(activity)} disabled={busy}
+              className="rounded-lg bg-slate-950 px-3 text-sm font-bold text-white"
+              style={{ minHeight: TOUCH_TARGET_PX }}>
+              {activity.completed_at ? "Reopen" : "Complete"}
+            </button>
+          )}
+          <button type="button" onClick={() => startEditActivity(activity)} disabled={busy}
+            className="rounded-lg border border-slate-300 px-3 text-sm font-bold"
+            style={{ minHeight: TOUCH_TARGET_PX }}>
+            Edit
+          </button>
+          <button type="button" onClick={() => deleteActivity(activity)} disabled={busy}
+            className="rounded-lg border border-red-300 px-3 text-sm font-bold text-red-700"
+            style={{ minHeight: TOUCH_TARGET_PX }}>
+            Delete
+          </button>
         </div>
       </li>
+    );
+  }
+
+  function renderHistory(key, filter) {
+    if (historyKey !== key) return null;
+    const rows = filterActivities(activities || [], filter);
+    return (
+      <div className="w-full rounded-lg bg-slate-50 p-2">
+        {activityError
+          ? <p className="text-sm text-slate-600">{activityError}</p>
+          : rows.length === 0
+            ? <p className="text-sm text-slate-600">No history yet.</p>
+            : <ul className="flex flex-col gap-2">{rows.map(renderActivityCard)}</ul>}
+      </div>
+    );
+  }
+
+  function historyButtons(key, links) {
+    return (
+      <>
+        <button type="button" disabled={busy}
+          onClick={() => setHistoryKey(historyKey === key ? null : key)}
+          className="rounded-lg border border-slate-300 px-3 text-sm font-bold"
+          style={{ minHeight: TOUCH_TARGET_PX }}>
+          History
+        </button>
+        <button type="button" disabled={busy} onClick={() => logFor(links)}
+          className="rounded-lg border border-slate-300 px-3 text-sm font-bold"
+          style={{ minHeight: TOUCH_TARGET_PX }}>
+          Log activity
+        </button>
+      </>
     );
   }
 
@@ -324,14 +550,16 @@ export default function CrmScreen() {
   const visibleContacts = filterContacts(contacts || [], search);
   const visibleDeals = filterDeals(deals || [], search);
   const totals = pipelineTotals(deals || []);
+  const visibleActivities = filterActivities(activities || [], { query: search });
+  const buckets = taskBuckets(visibleActivities);
 
   return (
     <div className="mx-auto flex w-full max-w-6xl flex-col gap-4 p-3 sm:p-4" data-crm-screen>
       <div>
         <h1 className="text-xl font-bold text-slate-950">CRM</h1>
         <p className="text-sm text-slate-600">
-          Your people, companies, and deals — CPAs and professionals first, plus
-          tenants, owners, vendors, and prospects.
+          Your people, companies, deals, and follow-ups — CPAs and professionals
+          first, plus tenants, owners, vendors, and prospects.
         </p>
       </div>
 
@@ -359,6 +587,8 @@ export default function CrmScreen() {
           ["contacts", "Contacts"],
           ["companies", "Companies"],
           ["deals", "Deals"],
+          ["activity", "Activity"],
+          ["tasks", "Tasks"],
         ].map(([value, label]) => (
           <button
             key={value}
@@ -485,8 +715,11 @@ export default function CrmScreen() {
                       {company.contactCount ? ` · ${company.contactCount} contact${company.contactCount === 1 ? "" : "s"}` : ""}
                       {company.email ? ` · ${company.email}` : ""}
                       {company.phone ? ` · ${company.phone}` : ""}
+                      {company.lastContactedAt
+                        ? ` · last contacted ${formatDay(company.lastContactedAt)}` : ""}
                     </div>
                   </div>
+                  {historyButtons(`company:${company.id}`, { companyId: company.id })}
                   <button type="button" onClick={() => startEditCompany(company)} disabled={busy}
                     className="rounded-lg border border-slate-300 px-3 text-sm font-bold"
                     style={{ minHeight: TOUCH_TARGET_PX }}>
@@ -497,6 +730,7 @@ export default function CrmScreen() {
                     style={{ minHeight: TOUCH_TARGET_PX }}>
                     Delete
                   </button>
+                  {renderHistory(`company:${company.id}`, { companyId: company.id })}
                 </li>
               ))}
             </ul>
@@ -608,8 +842,13 @@ export default function CrmScreen() {
                       {contact.title ? ` · ${contact.title}` : ""}
                       {contact.email ? ` · ${contact.email}` : ""}
                       {contact.phone ? ` · ${contact.phone}` : ""}
+                      {contact.lastContactedAt
+                        ? ` · last contacted ${formatDay(contact.lastContactedAt)}` : ""}
                     </div>
                   </div>
+                  {historyButtons(`contact:${contact.id}`, {
+                    contactId: contact.id, companyId: contact.company_id || "",
+                  })}
                   <button type="button" onClick={() => startEditContact(contact)} disabled={busy}
                     className="rounded-lg border border-slate-300 px-3 text-sm font-bold"
                     style={{ minHeight: TOUCH_TARGET_PX }}>
@@ -620,6 +859,7 @@ export default function CrmScreen() {
                     style={{ minHeight: TOUCH_TARGET_PX }}>
                     Delete
                   </button>
+                  {renderHistory(`contact:${contact.id}`, { contactId: contact.id })}
                 </li>
               ))}
             </ul>
@@ -778,6 +1018,163 @@ export default function CrmScreen() {
               );
             })}
           </div>
+        </>
+      )}
+
+      {tab === "activity" && (
+        <>
+          {activityError && (
+            <div className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm font-bold text-amber-900">
+              {activityError}
+            </div>
+          )}
+          <form onSubmit={submitActivity} className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white p-4">
+            <h2 className="text-base font-bold text-slate-950">
+              {editingActivityId ? "Edit activity" : "Log an activity or task"}
+            </h2>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <label className={labelClass}>
+                Type
+                <select className={inputClass} value={activityForm.type}
+                  onChange={(event) => setActivityForm({ ...activityForm, type: event.target.value })}
+                  style={{ minHeight: TOUCH_TARGET_PX }}>
+                  {ACTIVITY_TYPES.map((type) => (
+                    <option key={type} value={type}>{ACTIVITY_TYPE_LABELS[type]}</option>
+                  ))}
+                </select>
+              </label>
+              <label className={labelClass}>
+                Subject
+                <input className={inputClass} value={activityForm.subject} required maxLength={200}
+                  onChange={(event) => setActivityForm({ ...activityForm, subject: event.target.value })}
+                  placeholder={activityForm.type === "task" ? "Call Jane about Q1 taxes" : "Intro call"}
+                  style={{ minHeight: TOUCH_TARGET_PX }} />
+              </label>
+              {activityForm.type === "task" ? (
+                <label className={labelClass}>
+                  Due
+                  <input className={inputClass} value={activityForm.dueAt} type="datetime-local" required
+                    onChange={(event) => setActivityForm({ ...activityForm, dueAt: event.target.value })}
+                    style={{ minHeight: TOUCH_TARGET_PX }} />
+                </label>
+              ) : (
+                <label className={labelClass}>
+                  When (blank = now)
+                  <input className={inputClass} value={activityForm.occurredAt} type="datetime-local"
+                    onChange={(event) => setActivityForm({ ...activityForm, occurredAt: event.target.value })}
+                    style={{ minHeight: TOUCH_TARGET_PX }} />
+                </label>
+              )}
+              <label className={labelClass}>
+                Contact (optional)
+                <select className={inputClass} value={activityForm.contactId}
+                  onChange={(event) => setActivityForm({ ...activityForm, contactId: event.target.value })}
+                  style={{ minHeight: TOUCH_TARGET_PX }}>
+                  <option value="">No contact</option>
+                  {(contacts || []).map((contact) => (
+                    <option key={contact.id} value={contact.id}>{contactDisplayName(contact)}</option>
+                  ))}
+                </select>
+              </label>
+              <label className={labelClass}>
+                Company (optional)
+                <select className={inputClass} value={activityForm.companyId}
+                  onChange={(event) => setActivityForm({ ...activityForm, companyId: event.target.value })}
+                  style={{ minHeight: TOUCH_TARGET_PX }}>
+                  <option value="">No company</option>
+                  {(companies || []).map((company) => (
+                    <option key={company.id} value={company.id}>{company.name}</option>
+                  ))}
+                </select>
+              </label>
+              <label className={labelClass}>
+                Deal (optional)
+                <select className={inputClass} value={activityForm.dealId}
+                  onChange={(event) => setActivityForm({ ...activityForm, dealId: event.target.value })}
+                  style={{ minHeight: TOUCH_TARGET_PX }}>
+                  <option value="">No deal</option>
+                  {(deals || []).map((deal) => (
+                    <option key={deal.id} value={deal.id}>{deal.title}</option>
+                  ))}
+                </select>
+              </label>
+              <label className={labelClass}>
+                Details (optional)
+                <input className={inputClass} value={activityForm.body}
+                  onChange={(event) => setActivityForm({ ...activityForm, body: event.target.value })}
+                  style={{ minHeight: TOUCH_TARGET_PX }} />
+              </label>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <button type="submit" disabled={busy}
+                className="rounded-lg bg-slate-950 px-4 font-bold text-white disabled:opacity-50"
+                style={{ minHeight: TOUCH_TARGET_PX }}>
+                {editingActivityId ? "Save changes" : activityForm.type === "task" ? "Add task" : "Log activity"}
+              </button>
+              {editingActivityId && (
+                <button type="button" onClick={resetActivityForm} disabled={busy}
+                  className="rounded-lg border border-slate-300 px-4 font-bold"
+                  style={{ minHeight: TOUCH_TARGET_PX }}>
+                  Cancel edit
+                </button>
+              )}
+            </div>
+          </form>
+
+          <div className="rounded-xl border border-slate-200 bg-white p-4">
+            <h2 className="mb-2 text-base font-bold text-slate-950">Timeline</h2>
+            {activities === null && !activityError && (
+              <p className="text-sm text-slate-600">Loading activity…</p>
+            )}
+            {activities !== null && visibleActivities.length === 0 && (
+              <p className="text-sm text-slate-600">
+                {search
+                  ? "No activity matches that search."
+                  : "No activity yet. Log your first call, note, or follow-up task above."}
+              </p>
+            )}
+            <ul className="flex flex-col gap-2">
+              {visibleActivities.map(renderActivityCard)}
+            </ul>
+          </div>
+        </>
+      )}
+
+      {tab === "tasks" && (
+        <>
+          {activityError && (
+            <div className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm font-bold text-amber-900">
+              {activityError}
+            </div>
+          )}
+          <div className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-white p-4 text-sm text-slate-700">
+            <span>
+              <strong>{buckets.overdue.length} overdue</strong>
+              {" · "}{buckets.today.length} today
+              {" · "}{buckets.upcoming.length} upcoming
+            </span>
+            <button type="button" disabled={busy}
+              onClick={() => logFor({ type: "task" })}
+              className="rounded-lg bg-slate-950 px-4 font-bold text-white"
+              style={{ minHeight: TOUCH_TARGET_PX }}>
+              Add task
+            </button>
+          </div>
+          {[
+            ["overdue", "Overdue"],
+            ["today", "Today"],
+            ["upcoming", "Upcoming"],
+            ["completed", "Completed"],
+          ].map(([key, label]) => (
+            <div key={key} className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+              <h3 className="mb-2 text-sm font-bold text-slate-950">
+                {label} · {buckets[key].length}
+              </h3>
+              {buckets[key].length === 0
+                ? <p className="text-sm text-slate-500">No tasks here.</p>
+                : <ul className="flex flex-col gap-2">{buckets[key].map(renderActivityCard)}</ul>}
+            </div>
+          ))}
         </>
       )}
 

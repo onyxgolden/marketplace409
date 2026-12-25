@@ -10,8 +10,8 @@ Rental. Owner login (Jason + Brandy) is never subscription-gated.
 | companies | crm_companies | 1 (built) |
 | contacts | crm_contacts | 1 (built) |
 | deals | crm_deals (pipeline/Kanban) | 2 (built) |
-| contactNotes + dealNotes | crm_activities (one timeline) | 3 |
-| tasks | crm_tasks | 3 |
+| contactNotes + dealNotes | crm_activities (one timeline) | 3 (built) |
+| tasks | crm_activities type=task (due_at + completed_at) | 3 (built) |
 | tags | crm_tags + link | 4 |
 | sales (users) | FORGE auth/workspace members | already exists |
 | import | CSV import, preview + duplicate guard | 4 |

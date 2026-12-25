@@ -450,3 +450,203 @@ export function formatMoney(amount) {
     maximumFractionDigits: value % 1 === 0 ? 0 : 2,
   });
 }
+
+// ---------------------------------------------------------------------------
+// Slice 3 -- activities / tasks / one timeline.
+//
+// One table, five types. Logged activities (call/email/meeting/note) carry
+// occurred_at; a task carries due_at + completed_at (null = open) instead.
+// The DB checks enforce the same pairing. Links to contact/company/deal are
+// all optional and an activity may be unlinked; deleting a linked record
+// clears the link, history survives (SET NULL, flagged for cross-review).
+//
+// Last contacted = latest call/email/meeting occurred_at. Notes are not
+// contact and tasks are intentions, so neither counts (flagged).
+//
+// Task buckets, by the caller's local calendar: overdue = open and
+// due_at < now; today = open, due later today; upcoming = open, due after
+// today; completed = completed_at set (any due date).
+
+export const ACTIVITY_TYPES = ["call", "email", "meeting", "note", "task"];
+
+export const ACTIVITY_TYPE_LABELS = {
+  call: "Call",
+  email: "Email",
+  meeting: "Meeting",
+  note: "Note",
+  task: "Task",
+};
+
+export const CONTACT_ACTIVITY_TYPES = ["call", "email", "meeting"];
+
+function optionalDateTime(body, camel, snake, label, errors, value) {
+  if (!(camel in body) && !(snake in body)) return;
+  const raw = body[camel] ?? body[snake] ?? null;
+  if (raw === null || raw === "") {
+    value[snake] = null;
+    return;
+  }
+  const parsed = typeof raw === "string" ? Date.parse(raw) : NaN;
+  if (Number.isNaN(parsed)) {
+    errors[camel] = `${label} must be a date and time, or blank.`;
+  } else {
+    value[snake] = new Date(parsed).toISOString();
+  }
+}
+
+export function validateActivityInput(input, { partial = false } = {}) {
+  const errors = {};
+  const value = {};
+  const body = input && typeof input === "object" ? input : {};
+
+  if (!partial || "type" in body) {
+    const type = body.type ?? "note";
+    if (!ACTIVITY_TYPES.includes(type)) {
+      errors.type = `Type must be one of: ${ACTIVITY_TYPES.join(", ")}.`;
+    } else {
+      value.type = type;
+    }
+  }
+  if (!partial || "subject" in body) {
+    const subject = trimmed(body.subject);
+    if (!subject) errors.subject = "A subject is required.";
+    else if (subject.length > 200) errors.subject = "Subject is too long (200 characters max).";
+    else value.subject = subject;
+  }
+  optionalText(body, "body", "body", 4000, "Details", errors, value);
+  optionalId(body, "contactId", "contact_id", "Contact", errors, value, partial);
+  optionalId(body, "companyId", "company_id", "Company", errors, value, partial);
+  optionalId(body, "dealId", "deal_id", "Deal", errors, value, partial);
+  optionalDateTime(body, "occurredAt", "occurred_at", "When it happened", errors, value);
+  optionalDateTime(body, "dueAt", "due_at", "Due", errors, value);
+  if ("completed" in body) {
+    if (typeof body.completed !== "boolean") {
+      errors.completed = "Completed must be true or false.";
+    } else {
+      value.completed = body.completed;
+    }
+  }
+
+  // Cross-field pairing, enforced here when the type is known from the
+  // payload (create, or a PATCH that names a type). A PATCH that only moves
+  // a date is merged against the stored row by the API, which re-checks.
+  const type = value.type;
+  if (type === "task") {
+    if (value.occurred_at) errors.occurredAt = "A task has a due date, not a happened date.";
+    if (!partial && !value.due_at) errors.dueAt = "A task needs a due date.";
+  } else if (type) {
+    if (value.due_at) errors.dueAt = "Only a task has a due date.";
+    if (value.completed) errors.completed = "Only a task can be completed.";
+  }
+
+  return { ok: Object.keys(errors).length === 0, errors, value };
+}
+
+// The instant a timeline row sorts by: when it happened, else when the
+// task is/was due.
+export function activityTime(activity) {
+  return activity.occurred_at || activity.due_at || activity.created_at || null;
+}
+
+// Newest first; ties broken by created_at then id so ordering is stable
+// and never depends on input order.
+export function sortTimeline(activities) {
+  return [...activities].sort((a, b) => {
+    const byTime = String(activityTime(b) || "").localeCompare(String(activityTime(a) || ""));
+    if (byTime) return byTime;
+    const byCreated = String(b.created_at || "").localeCompare(String(a.created_at || ""));
+    if (byCreated) return byCreated;
+    return String(b.id).localeCompare(String(a.id));
+  });
+}
+
+// Activities carrying company/contact/deal names (null when unlinked or not
+// in the set -- never invented), in timeline order.
+export function withActivityLinks(activities, companies, contacts, deals) {
+  const companyById = new Map(companies.map((company) => [company.id, company.name]));
+  const contactById = new Map(
+    contacts.map((contact) => [contact.id, contactDisplayName(contact)]),
+  );
+  const dealById = new Map(deals.map((deal) => [deal.id, deal.title]));
+  return sortTimeline(activities).map((activity) => ({
+    ...activity,
+    companyName: activity.company_id ? companyById.get(activity.company_id) || null : null,
+    contactName: activity.contact_id ? contactById.get(activity.contact_id) || null : null,
+    dealTitle: activity.deal_id ? dealById.get(activity.deal_id) || null : null,
+  }));
+}
+
+export function filterActivities(activities, { contactId, companyId, dealId, query } = {}) {
+  let result = activities;
+  if (contactId) result = result.filter((activity) => activity.contact_id === contactId);
+  if (companyId) result = result.filter((activity) => activity.company_id === companyId);
+  if (dealId) result = result.filter((activity) => activity.deal_id === dealId);
+  const q = trimmed(query).toLowerCase();
+  if (q) {
+    result = result.filter((activity) =>
+      [
+        activity.subject,
+        activity.body,
+        activity.companyName,
+        activity.contactName,
+        activity.dealTitle,
+        ACTIVITY_TYPE_LABELS[activity.type],
+      ]
+        .filter(Boolean)
+        .some((field) => String(field).toLowerCase().includes(q)),
+    );
+  }
+  return result;
+}
+
+// Latest call/email/meeting per linked id, keyed by that id. keyField is
+// "contact_id" or "company_id". Notes/tasks never count as contact.
+export function lastContactedBy(activities, keyField) {
+  const latest = new Map();
+  for (const activity of activities) {
+    if (!CONTACT_ACTIVITY_TYPES.includes(activity.type)) continue;
+    const key = activity[keyField];
+    if (!key || !activity.occurred_at) continue;
+    const current = latest.get(key);
+    if (!current || activity.occurred_at > current) latest.set(key, activity.occurred_at);
+  }
+  return latest;
+}
+
+export function isOpenTask(activity) {
+  return activity.type === "task" && !activity.completed_at;
+}
+
+export function isOverdueTask(activity, now) {
+  return isOpenTask(activity) && activity.due_at && new Date(activity.due_at) < new Date(now);
+}
+
+// Overdue / today / upcoming / completed buckets. "Today" is the local
+// calendar day of `now` in the caller's timezone; a task due earlier today
+// is overdue (due_at < now), not today. Open buckets sort soonest due
+// first; completed sorts most recently completed first.
+export function taskBuckets(activities, now = new Date()) {
+  const nowDate = new Date(now);
+  const endOfToday = new Date(nowDate);
+  endOfToday.setHours(23, 59, 59, 999);
+  const buckets = { overdue: [], today: [], upcoming: [], completed: [] };
+  for (const activity of activities) {
+    if (activity.type !== "task") continue;
+    if (activity.completed_at) {
+      buckets.completed.push(activity);
+      continue;
+    }
+    const due = activity.due_at ? new Date(activity.due_at) : null;
+    if (!due || Number.isNaN(due.getTime())) continue;
+    if (due < nowDate) buckets.overdue.push(activity);
+    else if (due <= endOfToday) buckets.today.push(activity);
+    else buckets.upcoming.push(activity);
+  }
+  const byDueAsc = (a, b) => String(a.due_at).localeCompare(String(b.due_at));
+  buckets.overdue.sort(byDueAsc);
+  buckets.today.sort(byDueAsc);
+  buckets.upcoming.sort(byDueAsc);
+  buckets.completed.sort((a, b) =>
+    String(b.completed_at).localeCompare(String(a.completed_at)));
+  return buckets;
+}

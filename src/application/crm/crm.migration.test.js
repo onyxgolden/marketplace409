@@ -63,6 +63,14 @@ function migrationSql() {
   );
 }
 
+function activitiesMigrationSql() {
+  return readFileSync(
+    join(HERE, "..", "..", "..", "supabase", "migrations",
+      "20261225110000_forge_crm_activities.sql"),
+    "utf8",
+  );
+}
+
 function dealsMigrationSql() {
   return readFileSync(
     join(HERE, "..", "..", "..", "supabase", "migrations",
@@ -77,6 +85,7 @@ beforeEach(async () => {
   await db.exec(PREREQ_SQL);
   await db.exec(migrationSql());
   await db.exec(dealsMigrationSql());
+  await db.exec(activitiesMigrationSql());
 }, 60000);
 afterEach(async () => {
   await db.close();
@@ -253,6 +262,142 @@ describe("crm deals migration (slice 2)", () => {
     await db.exec("set role anon;");
     try {
       await expect(db.query("select * from crm_deals")).rejects.toThrow();
+    } finally {
+      await db.exec("reset role;");
+    }
+  });
+});
+
+const insertActivity = (owner, id, extra = "") =>
+  `insert into crm_activities (owner_id, id, subject ${extra ? `, ${extra.split("=")[0]}` : ""})
+   values ('${owner}', '${id}', 'Intro call' ${extra ? `, ${extra.split("=").slice(1).join("=")}` : ""})`;
+
+describe("crm activities migration (slice 3)", () => {
+  it60("stores logged activities and tasks, linked or fully unlinked", async () => {
+    await asUser(OWNER_A, insertCompany(OWNER_A, "co_a"));
+    await asUser(OWNER_A, insertContact(OWNER_A, "ct_a", "co_a"));
+    await asUser(OWNER_A,
+      `insert into crm_deals (owner_id, id, title) values ('${OWNER_A}', 'dl_a', 'Acme engagement')`);
+    await asUser(OWNER_A,
+      `insert into crm_activities
+         (owner_id, id, type, subject, contact_id, company_id, deal_id, occurred_at)
+       values ('${OWNER_A}', 'ac_a', 'call', 'Intro call', 'ct_a', 'co_a', 'dl_a', now())`);
+    await asUser(OWNER_A,
+      `insert into crm_activities (owner_id, id, type, subject, due_at)
+       values ('${OWNER_A}', 'ac_b', 'task', 'Follow up', now() + interval '3 days')`);
+    await asUser(OWNER_A,
+      `insert into crm_activities (owner_id, id, subject, occurred_at)
+       values ('${OWNER_A}', 'ac_c', 'General note', now())`);
+    const { rows } = await asUser(OWNER_A,
+      "select id, type, contact_id, completed_at from crm_activities order by id");
+    expect(rows).toEqual([
+      { id: "ac_a", type: "call", contact_id: "ct_a", completed_at: null },
+      { id: "ac_b", type: "task", contact_id: null, completed_at: null },
+      { id: "ac_c", type: "note", contact_id: null, completed_at: null },
+    ]);
+  });
+
+  it60("pairing checks: task needs due_at only, logged needs occurred_at only", async () => {
+    // Task without due_at, task with occurred_at, note with due_at,
+    // note completed, logged without occurred_at, bad type, blank subject.
+    await expect(asUser(OWNER_A,
+      `insert into crm_activities (owner_id, id, type, subject)
+       values ('${OWNER_A}', 'ac_a', 'task', 'X')`)).rejects.toThrow();
+    await expect(asUser(OWNER_A,
+      `insert into crm_activities (owner_id, id, type, subject, due_at, occurred_at)
+       values ('${OWNER_A}', 'ac_a', 'task', 'X', now(), now())`)).rejects.toThrow();
+    await expect(asUser(OWNER_A,
+      `insert into crm_activities (owner_id, id, type, subject, occurred_at, due_at)
+       values ('${OWNER_A}', 'ac_a', 'note', 'X', now(), now())`)).rejects.toThrow();
+    await expect(asUser(OWNER_A,
+      `insert into crm_activities (owner_id, id, type, subject, occurred_at, completed_at)
+       values ('${OWNER_A}', 'ac_a', 'note', 'X', now(), now())`)).rejects.toThrow();
+    await expect(asUser(OWNER_A, insertActivity(OWNER_A, "ac_a"))).rejects.toThrow();
+    await expect(asUser(OWNER_A,
+      `insert into crm_activities (owner_id, id, type, subject, occurred_at)
+       values ('${OWNER_A}', 'ac_a', 'sms', 'X', now())`)).rejects.toThrow();
+    await expect(asUser(OWNER_A,
+      `insert into crm_activities (owner_id, id, subject, occurred_at)
+       values ('${OWNER_A}', 'ac_a', '  ', now())`)).rejects.toThrow();
+  });
+
+  it60("task complete/reopen round-trips; converting to note without clearing is refused", async () => {
+    await asUser(OWNER_A,
+      `insert into crm_activities (owner_id, id, type, subject, due_at)
+       values ('${OWNER_A}', 'ac_a', 'task', 'Follow up', now())`);
+    await asUser(OWNER_A,
+      "update crm_activities set completed_at = now() where id = 'ac_a'");
+    let rows = (await asUser(OWNER_A,
+      "select completed_at is not null as done from crm_activities where id = 'ac_a'")).rows;
+    expect(rows[0].done).toBe(true);
+    await asUser(OWNER_A,
+      "update crm_activities set completed_at = null where id = 'ac_a'");
+    // Type change that leaves due_at behind violates the pairing.
+    await expect(asUser(OWNER_A,
+      "update crm_activities set type = 'note', occurred_at = now() where id = 'ac_a'"))
+      .rejects.toThrow();
+    await asUser(OWNER_A,
+      `update crm_activities
+         set type = 'note', occurred_at = now(), due_at = null, completed_at = null
+       where id = 'ac_a'`);
+    rows = (await asUser(OWNER_A,
+      "select type, due_at from crm_activities where id = 'ac_a'")).rows;
+    expect(rows).toEqual([{ type: "note", due_at: null }]);
+  });
+
+  it60("composite FKs: an activity cannot point at another owner's records", async () => {
+    await asUser(OWNER_B, insertCompany(OWNER_B, "co_b"));
+    await asUser(OWNER_B, insertContact(OWNER_B, "ct_b", "co_b"));
+    await asUser(OWNER_B,
+      `insert into crm_deals (owner_id, id, title) values ('${OWNER_B}', 'dl_b', 'Theirs')`);
+    for (const field of ["contact_id='ct_b'", "company_id='co_b'", "deal_id='dl_b'"]) {
+      await expect(asUser(OWNER_A,
+        `insert into crm_activities (owner_id, id, subject, occurred_at, ${field.split("=")[0]})
+         values ('${OWNER_A}', 'ac_a', 'X', now(), ${field.split("=")[1]})`)).rejects.toThrow();
+    }
+    const { rows } = await asUser(OWNER_A, "select count(*)::int as n from crm_activities");
+    expect(rows[0].n).toBe(0);
+  });
+
+  it60("deleting contact/company/deal keeps activities with links cleared", async () => {
+    await asUser(OWNER_A, insertCompany(OWNER_A, "co_a"));
+    await asUser(OWNER_A, insertContact(OWNER_A, "ct_a", "co_a"));
+    await asUser(OWNER_A,
+      `insert into crm_deals (owner_id, id, title) values ('${OWNER_A}', 'dl_a', 'Acme engagement')`);
+    await asUser(OWNER_A,
+      `insert into crm_activities
+         (owner_id, id, type, subject, contact_id, company_id, deal_id, occurred_at)
+       values ('${OWNER_A}', 'ac_a', 'meeting', 'Kickoff', 'ct_a', 'co_a', 'dl_a', now())`);
+    await asUser(OWNER_A, "delete from crm_companies where id = 'co_a'");
+    await asUser(OWNER_A, "delete from crm_contacts where id = 'ct_a'");
+    await asUser(OWNER_A, "delete from crm_deals where id = 'dl_a'");
+    const { rows } = await asUser(OWNER_A,
+      `select owner_id, contact_id, company_id, deal_id
+         from crm_activities where id = 'ac_a'`);
+    expect(rows).toEqual([{
+      owner_id: OWNER_A, contact_id: null, company_id: null, deal_id: null,
+    }]);
+    await asUser(OWNER_A, "delete from crm_activities where id = 'ac_a'");
+    const after = await asUser(OWNER_A, "select count(*)::int as n from crm_activities");
+    expect(after.rows[0].n).toBe(0);
+  });
+
+  it60("RLS: owner/co-owner see activities, stranger sees/writes nothing, anon nothing", async () => {
+    await asUser(OWNER_A,
+      `insert into crm_activities (owner_id, id, subject, occurred_at)
+       values ('${OWNER_A}', 'ac_a', 'Intro call', now())`);
+    expect((await asUser(OWNER_A, "select id from crm_activities")).rows).toHaveLength(1);
+    expect((await asUser(CO_OWNER, "select id from crm_activities")).rows).toHaveLength(1);
+    expect((await asUser(OWNER_B, "select id from crm_activities")).rows).toHaveLength(0);
+    await expect(asUser(OWNER_B,
+      `insert into crm_activities (owner_id, id, subject, occurred_at)
+       values ('${OWNER_A}', 'evil', 'X', now())`)).rejects.toThrow();
+    await asUser(OWNER_B, "update crm_activities set subject = 'Hacked'");
+    const { rows } = await asUser(OWNER_A, "select subject from crm_activities");
+    expect(rows[0].subject).toBe("Intro call");
+    await db.exec("set role anon;");
+    try {
+      await expect(db.query("select * from crm_activities")).rejects.toThrow();
     } finally {
       await db.exec("reset role;");
     }

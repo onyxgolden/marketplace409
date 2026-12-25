@@ -3,6 +3,7 @@ import { createAuthenticatedForgeApplication } from "@/lib/supabase/createAuthen
 import {
   contactDisplayName,
   filterContacts,
+  lastContactedBy,
   validateContactInput,
   withCompanyNames,
 } from "@/domains/crm/crm";
@@ -42,9 +43,27 @@ export async function GET(request) {
       if (companiesError.code === MISSING_TABLE) return notAppliedResponse();
       throw companiesError;
     }
+    // Slice 3: last contacted (latest call/email/meeting). If the
+    // activities migration is not applied yet, contacts still load with
+    // lastContactedAt null instead of failing the whole screen.
+    let lastContacted = new Map();
+    const { data: activities, error: activitiesError } = await authenticated.supabaseClient
+      .from("crm_activities")
+      .select("contact_id, type, occurred_at")
+      .eq("owner_id", authenticated.effectiveOwnerId);
+    if (activitiesError) {
+      if (activitiesError.code !== MISSING_TABLE) throw activitiesError;
+    } else {
+      lastContacted = lastContactedBy(activities || [], "contact_id");
+    }
+    const withLastContacted = withCompanyNames(contacts || [], companies || [])
+      .map((contact) => ({
+        ...contact,
+        lastContactedAt: lastContacted.get(contact.id) || null,
+      }));
     return NextResponse.json({
       success: true,
-      contacts: filterContacts(withCompanyNames(contacts || [], companies || []), query),
+      contacts: filterContacts(withLastContacted, query),
     });
   } catch (error) {
     console.error("CRM contact list error", error);

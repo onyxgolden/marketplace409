@@ -17,3 +17,14 @@
   (10/25/50/65/80/100/0); stage move resets unless supplied. Weighted =
   value x probability; open pipeline excludes won/lost. Company/contact
   delete keeps deals, links null. Migration 20261225080000 file only.
+- Activities/tasks (slice 3): one `crm_activities` timeline, type
+  call/email/meeting/note/task. Logged types carry occurred_at; tasks carry
+  due_at + completed_at (null = open) -- DB checks enforce the pairing both
+  ways, like deals.closed_at. Contact/company/deal links all nullable and an
+  activity may be fully unlinked (flagged); deleting a linked record clears
+  the link, history survives (SET NULL, flagged). Last contacted is derived
+  (latest call/email/meeting; notes/tasks excluded, flagged), never stored.
+  Task buckets: overdue = open and due_at < now, today = due later today
+  (local day), upcoming = after today, completed separate. Migration
+  20261225110000 file only. Contacts/companies still load (lastContactedAt
+  null) if the activities migration is not applied yet.

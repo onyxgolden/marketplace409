@@ -1,6 +1,11 @@
 import { NextResponse } from "next/server";
 import { createAuthenticatedForgeApplication } from "@/lib/supabase/createAuthenticatedForgeApplication";
-import { filterCompanies, validateCompanyInput, withContactCounts } from "@/domains/crm/crm";
+import {
+  filterCompanies,
+  lastContactedBy,
+  validateCompanyInput,
+  withContactCounts,
+} from "@/domains/crm/crm";
 
 // FORGE CRM slice 1 -- companies (route /forge/crm).
 // Owner-scoped by RLS (has_workspace_access); every query also filters by
@@ -42,9 +47,26 @@ export async function GET(request) {
       if (contactsError.code === MISSING_TABLE) return notAppliedResponse();
       throw contactsError;
     }
+    // Slice 3: last contacted (latest call/email/meeting); a not-yet-applied
+    // activities migration leaves it null instead of failing companies.
+    let lastContacted = new Map();
+    const { data: activities, error: activitiesError } = await authenticated.supabaseClient
+      .from("crm_activities")
+      .select("company_id, type, occurred_at")
+      .eq("owner_id", authenticated.effectiveOwnerId);
+    if (activitiesError) {
+      if (activitiesError.code !== MISSING_TABLE) throw activitiesError;
+    } else {
+      lastContacted = lastContactedBy(activities || [], "company_id");
+    }
+    const withLastContacted = withContactCounts(companies || [], contacts || [])
+      .map((company) => ({
+        ...company,
+        lastContactedAt: lastContacted.get(company.id) || null,
+      }));
     return NextResponse.json({
       success: true,
-      companies: filterCompanies(withContactCounts(companies || [], contacts || []), query),
+      companies: filterCompanies(withLastContacted, query),
     });
   } catch (error) {
     console.error("CRM company list error", error);

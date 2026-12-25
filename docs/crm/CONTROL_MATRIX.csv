@@ -11,3 +11,11 @@ Edit deal,Deals tab,PATCH /api/forge/crm/deals/[dealId],owner-scoped; links vali
 Move deal stage,Deals tab select,PATCH /api/forge/crm/deals/[dealId] {stage},probability resets to stage default unless supplied; won/lost stamps closed_at
 Delete deal,Deals tab,DELETE /api/forge/crm/deals/[dealId],removes only that deal
 Pipeline totals,Deals tab,GET /api/forge/crm/deals,per-stage + weighted; open excludes won/lost; totals ignore search
+Log activity,Activity tab + Log activity buttons,POST /api/forge/crm/activities,type enum; subject required; links own workspace or none; occurred defaults now
+Add task,Activity/Tasks tab,POST /api/forge/crm/activities {type:task},due date required; no occurred_at
+Edit activity,Activity/Tasks/History,PATCH /api/forge/crm/activities/[activityId],owner-scoped; type change re-pairs dates
+Complete/reopen task,Tasks/Activity/History,PATCH /api/forge/crm/activities/[activityId] {completed},tasks only; completed_at stamps/clears
+Delete activity,Activity/Tasks/History,DELETE /api/forge/crm/activities/[activityId],removes only that activity
+Timeline/history,Activity tab + History expanders,GET /api/forge/crm/activities?contactId/companyId/dealId,newest first; names joined
+Tasks view,Tasks tab,GET /api/forge/crm/activities?view=tasks,overdue/today/upcoming/completed buckets
+Last contacted,Contacts/Companies tabs,GET contacts/companies,latest call/email/meeting; null until activities migration applied

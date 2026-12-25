@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
   closedAtForStage,
+  filterActivities,
+  isOverdueTask,
+  lastContactedBy,
+  sortTimeline,
+  taskBuckets,
+  validateActivityInput,
+  withActivityLinks,
   contactDisplayName,
   dealWeightedValue,
   filterCompanies,
@@ -240,5 +247,125 @@ describe("deal stage/weighted/totals math", () => {
     expect(formatMoney(12000)).toBe("$12,000");
     expect(formatMoney(12000.5)).toBe("$12,000.50");
     expect(formatMoney(null)).toBe("—");
+  });
+});
+
+describe("validateActivityInput (slice 3)", () => {
+  it("normalizes a logged call and a task", () => {
+    const call = validateActivityInput({
+      type: "call", subject: " Intro call ", contactId: "ct_a",
+      occurredAt: "2026-12-20T15:00:00Z",
+    });
+    expect(call.ok).toBe(true);
+    expect(call.value).toMatchObject({
+      type: "call", subject: "Intro call", contact_id: "ct_a",
+      company_id: null, deal_id: null,
+      occurred_at: "2026-12-20T15:00:00.000Z",
+    });
+    const task = validateActivityInput({
+      type: "task", subject: "Follow up", dueAt: "2026-12-28T14:00:00Z",
+    });
+    expect(task.ok).toBe(true);
+    expect(task.value.due_at).toBe("2026-12-28T14:00:00.000Z");
+  });
+
+  it("defaults type to note and allows a fully unlinked activity", () => {
+    const { ok, value } = validateActivityInput({ subject: "General note" });
+    expect(ok).toBe(true);
+    expect(value).toMatchObject({
+      type: "note", contact_id: null, company_id: null, deal_id: null,
+    });
+  });
+
+  it("refuses pairing violations and bad input (negative controls)", () => {
+    expect(validateActivityInput({ type: "task", subject: "X" }).ok).toBe(false);
+    expect(validateActivityInput({
+      type: "task", subject: "X", dueAt: "2026-12-28T14:00:00Z",
+      occurredAt: "2026-12-20T15:00:00Z",
+    }).ok).toBe(false);
+    expect(validateActivityInput({
+      type: "note", subject: "X", dueAt: "2026-12-28T14:00:00Z",
+    }).ok).toBe(false);
+    expect(validateActivityInput({
+      type: "call", subject: "X", completed: true,
+    }).ok).toBe(false);
+    expect(validateActivityInput({ type: "sms", subject: "X" }).ok).toBe(false);
+    expect(validateActivityInput({ subject: " " }).ok).toBe(false);
+    expect(validateActivityInput({ subject: "X", occurredAt: "yesterday-ish" }).ok).toBe(false);
+    expect(validateActivityInput({ subject: "X", completed: "yes" }).ok).toBe(false);
+    expect(validateActivityInput({ subject: "X", dealId: 42 }).ok).toBe(false);
+  });
+
+  it("partial complete/reopen carries only the flag", () => {
+    expect(validateActivityInput({ completed: true }, { partial: true }).value)
+      .toEqual({ completed: true });
+    expect(validateActivityInput({ subject: "" }, { partial: true }).ok).toBe(false);
+  });
+});
+
+describe("timeline, last contacted, task buckets (slice 3)", () => {
+  const activities = [
+    { id: "a1", type: "call", subject: "Old call", contact_id: "ct_a", company_id: "co_a", deal_id: null, occurred_at: "2026-12-10T15:00:00Z", due_at: null, completed_at: null, created_at: "2026-12-10T15:00:00Z" },
+    { id: "a2", type: "note", subject: "Newer note", contact_id: "ct_a", company_id: null, deal_id: null, occurred_at: "2026-12-24T15:00:00Z", due_at: null, completed_at: null, created_at: "2026-12-24T15:00:00Z" },
+    { id: "a3", type: "meeting", subject: "Meeting", contact_id: "ct_a", company_id: "co_a", deal_id: "dl_a", occurred_at: "2026-12-20T15:00:00Z", due_at: null, completed_at: null, created_at: "2026-12-20T15:00:00Z" },
+    { id: "a4", type: "task", subject: "Future task", contact_id: "ct_a", company_id: null, deal_id: null, occurred_at: null, due_at: "2026-12-30T15:00:00Z", completed_at: null, created_at: "2026-12-21T15:00:00Z" },
+  ];
+
+  it("timeline sorts newest first across occurred/due, stable on ties", () => {
+    expect(sortTimeline(activities).map((a) => a.id)).toEqual(["a4", "a2", "a3", "a1"]);
+    const tied = [
+      { id: "b1", type: "note", occurred_at: "2026-12-20T15:00:00Z", created_at: "2026-12-20T15:00:00Z" },
+      { id: "b2", type: "note", occurred_at: "2026-12-20T15:00:00Z", created_at: "2026-12-20T16:00:00Z" },
+    ];
+    expect(sortTimeline(tied).map((a) => a.id)).toEqual(["b2", "b1"]);
+    expect(sortTimeline([...tied].reverse()).map((a) => a.id)).toEqual(["b2", "b1"]);
+  });
+
+  it("last contacted is the latest call/email/meeting -- notes/tasks excluded", () => {
+    // The note (Dec 24) and task (due Dec 30) are both newer than the
+    // meeting (Dec 20); neither counts as contact.
+    expect(lastContactedBy(activities, "contact_id").get("ct_a"))
+      .toBe("2026-12-20T15:00:00Z");
+    expect(lastContactedBy(activities, "company_id").get("co_a"))
+      .toBe("2026-12-20T15:00:00Z");
+    expect(lastContactedBy(activities, "contact_id").get("nobody")).toBeUndefined();
+  });
+
+  it("links join names, unlinked stays null, filters narrow the timeline", () => {
+    const linked = withActivityLinks(
+      activities,
+      [{ id: "co_a", name: "Acme CPA Group" }],
+      [{ id: "ct_a", first_name: "Jane", last_name: "Doe" }],
+      [{ id: "dl_a", title: "Acme engagement" }],
+    );
+    expect(linked.find((a) => a.id === "a3")).toMatchObject({
+      companyName: "Acme CPA Group", contactName: "Jane Doe", dealTitle: "Acme engagement",
+    });
+    expect(linked.find((a) => a.id === "a2").companyName).toBeNull();
+    expect(filterActivities(linked, { dealId: "dl_a" }).map((a) => a.id)).toEqual(["a3"]);
+    expect(filterActivities(linked, { query: "jane" })).toHaveLength(4);
+    expect(filterActivities(linked, { query: "meeting" }).map((a) => a.id)).toEqual(["a3"]);
+  });
+
+  it("buckets: overdue is due_at < now, today is later today, completed separate", () => {
+    const now = new Date(2026, 11, 25, 10, 0, 0); // local Dec 25 10:00
+    const at = (day, hour) => new Date(2026, 11, day, hour, 0, 0).toISOString();
+    const tasks = [
+      { id: "t_overdue_yesterday", type: "task", due_at: at(24, 9), completed_at: null },
+      { id: "t_overdue_today", type: "task", due_at: at(25, 9), completed_at: null },
+      { id: "t_today", type: "task", due_at: at(25, 15), completed_at: null },
+      { id: "t_upcoming", type: "task", due_at: at(26, 9), completed_at: null },
+      { id: "t_done_overdue", type: "task", due_at: at(20, 9), completed_at: at(21, 9) },
+      { id: "n_note", type: "note", occurred_at: at(25, 9), due_at: null, completed_at: null },
+    ];
+    const buckets = taskBuckets(tasks, now);
+    expect(buckets.overdue.map((t) => t.id))
+      .toEqual(["t_overdue_yesterday", "t_overdue_today"]);
+    expect(buckets.today.map((t) => t.id)).toEqual(["t_today"]);
+    expect(buckets.upcoming.map((t) => t.id)).toEqual(["t_upcoming"]);
+    expect(buckets.completed.map((t) => t.id)).toEqual(["t_done_overdue"]);
+    expect(isOverdueTask(tasks[1], now)).toBe(true);
+    expect(isOverdueTask(tasks[2], now)).toBe(false);
+    expect(isOverdueTask(tasks[4], now)).toBe(false);
   });
 });

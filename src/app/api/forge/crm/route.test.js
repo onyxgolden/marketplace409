@@ -9,16 +9,22 @@ import { GET as getContacts, POST as postContact } from "./contacts/route";
 import { PATCH as patchContact, DELETE as deleteContact } from "./contacts/[contactId]/route";
 import { GET as getDeals, POST as postDeal } from "./deals/route";
 import { PATCH as patchDeal, DELETE as deleteDeal } from "./deals/[dealId]/route";
+import { GET as getActivities, POST as postActivity } from "./activities/route";
+import { PATCH as patchActivity, DELETE as deleteActivity } from "./activities/[activityId]/route";
 
 // In-memory table double honoring the filters the routes actually use
 // (eq on owner_id/id/company_id, order, maybeSingle) across both tables, so
 // a route that forgot the owner filter would visibly leak the other
 // owner's rows here. Company delete simulates the FK SET NULL.
-function makeClient({ companies = [], contacts = [], deals = [] } = {}, { insertError = null } = {}) {
+function makeClient(
+  { companies = [], contacts = [], deals = [], activities = [] } = {},
+  { insertError = null } = {},
+) {
   const state = {
     crm_companies: companies.map((row) => ({ ...row })),
     crm_contacts: contacts.map((row) => ({ ...row })),
     crm_deals: deals.map((row) => ({ ...row })),
+    crm_activities: activities.map((row) => ({ ...row })),
     inserted: null,
   };
   function from(table) {
@@ -55,11 +61,28 @@ function makeClient({ companies = [], contacts = [], deals = [] } = {}, { insert
                 deal.company_id = null;
               }
             }
+            for (const activity of state.crm_activities) {
+              if (activity.owner_id === rows[0].owner_id && activity.company_id === rows[0].id) {
+                activity.company_id = null;
+              }
+            }
           }
           if (table === "crm_contacts") {
             for (const deal of state.crm_deals) {
               if (deal.owner_id === rows[0].owner_id && deal.contact_id === rows[0].id) {
                 deal.contact_id = null;
+              }
+            }
+            for (const activity of state.crm_activities) {
+              if (activity.owner_id === rows[0].owner_id && activity.contact_id === rows[0].id) {
+                activity.contact_id = null;
+              }
+            }
+          }
+          if (table === "crm_deals") {
+            for (const activity of state.crm_activities) {
+              if (activity.owner_id === rows[0].owner_id && activity.deal_id === rows[0].id) {
+                activity.deal_id = null;
               }
             }
           }
@@ -102,6 +125,13 @@ const seed = () => ({
     { owner_id: OWNER, id: "dl_a", title: "Acme engagement", company_id: "co_a", contact_id: "ct_a", stage: "proposal", value: 10000, probability: 65, expected_close: "2027-02-01", closed_at: null },
     { owner_id: OWNER, id: "dl_b", title: "Closed one", company_id: null, contact_id: null, stage: "won", value: 9000, probability: 100, expected_close: null, closed_at: "2026-12-20T00:00:00Z" },
     { owner_id: "someone_else", id: "dl_x", title: "Not yours", company_id: "co_x", contact_id: "ct_x", stage: "lead", value: 500, probability: 10, expected_close: null, closed_at: null },
+  ],
+  activities: [
+    { owner_id: OWNER, id: "ac_call", type: "call", subject: "Intro call", body: null, contact_id: "ct_a", company_id: "co_a", deal_id: null, occurred_at: "2026-12-20T15:00:00Z", due_at: null, completed_at: null, created_at: "2026-12-20T15:00:00Z" },
+    { owner_id: OWNER, id: "ac_note", type: "note", subject: "Newer note", body: null, contact_id: "ct_a", company_id: null, deal_id: null, occurred_at: "2026-12-24T15:00:00Z", due_at: null, completed_at: null, created_at: "2026-12-24T15:00:00Z" },
+    { owner_id: OWNER, id: "ac_task_old", type: "task", subject: "Overdue follow-up", body: null, contact_id: "ct_a", company_id: null, deal_id: "dl_a", occurred_at: null, due_at: "2020-01-01T15:00:00Z", completed_at: null, created_at: "2019-12-20T15:00:00Z" },
+    { owner_id: OWNER, id: "ac_task_future", type: "task", subject: "Future follow-up", body: null, contact_id: null, company_id: null, deal_id: null, occurred_at: null, due_at: "2099-01-01T15:00:00Z", completed_at: null, created_at: "2026-12-21T15:00:00Z" },
+    { owner_id: "someone_else", id: "ac_x", type: "call", subject: "Not yours", body: null, contact_id: "ct_x", company_id: "co_x", deal_id: "dl_x", occurred_at: "2026-12-24T15:00:00Z", due_at: null, completed_at: null, created_at: "2026-12-24T15:00:00Z" },
   ],
 });
 
@@ -360,6 +390,178 @@ describe("deals API", () => {
     const { client } = makeClient(seed(), { insertError: { code: "42P01" } });
     auth(client);
     const response = await postDeal(request("POST", { title: "X" }));
+    expect(response.status).toBe(503);
+    expect((await response.json()).notApplied).toBe(true);
+  });
+});
+
+describe("activities API (slice 3)", () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  it("GET returns only the owner's timeline, newest first, with names + last contacted", async () => {
+    const { client } = makeClient(seed());
+    auth(client);
+    const body = await (await getActivities(request("GET"))).json();
+    expect(body.activities.map((a) => a.id))
+      .toEqual(["ac_task_future", "ac_note", "ac_call", "ac_task_old"]);
+    expect(body.activities.find((a) => a.id === "ac_call")).toMatchObject({
+      contactName: "Jane Doe", companyName: "Acme CPA Group", dealTitle: null,
+    });
+    // Note (Dec 24) is newer than the call (Dec 20) but is not contact.
+    expect(body.lastContactedByContact).toEqual({ ct_a: "2026-12-20T15:00:00Z" });
+    expect(body.lastContactedByCompany).toEqual({ co_a: "2026-12-20T15:00:00Z" });
+    expect(body.buckets.overdue.map((a) => a.id)).toEqual(["ac_task_old"]);
+    expect(body.buckets.upcoming.map((a) => a.id)).toEqual(["ac_task_future"]);
+  });
+
+  it("GET filters by contact/company/deal and the tasks view", async () => {
+    const { client } = makeClient(seed());
+    auth(client);
+    const byContact = await (await getActivities(
+      request("GET", undefined, "?contactId=ct_a"))).json();
+    expect(byContact.activities.map((a) => a.id))
+      .toEqual(["ac_note", "ac_call", "ac_task_old"]);
+    const byDeal = await (await getActivities(
+      request("GET", undefined, "?dealId=dl_a"))).json();
+    expect(byDeal.activities.map((a) => a.id)).toEqual(["ac_task_old"]);
+    const tasks = await (await getActivities(
+      request("GET", undefined, "?view=tasks"))).json();
+    expect(tasks.activities.every((a) => a.type === "task")).toBe(true);
+    expect(tasks.activities).toHaveLength(2);
+  });
+
+  it("contacts/companies GET carry lastContactedAt from call/email/meeting only", async () => {
+    const { client } = makeClient(seed());
+    auth(client);
+    const contacts = await (await getContacts(request("GET"))).json();
+    expect(contacts.contacts.find((c) => c.id === "ct_a").lastContactedAt)
+      .toBe("2026-12-20T15:00:00Z");
+    expect(contacts.contacts.find((c) => c.id === "ct_b").lastContactedAt).toBeNull();
+    const companies = await (await getCompanies(request("GET"))).json();
+    expect(companies.companies[0].lastContactedAt).toBe("2026-12-20T15:00:00Z");
+  });
+
+  it("POST logs a call (occurred defaults to now) and an unlinked note", async () => {
+    const { client, state } = makeClient(seed());
+    auth(client);
+    const response = await postActivity(request("POST", {
+      type: "call", subject: "Quarterly check-in", contactId: "ct_a", companyId: "co_a",
+    }));
+    expect(response.status).toBe(200);
+    expect((await response.json()).message).toBe("Logged call Quarterly check-in.");
+    expect(state.inserted.payload).toMatchObject({
+      owner_id: OWNER, type: "call", due_at: null, completed_at: null,
+    });
+    expect(state.inserted.payload.occurred_at).toBeTruthy();
+    const note = await postActivity(request("POST", { subject: "General note" }));
+    expect(note.status).toBe(200);
+    expect(state.inserted.payload).toMatchObject({
+      type: "note", contact_id: null, company_id: null, deal_id: null,
+    });
+  });
+
+  it("POST creates a task with a due date; refuses pairing/cross-owner violations", async () => {
+    const { client, state } = makeClient(seed());
+    auth(client);
+    const ok = await postActivity(request("POST", {
+      type: "task", subject: "Send engagement letter",
+      dueAt: "2027-01-05T14:00:00Z", dealId: "dl_a",
+    }));
+    expect(ok.status).toBe(200);
+    expect((await ok.json()).message).toBe("Saved task Send engagement letter.");
+    expect(state.inserted.payload).toMatchObject({
+      type: "task", occurred_at: null, completed_at: null,
+      due_at: "2027-01-05T14:00:00.000Z",
+    });
+    expect((await postActivity(request("POST", {
+      type: "task", subject: "No due date",
+    }))).status).toBe(400);
+    expect((await postActivity(request("POST", {
+      type: "note", subject: "X", dueAt: "2027-01-05T14:00:00Z",
+    }))).status).toBe(400);
+    expect((await postActivity(request("POST", {
+      type: "call", subject: "X", contactId: "ct_x",
+    }))).status).toBe(400);
+    expect((await postActivity(request("POST", {
+      type: "call", subject: "X", dealId: "dl_x",
+    }))).status).toBe(400);
+    expect((await postActivity(request("POST", { subject: " " }))).status).toBe(400);
+  });
+
+  it("PATCH completes and reopens a task; refuses completing a note", async () => {
+    const { client, state } = makeClient(seed());
+    auth(client);
+    const done = await patchActivity(request("PATCH", { completed: true }),
+      { params: Promise.resolve({ activityId: "ac_task_old" }) });
+    expect(done.status).toBe(200);
+    expect((await done.json()).message).toBe("Completed task Overdue follow-up.");
+    expect(state.crm_activities.find((a) => a.id === "ac_task_old").completed_at)
+      .toBeTruthy();
+    const reopened = await patchActivity(request("PATCH", { completed: false }),
+      { params: Promise.resolve({ activityId: "ac_task_old" }) });
+    expect((await reopened.json()).message).toBe("Reopened task Overdue follow-up.");
+    expect(state.crm_activities.find((a) => a.id === "ac_task_old").completed_at)
+      .toBeNull();
+    expect((await patchActivity(request("PATCH", { completed: true }),
+      { params: Promise.resolve({ activityId: "ac_note" }) })).status).toBe(400);
+  });
+
+  it("PATCH type change re-pairs dates both ways", async () => {
+    const { client, state } = makeClient(seed());
+    auth(client);
+    // Note -> task without a due date is refused, row untouched.
+    expect((await patchActivity(request("PATCH", { type: "task" }),
+      { params: Promise.resolve({ activityId: "ac_note" }) })).status).toBe(400);
+    expect(state.crm_activities.find((a) => a.id === "ac_note").type).toBe("note");
+    const toTask = await patchActivity(request("PATCH", {
+      type: "task", dueAt: "2027-01-10T14:00:00Z",
+    }), { params: Promise.resolve({ activityId: "ac_note" }) });
+    expect(toTask.status).toBe(200);
+    expect(state.crm_activities.find((a) => a.id === "ac_note")).toMatchObject({
+      type: "task", occurred_at: null, completed_at: null,
+    });
+    const toNote = await patchActivity(request("PATCH", { type: "note" }),
+      { params: Promise.resolve({ activityId: "ac_note" }) });
+    expect(toNote.status).toBe(200);
+    const row = state.crm_activities.find((a) => a.id === "ac_note");
+    expect(row.type).toBe("note");
+    expect(row.due_at).toBeNull();
+    expect(row.occurred_at).toBeTruthy();
+  });
+
+  it("PATCH 404s on another owner's activity and refuses cross-owner links", async () => {
+    const { client, state } = makeClient(seed());
+    auth(client);
+    expect((await patchActivity(request("PATCH", { subject: "Hacked" }),
+      { params: Promise.resolve({ activityId: "ac_x" }) })).status).toBe(404);
+    expect(state.crm_activities.find((a) => a.id === "ac_x").subject).toBe("Not yours");
+    expect((await patchActivity(request("PATCH", { companyId: "co_x" }),
+      { params: Promise.resolve({ activityId: "ac_call" }) })).status).toBe(400);
+  });
+
+  it("DELETE removes only that activity; parent deletes keep history unlinked", async () => {
+    const { client, state } = makeClient(seed());
+    auth(client);
+    await deleteCompany(request("DELETE"), { params: Promise.resolve({ companyId: "co_a" }) });
+    await deleteContact(request("DELETE"), { params: Promise.resolve({ contactId: "ct_a" }) });
+    await deleteDeal(request("DELETE"), { params: Promise.resolve({ dealId: "dl_a" }) });
+    const call = state.crm_activities.find((a) => a.id === "ac_call");
+    expect(call).toBeTruthy();
+    expect(call.company_id).toBeNull();
+    expect(call.contact_id).toBeNull();
+    expect(state.crm_activities.find((a) => a.id === "ac_task_old").deal_id).toBeNull();
+    const response = await deleteActivity(request("DELETE"),
+      { params: Promise.resolve({ activityId: "ac_call" }) });
+    expect(response.status).toBe(200);
+    expect((await response.json()).message).toBe("Deleted call Intro call.");
+    expect(state.crm_activities.map((a) => a.id)).not.toContain("ac_call");
+    expect(state.crm_activities.map((a) => a.id)).toContain("ac_x");
+  });
+
+  it("returns 503 not-applied when the activities table is missing", async () => {
+    const { client } = makeClient(seed(), { insertError: { code: "42P01" } });
+    auth(client);
+    const response = await postActivity(request("POST", { subject: "X" }));
     expect(response.status).toBe(503);
     expect((await response.json()).notApplied).toBe(true);
   });
