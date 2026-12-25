@@ -95,3 +95,20 @@
 30. Co-owner sees the same logs/rentals/reports; stranger/anon see
     nothing; a pinned rate table or project/code cannot be deleted
     underneath a log or rental; deleting a log cascades its lines.
+
+## CSV/Excel import (Dec 24, stacked on #897 — slice 1 complete)
+31. Owner picks a .csv/.xlsx billing file; columns auto-match from
+    common headers or a saved mapping preset (per company/source,
+    editable incl. delete); Preview shows every row with plain-words
+    errors and already-imported flags — nothing saved yet.
+32. Confirm imports the good rows as transactions and skips
+    error/duplicate rows, counted in the confirmation and the import
+    history; all-or-nothing refuses the whole file on any row error.
+    Unknown cost codes/projects/work packages are row errors, never
+    silently created.
+33. Re-importing the same file (or the same rows in another file)
+    posts nothing twice — content fingerprints under a DB unique
+    index; identical charges inside one file both import. Deleting
+    a mapping or import record keeps transactions and protection.
+34. Co-owner sees the same mappings/history; stranger/anon see
+    nothing; a mapping's default project cannot be deleted under it.

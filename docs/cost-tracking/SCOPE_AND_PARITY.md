@@ -41,7 +41,12 @@ Vision adapter (rental documents) when structured extraction lands.
   weekly report + pinned snapshots — built Dec 24 stacked on #897,
   migration file-only (20261224160000). Addenda Dec 23 23:40/23:44/
   23:46. Report generation only; sending is Jason-gated.
-- [ ] CSV/Excel import with saved column-mapping presets.
+- [x] CSV/Excel import into transactions with saved column-mapping
+  presets per company/source, preview-before-confirm with per-row
+  errors, partial import (all-or-nothing optional), content-
+  fingerprint duplicate protection — built Dec 24 stacked on #897,
+  migration file-only (20261224170000). Slice 1 complete; multi-
+  contractor schedule read remains Scheduling-owned (below).
 - [ ] Multi-contractor master schedule read (Scheduling-owned import) —
   addendum Dec 24 00:17.
 

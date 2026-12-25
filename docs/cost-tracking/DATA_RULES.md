@@ -122,3 +122,25 @@
   and cost_transactions are separate actual sources until a posting
   rule is chosen — the report labels its source and never adds both.
   Generation only; sending is a separate Jason-gated step.
+- `cost_import_mappings` + `cost_import_batches` (20261224170000,
+  file-only): CSV/Excel import into cost_transactions. A mapping is a
+  saved preset per company/source (name unique case-insensitive per
+  workspace, optional company + default project RESTRICT, column_map
+  field->file-header jsonb, defaults jsonb), editable incl. delete.
+  A batch is the audit row per confirmed import (file name + SHA-256
+  file fingerprint, copied mapping name, counts imported/errors/
+  duplicates <= row_count by DB check, imported total). Preview
+  writes nothing; confirm re-parses server-side. Partial rule:
+  good rows import, error/duplicate rows skip and are counted;
+  allOrNothing refuses the whole file on any row error (duplicates
+  still skip). Cost codes resolve by code or verified path, projects
+  by id/code/name, work packages by id/code; unknown values are row
+  errors, never silently created. Duplicate guard:
+  cost_transactions.import_row_fingerprint = SHA-256 of canonical row
+  content + occurrence among identical rows in the file, partial
+  unique index per owner — re-importing the same file or rows skips
+  instead of double-posting; hand-entered rows (null) never collide.
+  Deleting a mapping or batch nulls the link, keeps transactions and
+  fingerprints. Caps: 10 MB, 5000 rows, first worksheet, header row 1;
+  .xls refused with instructions. Import target is transactions only
+  (daily-log/rate-sheet import not built — flagged for cross-review).

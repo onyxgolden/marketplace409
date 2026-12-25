@@ -15,6 +15,7 @@ import CostCommitmentsSection from "./CostCommitmentsSection";
 import CostRatesSection from "./CostRatesSection";
 import CostProjectionSection from "./CostProjectionSection";
 import CostDailyLogsSection from "./CostDailyLogsSection";
+import CostImportSection from "./CostImportSection";
 
 const TOUCH_TARGET_PX = 44;
 const EMPTY_FORM = { code: "", name: "", costType: "other", parentId: "", unitOfMeasure: "" };
@@ -260,6 +261,7 @@ export default function CostCodesScreen() {
       <CostRatesSection />
       <CostProjectionSection costCodes={costCodes || []} projects={projects} />
       <CostDailyLogsSection costCodes={costCodes || []} projects={projects} />
+      <CostImportSection projects={projects} />
     </div>
   );
 }
