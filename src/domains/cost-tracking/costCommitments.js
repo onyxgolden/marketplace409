@@ -295,7 +295,7 @@ function forecastFields({ budgetAmount, actualAmount, remainingCommitment, proje
 function hasOverlappingBudgetLines(budgetLines) {
   const byScope = new Map();
   for (const line of budgetLines || []) {
-    const key = `${line.project_id} ${line.cost_code_id}`;
+    const key = `${line.project_id}\u0001${line.cost_code_id}`;
     const entry = byScope.get(key) || { whole: false, packaged: false };
     if (line.work_package_id) entry.packaged = true;
     else entry.whole = true;
@@ -358,7 +358,7 @@ export function computeCostVarianceEac(budgetLines, transactions, commitments, p
   const covered = (row) => (budgetLines || []).some((line) => transactionInBudgetScope(line, row));
   const scopes = new Map();
   const scopeFor = (row) => {
-    const key = `${row.project_id} ${row.cost_code_id} ${row.work_package_id || ""}`;
+    const key = `${row.project_id}\u0001${row.cost_code_id}\u0001${row.work_package_id || ""}`;
     if (!scopes.has(key)) {
       scopes.set(key, {
         project_id: row.project_id,
@@ -411,7 +411,7 @@ export function computeCostVarianceEac(budgetLines, transactions, commitments, p
 export function computeVarianceByCostCode(budgetLines, transactions, commitments, projections = []) {
   const groups = new Map();
   const groupFor = (projectId, costCodeId) => {
-    const key = `${projectId} ${costCodeId}`;
+    const key = `${projectId}\u0001${costCodeId}`;
     if (!groups.has(key)) {
       groups.set(key, {
         project_id: projectId,
