@@ -110,7 +110,7 @@ function formatWeek(iso) {
   return `${Number(m)}/${Number(d)}/${y.slice(2)}`;
 }
 
-export default function SchedulingBoard({ projectId, wbsEnabled = false }) {
+export default function SchedulingBoard({ projectId }) {
   const { board, setBoard, isOwner, isLoading, loadError, saveStatus, conflict, conflictMessage, reload } = usePersistedBoard(projectId);
   // Phone viewing-and-navigation mode (Slice 1): at phone width the board is
   // strictly read-only -- the timeline shows, nothing can be edited. Every
@@ -909,6 +909,7 @@ export default function SchedulingBoard({ projectId, wbsEnabled = false }) {
       style={isCompactView ? { height: "calc(100dvh - 4rem)" } : undefined}>
       {isCompactView ? (
         <CompactHeader
+          projectId={projectId}
           projectName={board.projectName}
           startDate={board.startDate}
           endDate={board.endDate}
@@ -921,7 +922,15 @@ export default function SchedulingBoard({ projectId, wbsEnabled = false }) {
         />
       ) : (
       <div className="flex flex-wrap items-center gap-4 border-b border-slate-200 bg-slate-950 px-4 py-3 text-white">
-        <div className="mr-2"><h1 className="text-base font-black">Gantt Chart</h1><span className="font-mono text-[11px] text-slate-400">drag-and-drop timeline</span></div>
+        <div className="mr-2">
+          <h1 className="text-base font-black">Gantt Chart</h1>
+          <span className="font-mono text-[11px] text-slate-400">drag-and-drop timeline · Click a bar to edit it</span>
+          <nav aria-label="Schedule screens" className="mt-1 flex items-center gap-2 text-xs font-bold">
+            <span aria-current="page" className="rounded bg-amber-500 px-2 py-0.5 text-slate-950">Gantt</span>
+            <Link href={`/forge/scheduling/${projectId}/activities`} className="rounded border border-slate-700 px-2 py-0.5 hover:bg-slate-800">Activities</Link>
+            <Link href={`/forge/scheduling/${projectId}/wbs`} className="rounded border border-slate-700 px-2 py-0.5 hover:bg-slate-800">WBS</Link>
+          </nav>
+        </div>
         <Field label="Project"><input value={board.projectName} onChange={(e) => setBoard((c) => ({ ...c, projectName: e.target.value }))}
           className="min-w-[180px] rounded border border-slate-700 bg-slate-800 px-2 py-1 text-sm text-white" /></Field>
         <form className="flex items-end gap-2" onSubmit={(e) => { e.preventDefault(); handleApplyDates(e); }}>
@@ -985,9 +994,8 @@ export default function SchedulingBoard({ projectId, wbsEnabled = false }) {
           <summary className="cursor-pointer list-none rounded border border-slate-700 px-3 py-1.5 text-sm font-bold">Menu</summary>
           <div className="absolute left-0 z-50 mt-2 w-52 rounded-xl border border-slate-200 bg-white p-2 text-slate-950 shadow-xl">
             <Link href="/forge/scheduling" className="block rounded-lg px-3 py-2 text-left text-sm font-bold hover:bg-slate-100">All Projects</Link>
-            {wbsEnabled && (
-              <Link href={`/forge/scheduling/${projectId}/wbs`} className="block rounded-lg px-3 py-2 text-left text-sm font-bold hover:bg-slate-100">WBS</Link>
-            )}
+            <Link href={`/forge/scheduling/${projectId}/activities`} className="block rounded-lg px-3 py-2 text-left text-sm font-bold hover:bg-slate-100">Activities</Link>
+            <Link href={`/forge/scheduling/${projectId}/wbs`} className="block rounded-lg px-3 py-2 text-left text-sm font-bold hover:bg-slate-100">WBS</Link>
             {isOwner && (
               // Cost data is owner/co-owner-only, same as the scheduling:resources/scheduling:cost-accounts
               // fetches above -- a read-only viewer of the shared example project never sees this link.
@@ -1339,7 +1347,7 @@ function Field({ label, children }) {
 // same "Read-only example" badge and Saving…/Saved status desktop already shows, both
 // conditioned on the same isOwner/saveStatus desktop reads). The name is text, not an
 // input, and the date form stays on desktop -- nothing in the header itself writes.
-function CompactHeader({ projectName, startDate, endDate, onOpenViewOptions, viewOptionsOpen, triggerRef, onGoToDataDate, isOwner, saveStatus }) {
+function CompactHeader({ projectId, projectName, startDate, endDate, onOpenViewOptions, viewOptionsOpen, triggerRef, onGoToDataDate, isOwner, saveStatus }) {
   return (
     <div className="shrink-0 border-b border-slate-200 bg-slate-950 px-3 py-2 text-white" data-scheduling-compact-header>
       <h1 className="text-sm leading-tight font-black" title={projectName}>{projectName}</h1>
@@ -1352,11 +1360,16 @@ function CompactHeader({ projectName, startDate, endDate, onOpenViewOptions, vie
           className="shrink-0 rounded border border-slate-700 px-3 text-xs font-bold">Today</button>
         <button ref={triggerRef} type="button" onClick={onOpenViewOptions} aria-expanded={viewOptionsOpen} aria-controls="scheduling-view-options"
           style={{ minHeight: COMPACT_TOUCH_TARGET_PX }} className="shrink-0 rounded border border-slate-700 px-3 text-xs font-bold">View options</button>
+        <Link href={`/forge/scheduling/${projectId}/activities`} style={{ minHeight: COMPACT_TOUCH_TARGET_PX }}
+          className="flex shrink-0 items-center rounded border border-slate-700 px-3 text-xs font-bold">Activities</Link>
+        <Link href={`/forge/scheduling/${projectId}/wbs`} style={{ minHeight: COMPACT_TOUCH_TARGET_PX }}
+          className="flex shrink-0 items-center rounded border border-slate-700 px-3 text-xs font-bold">WBS</Link>
         {saveStatus && <span role="status" className="shrink-0 font-mono text-[11px] text-emerald-400">{saveStatus}</span>}
       </div>
       <p className="mt-1 truncate text-[11px] text-slate-400">
         {formatWeek(startDate)} – {formatWeek(endDate)} · Data date {formatWeek(todayISO())}
       </p>
+      <p className="mt-0.5 text-[11px] font-bold text-slate-300">Tap a bar to edit it</p>
     </div>
   );
 }
