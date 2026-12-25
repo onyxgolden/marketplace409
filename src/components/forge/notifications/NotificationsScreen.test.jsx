@@ -40,6 +40,18 @@ const DELIVERIES = [
     detail: "Delivered to the in-app inbox.",
     created_at: "2026-12-24T15:00:00Z",
   },
+  {
+    id: "d_c", notification_id: "n_a", notification_title: "Rent due Friday",
+    channel: "email", status: "failed", attempts: 1,
+    detail: "Failed: Resend rejected email delivery (422).",
+    created_at: "2026-12-24T16:00:00Z",
+  },
+];
+const TEMPLATES = [
+  {
+    id: null, category: "payment_failed", subject: "{{title}}",
+    body: "{{body}}", isDefault: true,
+  },
 ];
 const PREFERENCES = [
   { category: "rent_due", channel: "in_app", enabled: true, explicit: false },
@@ -83,7 +95,9 @@ describe("NotificationsScreen", () => {
         json: async () =>
           String(path).includes("/subscribers")
             ? { success: true, subscribers: SUBSCRIBERS }
-            : String(path).includes("/preferences")
+            : String(path).includes("/templates")
+              ? { success: true, templates: TEMPLATES }
+              : String(path).includes("/preferences")
               ? { success: true, subscriberId: "sub_a", preferences: PREFERENCES }
               : String(path).includes("/deliveries")
                 ? { success: true, deliveries: DELIVERIES }
@@ -155,6 +169,27 @@ describe("NotificationsScreen", () => {
     expect(JSON.parse(patch[1].body)).toEqual({ read: true });
     expect(mounted.container.textContent)
       .toContain('Marked "Rent due Friday" as read.');
+  });
+
+  it("renders email templates editor and a retry button on failed email", async () => {
+    mounted = mount();
+    await flush();
+    const text = mounted.container.textContent;
+    expect(text).toContain("Email templates");
+    expect(text).toContain("Attempts: 1 of 3");
+    const subject = mounted.container
+      .querySelector('input[aria-label="Template subject"]');
+    expect(subject.value).toBe("{{title}}");
+    const buttons = [...mounted.container.querySelectorAll("button")];
+    expect(buttons.map((button) => button.textContent)).toContain("Save template");
+    expect(buttons.map((button) => button.textContent)).toContain("Delete saved template");
+    const retry = buttons.find((button) => button.textContent === "Retry email");
+    expect(retry).toBeTruthy();
+    await act(async () => retry.click());
+    await flush();
+    const retryCall = fetchCalls.find(([path]) => path.includes("/retry"));
+    expect(retryCall[0]).toBe("/api/forge/notifications/deliveries/d_c/retry");
+    expect(retryCall[1].method).toBe("POST");
   });
 
   it("shows the not-applied banner instead of a broken screen (negative control)", async () => {

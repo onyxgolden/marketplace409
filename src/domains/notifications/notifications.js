@@ -8,11 +8,17 @@
 // definitions of validity, labels, ordering, search, and delivery
 // planning so they can never drift apart.
 //
-// Slice 1 sends nothing outside the app: in-app delivery is the inbox
-// row itself; email/sms/push plan as queued log-only rows (no provider
-// connected) or suppressed rows when the subscriber's preference turned
-// that channel off for that category. Preferences are overrides only --
-// no row means enabled.
+// Slice 1 sent nothing outside the app. Slice 2 wires the email channel
+// to the existing Resend sender behind an explicit enable gate
+// (FORGE_NOTIFICATIONS_EMAIL_ENABLED, default off -- no production
+// behavior change until Jason flips it after the migration is applied):
+// email plans as a queued row, dispatch attempts it, and the delivery
+// log transitions queued -> delivered/failed/suppressed with the
+// provider detail. SMS/push remain queued log-only rows. Preferences
+// are overrides only -- no row means enabled, and they are re-checked
+// at send time, not just at plan time. Transactional categories
+// (payment_failed, tenant_invite) are still suppressible by preference
+// -- flagged for a Claude/Jason ruling, not silently changed.
 
 export const SUBSCRIBER_KINDS = [
   "owner",
@@ -278,13 +284,109 @@ export function effectivePreferences(preferences) {
   return matrix;
 }
 
+// Bounded email retry: at most this many send attempts per delivery
+// row, ever. A row that hits the cap stays failed in the log (fails
+// loud) until a person deletes/recreates it -- nothing retries
+// silently or forever. Flagged for Claude cross-review.
+export const MAX_EMAIL_ATTEMPTS = 3;
+
+export function canRetryDelivery(delivery) {
+  return Boolean(delivery)
+    && delivery.channel === "email"
+    && (delivery.status === "failed" || delivery.status === "queued")
+    && (delivery.attempts || 0) < MAX_EMAIL_ATTEMPTS;
+}
+
+// Plain editable email template per category. Placeholders:
+// {{title}}, {{body}}, {{category}}, {{subscriber_name}}. Unknown
+// placeholders are left as-is so a typo is visible, never silent.
+export const DEFAULT_EMAIL_TEMPLATE = {
+  subject: "{{title}}",
+  body: "{{body}}",
+};
+
+export function renderEmailTemplate(template, notification, subscriber) {
+  const source = template && (template.subject || template.body)
+    ? template
+    : DEFAULT_EMAIL_TEMPLATE;
+  const values = {
+    title: notification?.title || "",
+    body: notification?.body || notification?.title || "",
+    category: NOTIFICATION_CATEGORY_LABELS[notification?.category]
+      || notification?.category || "",
+    subscriber_name: subscriber?.display_name || "",
+  };
+  const fill = (text) => String(text || "").replace(
+    /\{\{\s*([a-z_]+)\s*\}\}/g,
+    (match, key) => (key in values ? values[key] : match),
+  );
+  const subject = fill(source.subject).trim() || values.title || "FORGE notification";
+  const bodyText = fill(source.body).trim() || values.body;
+  return { subject, bodyText };
+}
+
+// Validate one template upsert: category + subject + body.
+export function validateTemplateInput(input) {
+  const errors = {};
+  const value = {};
+  const body = input && typeof input === "object" ? input : {};
+  if (!NOTIFICATION_CATEGORIES.includes(body.category)) {
+    errors.category = `Category must be one of: ${NOTIFICATION_CATEGORIES.join(", ")}.`;
+  } else {
+    value.category = body.category;
+  }
+  const subject = trimmed(body.subject);
+  if (!subject) errors.subject = "An email subject is required.";
+  else if (subject.length > 300) {
+    errors.subject = "Subject is too long (300 characters max).";
+  } else value.subject = subject;
+  const text = trimmed(body.body);
+  if (!text) errors.body = "An email message is required.";
+  else if (text.length > 5000) {
+    errors.body = "Message is too long (5000 characters max).";
+  } else value.body = text;
+  return { ok: Object.keys(errors).length === 0, errors, value };
+}
+
+// First trigger (slice 2): a Stripe payment failure. The dedupe key is
+// the provider event id per subscriber, so the same webhook delivered
+// twice creates exactly one notification (unique index in the slice-2
+// migration enforces it in the database, not just in code).
+export function paymentFailedDedupeKey(providerEventId, subscriberId) {
+  return `payment_failed:${providerEventId}:${subscriberId}`;
+}
+
+export function paymentFailedNotificationContent({
+  amountCents = null,
+  failureCode = null,
+  tenantName = null,
+  propertyLabel = null,
+} = {}) {
+  const amount = Number.isSafeInteger(amountCents)
+    ? `$${(amountCents / 100).toFixed(2)}`
+    : null;
+  const who = [tenantName, propertyLabel].filter(Boolean).join(" at ");
+  const parts = [
+    amount ? `A ${amount} payment failed` : "A payment failed",
+    who ? `for ${who}` : null,
+    failureCode ? `(reason: ${failureCode})` : null,
+  ].filter(Boolean);
+  return {
+    category: "payment_failed",
+    title: amount ? `Payment failed: ${amount}` : "Payment failed",
+    body: `${parts.join(" ")}. Open Rental to check the charge and follow up.`,
+    link_path: "/forge/rental",
+  };
+}
+
 // Plan the delivery-log rows for a new notification. In-app is always
 // planned (delivered, or suppressed if the subscriber turned in-app
 // off for this category -- the inbox row still exists, the log says it
-// was suppressed). Email/sms/push are planned only when requested, and
-// only ever as queued log-only rows: no provider is connected in
-// slice 1, so nothing leaves the app and the detail says so.
-export function planDeliveries(notification, preferences, channels, nowIso) {
+// was suppressed). Email/sms/push are planned only when requested.
+// Email queues for real dispatch when sending is enabled; while the
+// gate is off the row stays queued and the detail says sending is not
+// turned on yet. SMS/push are queued log-only (no provider).
+export function planDeliveries(notification, preferences, channels, nowIso, { emailEnabled = false } = {}) {
   const now = nowIso || new Date().toISOString();
   const wanted = new Set(["in_app", ...(channels || [])]);
   const category = notification?.category || "other";
@@ -307,6 +409,16 @@ export function planDeliveries(notification, preferences, channels, nowIso) {
           status: "delivered",
           detail: "Delivered to the in-app inbox.",
           attempted_at: now,
+        };
+      }
+      if (channel === "email") {
+        return {
+          channel,
+          status: "queued",
+          detail: emailEnabled
+            ? "Queued for email delivery."
+            : "Queued: email sending is not turned on yet, so nothing was sent.",
+          attempted_at: null,
         };
       }
       return {

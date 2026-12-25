@@ -68,11 +68,20 @@ function migrationSql() {
   );
 }
 
+function slice2MigrationSql() {
+  return readFileSync(
+    join(HERE, "..", "..", "..", "supabase", "migrations",
+      "20261225140000_forge_notifications_email.sql"),
+    "utf8",
+  );
+}
+
 let db;
 beforeEach(async () => {
   db = new PGlite();
   await db.exec(PREREQ_SQL);
   await db.exec(migrationSql());
+  await db.exec(slice2MigrationSql());
 }, 60000);
 afterEach(async () => {
   await db.close();
@@ -259,6 +268,61 @@ describe("notifications inbox migration", () => {
       ]) {
         await expect(db.query(`select * from ${table}`)).rejects.toThrow();
       }
+    } finally {
+      await db.exec("reset role;");
+    }
+  });
+
+  it60("slice 2: dedupe key unique per owner, null keys never collide", async () => {
+    await asUser(OWNER_A, insertSubscriber(OWNER_A, "sub_a", "Jason", "owner"));
+    const insertDeduped = (owner, id, key) =>
+      `insert into notifications (owner_id, id, subscriber_id, category, title, dedupe_key)
+       values ('${owner}', '${id}', 'sub_a', 'payment_failed', 'Payment failed', ${key ? `'${key}'` : "null"})`;
+    await asUser(OWNER_A, insertDeduped(OWNER_A, "n_1", "payment_failed:evt_1:sub_a"));
+    // Same event again for the same owner: refused by the index.
+    await expect(asUser(OWNER_A,
+      insertDeduped(OWNER_A, "n_2", "payment_failed:evt_1:sub_a"))).rejects.toThrow();
+    // Null dedupe keys (manual notifications) never collide.
+    await asUser(OWNER_A, insertDeduped(OWNER_A, "n_3", null));
+    await asUser(OWNER_A, insertDeduped(OWNER_A, "n_4", null));
+    // Same key under another owner is a different workspace.
+    await asUser(OWNER_B, insertSubscriber(OWNER_B, "sub_a", "Other", "owner"));
+    await asUser(OWNER_B, insertDeduped(OWNER_B, "n_1", "payment_failed:evt_1:sub_a"));
+  });
+
+  it60("slice 2: delivery attempts default 0, negative refused, message id stored", async () => {
+    await asUser(OWNER_A, insertNotification(OWNER_A, "n_a", null, "system"));
+    await asUser(OWNER_A, insertDelivery(OWNER_A, "d_a", "n_a", "email", "queued"));
+    const rows = await asUser(OWNER_A,
+      "select attempts, provider_message_id from notification_deliveries where id = 'd_a'");
+    expect(rows.rows).toEqual([{ attempts: 0, provider_message_id: null }]);
+    await asUser(OWNER_A,
+      `update notification_deliveries
+       set status = 'delivered', attempts = 1, provider_message_id = 'msg_1'
+       where id = 'd_a'`);
+    await expect(asUser(OWNER_A,
+      "update notification_deliveries set attempts = -1 where id = 'd_a'"))
+      .rejects.toThrow();
+  });
+
+  it60("slice 2: templates one per category, RLS owner/co-owner/stranger, anon denied", async () => {
+    const insertTemplate = (owner, id, category = "payment_failed") =>
+      `insert into notification_templates (owner_id, id, category, subject, body)
+       values ('${owner}', '${id}', '${category}', '{{title}}', '{{body}}')`;
+    await asUser(OWNER_A, insertTemplate(OWNER_A, "t_a"));
+    await expect(asUser(OWNER_A, insertTemplate(OWNER_A, "t_b"))).rejects.toThrow();
+    await expect(asUser(OWNER_A, insertTemplate(OWNER_A, "t_c", "nope"))).rejects.toThrow();
+    const ownerRows = await asUser(OWNER_A, "select id from notification_templates");
+    expect(ownerRows.rows).toEqual([{ id: "t_a" }]);
+    const coOwnerRows = await asUser(CO_OWNER, "select id from notification_templates");
+    expect(coOwnerRows.rows).toEqual([{ id: "t_a" }]);
+    const strangerRows = await asUser(OWNER_B, "select id from notification_templates");
+    expect(strangerRows.rows).toEqual([]);
+    await expect(asUser(OWNER_B, insertTemplate(OWNER_A, "t_x", "system")))
+      .rejects.toThrow();
+    await db.exec("set role anon;");
+    try {
+      await expect(db.query("select id from notification_templates")).rejects.toThrow();
     } finally {
       await db.exec("reset role;");
     }

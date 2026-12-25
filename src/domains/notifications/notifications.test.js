@@ -1,12 +1,17 @@
 import { describe, expect, it } from "vitest";
 import {
+  MAX_EMAIL_ATTEMPTS,
   NOTIFICATION_CATEGORIES,
   NOTIFICATION_CHANNELS,
+  canRetryDelivery,
   effectivePreferences,
   filterNotifications,
   filterSubscribers,
   isChannelEnabled,
+  paymentFailedDedupeKey,
+  paymentFailedNotificationContent,
   planDeliveries,
+  renderEmailTemplate,
   sortDeliveries,
   sortNotifications,
   sortSubscribers,
@@ -14,6 +19,7 @@ import {
   validateNotificationInput,
   validatePreferenceInput,
   validateSubscriberInput,
+  validateTemplateInput,
   withNotificationTitles,
   withSubscriberNames,
 } from "./notifications";
@@ -234,5 +240,75 @@ describe("subscribers and deliveries helpers", () => {
     expect(sortDeliveries(deliveries).map((row) => row.id)).toEqual(["d_new", "d_old"]);
     expect(withNotificationTitles(deliveries, [{ id: "n_a", title: "Rent due" }])
       .map((row) => row.notification_title)).toEqual(["Rent due", null]);
+  });
+});
+
+describe("slice 2 email domain", () => {
+  it("planDeliveries queues email honestly with the gate off and for dispatch with it on", () => {
+    const off = planDeliveries(
+      { category: "payment_failed" }, [], ["email"], "2026-12-25T15:00:00Z");
+    expect(off[1]).toMatchObject({ channel: "email", status: "queued" });
+    expect(off[1].detail).toContain("not turned on yet");
+    const on = planDeliveries(
+      { category: "payment_failed" }, [], ["email"], "2026-12-25T15:00:00Z",
+      { emailEnabled: true });
+    expect(on[1].detail).toBe("Queued for email delivery.");
+  });
+
+  it("canRetryDelivery bounds retries at MAX_EMAIL_ATTEMPTS", () => {
+    expect(MAX_EMAIL_ATTEMPTS).toBe(3);
+    expect(canRetryDelivery({ channel: "email", status: "failed", attempts: 2 })).toBe(true);
+    expect(canRetryDelivery({ channel: "email", status: "failed", attempts: 3 })).toBe(false);
+    expect(canRetryDelivery({ channel: "email", status: "delivered", attempts: 1 })).toBe(false);
+    expect(canRetryDelivery({ channel: "sms", status: "failed", attempts: 0 })).toBe(false);
+    expect(canRetryDelivery(null)).toBe(false);
+  });
+
+  it("renderEmailTemplate fills placeholders, defaults, and leaves typos visible", () => {
+    const notification = {
+      category: "rent_due", title: "Rent due Friday", body: "$1,600 due.",
+    };
+    const subscriber = { display_name: "Sam Tenant" };
+    expect(renderEmailTemplate(null, notification, subscriber)).toEqual({
+      subject: "Rent due Friday", bodyText: "$1,600 due.",
+    });
+    expect(renderEmailTemplate(
+      { subject: "{{subscriber_name}}: {{title}}", body: "{{body}} {{nope}}" },
+      notification, subscriber,
+    )).toEqual({
+      subject: "Sam Tenant: Rent due Friday",
+      bodyText: "$1,600 due. {{nope}}",
+    });
+    expect(renderEmailTemplate(
+      { subject: "  ", body: "" },
+      { category: "system", title: "Backup done", body: null },
+      null,
+    )).toEqual({ subject: "Backup done", bodyText: "Backup done" });
+  });
+
+  it("validateTemplateInput requires category, subject, and body", () => {
+    expect(validateTemplateInput({
+      category: "payment_failed", subject: " {{title}} ", body: " {{body}} ",
+    })).toEqual({
+      ok: true, errors: {},
+      value: { category: "payment_failed", subject: "{{title}}", body: "{{body}}" },
+    });
+    const bad = validateTemplateInput({ category: "nope", subject: "", body: "" });
+    expect(bad.ok).toBe(false);
+    expect(Object.keys(bad.errors).sort()).toEqual(["body", "category", "subject"]);
+  });
+
+  it("paymentFailed content and dedupe key are plain and stable", () => {
+    expect(paymentFailedDedupeKey("evt_1", "sub_a"))
+      .toBe("payment_failed:evt_1:sub_a");
+    const content = paymentFailedNotificationContent({
+      amountCents: 160050, failureCode: "card_declined",
+      tenantName: "Sam Tenant", propertyLabel: "308 Paula",
+    });
+    expect(content.category).toBe("payment_failed");
+    expect(content.title).toBe("Payment failed: $1600.50");
+    expect(content.body).toContain("Sam Tenant at 308 Paula");
+    expect(content.body).toContain("card_declined");
+    expect(paymentFailedNotificationContent({}).title).toBe("Payment failed");
   });
 });

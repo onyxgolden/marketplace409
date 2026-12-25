@@ -5,8 +5,10 @@
 // touch targets, plain-words confirmations. Everything is editable
 // incl. delete; deleting a subscriber keeps their notifications
 // unassigned (count stated by the API). In-app delivery is real;
-// email/text/push are log-only in slice 1 (no provider connected) and
-// the screen says so wherever they appear.
+// email sends on the existing sender once Jason turns sending on
+// (slice 2), with editable per-category templates and a bounded
+// retry on failed rows; text/push are log-only and the screen says
+// so wherever they appear.
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
@@ -15,8 +17,10 @@ import {
   NOTIFICATION_CATEGORY_LABELS,
   NOTIFICATION_CHANNELS,
   NOTIFICATION_CHANNEL_LABELS,
+  MAX_EMAIL_ATTEMPTS,
   SUBSCRIBER_KINDS,
   SUBSCRIBER_KIND_LABELS,
+  canRetryDelivery,
   filterNotifications,
 } from "@/domains/notifications/notifications";
 
@@ -122,6 +126,9 @@ export default function NotificationsScreen() {
   const [editingNotificationId, setEditingNotificationId] = useState("");
   const [subscriberForm, setSubscriberForm] = useState(EMPTY_SUBSCRIBER);
   const [editingSubscriberId, setEditingSubscriberId] = useState("");
+  const [templates, setTemplates] = useState([]);
+  const [templateCategory, setTemplateCategory] = useState("payment_failed");
+  const [templateForm, setTemplateForm] = useState({ subject: "", body: "" });
 
   const loadPreferences = useCallback(async (subscriberId) => {
     if (!subscriberId) {
@@ -134,10 +141,11 @@ export default function NotificationsScreen() {
   }, []);
 
   const load = useCallback(async () => {
-    const [inbox, subs, log] = await Promise.all([
+    const [inbox, subs, log, tmpl] = await Promise.all([
       api("/api/forge/notifications"),
       api("/api/forge/notifications/subscribers"),
       api("/api/forge/notifications/deliveries"),
+      api("/api/forge/notifications/templates"),
     ]);
     if (inbox.body.notApplied || subs.body.notApplied || log.body.notApplied) {
       setNotApplied(true);
@@ -160,6 +168,15 @@ export default function NotificationsScreen() {
           : rows[0]?.id || "");
     }
     if (log.ok) setDeliveries(log.body.deliveries || []);
+    if (tmpl.ok) {
+      const rows = tmpl.body.templates || [];
+      setTemplates(rows);
+      setTemplateForm((current) => {
+        if (current.subject || current.body) return current;
+        const row = rows.find((entry) => entry.category === "payment_failed");
+        return row ? { subject: row.subject, body: row.body } : current;
+      });
+    }
     setLoading(false);
   }, []);
 
@@ -269,6 +286,30 @@ export default function NotificationsScreen() {
     });
   }
 
+  function chooseTemplateCategory(category) {
+    setTemplateCategory(category);
+    const row = templates.find((entry) => entry.category === category);
+    setTemplateForm(row
+      ? { subject: row.subject, body: row.body }
+      : { subject: "", body: "" });
+  }
+
+  async function submitTemplate(event) {
+    event.preventDefault();
+    await act("/api/forge/notifications/templates", {
+      method: "PUT",
+      body: JSON.stringify({ category: templateCategory, ...templateForm }),
+    });
+  }
+
+  async function deleteTemplate() {
+    const saved = await act(
+      `/api/forge/notifications/templates?category=${encodeURIComponent(templateCategory)}`,
+      { method: "DELETE" },
+    );
+    if (saved) setTemplateForm({ subject: "{{title}}", body: "{{body}}" });
+  }
+
   const preferenceEnabled = (category, channel) => {
     const row = preferences.find(
       (preference) => preference.category === category && preference.channel === channel);
@@ -287,10 +328,11 @@ export default function NotificationsScreen() {
         </span>
       </header>
       <p style={{ ...styles.muted, margin: 0 }}>
-        In-app notifications are delivered to this inbox. Email, text
-        message, and push are log-only for now — no provider is connected
-        yet, so nothing is sent outside FORGE. Preferences can still turn
-        a channel off, and the delivery log shows what would have happened.
+        In-app notifications are delivered to this inbox. Email sends on
+        the existing sender once sending is turned on; until then email
+        rows queue in the delivery log and nothing is sent. Text message
+        and push are log-only. Preferences turn a channel off per
+        category, and the delivery log shows exactly what happened.
       </p>
       {notApplied ? (
         <div role="alert" style={{ ...styles.card, background: "#fef3c7" }}>
@@ -660,6 +702,59 @@ export default function NotificationsScreen() {
         )}
       </section>
 
+      <section style={styles.section} aria-label="Email templates">
+        <h2 style={{ margin: 0, fontSize: 20 }}>Email templates</h2>
+        <p style={{ ...styles.muted, margin: 0 }}>
+          One subject and message per category. Placeholders{" "}
+          {"{{title}}"}, {"{{body}}"}, {"{{category}}"}, and{" "}
+          {"{{subscriber_name}}"} are filled in when the email sends.
+          Deleting a saved template goes back to the built-in default.
+        </p>
+        <div style={styles.row}>
+          <select
+            style={styles.input}
+            aria-label="Template category"
+            value={templateCategory}
+            onChange={(event) => chooseTemplateCategory(event.target.value)}
+          >
+            {NOTIFICATION_CATEGORIES.map((category) => (
+              <option key={category} value={category}>
+                {NOTIFICATION_CATEGORY_LABELS[category]}
+                {templates.find((entry) => entry.category === category)?.isDefault
+                  ? " (default)"
+                  : ""}
+              </option>
+            ))}
+          </select>
+        </div>
+        <form onSubmit={submitTemplate} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <input
+            style={styles.input}
+            aria-label="Template subject"
+            placeholder="Email subject"
+            value={templateForm.subject}
+            onChange={(event) => setTemplateForm(
+              { ...templateForm, subject: event.target.value })}
+          />
+          <textarea
+            style={{ ...styles.input, minHeight: 96 }}
+            aria-label="Template message"
+            placeholder="Email message"
+            value={templateForm.body}
+            onChange={(event) => setTemplateForm(
+              { ...templateForm, body: event.target.value })}
+          />
+          <div style={styles.row}>
+            <button type="submit" style={styles.primaryButton}>
+              Save template
+            </button>
+            <button type="button" style={styles.button} onClick={deleteTemplate}>
+              Delete saved template
+            </button>
+          </div>
+        </form>
+      </section>
+
       <section style={styles.section} aria-label="Delivery log">
         <h2 style={{ margin: 0, fontSize: 20 }}>Delivery log</h2>
         {deliveries.length === 0 && !loading ? (
@@ -677,6 +772,25 @@ export default function NotificationsScreen() {
             </div>
             {delivery.detail ? (
               <p style={{ ...styles.muted, margin: 0 }}>{delivery.detail}</p>
+            ) : null}
+            {delivery.channel === "email" && delivery.attempts ? (
+              <p style={{ ...styles.muted, margin: 0 }}>
+                Attempts: {delivery.attempts} of {MAX_EMAIL_ATTEMPTS}
+              </p>
+            ) : null}
+            {canRetryDelivery(delivery) && delivery.status === "failed" ? (
+              <div style={styles.row}>
+                <button
+                  type="button"
+                  style={styles.button}
+                  onClick={() => act(
+                    `/api/forge/notifications/deliveries/${delivery.id}/retry`,
+                    { method: "POST" },
+                  )}
+                >
+                  Retry email
+                </button>
+              </div>
             ) : null}
           </article>
         ))}

@@ -22,6 +22,14 @@ export function isMissing(error) {
   return error && (error.code === MISSING_TABLE || error.code === MISSING_COLUMN);
 }
 
+// Slice 2 email gate: sending stays off until Jason flips this after
+// the migrations are applied. With it off, email rows queue honestly
+// ("not turned on yet") and nothing is sent -- no production behavior
+// change from merging this slice alone.
+export function emailSendingEnabled(env = process.env) {
+  return env.FORGE_NOTIFICATIONS_EMAIL_ENABLED === "true";
+}
+
 // The subscriber in this workspace, or null. Returns { subscriber } or
 // { response } (503 not-applied) to return as-is; throws on real errors.
 export async function findSubscriber(supabaseClient, ownerId, subscriberId) {

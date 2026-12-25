@@ -10,18 +10,23 @@ import {
   withSubscriberNames,
 } from "@/domains/notifications/notifications";
 import {
+  emailSendingEnabled,
   findSubscriber,
   isMissing,
   notAppliedResponse,
 } from "./notificationsRouteShared";
+import { dispatchEmailDelivery } from "@/application/notifications/deliverNotificationEmail";
+import { createResendRentalEmailProvider } from "@/infrastructure/notifications/ResendRentalEmailProvider";
 
-// FORGE Notifications slice 1 -- inbox (route /forge/notifications).
+// FORGE Notifications -- inbox (route /forge/notifications).
 // Auth + RLS gate, no appKey entitlement yet (flagged, same as CRM).
 // Creating a notification writes the inbox row plus delivery-log rows:
-// in-app delivered; email/sms/push queued log-only when requested in
-// `channels`, suppressed when the subscriber's preference disables
-// them. Nothing is sent outside the app in slice 1 -- no provider is
-// connected, and every queued row's detail says so.
+// in-app delivered; email queued then dispatched on the existing
+// Resend sender when the FORGE_NOTIFICATIONS_EMAIL_ENABLED gate is on
+// (slice 2; off by default, queued row says so honestly), suppressed
+// when the subscriber's preference disables it; sms/push queued
+// log-only. A dispatch failure is recorded on the delivery row and
+// reported in the response -- it never loses the notification.
 
 export async function GET(request) {
   try {
@@ -113,7 +118,8 @@ export async function POST(request) {
       throw insertError;
     }
 
-    const planned = planDeliveries(notification, preferences, channels, now);
+    const emailEnabled = emailSendingEnabled();
+    const planned = planDeliveries(notification, preferences, channels, now, { emailEnabled });
     const deliveryRows = planned.map((row) => ({
       owner_id: authenticated.effectiveOwnerId,
       id: `notification_delivery_${crypto.randomUUID()}`,
@@ -129,17 +135,43 @@ export async function POST(request) {
       throw deliveryError;
     }
 
-    const summary = planned.map((row) => {
+    // Slice 2: attempt the queued email row now when sending is on.
+    // The outcome lands on the delivery row; the response reports it
+    // in plain words either way.
+    const emailRow = deliveryRows.find((row) => row.channel === "email");
+    if (emailEnabled && emailRow && emailRow.status === "queued") {
+      try {
+        const outcome = await dispatchEmailDelivery(authenticated.supabaseClient, {
+          ownerId: authenticated.effectiveOwnerId,
+          delivery: emailRow,
+          provider: createResendRentalEmailProvider(),
+          nowIso: now,
+        });
+        emailRow.status = outcome.status;
+        emailRow.detail = outcome.detail;
+      } catch (error) {
+        console.error("Notification email dispatch error", error);
+        emailRow.detail = "Queued for email delivery. The send attempt could not be recorded; check the delivery log.";
+      }
+    }
+
+    const summary = deliveryRows.map((row) => {
       const label = NOTIFICATION_CHANNEL_LABELS[row.channel];
       if (row.status === "delivered") return `${label} delivered`;
       if (row.status === "suppressed") return `${label} suppressed by preferences`;
+      if (row.status === "failed") return `${label} failed — see the delivery log`;
+      if (row.channel === "email") {
+        return emailEnabled
+          ? `${label} queued for delivery`
+          : `${label} queued (sending not turned on yet, nothing sent)`;
+      }
       return `${label} queued (log only — no provider connected, nothing sent)`;
     }).join("; ");
     const forWhom = subscriberName ? ` for ${subscriberName}` : "";
     return NextResponse.json({
       success: true,
       notificationId: notification.id,
-      deliveries: planned,
+      deliveries: deliveryRows,
       message: `Saved notification "${notification.title}"${forWhom}. ${summary}.`,
     });
   } catch (error) {

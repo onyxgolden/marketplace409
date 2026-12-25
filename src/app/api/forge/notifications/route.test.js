@@ -2,6 +2,11 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("@/lib/supabase/createAuthenticatedForgeApplication", () => ({
   createAuthenticatedForgeApplication: vi.fn(),
 }));
+// Email provider double: no test sends to a real person.
+const providerSend = vi.fn(async () => ({ messageId: "msg_test" }));
+vi.mock("@/infrastructure/notifications/ResendRentalEmailProvider", () => ({
+  createResendRentalEmailProvider: () => ({ send: providerSend }),
+}));
 import { createAuthenticatedForgeApplication } from "@/lib/supabase/createAuthenticatedForgeApplication";
 import { GET as getNotifications, POST as postNotification } from "./route";
 import { PATCH as patchNotification, DELETE as deleteNotification } from "./[notificationId]/route";
@@ -9,6 +14,12 @@ import { GET as getSubscribers, POST as postSubscriber } from "./subscribers/rou
 import { PATCH as patchSubscriber, DELETE as deleteSubscriber } from "./subscribers/[subscriberId]/route";
 import { GET as getPreferences, PUT as putPreference } from "./preferences/route";
 import { GET as getDeliveries } from "./deliveries/route";
+import {
+  GET as getTemplates,
+  PUT as putTemplate,
+  DELETE as deleteTemplate,
+} from "./templates/route";
+import { POST as retryDelivery } from "./deliveries/[deliveryId]/retry/route";
 
 // In-memory table double honoring the eq filters the routes actually
 // use, so a route that forgot the owner filter would visibly leak the
@@ -17,7 +28,10 @@ import { GET as getDeliveries } from "./deliveries/route";
 // notification delete cascades deliveries. Preference insert enforces
 // the unique (owner, subscriber, category, channel).
 function makeClient(
-  { subscribers = [], notifications = [], preferences = [], deliveries = [] } = {},
+  {
+    subscribers = [], notifications = [], preferences = [], deliveries = [],
+    templates = [], emailSettings = [],
+  } = {},
   { missingTables = [] } = {},
 ) {
   const state = {
@@ -25,6 +39,8 @@ function makeClient(
     notifications: notifications.map((row) => ({ ...row })),
     notification_preferences: preferences.map((row) => ({ ...row })),
     notification_deliveries: deliveries.map((row) => ({ ...row })),
+    notification_templates: templates.map((row) => ({ ...row })),
+    rental_email_settings: emailSettings.map((row) => ({ ...row })),
     inserted: [],
   };
   function deleteSideEffects(table, removed) {
@@ -422,5 +438,139 @@ describe("deliveries API", () => {
     const byNotification = await (await getDeliveries(
       request("GET", undefined, "?notificationId=n_a"))).json();
     expect(byNotification.deliveries).toHaveLength(1);
+  });
+});
+
+describe("notifications slice 2 email API", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    providerSend.mockResolvedValue({ messageId: "msg_test" });
+    delete process.env.FORGE_NOTIFICATIONS_EMAIL_ENABLED;
+  });
+
+  it("POST with email channel and gate off queues honestly and sends nothing", async () => {
+    const { client, state } = makeClient(seed());
+    auth(client);
+    const response = await postNotification(request("POST", {
+      title: "Heads up", category: "system", subscriberId: "sub_a",
+      channels: ["email"],
+    }));
+    const body = await response.json();
+    expect(body.message).toContain("sending not turned on yet, nothing sent");
+    const logged = state.notification_deliveries
+      .filter((row) => row.notification_id === body.notificationId);
+    expect(logged.map((row) => [row.channel, row.status])).toEqual([
+      ["in_app", "delivered"], ["email", "queued"],
+    ]);
+    expect(providerSend).not.toHaveBeenCalled();
+  });
+
+  it("POST with gate on dispatches email through the provider double", async () => {
+    process.env.FORGE_NOTIFICATIONS_EMAIL_ENABLED = "true";
+    const seeded = seed();
+    seeded.emailSettings = [{
+      owner_id: OWNER, provider: "resend", sender_name: "FORGE",
+      sender_email: "notices@example.com", status: "active",
+    }];
+    const { client, state } = makeClient(seeded);
+    auth(client);
+    const response = await postNotification(request("POST", {
+      title: "Heads up", body: "Details here.", category: "system",
+      subscriberId: "sub_a", channels: ["email"],
+    }));
+    const body = await response.json();
+    expect(body.message).toContain("Email delivered");
+    const logged = state.notification_deliveries
+      .filter((row) => row.notification_id === body.notificationId);
+    expect(logged.find((row) => row.channel === "email")).toMatchObject({
+      status: "delivered", attempts: 1, provider_message_id: "msg_test",
+    });
+    expect(providerSend).toHaveBeenCalledWith(expect.objectContaining({
+      recipient: "sam@example.com", subject: "Heads up",
+    }));
+  });
+
+  it("templates: defaults listed, save replaces, delete reverts to default", async () => {
+    const { client, state } = makeClient(seed());
+    auth(client);
+    const listed = await (await getTemplates()).json();
+    expect(listed.templates).toHaveLength(10);
+    expect(listed.templates.every((row) => row.isDefault)).toBe(true);
+
+    const saved = await putTemplate(request("PUT", {
+      category: "payment_failed",
+      subject: "Alert: {{title}}", body: "{{body}}",
+    }));
+    expect((await saved.json()).message).toContain("Saved the payment failed email template");
+    expect(state.notification_templates).toHaveLength(1);
+
+    const replaced = await putTemplate(request("PUT", {
+      category: "payment_failed", subject: "New subject", body: "New body",
+    }));
+    expect(replaced.status).toBe(200);
+    expect(state.notification_templates).toHaveLength(1);
+    expect(state.notification_templates[0].subject).toBe("New subject");
+
+    const afterSave = await (await getTemplates()).json();
+    expect(afterSave.templates.find((row) => row.category === "payment_failed"))
+      .toMatchObject({ isDefault: false, subject: "New subject" });
+
+    const deleted = await deleteTemplate(
+      request("DELETE", undefined, "?category=payment_failed"));
+    expect((await deleted.json()).message).toContain("built-in default");
+    expect(state.notification_templates).toHaveLength(0);
+
+    const bad = await putTemplate(request("PUT", {
+      category: "nope", subject: "", body: "",
+    }));
+    expect(bad.status).toBe(400);
+  });
+
+  it("retry: gate off refuses honestly; capped row refuses; failed row retries to delivered", async () => {
+    const seeded = seed();
+    seeded.deliveries = [
+      ...seeded.deliveries,
+      {
+        owner_id: OWNER, id: "d_fail", notification_id: "n_a", channel: "email",
+        status: "failed", detail: "Failed: provider down.", attempts: 1,
+        attempted_at: "2026-12-25T15:00:00Z", created_at: "2026-12-25T15:00:00Z",
+      },
+      {
+        owner_id: OWNER, id: "d_cap", notification_id: "n_a", channel: "email",
+        status: "failed", detail: "Failed. Retry limit reached (3 attempts).",
+        attempts: 3, attempted_at: "2026-12-25T15:00:00Z",
+        created_at: "2026-12-25T15:00:00Z",
+      },
+    ];
+    seeded.emailSettings = [{
+      owner_id: OWNER, provider: "resend", sender_name: "FORGE",
+      sender_email: "notices@example.com", status: "active",
+    }];
+    // n_a is rent_due and sub_a opted email off for rent_due in the
+    // seed; clear that so the retry can actually send.
+    seeded.preferences = seeded.preferences.filter((row) => row.id !== "pref_a");
+    const { client, state } = makeClient(seeded);
+    auth(client);
+    const params = (deliveryId) => ({ params: Promise.resolve({ deliveryId }) });
+
+    const gateOff = await retryDelivery(request("POST"), params("d_fail"));
+    expect(gateOff.status).toBe(409);
+    expect((await gateOff.json()).error).toContain("not turned on yet");
+    expect(providerSend).not.toHaveBeenCalled();
+
+    process.env.FORGE_NOTIFICATIONS_EMAIL_ENABLED = "true";
+    const capped = await retryDelivery(request("POST"), params("d_cap"));
+    expect(capped.status).toBe(409);
+    expect((await capped.json()).error).toContain("Retry limit reached (3 attempts)");
+
+    const retried = await retryDelivery(request("POST"), params("d_fail"));
+    const retriedBody = await retried.json();
+    expect(retriedBody).toMatchObject({ success: true, status: "delivered", attempts: 2 });
+    expect(state.notification_deliveries.find((row) => row.id === "d_fail"))
+      .toMatchObject({ status: "delivered", provider_message_id: "msg_test" });
+
+    const again = await retryDelivery(request("POST"), params("d_fail"));
+    expect(again.status).toBe(409);
+    expect((await again.json()).error).toContain("already delivered");
   });
 });
