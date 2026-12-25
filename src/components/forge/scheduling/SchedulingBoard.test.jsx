@@ -146,22 +146,23 @@ describe("SchedulingBoard", () => {
     expect(markup).toContain("All Projects");
   });
 
-  it("offers a WBS link under Menu when explicitly enabled, into this same project's WBS page", async () => {
-    global.fetch = vi.fn(() => jsonResponse({ success: true, board: projectBoardFixture(), isOwner: true }));
-    const mounted = mount(<SchedulingBoard projectId="schedule_project_1" wbsEnabled />);
-    await flush();
-    expect(mounted.container.innerHTML).toContain('href="/forge/scheduling/schedule_project_1/wbs"');
-    expect(mounted.container.innerHTML).toContain(">WBS<");
-    unmount(mounted);
-  });
-
-  it("hides the WBS link by default (held back from production until it's ready)", async () => {
+  it("always offers Activities and WBS links into this same project (gate lifted Dec 25, 2026)", async () => {
     global.fetch = vi.fn(() => jsonResponse({ success: true, board: projectBoardFixture(), isOwner: true }));
     const mounted = mount(<SchedulingBoard projectId="schedule_project_1" />);
     await flush();
-    expect(mounted.container.innerHTML).not.toContain("/wbs");
-    expect(mounted.container.innerHTML).not.toContain(">WBS<");
+    const html = mounted.container.innerHTML;
+    // Visible in the desktop toolbar nav, not only buried in the Menu.
+    expect(html).toContain('aria-label="Schedule screens"');
+    expect(html).toContain('href="/forge/scheduling/schedule_project_1/activities"');
+    expect(html).toContain(">Activities<");
+    expect(html).toContain('href="/forge/scheduling/schedule_project_1/wbs"');
+    expect(html).toContain(">WBS<");
     unmount(mounted);
+  });
+
+  it("shows the click-a-bar hint in the desktop toolbar (no hidden details screen)", () => {
+    const markup = renderToStaticMarkup(<SchedulingBoard />);
+    expect(markup).toContain("Click a bar to edit it");
   });
 
   it("renders a help button but not the help modal until it's opened", () => {
@@ -653,6 +654,13 @@ describe("SchedulingBoard — phone compact view", () => {
     expect(html).toContain("Data date");
     expect(html).toContain(">Today<");
     expect(html).toContain(">View options<");
+    // Gate lifted Dec 25, 2026: Activities/WBS reachable at phone width too,
+    // and the tap-a-bar hint is in the header, not buried in View options.
+    expect(html).toContain('href="/forge/scheduling/schedule_project_1/activities"');
+    expect(html).toContain(">Activities<");
+    expect(html).toContain('href="/forge/scheduling/schedule_project_1/wbs"');
+    expect(html).toContain(">WBS<");
+    expect(html).toContain("Tap a bar to edit it");
     // Slice 5: the blanket "View-only" pill is gone -- the mock's isOwner:true means the
     // owner-only "Read-only example" badge shouldn't appear here either (see the dedicated
     // non-owner test below for that badge).
