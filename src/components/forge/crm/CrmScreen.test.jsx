@@ -1,0 +1,98 @@
+// @vitest-environment jsdom
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import React from "react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import CrmScreen from "./CrmScreen";
+import { clearSWRCache } from "@/hooks/swrCache";
+
+globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+
+const COMPANIES = [
+  { id: "co_a", name: "Acme CPA Group", kind: "cpa_firm", city: "Beaumont", state: "TX", contactCount: 1 },
+];
+const CONTACTS = [
+  {
+    id: "ct_a", first_name: "Jane", last_name: "Doe", relationship: "cpa",
+    company_id: "co_a", companyName: "Acme CPA Group", title: "Partner",
+    email: "jane@acmecpa.com", phone: null,
+  },
+];
+
+function mount() {
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  act(() => root.render(<CrmScreen />));
+  return { container, root };
+}
+async function flush() {
+  await act(async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+}
+
+describe("CrmScreen", () => {
+  let mounted;
+  beforeEach(() => {
+    clearSWRCache();
+    vi.stubGlobal("fetch", vi.fn(async (path) => ({
+      ok: true,
+      json: async () =>
+        String(path).includes("/companies")
+          ? { success: true, companies: COMPANIES }
+          : { success: true, contacts: CONTACTS },
+    })));
+  });
+  afterEach(() => {
+    if (mounted) {
+      act(() => mounted.root.unmount());
+      mounted.container.remove();
+      mounted = null;
+    }
+    vi.unstubAllGlobals();
+  });
+
+  it("renders contacts with company, edit and delete, and the add form", async () => {
+    mounted = mount();
+    await flush();
+    const text = mounted.container.textContent;
+    expect(text).toContain("Jane Doe");
+    expect(text).toContain("Acme CPA Group");
+    expect(text).toContain("CPA");
+    const buttons = [...mounted.container.querySelectorAll("button")].map((b) => b.textContent);
+    expect(buttons).toContain("Add contact");
+    expect(buttons.filter((label) => label === "Edit")).toHaveLength(1);
+    expect(buttons.filter((label) => label === "Delete")).toHaveLength(1);
+  });
+
+  it("companies tab lists companies with contact counts and edit/delete", async () => {
+    mounted = mount();
+    await flush();
+    const companiesTab = [...mounted.container.querySelectorAll("button")]
+      .find((b) => b.textContent === "Companies");
+    await act(async () => companiesTab.click());
+    const text = mounted.container.textContent;
+    expect(text).toContain("Acme CPA Group");
+    expect(text).toContain("CPA firm");
+    expect(text).toContain("1 contact");
+    const buttons = [...mounted.container.querySelectorAll("button")].map((b) => b.textContent);
+    expect(buttons).toContain("Add company");
+    expect(buttons.filter((label) => label === "Delete")).toHaveLength(1);
+  });
+
+  it("shows the not-applied banner instead of a broken screen (negative control)", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => ({
+      ok: false,
+      json: async () => ({
+        error: "CRM is not available yet — the database change for this feature has not been applied.",
+        notApplied: true,
+      }),
+    })));
+    mounted = mount();
+    await flush();
+    expect(mounted.container.textContent).toContain("has not been applied");
+  });
+});

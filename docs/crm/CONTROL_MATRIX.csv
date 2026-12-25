@@ -1,0 +1,8 @@
+control,screen,api,rule
+Add company,Companies tab,POST /api/forge/crm/companies,name required; kind enum; website http(s) only
+Edit company,Companies tab,PATCH /api/forge/crm/companies/[companyId],owner-scoped; 404 other owner
+Delete company,Companies tab,DELETE /api/forge/crm/companies/[companyId],contacts kept unassigned; count stated
+Add contact,Contacts tab,POST /api/forge/crm/contacts,first name required; company must be own workspace
+Edit contact,Contacts tab,PATCH /api/forge/crm/contacts/[contactId],owner-scoped; company move validated
+Delete contact,Contacts tab,DELETE /api/forge/crm/contacts/[contactId],removes only that contact
+Search,both tabs,GET ?q= + client filter,name/company/email/label substring
