@@ -12,10 +12,14 @@ Rental. Owner login (Jason + Brandy) is never subscription-gated.
 | deals | crm_deals (pipeline/Kanban) | 2 (built) |
 | contactNotes + dealNotes | crm_activities (one timeline) | 3 (built) |
 | tasks | crm_activities type=task (due_at + completed_at) | 3 (built) |
-| tags | crm_tags + link | 4 |
+| tags | crm_tags + crm_tag_links (contacts/companies) | 4 (built) |
 | sales (users) | FORGE auth/workspace members | already exists |
-| import | CSV import, preview + duplicate guard | 4 |
+| import | CSV import, inspect/preview/confirm + duplicate guard + saved mappings | 4 (built) |
 
-Linkage (slice 4): contact <-> rental_tenants, company/contact <->
-rental_vendors/rental_contractors, company <-> Cost Tracking company.
-Link, don't duplicate; operational records stay source of truth for money.
+Linkage (slice 4, built): contact -> rental_tenants/rental_vendors/
+rental_contractors, company -> rental_vendors/rental_contractors
+(composite FKs, SET NULL on Rental delete, real "open in Rental" jumps),
+company -> Cost Tracking company BY NAME (rate tables key on
+company_name text; #897 not in this branch -- flagged, no fake cost
+jump). Link, don't duplicate; operational records stay source of truth
+for money. CRM scope complete (slices 1-4); merge/migration gates stand.

@@ -71,6 +71,55 @@ function activitiesMigrationSql() {
   );
 }
 
+function tagsImportLinkageMigrationSql() {
+  return readFileSync(
+    join(HERE, "..", "..", "..", "supabase", "migrations",
+      "20261225120000_forge_crm_tags_import_linkage.sql"),
+    "utf8",
+  );
+}
+
+// Minimal Rental tables with the production (owner_id, id) PK shape, so
+// the slice-4 linkage composite FKs have real targets. Only the shape
+// the FKs depend on is stubbed; Rental's own columns/policies are
+// proven by Rental's migration tests.
+const RENTAL_STUB_SQL = `
+  create table rental_tenants (
+    owner_id text not null, id text not null,
+    display_name text not null, email text not null,
+    primary key (owner_id, id)
+  );
+  create table rental_vendors (
+    owner_id text not null, id text not null, name text not null,
+    primary key (owner_id, id)
+  );
+  create table rental_contractors (
+    owner_id text not null, id text not null, business_name text not null,
+    primary key (owner_id, id)
+  );
+  alter table rental_tenants enable row level security;
+  alter table rental_tenants force row level security;
+  alter table rental_vendors enable row level security;
+  alter table rental_vendors force row level security;
+  alter table rental_contractors enable row level security;
+  alter table rental_contractors force row level security;
+  grant select, insert, update, delete on table rental_tenants to authenticated;
+  grant select, insert, update, delete on table rental_vendors to authenticated;
+  grant select, insert, update, delete on table rental_contractors to authenticated;
+  create policy "rental_tenants_stub" on rental_tenants
+    for all to authenticated
+    using (has_workspace_access(owner_id))
+    with check (has_workspace_access(owner_id));
+  create policy "rental_vendors_stub" on rental_vendors
+    for all to authenticated
+    using (has_workspace_access(owner_id))
+    with check (has_workspace_access(owner_id));
+  create policy "rental_contractors_stub" on rental_contractors
+    for all to authenticated
+    using (has_workspace_access(owner_id))
+    with check (has_workspace_access(owner_id));
+`;
+
 function dealsMigrationSql() {
   return readFileSync(
     join(HERE, "..", "..", "..", "supabase", "migrations",
@@ -86,6 +135,8 @@ beforeEach(async () => {
   await db.exec(migrationSql());
   await db.exec(dealsMigrationSql());
   await db.exec(activitiesMigrationSql());
+  await db.exec(RENTAL_STUB_SQL);
+  await db.exec(tagsImportLinkageMigrationSql());
 }, 60000);
 afterEach(async () => {
   await db.close();
@@ -398,6 +449,218 @@ describe("crm activities migration (slice 3)", () => {
     await db.exec("set role anon;");
     try {
       await expect(db.query("select * from crm_activities")).rejects.toThrow();
+    } finally {
+      await db.exec("reset role;");
+    }
+  });
+});
+
+describe("crm tags/import/linkage migration (slice 4)", () => {
+  const insertTag = (owner, id, name) =>
+    `insert into crm_tags (owner_id, id, name) values ('${owner}', '${id}', '${name}')`;
+
+  it60("tag names unique case-insensitively per workspace, color checked", async () => {
+    await asUser(OWNER_A, insertTag(OWNER_A, "tg_a", "CPA network"));
+    await expect(asUser(OWNER_A, insertTag(OWNER_A, "tg_b", "cpa NETWORK")))
+      .rejects.toThrow();
+    // Same name in another workspace is a different tag.
+    await asUser(OWNER_B, insertTag(OWNER_B, "tg_b", "CPA network"));
+    await expect(asUser(OWNER_A,
+      `insert into crm_tags (owner_id, id, name, color)
+       values ('${OWNER_A}', 'tg_c', 'Bad color', 'blue')`)).rejects.toThrow();
+    await expect(asUser(OWNER_A, insertTag(OWNER_A, "tg_d", "   ")))
+      .rejects.toThrow();
+  });
+
+  it60("tag link points at exactly one record; duplicate assignment refused", async () => {
+    await asUser(OWNER_A, insertCompany(OWNER_A, "co_a"));
+    await asUser(OWNER_A, insertContact(OWNER_A, "ct_a", "co_a"));
+    await asUser(OWNER_A, insertTag(OWNER_A, "tg_a", "CPA network"));
+    await asUser(OWNER_A,
+      `insert into crm_tag_links (owner_id, id, tag_id, contact_id)
+       values ('${OWNER_A}', 'tl_1', 'tg_a', 'ct_a')`);
+    await asUser(OWNER_A,
+      `insert into crm_tag_links (owner_id, id, tag_id, company_id)
+       values ('${OWNER_A}', 'tl_2', 'tg_a', 'co_a')`);
+    // Both set, neither set, and the same assignment twice all refuse.
+    await expect(asUser(OWNER_A,
+      `insert into crm_tag_links (owner_id, id, tag_id, contact_id, company_id)
+       values ('${OWNER_A}', 'tl_3', 'tg_a', 'ct_a', 'co_a')`)).rejects.toThrow();
+    await expect(asUser(OWNER_A,
+      `insert into crm_tag_links (owner_id, id, tag_id)
+       values ('${OWNER_A}', 'tl_4', 'tg_a')`)).rejects.toThrow();
+    await expect(asUser(OWNER_A,
+      `insert into crm_tag_links (owner_id, id, tag_id, contact_id)
+       values ('${OWNER_A}', 'tl_5', 'tg_a', 'ct_a')`)).rejects.toThrow();
+    const { rows } = await asUser(OWNER_A,
+      "select count(*)::int as n from crm_tag_links");
+    expect(rows[0].n).toBe(2);
+  });
+
+  it60("composite FKs: tag links and linkage cannot cross workspaces", async () => {
+    await asUser(OWNER_B, insertCompany(OWNER_B, "co_b"));
+    await asUser(OWNER_B, insertContact(OWNER_B, "ct_b", "co_b"));
+    await asUser(OWNER_B, insertTag(OWNER_B, "tg_b", "Theirs"));
+    await asUser(OWNER_B,
+      `insert into rental_tenants (owner_id, id, display_name, email)
+       values ('${OWNER_B}', 'tn_b', 'Their Tenant', 't@example.com')`);
+    await asUser(OWNER_A, insertContact(OWNER_A, "ct_a"));
+    await asUser(OWNER_A, insertTag(OWNER_A, "tg_a", "Mine"));
+    await expect(asUser(OWNER_A,
+      `insert into crm_tag_links (owner_id, id, tag_id, contact_id)
+       values ('${OWNER_A}', 'tl_1', 'tg_b', 'ct_a')`)).rejects.toThrow();
+    await expect(asUser(OWNER_A,
+      `insert into crm_tag_links (owner_id, id, tag_id, contact_id)
+       values ('${OWNER_A}', 'tl_2', 'tg_a', 'ct_b')`)).rejects.toThrow();
+    await expect(asUser(OWNER_A,
+      `update crm_contacts set rental_tenant_id = 'tn_b' where id = 'ct_a'`))
+      .rejects.toThrow();
+    const { rows } = await asUser(OWNER_A,
+      "select rental_tenant_id from crm_contacts where id = 'ct_a'");
+    expect(rows[0].rental_tenant_id).toBeNull();
+  });
+
+  it60("deleting a tag removes only assignments; deleting records keeps tags", async () => {
+    await asUser(OWNER_A, insertCompany(OWNER_A, "co_a"));
+    await asUser(OWNER_A, insertContact(OWNER_A, "ct_a", "co_a"));
+    await asUser(OWNER_A, insertTag(OWNER_A, "tg_a", "CPA network"));
+    await asUser(OWNER_A, insertTag(OWNER_A, "tg_b", "Referral source"));
+    await asUser(OWNER_A,
+      `insert into crm_tag_links (owner_id, id, tag_id, contact_id) values
+       ('${OWNER_A}', 'tl_1', 'tg_a', 'ct_a'),
+       ('${OWNER_A}', 'tl_2', 'tg_b', 'ct_a')`);
+    await asUser(OWNER_A,
+      `insert into crm_tag_links (owner_id, id, tag_id, company_id)
+       values ('${OWNER_A}', 'tl_3', 'tg_a', 'co_a')`);
+    await asUser(OWNER_A, "delete from crm_tags where id = 'tg_a'");
+    let rows = (await asUser(OWNER_A,
+      "select id from crm_tag_links order by id")).rows;
+    expect(rows.map((r) => r.id)).toEqual(["tl_2"]);
+    expect((await asUser(OWNER_A, "select id from crm_contacts")).rows)
+      .toHaveLength(1);
+    await asUser(OWNER_A, "delete from crm_contacts where id = 'ct_a'");
+    rows = (await asUser(OWNER_A, "select id from crm_tag_links")).rows;
+    expect(rows).toHaveLength(0);
+    expect((await asUser(OWNER_A, "select id from crm_tags")).rows)
+      .toHaveLength(1);
+  });
+
+  it60("linkage: tenant/vendor/contractor delete clears the CRM link only", async () => {
+    await asUser(OWNER_A,
+      `insert into rental_tenants (owner_id, id, display_name, email)
+       values ('${OWNER_A}', 'tn_a', 'Sam Tenant', 'sam@example.com')`);
+    await asUser(OWNER_A,
+      `insert into rental_vendors (owner_id, id, name)
+       values ('${OWNER_A}', 'vd_a', 'Bayou Plumbing')`);
+    await asUser(OWNER_A,
+      `insert into rental_contractors (owner_id, id, business_name)
+       values ('${OWNER_A}', 'kr_a', 'BuildCo')`);
+    await asUser(OWNER_A, insertCompany(OWNER_A, "co_a"));
+    await asUser(OWNER_A,
+      `update crm_companies
+         set rental_vendor_id = 'vd_a', rental_contractor_id = 'kr_a',
+             cost_company_name = 'Acme CPA Group'
+       where id = 'co_a'`);
+    await asUser(OWNER_A,
+      `insert into crm_contacts
+         (owner_id, id, first_name, rental_tenant_id, rental_vendor_id)
+       values ('${OWNER_A}', 'ct_a', 'Jane', 'tn_a', 'vd_a')`);
+    await asUser(OWNER_A, "delete from rental_tenants where id = 'tn_a'");
+    await asUser(OWNER_A, "delete from rental_vendors where id = 'vd_a'");
+    const contact = (await asUser(OWNER_A,
+      `select owner_id, rental_tenant_id, rental_vendor_id
+         from crm_contacts where id = 'ct_a'`)).rows;
+    expect(contact).toEqual([{
+      owner_id: OWNER_A, rental_tenant_id: null, rental_vendor_id: null,
+    }]);
+    const company = (await asUser(OWNER_A,
+      `select rental_vendor_id, rental_contractor_id, cost_company_name
+         from crm_companies where id = 'co_a'`)).rows;
+    expect(company).toEqual([{
+      rental_vendor_id: null,
+      rental_contractor_id: "kr_a",
+      cost_company_name: "Acme CPA Group",
+    }]);
+  });
+
+  it60("import fingerprints unique per workspace; hand-entered nulls never collide", async () => {
+    await asUser(OWNER_A,
+      `insert into crm_import_batches
+         (owner_id, id, target, row_count, imported_count, error_count, duplicate_count)
+       values ('${OWNER_A}', 'bt_a', 'contacts', 3, 2, 1, 0)`);
+    await asUser(OWNER_A,
+      `insert into crm_contacts
+         (owner_id, id, first_name, import_batch_id, import_row_fingerprint)
+       values ('${OWNER_A}', 'ct_1', 'Jane', 'bt_a', 'fp_1'),
+              ('${OWNER_A}', 'ct_2', 'Jane', 'bt_a', 'fp_1#1'),
+              ('${OWNER_A}', 'ct_3', 'Hand', null, null),
+              ('${OWNER_A}', 'ct_4', 'Typed', null, null)`);
+    await expect(asUser(OWNER_A,
+      `insert into crm_contacts (owner_id, id, first_name, import_row_fingerprint)
+       values ('${OWNER_A}', 'ct_5', 'Dupe', 'fp_1')`)).rejects.toThrow();
+    // Same fingerprint in another workspace is fine.
+    await asUser(OWNER_B,
+      `insert into crm_contacts (owner_id, id, first_name, import_row_fingerprint)
+       values ('${OWNER_B}', 'ct_b', 'Jane', 'fp_1')`);
+    // Deleting the batch keeps rows + fingerprints (guard outlives audit).
+    await asUser(OWNER_A, "delete from crm_import_batches where id = 'bt_a'");
+    const { rows } = await asUser(OWNER_A,
+      `select import_batch_id, import_row_fingerprint from crm_contacts
+        where id = 'ct_1'`);
+    expect(rows).toEqual([{ import_batch_id: null, import_row_fingerprint: "fp_1" }]);
+  });
+
+  it60("batch counts check and mapping name uniqueness per target", async () => {
+    await expect(asUser(OWNER_A,
+      `insert into crm_import_batches
+         (owner_id, id, target, row_count, imported_count, error_count, duplicate_count)
+       values ('${OWNER_A}', 'bt_bad', 'contacts', 2, 2, 1, 0)`)).rejects.toThrow();
+    await expect(asUser(OWNER_A,
+      `insert into crm_import_batches (owner_id, id, target)
+       values ('${OWNER_A}', 'bt_bad2', 'deals')`)).rejects.toThrow();
+    await asUser(OWNER_A,
+      `insert into crm_import_mappings (owner_id, id, name, target)
+       values ('${OWNER_A}', 'mp_a', 'Address book', 'contacts')`);
+    await expect(asUser(OWNER_A,
+      `insert into crm_import_mappings (owner_id, id, name, target)
+       values ('${OWNER_A}', 'mp_b', 'address BOOK', 'contacts')`)).rejects.toThrow();
+    await asUser(OWNER_A,
+      `insert into crm_import_mappings (owner_id, id, name, target)
+       values ('${OWNER_A}', 'mp_c', 'Address book', 'companies')`);
+    // Deleting a mapping clears batch.mapping_id, history name survives.
+    await asUser(OWNER_A,
+      `insert into crm_import_batches
+         (owner_id, id, target, mapping_id, mapping_name, row_count, imported_count)
+       values ('${OWNER_A}', 'bt_a', 'contacts', 'mp_a', 'Address book', 1, 1)`);
+    await asUser(OWNER_A, "delete from crm_import_mappings where id = 'mp_a'");
+    const { rows } = await asUser(OWNER_A,
+      "select mapping_id, mapping_name from crm_import_batches where id = 'bt_a'");
+    expect(rows).toEqual([{ mapping_id: null, mapping_name: "Address book" }]);
+  });
+
+  it60("RLS: owner/co-owner see tags+import, stranger nothing, anon nothing", async () => {
+    await asUser(OWNER_A, insertTag(OWNER_A, "tg_a", "CPA network"));
+    await asUser(OWNER_A,
+      `insert into crm_import_mappings (owner_id, id, name, target)
+       values ('${OWNER_A}', 'mp_a', 'Address book', 'contacts')`);
+    await asUser(OWNER_A,
+      `insert into crm_import_batches (owner_id, id, target)
+       values ('${OWNER_A}', 'bt_a', 'contacts')`);
+    for (const table of ["crm_tags", "crm_import_mappings", "crm_import_batches"]) {
+      expect((await asUser(OWNER_A, `select id from ${table}`)).rows).toHaveLength(1);
+      expect((await asUser(CO_OWNER, `select id from ${table}`)).rows).toHaveLength(1);
+      expect((await asUser(OWNER_B, `select id from ${table}`)).rows).toHaveLength(0);
+    }
+    await expect(asUser(OWNER_B,
+      `insert into crm_tags (owner_id, id, name)
+       values ('${OWNER_A}', 'evil', 'X')`)).rejects.toThrow();
+    await db.exec("set role anon;");
+    try {
+      for (const table of [
+        "crm_tags", "crm_tag_links", "crm_import_mappings", "crm_import_batches",
+      ]) {
+        await expect(db.query(`select * from ${table}`)).rejects.toThrow();
+      }
     } finally {
       await db.exec("reset role;");
     }

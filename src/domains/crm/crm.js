@@ -72,6 +72,32 @@ function optionalText(body, camel, snake, maxLength, label, errors, value) {
   }
 }
 
+// Slice 4 linkage id: present -> trimmed id or null when blank/cleared.
+// Absent stays absent (PATCH leaves the link alone); create defaults null
+// at the API layer only when the slice-4 columns exist.
+function optionalLinkId(body, camel, snake, label, errors, value) {
+  if (!(camel in body) && !(snake in body)) return;
+  const id = body[camel] ?? body[snake] ?? null;
+  if (id !== null && id !== "" && (typeof id !== "string" || !id.trim())) {
+    errors[camel] = `${label} must be a ${label.toLowerCase()} or none.`;
+  } else {
+    value[snake] = id === null || id === "" ? null : id.trim();
+  }
+}
+
+// Slice 4 tag assignment: tagIds present -> the full desired set (replace
+// semantics; [] unassigns all). Absent -> undefined (leave assignments).
+// Returns the deduped id list, or undefined; records an error on bad input.
+function validateTagIds(body, errors) {
+  if (!("tagIds" in body) && !("tag_ids" in body)) return undefined;
+  const raw = body.tagIds ?? body.tag_ids;
+  if (!Array.isArray(raw) || raw.some((id) => typeof id !== "string" || !id.trim())) {
+    errors.tagIds = "Tags must be a list of tags.";
+    return undefined;
+  }
+  return [...new Set(raw.map((id) => id.trim()))];
+}
+
 function optionalEmail(body, errors, value) {
   if (!("email" in body)) return;
   const email = trimmed(body.email).toLowerCase();
@@ -133,8 +159,14 @@ export function validateCompanyInput(input, { partial = false } = {}) {
   optionalText(body, "city", "city", 100, "City", errors, value);
   optionalText(body, "state", "state", 50, "State", errors, value);
   optionalText(body, "notes", "notes", 4000, "Notes", errors, value);
+  // Slice 4 linkage: Rental vendor/contractor ids (nullable, clearable)
+  // and the Cost Tracking company name (text link -- see slice 4 notes).
+  optionalLinkId(body, "rentalVendorId", "rental_vendor_id", "Rental vendor", errors, value);
+  optionalLinkId(body, "rentalContractorId", "rental_contractor_id", "Rental contractor", errors, value);
+  optionalText(body, "costCompanyName", "cost_company_name", 200, "Cost company name", errors, value);
 
-  return { ok: Object.keys(errors).length === 0, errors, value };
+  const tagIds = validateTagIds(body, errors);
+  return { ok: Object.keys(errors).length === 0, errors, value, tagIds };
 }
 
 export function validateContactInput(input, { partial = false } = {}) {
@@ -172,8 +204,14 @@ export function validateContactInput(input, { partial = false } = {}) {
   } else if (!partial) {
     value.company_id = null;
   }
+  // Slice 4 linkage: Rental tenant/vendor/contractor ids (nullable,
+  // clearable). Absent stays absent so pre-slice-4 payloads still work.
+  optionalLinkId(body, "rentalTenantId", "rental_tenant_id", "Rental tenant", errors, value);
+  optionalLinkId(body, "rentalVendorId", "rental_vendor_id", "Rental vendor", errors, value);
+  optionalLinkId(body, "rentalContractorId", "rental_contractor_id", "Rental contractor", errors, value);
 
-  return { ok: Object.keys(errors).length === 0, errors, value };
+  const tagIds = validateTagIds(body, errors);
+  return { ok: Object.keys(errors).length === 0, errors, value, tagIds };
 }
 
 export function contactDisplayName(contact) {
@@ -649,4 +687,507 @@ export function taskBuckets(activities, now = new Date()) {
   buckets.completed.sort((a, b) =>
     String(b.completed_at).localeCompare(String(a.completed_at)));
   return buckets;
+}
+
+// ---------------------------------------------------------------------------
+// Slice 4 -- tags / CSV import / linkage.
+//
+// Tags label contacts and companies (scope; not deals). A tag name is
+// unique case-insensitively per workspace (DB index + API plain-words
+// refusal) -- the one CRM uniqueness, because "CPA" vs "cpa" as separate
+// tags is a trap; company names and contact emails stay non-unique.
+// Assign/unassign rides the contact/company save: tagIds present = the
+// full desired set (replace), absent = leave assignments alone.
+//
+// Linkage: contact -> rental tenant/vendor/contractor, company -> rental
+// vendor/contractor (composite FKs, SET NULL on Rental delete) and company
+// -> Cost Tracking company BY NAME (cost rate tables key on company_name
+// text and PR #897 is not in this branch; flagged). Jumps use only real
+// Rental routes; there is no /forge/cost on this branch, so no cost jump.
+//
+// CSV import follows the Cost Tracking pattern: inspect (headers +
+// suggested mapping, writes nothing) -> mapped preview (every row
+// validated, errors/duplicates/warnings in plain words, writes nothing)
+// -> confirm (server re-parses and re-validates; client rows never
+// trusted). Partial by default: good rows import, error/duplicate rows
+// skip and are counted; allOrNothing refuses the whole file on any row
+// error (duplicates still skip). Duplicate guard = content fingerprint
+// (canonical fields + occurrence index among identical rows in the file,
+// SHA-256 by the caller) stored on the row under a partial unique index:
+// re-importing the same file/rows skips, two identical rows in one file
+// both post, hand-entered rows never collide. A preview row whose email
+// (or company name) matches an existing record also carries a "possible
+// duplicate" warning -- a warning, not a skip, because two people can
+// share an inbox and two firms can share a name.
+//
+// Unknown company on a contact row: CREATE ON CONFIRM (picked over row
+// error; flagged). The preview lists every company that will be created,
+// in plain words, before anything writes; created companies get kind
+// "other" (or the mapping default kind). Two existing companies sharing
+// the name case-insensitively = row error (ambiguous, never guessed).
+// A tags column (";" or "|" separated) creates missing tags on confirm
+// and assigns them; the preview names them too.
+
+export function validateTagInput(input, { partial = false } = {}) {
+  const errors = {};
+  const value = {};
+  const body = input && typeof input === "object" ? input : {};
+  if (!partial || "name" in body) {
+    const name = trimmed(body.name);
+    if (!name) errors.name = "A tag name is required.";
+    else if (name.length > 60) errors.name = "Tag name is too long (60 characters max).";
+    else value.name = name;
+  }
+  if ("color" in body) {
+    const color = trimmed(body.color).toLowerCase();
+    if (!color) value.color = null;
+    else if (!/^#[0-9a-f]{6}$/.test(color)) {
+      errors.color = "Tag color must look like #2563eb, or blank.";
+    } else value.color = color;
+  }
+  return { ok: Object.keys(errors).length === 0, errors, value };
+}
+
+// Tags sorted by name, each with contact/company/total assignment counts
+// (the delete confirmation states the total).
+export function withTagCounts(tags, links) {
+  const counts = new Map();
+  for (const link of links || []) {
+    const entry = counts.get(link.tag_id) || { contactCount: 0, companyCount: 0 };
+    if (link.contact_id) entry.contactCount += 1;
+    if (link.company_id) entry.companyCount += 1;
+    counts.set(link.tag_id, entry);
+  }
+  return [...(tags || [])]
+    .sort((a, b) => byName(a.name, b.name))
+    .map((tag) => {
+      const entry = counts.get(tag.id) || { contactCount: 0, companyCount: 0 };
+      return {
+        ...tag,
+        contactCount: entry.contactCount,
+        companyCount: entry.companyCount,
+        assignmentCount: entry.contactCount + entry.companyCount,
+      };
+    });
+}
+
+// Each record carrying its tags [{id, name, color}] sorted by tag name.
+// keyField is "contact_id" or "company_id" on the link rows.
+export function withTags(records, tags, links, keyField) {
+  const tagById = new Map((tags || []).map((tag) => [tag.id, tag]));
+  const byRecord = new Map();
+  for (const link of links || []) {
+    const recordId = link[keyField];
+    const tag = tagById.get(link.tag_id);
+    if (!recordId || !tag) continue;
+    const list = byRecord.get(recordId) || [];
+    list.push({ id: tag.id, name: tag.name, color: tag.color || null });
+    byRecord.set(recordId, list);
+  }
+  return (records || []).map((record) => ({
+    ...record,
+    tags: (byRecord.get(record.id) || []).sort((a, b) => byName(a.name, b.name)),
+  }));
+}
+
+export function filterByTag(records, tagId) {
+  if (!tagId) return records;
+  return (records || []).filter((record) =>
+    (record.tags || []).some((tag) => tag.id === tagId));
+}
+
+// Linkage display names joined from Rental option lists; a link whose
+// target is not in the set keeps its id and a null name (never invented).
+export function withLinkNames(records, { tenants = [], vendors = [], contractors = [] } = {}) {
+  const tenantById = new Map(tenants.map((row) => [row.id, row.display_name || row.name]));
+  const vendorById = new Map(vendors.map((row) => [row.id, row.name]));
+  const contractorById = new Map(
+    contractors.map((row) => [row.id, row.business_name || row.name]));
+  return (records || []).map((record) => ({
+    ...record,
+    rentalTenantName: record.rental_tenant_id
+      ? tenantById.get(record.rental_tenant_id) || null : null,
+    rentalVendorName: record.rental_vendor_id
+      ? vendorById.get(record.rental_vendor_id) || null : null,
+    rentalContractorName: record.rental_contractor_id
+      ? contractorById.get(record.rental_contractor_id) || null : null,
+  }));
+}
+
+// Real Rental routes only (RentalApplicationShell sections + the tenant
+// record param rentalRecordParam actually resolves). Vendor/contractor
+// have no record param, so the jump lands on their section.
+export function rentalTenantUrl(tenantId) {
+  return tenantId
+    ? `/forge/rental?section=tenants&recordType=tenant&recordId=${encodeURIComponent(tenantId)}`
+    : null;
+}
+export function rentalVendorUrl(vendorId) {
+  return vendorId ? "/forge/rental?section=vendors" : null;
+}
+export function rentalContractorUrl(contractorId) {
+  return contractorId ? "/forge/rental?section=maintenance" : null;
+}
+
+// ---- CSV parsing (RFC 4180) ----------------------------------------------
+// Same parser shape as Cost Tracking import (quoted fields, embedded
+// commas/newlines, "" escapes, CRLF, BOM, comma/semicolon/tab detected
+// from the header line). Duplicated until #897 merges and the two can
+// share one module -- flagged for cross-review.
+
+export function detectCsvDelimiter(text) {
+  const firstLine = String(text || "").replace(/^﻿/, "").split(/\r\n|\r|\n/, 1)[0] || "";
+  const counts = { ",": 0, ";": 0, "\t": 0 };
+  let inQuotes = false;
+  for (const char of firstLine) {
+    if (char === '"') inQuotes = !inQuotes;
+    else if (!inQuotes && char in counts) counts[char] += 1;
+  }
+  return Object.entries(counts).sort((a, b) => b[1] - a[1])[0][0];
+}
+
+export function parseCsv(text) {
+  const source = String(text ?? "").replace(/^﻿/, "");
+  const delimiter = detectCsvDelimiter(source);
+  const rows = [];
+  let row = [];
+  let field = "";
+  let inQuotes = false;
+  for (let i = 0; i < source.length; i += 1) {
+    const char = source[i];
+    if (inQuotes) {
+      if (char === '"') {
+        if (source[i + 1] === '"') { field += '"'; i += 1; }
+        else inQuotes = false;
+      } else field += char;
+    } else if (char === '"') {
+      inQuotes = true;
+    } else if (char === delimiter) {
+      row.push(field); field = "";
+    } else if (char === "\n" || char === "\r") {
+      if (char === "\r" && source[i + 1] === "\n") i += 1;
+      row.push(field); field = "";
+      rows.push(row); row = [];
+    } else field += char;
+  }
+  if (field !== "" || row.length) { row.push(field); rows.push(row); }
+  return csvRowsToTable(rows);
+}
+
+// First non-blank row is the header; blank rows drop; duplicate/blank
+// headers get a positional suffix so mapping stays unambiguous.
+export function csvRowsToTable(rawRows) {
+  const nonBlank = (rawRows || []).filter(
+    (row) => Array.isArray(row)
+      && row.some((cell) => cell !== null && cell !== undefined && String(cell).trim() !== ""),
+  );
+  if (!nonBlank.length) return { headers: [], rows: [] };
+  const seen = new Map();
+  const headers = nonBlank[0].map((cell, index) => {
+    let header = trimmed(String(cell ?? "")) || `Column ${index + 1}`;
+    const count = (seen.get(header.toLowerCase()) || 0) + 1;
+    seen.set(header.toLowerCase(), count);
+    if (count > 1) header = `${header} (${count})`;
+    return header;
+  });
+  const rows = nonBlank.slice(1).map((cells) => {
+    const row = {};
+    headers.forEach((header, index) => { row[header] = cells[index] ?? null; });
+    return row;
+  });
+  return { headers, rows };
+}
+
+export function parseImportTagNames(raw) {
+  const seen = new Map();
+  for (const part of String(raw ?? "").split(/[;|]/)) {
+    const name = part.trim();
+    if (name && !seen.has(name.toLowerCase())) seen.set(name.toLowerCase(), name);
+  }
+  return [...seen.values()];
+}
+
+// ---- Import fields / mapping ----------------------------------------------
+
+export const CRM_IMPORT_TARGETS = ["contacts", "companies"];
+
+export const CRM_IMPORT_FIELDS = {
+  contacts: [
+    { key: "firstName", label: "First name", required: true, aliases: ["first name", "firstname", "first", "given name"] },
+    { key: "lastName", label: "Last name", required: false, aliases: ["last name", "lastname", "last", "surname", "family name"] },
+    { key: "fullName", label: "Full name (split into first/last)", required: false, aliases: ["name", "full name", "contact", "contact name", "person"] },
+    { key: "title", label: "Title", required: false, aliases: ["title", "job title", "role", "position"] },
+    { key: "email", label: "Email", required: false, aliases: ["email", "e mail", "email address", "mail"] },
+    { key: "phone", label: "Phone", required: false, aliases: ["phone", "phone number", "mobile", "cell", "telephone"] },
+    { key: "relationship", label: "Relationship", required: false, aliases: ["relationship", "type", "category", "contact type"] },
+    { key: "company", label: "Company", required: false, aliases: ["company", "company name", "firm", "organization", "organisation", "business", "employer"] },
+    { key: "tags", label: "Tags (; separated)", required: false, aliases: ["tags", "tag", "labels", "label"] },
+    { key: "notes", label: "Notes", required: false, aliases: ["notes", "note", "comment", "comments", "details"] },
+  ],
+  companies: [
+    { key: "name", label: "Company name", required: true, aliases: ["name", "company", "company name", "firm", "organization", "organisation", "business"] },
+    { key: "kind", label: "Kind", required: false, aliases: ["kind", "type", "category", "company type"] },
+    { key: "website", label: "Website", required: false, aliases: ["website", "web", "url", "site", "homepage"] },
+    { key: "email", label: "Email", required: false, aliases: ["email", "e mail", "email address", "mail"] },
+    { key: "phone", label: "Phone", required: false, aliases: ["phone", "phone number", "mobile", "telephone"] },
+    { key: "city", label: "City", required: false, aliases: ["city", "town"] },
+    { key: "state", label: "State", required: false, aliases: ["state", "province", "st"] },
+    { key: "tags", label: "Tags (; separated)", required: false, aliases: ["tags", "tag", "labels", "label"] },
+    { key: "notes", label: "Notes", required: false, aliases: ["notes", "note", "comment", "comments", "details"] },
+  ],
+};
+
+function normalizeHeader(value) {
+  return trimmed(String(value ?? "")).toLowerCase().replace(/[_-]+/g, " ").replace(/\s+/g, " ");
+}
+
+// Auto-suggested column map from common address-book headers. Each file
+// header is claimed by at most one field; firstName/fullName never both
+// claim (a lone "Name" column goes to fullName for contacts).
+export function suggestCrmColumnMap(target, headers) {
+  const fields = CRM_IMPORT_FIELDS[target] || [];
+  const byNormalized = new Map((headers || []).map((header) => [normalizeHeader(header), header]));
+  const claimed = new Set();
+  const map = {};
+  for (const field of fields) {
+    for (const alias of field.aliases) {
+      const header = byNormalized.get(alias);
+      if (header && !claimed.has(header)) {
+        map[field.key] = header;
+        claimed.add(header);
+        break;
+      }
+    }
+  }
+  return map;
+}
+
+export function validateCrmColumnMap(target, columnMap, headers) {
+  const errors = {};
+  const fields = CRM_IMPORT_FIELDS[target];
+  if (!fields) return { ok: false, errors: { target: "Import target must be contacts or companies." } };
+  const fieldKeys = new Set(fields.map((field) => field.key));
+  const headerSet = new Set(headers || []);
+  const map = columnMap && typeof columnMap === "object" ? columnMap : {};
+  for (const [field, header] of Object.entries(map)) {
+    if (!fieldKeys.has(field)) errors[field] = `Unknown import field "${field}".`;
+    else if (header && !headerSet.has(header)) {
+      errors[field] = `Column "${header}" is not in this file.`;
+    }
+  }
+  if (target === "contacts") {
+    if (!map.firstName && !map.fullName) {
+      errors.firstName = "Map a file column to First name (or Full name) before importing.";
+    }
+  } else if (!map.name) {
+    errors.name = "Map a file column to Company name before importing.";
+  }
+  return { ok: Object.keys(errors).length === 0, errors };
+}
+
+// Enum cell -> value: accepts the stored value or its label, any case,
+// spaces/underscores interchangeable ("CPA firm", "cpa_firm", "CPA Firm").
+function parseEnumCell(raw, values, labels) {
+  const text = normalizeHeader(raw).replace(/\s+/g, "_");
+  if (!text) return { ok: true, value: null };
+  for (const value of values) {
+    if (text === value) return { ok: true, value };
+    if (normalizeHeader(labels[value]).replace(/\s+/g, "_") === text) {
+      return { ok: true, value };
+    }
+  }
+  return { ok: false, value: null };
+}
+
+function cellText(row, columnMap, key) {
+  const header = columnMap ? columnMap[key] : null;
+  if (!header) return "";
+  return trimmed(String(row[header] ?? ""));
+}
+
+// Canonical fingerprint content for one validated row. The caller appends
+// the occurrence index among identical rows and hashes (SHA-256). Company
+// participates by normalized NAME, not id, so a company created on the
+// first import and found on the second still reproduces the fingerprint.
+export function crmImportFingerprintContent(target, value) {
+  const norm = (field) => trimmed(String(value[field] ?? "")).toLowerCase();
+  if (target === "companies") {
+    return ["companies", norm("name"), norm("kind"), norm("website"), norm("email"),
+      norm("phone"), norm("city"), norm("state"), norm("notes")].join("|");
+  }
+  return ["contacts", norm("first_name"), norm("last_name"), norm("title"),
+    norm("email"), norm("phone"), norm("relationship"),
+    norm("company_name"), norm("notes")].join("|");
+}
+
+// Validate every row of a mapped table. Pure: existing records, companies,
+// tags, and already-imported fingerprints come in as data.
+//   existing:        contacts or companies already in the workspace
+//   companies:       all companies (contact target: company resolution)
+//   existingTags:    all tags (names that will not need creating)
+//   importedFingerprints: Set of stored fingerprint hashes
+//   hashContent:     (content, occurrence) -> fingerprint string
+//   defaults:        { relationship } contacts / { kind } companies /
+//                    { companyKind } for companies created on confirm
+// Returns rows [{rowNumber, value, tagNames, errors, warnings, duplicate,
+// fingerprint, companyName, createsCompany}], companiesToCreate,
+// tagsToCreate, and counts. value is insert-shaped (snake_case) minus
+// company_id, which confirm resolves (existing id or newly created).
+export function previewCrmImport(target, table, columnMap, {
+  existing = [],
+  companies = [],
+  existingTags = [],
+  importedFingerprints = new Set(),
+  hashContent = (content, occurrence) => `${content}#${occurrence}`,
+  defaults = {},
+} = {}) {
+  const rows = [];
+  const companiesByName = new Map();
+  for (const company of companies) {
+    const key = trimmed(company.name).toLowerCase();
+    const list = companiesByName.get(key) || [];
+    list.push(company);
+    companiesByName.set(key, list);
+  }
+  const existingTagNames = new Set(
+    existingTags.map((tag) => trimmed(tag.name).toLowerCase()));
+  const existingEmails = new Set(
+    existing.map((row) => trimmed(row.email).toLowerCase()).filter(Boolean));
+  const existingCompanyNames = new Set(
+    existing.map((row) => trimmed(row.name).toLowerCase()).filter(Boolean));
+  const companiesToCreate = new Map();
+  const tagsToCreate = new Map();
+  const occurrenceByContent = new Map();
+
+  (table.rows || []).forEach((row, index) => {
+    const errors = [];
+    const warnings = [];
+    let value = null;
+    let companyName = null;
+    let createsCompany = false;
+
+    if (target === "companies") {
+      const kindCell = parseEnumCell(cellText(row, columnMap, "kind"), COMPANY_KINDS, COMPANY_KIND_LABELS);
+      if (!kindCell.ok) {
+        errors.push(`Kind "${cellText(row, columnMap, "kind")}" is not one of: ${Object.values(COMPANY_KIND_LABELS).join(", ")}.`);
+      }
+      const checked = validateCompanyInput({
+        name: cellText(row, columnMap, "name"),
+        kind: kindCell.value || defaults.kind || "other",
+        website: cellText(row, columnMap, "website"),
+        email: cellText(row, columnMap, "email"),
+        phone: cellText(row, columnMap, "phone"),
+        city: cellText(row, columnMap, "city"),
+        state: cellText(row, columnMap, "state"),
+        notes: cellText(row, columnMap, "notes"),
+      });
+      if (!checked.ok) errors.push(...Object.values(checked.errors));
+      else value = checked.value;
+      if (value && value.email && existingEmails.has(value.email)) {
+        warnings.push("Possible duplicate: a company with this email already exists.");
+      }
+      if (value && existingCompanyNames.has(value.name.toLowerCase())) {
+        warnings.push("Possible duplicate: a company with this name already exists.");
+      }
+    } else {
+      let firstName = cellText(row, columnMap, "firstName");
+      let lastName = cellText(row, columnMap, "lastName");
+      if (!firstName && columnMap.fullName) {
+        const parts = cellText(row, columnMap, "fullName").split(/\s+/).filter(Boolean);
+        firstName = parts[0] || "";
+        if (!lastName) lastName = parts.slice(1).join(" ");
+      }
+      const relationshipCell = parseEnumCell(
+        cellText(row, columnMap, "relationship"), CONTACT_RELATIONSHIPS, CONTACT_RELATIONSHIP_LABELS);
+      if (!relationshipCell.ok) {
+        errors.push(`Relationship "${cellText(row, columnMap, "relationship")}" is not one of: ${Object.values(CONTACT_RELATIONSHIP_LABELS).join(", ")}.`);
+      }
+      const checked = validateContactInput({
+        firstName,
+        lastName,
+        title: cellText(row, columnMap, "title"),
+        email: cellText(row, columnMap, "email"),
+        phone: cellText(row, columnMap, "phone"),
+        relationship: relationshipCell.value || defaults.relationship || "other",
+        notes: cellText(row, columnMap, "notes"),
+      });
+      if (!checked.ok) errors.push(...Object.values(checked.errors));
+      else value = checked.value;
+
+      companyName = cellText(row, columnMap, "company") || null;
+      if (value && companyName) {
+        const matches = companiesByName.get(companyName.toLowerCase()) || [];
+        if (matches.length > 1) {
+          errors.push(`Company "${companyName}" matches ${matches.length} existing companies; rename one or import without the company column.`);
+          value = null;
+        } else if (matches.length === 0) {
+          createsCompany = true;
+          if (!companiesToCreate.has(companyName.toLowerCase())) {
+            companiesToCreate.set(companyName.toLowerCase(), companyName);
+          }
+        }
+      }
+      if (value && value.email && existingEmails.has(value.email)) {
+        warnings.push("Possible duplicate: a contact with this email already exists.");
+      }
+    }
+
+    const tagNames = parseImportTagNames(cellText(row, columnMap, "tags"));
+    for (const tagName of tagNames) {
+      if (tagName.length > 60) {
+        errors.push(`Tag "${tagName}" is too long (60 characters max).`);
+      } else if (!existingTagNames.has(tagName.toLowerCase())
+        && !tagsToCreate.has(tagName.toLowerCase())) {
+        tagsToCreate.set(tagName.toLowerCase(), tagName);
+      }
+    }
+    if (errors.length) value = null;
+
+    let fingerprint = null;
+    let duplicate = false;
+    if (value) {
+      const content = crmImportFingerprintContent(target, { ...value, company_name: companyName });
+      const occurrence = occurrenceByContent.get(content) || 0;
+      occurrenceByContent.set(content, occurrence + 1);
+      fingerprint = hashContent(content, occurrence);
+      duplicate = importedFingerprints.has(fingerprint);
+    }
+
+    rows.push({
+      rowNumber: index + 2, // header is row 1
+      value,
+      tagNames,
+      errors,
+      warnings,
+      duplicate,
+      fingerprint,
+      companyName,
+      createsCompany,
+    });
+  });
+
+  // Only rows that will actually post create companies/tags -- an error
+  // or duplicate row must not leave an empty company/tag behind.
+  const posting = rows.filter((row) => row.value && !row.duplicate);
+  const postingCompanyKeys = new Set(
+    posting.filter((row) => row.createsCompany)
+      .map((row) => row.companyName.toLowerCase()));
+  const postingTagKeys = new Set(
+    posting.flatMap((row) => row.tagNames.map((name) => name.toLowerCase())));
+  return {
+    rows,
+    companiesToCreate: [...companiesToCreate.entries()]
+      .filter(([key]) => postingCompanyKeys.has(key))
+      .map(([, name]) => name),
+    tagsToCreate: [...tagsToCreate.entries()]
+      .filter(([key]) => postingTagKeys.has(key))
+      .map(([, name]) => name),
+    counts: {
+      rowCount: rows.length,
+      importable: rows.filter((row) => row.value && !row.duplicate).length,
+      errors: rows.filter((row) => row.errors.length).length,
+      duplicates: rows.filter((row) => row.duplicate).length,
+      warnings: rows.filter((row) => row.warnings.length).length,
+    },
+  };
 }

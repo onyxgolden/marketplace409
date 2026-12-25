@@ -19,3 +19,17 @@ Delete activity,Activity/Tasks/History,DELETE /api/forge/crm/activities/[activit
 Timeline/history,Activity tab + History expanders,GET /api/forge/crm/activities?contactId/companyId/dealId,newest first; names joined
 Tasks view,Tasks tab,GET /api/forge/crm/activities?view=tasks,overdue/today/upcoming/completed buckets
 Last contacted,Contacts/Companies tabs,GET contacts/companies,latest call/email/meeting; null until activities migration applied
+Add tag,Tags tab,POST /api/forge/crm/tags,name required; unique case-insensitive per workspace (409); color #rrggbb or blank
+Edit tag,Tags tab,PATCH /api/forge/crm/tags/[tagId],rename/recolor; collision 409; 404 other owner
+Delete tag,Tags tab,DELETE /api/forge/crm/tags/[tagId],assignments only removed; contact/company counts stated
+Assign/unassign tags,Contact/company form checkboxes,POST/PATCH contacts/companies {tagIds},tagIds = full desired set; unknown/other-owner tag 400
+Filter by tag,Contacts/Companies tabs + tag chips,GET contacts/companies ?tagId=,server-side filter
+Link Rental tenant/vendor/contractor,Contact form,POST/PATCH contacts {rentalTenantId/rentalVendorId/rentalContractorId},workspace-validated; nullable/clearable; SET NULL on Rental delete
+Link vendor/contractor + cost company,Company form,POST/PATCH companies {rentalVendorId/rentalContractorId/costCompanyName},cost company is name text link (flagged)
+Open in Rental,Contact/company rows,GET /forge/rental?section=...,tenant deep link; vendors/maintenance sections; no cost jump (no route here)
+Link options,Contact/company forms,GET /api/forge/crm/link-options,workspace Rental records + cost company names; missing tables degrade empty
+Import inspect,Import tab,POST /api/forge/crm/import/preview (no mapping),headers + suggested mapping + samples; writes nothing
+Import preview,Import tab,POST /api/forge/crm/import/preview (mapping),per-row errors/duplicates/warnings; companies/tags to create listed; writes nothing
+Import confirm,Import tab,POST /api/forge/crm/import,server re-parse; partial default; allOrNothing option; fingerprint duplicate guard; batch audit
+Save/edit/delete mapping,Import tab,POST/PATCH/DELETE /api/forge/crm/import-mappings,name unique per workspace+target; delete keeps history
+Import history,Import tab,GET /api/forge/crm/import-batches + DELETE [batchId],delete keeps imported rows + fingerprints

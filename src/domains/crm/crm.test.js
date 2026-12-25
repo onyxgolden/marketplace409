@@ -22,6 +22,18 @@ import {
   withCompanyNames,
   withContactCounts,
   withDealLinks,
+  filterByTag,
+  parseCsv,
+  previewCrmImport,
+  rentalContractorUrl,
+  rentalTenantUrl,
+  rentalVendorUrl,
+  suggestCrmColumnMap,
+  validateCrmColumnMap,
+  validateTagInput,
+  withLinkNames,
+  withTagCounts,
+  withTags,
 } from "./crm";
 
 describe("validateCompanyInput", () => {
@@ -367,5 +379,252 @@ describe("timeline, last contacted, task buckets (slice 3)", () => {
     expect(isOverdueTask(tasks[1], now)).toBe(true);
     expect(isOverdueTask(tasks[2], now)).toBe(false);
     expect(isOverdueTask(tasks[4], now)).toBe(false);
+  });
+});
+
+describe("tags (slice 4)", () => {
+  const tags = [
+    { id: "tg_b", name: "Referral source", color: null },
+    { id: "tg_a", name: "CPA network", color: "#2563eb" },
+    { id: "tg_c", name: "Unused", color: null },
+  ];
+  const links = [
+    { tag_id: "tg_a", contact_id: "ct_1", company_id: null },
+    { tag_id: "tg_a", contact_id: "ct_2", company_id: null },
+    { tag_id: "tg_a", contact_id: null, company_id: "co_1" },
+    { tag_id: "tg_b", contact_id: "ct_1", company_id: null },
+  ];
+
+  it("validates tag name/color, partial rename carries only the name", () => {
+    expect(validateTagInput({ name: " CPA network ", color: "#2563EB" }))
+      .toMatchObject({ ok: true, value: { name: "CPA network", color: "#2563eb" } });
+    expect(validateTagInput({ name: " " }).ok).toBe(false);
+    expect(validateTagInput({ name: "x".repeat(61) }).ok).toBe(false);
+    expect(validateTagInput({ name: "Ok", color: "blue" }).ok).toBe(false);
+    expect(validateTagInput({ name: "Renamed" }, { partial: true }).value)
+      .toEqual({ name: "Renamed" });
+    expect(validateTagInput({ color: "" }, { partial: true }).value)
+      .toEqual({ color: null });
+  });
+
+  it("counts assignments per tag for the delete confirmation", () => {
+    expect(withTagCounts(tags, links).map((t) => [t.name, t.contactCount, t.companyCount, t.assignmentCount]))
+      .toEqual([
+        ["CPA network", 2, 1, 3],
+        ["Referral source", 1, 0, 1],
+        ["Unused", 0, 0, 0],
+      ]);
+  });
+
+  it("joins tags onto records sorted, and filters by tag", () => {
+    const contacts = withTags(
+      [{ id: "ct_1" }, { id: "ct_2" }, { id: "ct_3" }], tags, links, "contact_id");
+    expect(contacts[0].tags.map((t) => t.name)).toEqual(["CPA network", "Referral source"]);
+    expect(contacts[2].tags).toEqual([]);
+    expect(filterByTag(contacts, "tg_a").map((c) => c.id)).toEqual(["ct_1", "ct_2"]);
+    expect(filterByTag(contacts, "")).toHaveLength(3);
+    const companies = withTags([{ id: "co_1" }], tags, links, "company_id");
+    expect(companies[0].tags.map((t) => t.id)).toEqual(["tg_a"]);
+  });
+
+  it("contact/company saves carry tagIds replace-set and linkage ids", () => {
+    const contact = validateContactInput({
+      firstName: "Jane", tagIds: ["tg_a", "tg_a", " tg_b "],
+      rentalTenantId: "tn_1", rentalVendorId: "", rentalContractorId: null,
+    });
+    expect(contact.ok).toBe(true);
+    expect(contact.tagIds).toEqual(["tg_a", "tg_b"]);
+    expect(contact.value).toMatchObject({
+      rental_tenant_id: "tn_1", rental_vendor_id: null, rental_contractor_id: null,
+    });
+    // Absent tagIds/linkage stays absent (leave assignments/links alone).
+    const plain = validateContactInput({ firstName: "Jane" }, { partial: true });
+    expect(plain.tagIds).toBeUndefined();
+    expect(plain.value).not.toHaveProperty("rental_tenant_id");
+    expect(validateContactInput({ firstName: "J", tagIds: "tg_a" }).ok).toBe(false);
+    expect(validateContactInput({ firstName: "J", rentalTenantId: 42 }).ok).toBe(false);
+
+    const company = validateCompanyInput({
+      name: "Acme", rentalVendorId: "vd_1", costCompanyName: " Acme CPA Group ",
+      tagIds: [],
+    });
+    expect(company.tagIds).toEqual([]);
+    expect(company.value).toMatchObject({
+      rental_vendor_id: "vd_1", cost_company_name: "Acme CPA Group",
+    });
+    expect(validateCompanyInput({ name: "A", costCompanyName: " " }).value.cost_company_name)
+      .toBeNull();
+  });
+});
+
+describe("linkage names and Rental jumps (slice 4)", () => {
+  it("joins names, unknown target keeps id with null name", () => {
+    const [linked, dangling, plain] = withLinkNames([
+      { id: "ct_1", rental_tenant_id: "tn_1", rental_vendor_id: "vd_1", rental_contractor_id: null },
+      { id: "ct_2", rental_tenant_id: "tn_gone", rental_vendor_id: null, rental_contractor_id: "kr_1" },
+      { id: "ct_3" },
+    ], {
+      tenants: [{ id: "tn_1", display_name: "Sam Tenant" }],
+      vendors: [{ id: "vd_1", name: "Bayou Plumbing" }],
+      contractors: [{ id: "kr_1", business_name: "BuildCo" }],
+    });
+    expect(linked).toMatchObject({
+      rentalTenantName: "Sam Tenant", rentalVendorName: "Bayou Plumbing",
+      rentalContractorName: null,
+    });
+    expect(dangling.rentalTenantName).toBeNull();
+    expect(dangling.rentalContractorName).toBe("BuildCo");
+    expect(plain.rentalTenantName).toBeNull();
+  });
+
+  it("jumps use only real Rental routes", () => {
+    expect(rentalTenantUrl("tn 1"))
+      .toBe("/forge/rental?section=tenants&recordType=tenant&recordId=tn%201");
+    expect(rentalVendorUrl("vd_1")).toBe("/forge/rental?section=vendors");
+    expect(rentalContractorUrl("kr_1")).toBe("/forge/rental?section=maintenance");
+    expect(rentalTenantUrl(null)).toBeNull();
+    expect(rentalVendorUrl("")).toBeNull();
+  });
+});
+
+describe("CSV import parsing and mapping (slice 4)", () => {
+  it("parses RFC-4180 quoting, CRLF, BOM, semicolons, duplicate headers", () => {
+    const table = parseCsv(
+      "﻿First Name,Last Name,Notes,Notes\r\n"
+      + 'Jane,"Doe, CPA","said ""hi""\nthen left",x\r\n'
+      + "Sam,Roe,,\r\n\r\n");
+    expect(table.headers).toEqual(["First Name", "Last Name", "Notes", "Notes (2)"]);
+    expect(table.rows).toHaveLength(2);
+    expect(table.rows[0]["Last Name"]).toBe("Doe, CPA");
+    expect(table.rows[0].Notes).toBe('said "hi"\nthen left');
+    const semi = parseCsv("Name;Email\nAcme;info@acme.com\n");
+    expect(semi.headers).toEqual(["Name", "Email"]);
+    expect(semi.rows[0].Email).toBe("info@acme.com");
+    expect(parseCsv("")).toEqual({ headers: [], rows: [] });
+  });
+
+  it("suggests mappings from address-book headers without double-claiming", () => {
+    expect(suggestCrmColumnMap("contacts",
+      ["First Name", "Last Name", "E-mail", "Company", "Tags"]))
+      .toEqual({
+        firstName: "First Name", lastName: "Last Name", email: "E-mail",
+        company: "Company", tags: "Tags",
+      });
+    // A lone Name column goes to fullName, not firstName.
+    expect(suggestCrmColumnMap("contacts", ["Name", "Phone"]))
+      .toEqual({ fullName: "Name", phone: "Phone" });
+    expect(suggestCrmColumnMap("companies", ["Company Name", "City", "Type"]))
+      .toEqual({ name: "Company Name", city: "City", kind: "Type" });
+  });
+
+  it("refuses unmapped required fields and columns not in the file", () => {
+    expect(validateCrmColumnMap("contacts", { email: "Email" }, ["Email"]).ok).toBe(false);
+    expect(validateCrmColumnMap("contacts", { fullName: "Name" }, ["Name"]).ok).toBe(true);
+    expect(validateCrmColumnMap("companies", { name: "Nope" }, ["Name"]).ok).toBe(false);
+    expect(validateCrmColumnMap("companies", { bogus: "Name", name: "Name" }, ["Name"]).ok)
+      .toBe(false);
+  });
+});
+
+describe("CSV import preview (slice 4)", () => {
+  const hash = (content, occurrence) => `${content}#${occurrence}`;
+
+  it("contacts: splits full name, resolves/creates companies, parses enums and tags", () => {
+    const table = parseCsv([
+      "Name,Email,Relationship,Company,Tags",
+      "Jane Doe,jane@acme.com,CPA,Acme CPA Group,CPA network; Referral source",
+      "Sam Roe,sam@new.com,tenant,New Firm LLC,CPA network",
+      "Pat Lee,not-an-email,wizard,Acme CPA Group,",
+    ].join("\n"));
+    const preview = previewCrmImport("contacts", table, {
+      fullName: "Name", email: "Email", relationship: "Relationship",
+      company: "Company", tags: "Tags",
+    }, {
+      existing: [{ id: "ct_old", email: "jane@acme.com" }],
+      companies: [{ id: "co_a", name: "Acme CPA Group" }],
+      existingTags: [{ id: "tg_a", name: "CPA network" }],
+      hashContent: hash,
+    });
+    expect(preview.counts).toEqual({
+      rowCount: 3, importable: 2, errors: 1, duplicates: 0, warnings: 1,
+    });
+    expect(preview.rows[0].value).toMatchObject({
+      first_name: "Jane", last_name: "Doe", relationship: "cpa",
+    });
+    expect(preview.rows[0].createsCompany).toBe(false);
+    expect(preview.rows[0].warnings[0]).toContain("Possible duplicate");
+    expect(preview.rows[1].createsCompany).toBe(true);
+    expect(preview.companiesToCreate).toEqual(["New Firm LLC"]);
+    expect(preview.tagsToCreate).toEqual(["Referral source"]);
+    expect(preview.rows[2].value).toBeNull();
+    expect(preview.rows[2].errors.join(" ")).toContain("wizard");
+  });
+
+  it("ambiguous company name is a row error, never a guess", () => {
+    const table = parseCsv("First Name,Company\nJane,Acme\n");
+    const preview = previewCrmImport("contacts", table,
+      { firstName: "First Name", company: "Company" }, {
+        companies: [
+          { id: "co_1", name: "Acme" },
+          { id: "co_2", name: "ACME" },
+        ],
+        hashContent: hash,
+      });
+    expect(preview.rows[0].value).toBeNull();
+    expect(preview.rows[0].errors[0]).toContain("matches 2 existing companies");
+    expect(preview.companiesToCreate).toEqual([]);
+  });
+
+  it("duplicate guard: identical rows both post once, re-import skips both", () => {
+    const table = parseCsv("First Name,Email\nJane,jane@x.com\nJane,jane@x.com\n");
+    const map = { firstName: "First Name", email: "Email" };
+    const first = previewCrmImport("contacts", table, map, { hashContent: hash });
+    expect(first.counts).toMatchObject({ importable: 2, duplicates: 0 });
+    expect(first.rows[0].fingerprint).not.toBe(first.rows[1].fingerprint);
+    const again = previewCrmImport("contacts", table, map, {
+      hashContent: hash,
+      importedFingerprints: new Set(first.rows.map((row) => row.fingerprint)),
+    });
+    expect(again.counts).toMatchObject({ importable: 0, duplicates: 2 });
+    // Editing a field changes the fingerprint: corrected row posts as new.
+    const edited = previewCrmImport("contacts",
+      parseCsv("First Name,Email\nJane,jane@y.com\n"), map, {
+        hashContent: hash,
+        importedFingerprints: new Set(first.rows.map((row) => row.fingerprint)),
+      });
+    expect(edited.counts).toMatchObject({ importable: 1, duplicates: 0 });
+  });
+
+  it("companies: kind labels, website normalization, name/email warnings", () => {
+    const table = parseCsv([
+      "Company,Type,Website,Email,City",
+      "Acme CPA Group,CPA firm,acmecpa.com,info@acmecpa.com,Beaumont",
+      ",Vendor,,,",
+    ].join("\n"));
+    const preview = previewCrmImport("companies", table, {
+      name: "Company", kind: "Type", website: "Website", email: "Email", city: "City",
+    }, {
+      existing: [{ id: "co_a", name: "acme cpa group", email: "info@acmecpa.com" }],
+      hashContent: hash,
+    });
+    expect(preview.rows[0].value).toMatchObject({
+      name: "Acme CPA Group", kind: "cpa_firm", website: "https://acmecpa.com/",
+    });
+    expect(preview.rows[0].warnings).toHaveLength(2);
+    expect(preview.rows[1].errors[0]).toContain("company name is required");
+    expect(preview.counts).toMatchObject({ importable: 1, errors: 1 });
+  });
+
+  it("error/duplicate rows create no companies or tags", () => {
+    const table = parseCsv([
+      "First Name,Email,Company,Tags",
+      "Jane,not-an-email,Ghost Firm,Ghost Tag",
+    ].join("\n"));
+    const preview = previewCrmImport("contacts", table, {
+      firstName: "First Name", email: "Email", company: "Company", tags: "Tags",
+    }, { hashContent: hash });
+    expect(preview.counts.errors).toBe(1);
+    expect(preview.companiesToCreate).toEqual([]);
+    expect(preview.tagsToCreate).toEqual([]);
   });
 });

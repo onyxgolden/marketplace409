@@ -1,11 +1,21 @@
 import { NextResponse } from "next/server";
 import { createAuthenticatedForgeApplication } from "@/lib/supabase/createAuthenticatedForgeApplication";
 import {
+  filterByTag,
   filterCompanies,
   lastContactedBy,
   validateCompanyInput,
   withContactCounts,
+  withLinkNames,
+  withTags,
 } from "@/domains/crm/crm";
+import {
+  fetchLinkOptions,
+  fetchTagsAndLinks,
+  insertRecord,
+  syncTagAssignments,
+  validateLinkTargets,
+} from "../crmRouteShared";
 
 // FORGE CRM slice 1 -- companies (route /forge/crm).
 // Owner-scoped by RLS (has_workspace_access); every query also filters by
@@ -24,11 +34,17 @@ function notAppliedResponse() {
   );
 }
 
+// Slice 4: tags (tagIds on save = full desired set, ?tagId= filter) and
+// linkage (Rental vendor/contractor ids + Cost Tracking company name,
+// nullable + clearable). Both degrade gracefully until slice 4 applies.
+
 export async function GET(request) {
   try {
     const authenticated = await createAuthenticatedForgeApplication();
     if (authenticated.response) return authenticated.response;
-    const query = new URL(request.url).searchParams.get("q") || "";
+    const params = new URL(request.url).searchParams;
+    const query = params.get("q") || "";
+    const tagId = params.get("tagId") || "";
 
     const { data: companies, error } = await authenticated.supabaseClient
       .from("crm_companies")
@@ -64,9 +80,22 @@ export async function GET(request) {
         ...company,
         lastContactedAt: lastContacted.get(company.id) || null,
       }));
+    const tagData = await fetchTagsAndLinks(
+      authenticated.supabaseClient, authenticated.effectiveOwnerId);
+    const linkOptions = await fetchLinkOptions(
+      authenticated.supabaseClient, authenticated.effectiveOwnerId);
+    const enriched = withLinkNames(
+      withTags(
+        withLastContacted,
+        tagData ? tagData.tags : [],
+        tagData ? tagData.links : [],
+        "company_id",
+      ),
+      linkOptions,
+    );
     return NextResponse.json({
       success: true,
-      companies: filterCompanies(withLastContacted, query),
+      companies: filterByTag(filterCompanies(enriched, query), tagId),
     });
   } catch (error) {
     console.error("CRM company list error", error);
@@ -79,8 +108,11 @@ export async function POST(request) {
     const authenticated = await createAuthenticatedForgeApplication();
     if (authenticated.response) return authenticated.response;
     const body = await request.json().catch(() => ({}));
-    const { ok, errors, value } = validateCompanyInput(body);
+    const { ok, errors, value, tagIds } = validateCompanyInput(body);
     if (!ok) return NextResponse.json({ error: Object.values(errors)[0], errors }, { status: 400 });
+    const linkCheck = await validateLinkTargets(
+      authenticated.supabaseClient, authenticated.effectiveOwnerId, value);
+    if (linkCheck.response) return linkCheck.response;
 
     const now = new Date().toISOString();
     const company = {
@@ -90,11 +122,13 @@ export async function POST(request) {
       created_at: now,
       updated_at: now,
     };
-    const { error } = await authenticated.supabaseClient.from("crm_companies").insert(company);
-    if (error) {
-      if (error.code === MISSING_TABLE) return notAppliedResponse();
-      throw error;
-    }
+    const inserted = await insertRecord(
+      authenticated.supabaseClient, "crm_companies", company);
+    if (inserted.response) return inserted.response;
+    const synced = await syncTagAssignments(
+      authenticated.supabaseClient, authenticated.effectiveOwnerId,
+      "company", company.id, tagIds);
+    if (synced.response) return synced.response;
     return NextResponse.json({ success: true, companyId: company.id, message: `Saved company ${value.name}.` });
   } catch (error) {
     console.error("CRM company create error", error);

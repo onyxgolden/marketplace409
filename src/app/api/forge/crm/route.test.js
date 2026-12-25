@@ -11,22 +11,105 @@ import { GET as getDeals, POST as postDeal } from "./deals/route";
 import { PATCH as patchDeal, DELETE as deleteDeal } from "./deals/[dealId]/route";
 import { GET as getActivities, POST as postActivity } from "./activities/route";
 import { PATCH as patchActivity, DELETE as deleteActivity } from "./activities/[activityId]/route";
+import { GET as getTags, POST as postTag } from "./tags/route";
+import { PATCH as patchTag, DELETE as deleteTag } from "./tags/[tagId]/route";
+import { GET as getLinkOptions } from "./link-options/route";
+import { POST as previewImport } from "./import/preview/route";
+import { POST as confirmImport } from "./import/route";
+import { GET as getMappings, POST as postMapping } from "./import-mappings/route";
+import { PATCH as patchMapping, DELETE as deleteMapping } from "./import-mappings/[mappingId]/route";
+import { GET as getBatches } from "./import-batches/route";
+import { DELETE as deleteBatch } from "./import-batches/[batchId]/route";
 
 // In-memory table double honoring the filters the routes actually use
 // (eq on owner_id/id/company_id, order, maybeSingle) across both tables, so
 // a route that forgot the owner filter would visibly leak the other
 // owner's rows here. Company delete simulates the FK SET NULL.
 function makeClient(
-  { companies = [], contacts = [], deals = [], activities = [] } = {},
-  { insertError = null } = {},
+  {
+    companies = [], contacts = [], deals = [], activities = [],
+    tags = [], tagLinks = [], mappings = [], batches = [],
+    tenants = [], vendors = [], contractors = [], rateTables = [],
+  } = {},
+  { insertError = null, missingTables = [], missingLinkageColumns = false } = {},
 ) {
   const state = {
     crm_companies: companies.map((row) => ({ ...row })),
     crm_contacts: contacts.map((row) => ({ ...row })),
     crm_deals: deals.map((row) => ({ ...row })),
     crm_activities: activities.map((row) => ({ ...row })),
+    crm_tags: tags.map((row) => ({ ...row })),
+    crm_tag_links: tagLinks.map((row) => ({ ...row })),
+    crm_import_mappings: mappings.map((row) => ({ ...row })),
+    crm_import_batches: batches.map((row) => ({ ...row })),
+    rental_tenants: tenants.map((row) => ({ ...row })),
+    rental_vendors: vendors.map((row) => ({ ...row })),
+    rental_contractors: contractors.map((row) => ({ ...row })),
+    cost_rate_tables: rateTables.map((row) => ({ ...row })),
     inserted: null,
   };
+  const LINKAGE_KEYS = [
+    "rental_tenant_id", "rental_vendor_id", "rental_contractor_id",
+    "cost_company_name",
+  ];
+  // Simulated DB constraints (slice 4): tag/mapping name uniqueness,
+  // import fingerprint uniqueness, one tag assignment per record.
+  function uniqueViolation(table, rows) {
+    const existing = state[table];
+    for (const row of rows) {
+      if (table === "crm_tags" && existing.some((other) =>
+        other.owner_id === row.owner_id && other.id !== row.id
+        && other.name.trim().toLowerCase() === row.name.trim().toLowerCase())) {
+        return { code: "23505" };
+      }
+      if (table === "crm_import_mappings" && existing.some((other) =>
+        other.owner_id === row.owner_id && other.id !== row.id
+        && other.target === row.target
+        && other.name.trim().toLowerCase() === row.name.trim().toLowerCase())) {
+        return { code: "23505" };
+      }
+      if ((table === "crm_contacts" || table === "crm_companies")
+        && row.import_row_fingerprint && existing.some((other) =>
+          other.owner_id === row.owner_id
+          && other.import_row_fingerprint === row.import_row_fingerprint)) {
+        return { code: "23505" };
+      }
+      if (table === "crm_tag_links" && existing.some((other) =>
+        other.owner_id === row.owner_id && other.tag_id === row.tag_id
+        && other.contact_id === row.contact_id
+        && other.company_id === row.company_id)) {
+        return { code: "23505" };
+      }
+    }
+    return null;
+  }
+  function deleteSideEffects(table, removed) {
+    for (const row of removed) {
+      if (table === "crm_tags") {
+        state.crm_tag_links = state.crm_tag_links.filter(
+          (link) => !(link.owner_id === row.owner_id && link.tag_id === row.id));
+      }
+      if (table === "crm_contacts" || table === "crm_companies") {
+        const key = table === "crm_contacts" ? "contact_id" : "company_id";
+        state.crm_tag_links = state.crm_tag_links.filter(
+          (link) => !(link.owner_id === row.owner_id && link[key] === row.id));
+      }
+      if (table === "crm_import_mappings") {
+        for (const batch of state.crm_import_batches) {
+          if (batch.owner_id === row.owner_id && batch.mapping_id === row.id) {
+            batch.mapping_id = null;
+          }
+        }
+      }
+      if (table === "crm_import_batches") {
+        for (const record of [...state.crm_contacts, ...state.crm_companies]) {
+          if (record.owner_id === row.owner_id && record.import_batch_id === row.id) {
+            record.import_batch_id = null;
+          }
+        }
+      }
+    }
+  }
   function from(table) {
     const filters = [];
     let op = "select";
@@ -41,9 +124,18 @@ function makeClient(
       update: vi.fn((value) => { op = "update"; payload = value; return node; }),
       delete: vi.fn(() => { op = "delete"; return node; }),
       maybeSingle: vi.fn(async () => {
+        if (missingTables.includes(table)) {
+          return { data: null, error: { code: "42P01" } };
+        }
         const rows = matched();
         if (op === "update") {
           if (!rows.length) return { data: null, error: null };
+          if (missingLinkageColumns
+            && LINKAGE_KEYS.some((key) => key in payload)) {
+            return { data: null, error: { code: "42703" } };
+          }
+          const violation = uniqueViolation(table, [{ ...rows[0], ...payload }]);
+          if (violation) return { data: null, error: violation };
           Object.assign(rows[0], payload);
           return { data: rows[0], error: null };
         }
@@ -86,19 +178,38 @@ function makeClient(
               }
             }
           }
+          deleteSideEffects(table, [rows[0]]);
           return { data: rows[0], error: null };
         }
         return { data: rows[0] || null, error: null };
       }),
       then: (resolve, reject) => {
         let result;
-        if (op === "insert") {
+        if (missingTables.includes(table)) {
+          result = { data: null, error: { code: "42P01" } };
+        } else if (op === "insert") {
+          const rows = Array.isArray(payload) ? payload : [payload];
           if (insertError) result = { data: null, error: insertError };
-          else {
-            state.inserted = { table, payload };
-            state[table].push({ ...payload });
-            result = { data: null, error: null };
+          else if (missingLinkageColumns
+            && rows.some((row) => LINKAGE_KEYS.some((key) => key in row))) {
+            result = { data: null, error: { code: "42703" } };
+          } else {
+            const violation = uniqueViolation(table, rows);
+            if (violation) result = { data: null, error: violation };
+            else {
+              state.inserted = { table, payload };
+              for (const row of rows) state[table].push({ ...row });
+              result = { data: null, error: null };
+            }
           }
+        } else if (op === "delete") {
+          const rows = matched();
+          state[table] = state[table].filter((row) => !rows.includes(row));
+          deleteSideEffects(table, rows);
+          result = { data: null, error: null };
+        } else if (op === "update") {
+          for (const row of matched()) Object.assign(row, payload);
+          result = { data: null, error: null };
         } else {
           result = { data: matched(), error: null };
         }
@@ -132,6 +243,29 @@ const seed = () => ({
     { owner_id: OWNER, id: "ac_task_old", type: "task", subject: "Overdue follow-up", body: null, contact_id: "ct_a", company_id: null, deal_id: "dl_a", occurred_at: null, due_at: "2020-01-01T15:00:00Z", completed_at: null, created_at: "2019-12-20T15:00:00Z" },
     { owner_id: OWNER, id: "ac_task_future", type: "task", subject: "Future follow-up", body: null, contact_id: null, company_id: null, deal_id: null, occurred_at: null, due_at: "2099-01-01T15:00:00Z", completed_at: null, created_at: "2026-12-21T15:00:00Z" },
     { owner_id: "someone_else", id: "ac_x", type: "call", subject: "Not yours", body: null, contact_id: "ct_x", company_id: "co_x", deal_id: "dl_x", occurred_at: "2026-12-24T15:00:00Z", due_at: null, completed_at: null, created_at: "2026-12-24T15:00:00Z" },
+  ],
+  tags: [
+    { owner_id: OWNER, id: "tg_a", name: "CPA network", color: "#2563eb" },
+    { owner_id: OWNER, id: "tg_b", name: "Referral source", color: null },
+    { owner_id: "someone_else", id: "tg_x", name: "Not yours", color: null },
+  ],
+  tagLinks: [
+    { owner_id: OWNER, id: "tl_1", tag_id: "tg_a", contact_id: "ct_a", company_id: null },
+    { owner_id: OWNER, id: "tl_2", tag_id: "tg_a", contact_id: null, company_id: "co_a" },
+    { owner_id: OWNER, id: "tl_3", tag_id: "tg_b", contact_id: "ct_a", company_id: null },
+  ],
+  tenants: [
+    { owner_id: OWNER, id: "tn_a", display_name: "Sam Tenant", email: "sam@example.com" },
+    { owner_id: "someone_else", id: "tn_x", display_name: "Not Yours", email: "x@example.com" },
+  ],
+  vendors: [
+    { owner_id: OWNER, id: "vd_a", name: "Bayou Plumbing" },
+  ],
+  contractors: [
+    { owner_id: OWNER, id: "kr_a", business_name: "BuildCo" },
+  ],
+  rateTables: [
+    { owner_id: OWNER, id: "rt_a", company_name: "Acme CPA Group" },
   ],
 });
 
@@ -564,5 +698,402 @@ describe("activities API (slice 3)", () => {
     const response = await postActivity(request("POST", { subject: "X" }));
     expect(response.status).toBe(503);
     expect((await response.json()).notApplied).toBe(true);
+  });
+});
+
+describe("tags API (slice 4)", () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  it("GET returns only the owner's tags with assignment counts", async () => {
+    const { client } = makeClient(seed());
+    auth(client);
+    const body = await (await getTags()).json();
+    expect(body.tags.map((t) => [t.name, t.contactCount, t.companyCount, t.assignmentCount]))
+      .toEqual([["CPA network", 1, 1, 2], ["Referral source", 1, 0, 1]]);
+  });
+
+  it("POST creates a tag; duplicate name (any case) is a plain-words 409", async () => {
+    const { client, state } = makeClient(seed());
+    auth(client);
+    const ok = await postTag(request("POST", { name: "Classroom", color: "#16a34a" }));
+    expect(ok.status).toBe(200);
+    expect((await ok.json()).message).toBe("Saved tag Classroom.");
+    const dupe = await postTag(request("POST", { name: "cpa NETWORK" }));
+    expect(dupe.status).toBe(409);
+    expect((await dupe.json()).error).toContain("already exists");
+    expect(state.crm_tags).toHaveLength(4);
+    expect((await postTag(request("POST", { name: " " }))).status).toBe(400);
+    expect((await postTag(request("POST", { name: "X", color: "blue" }))).status).toBe(400);
+  });
+
+  it("PATCH renames own tag, 409s on collision, 404s on another owner's", async () => {
+    const { client, state } = makeClient(seed());
+    auth(client);
+    const ok = await patchTag(request("PATCH", { name: "CPA circle" }),
+      { params: Promise.resolve({ tagId: "tg_a" }) });
+    expect(ok.status).toBe(200);
+    expect(state.crm_tags[0].name).toBe("CPA circle");
+    const collide = await patchTag(request("PATCH", { name: "referral source" }),
+      { params: Promise.resolve({ tagId: "tg_a" }) });
+    expect(collide.status).toBe(409);
+    const missing = await patchTag(request("PATCH", { name: "X" }),
+      { params: Promise.resolve({ tagId: "tg_x" }) });
+    expect(missing.status).toBe(404);
+  });
+
+  it("DELETE states assignment counts and removes only assignments", async () => {
+    const { client, state } = makeClient(seed());
+    auth(client);
+    const response = await deleteTag(request("DELETE"),
+      { params: Promise.resolve({ tagId: "tg_a" }) });
+    expect(response.status).toBe(200);
+    expect((await response.json()).message).toBe(
+      "Deleted tag CPA network. It was removed from 1 contact and 1 company; they were kept.");
+    expect(state.crm_tag_links.map((l) => l.id)).toEqual(["tl_3"]);
+    expect(state.crm_contacts).toHaveLength(3);
+    expect(state.crm_companies).toHaveLength(2);
+  });
+
+  it("returns 503 not-applied when the tags table is missing", async () => {
+    const { client } = makeClient(seed(), { missingTables: ["crm_tags", "crm_tag_links"] });
+    auth(client);
+    expect((await getTags()).status).toBe(503);
+    expect((await postTag(request("POST", { name: "X" }))).status).toBe(503);
+  });
+
+  it("contacts/companies carry tags and filter by tagId server-side", async () => {
+    const { client } = makeClient(seed());
+    auth(client);
+    const contacts = await (await getContacts(request("GET"))).json();
+    expect(contacts.contacts.find((c) => c.id === "ct_a").tags.map((t) => t.name))
+      .toEqual(["CPA network", "Referral source"]);
+    const filtered = await (await getContacts(request("GET", undefined, "?tagId=tg_b"))).json();
+    expect(filtered.contacts.map((c) => c.id)).toEqual(["ct_a"]);
+    const companies = await (await getCompanies(request("GET", undefined, "?tagId=tg_a"))).json();
+    expect(companies.companies.map((c) => c.id)).toEqual(["co_a"]);
+    const none = await (await getCompanies(request("GET", undefined, "?tagId=tg_b"))).json();
+    expect(none.companies).toEqual([]);
+  });
+
+  it("tagIds on contact/company save assign and unassign (replace set)", async () => {
+    const { client, state } = makeClient(seed());
+    auth(client);
+    const created = await postContact(request("POST", {
+      firstName: "Pat", tagIds: ["tg_b"],
+    }));
+    expect(created.status).toBe(200);
+    const pat = state.crm_contacts.find((c) => c.first_name === "Pat");
+    expect(state.crm_tag_links.filter((l) => l.contact_id === pat.id)
+      .map((l) => l.tag_id)).toEqual(["tg_b"]);
+    // Replace: Jane keeps only tg_b, tg_a assignment goes.
+    const patched = await patchContact(request("PATCH", { tagIds: ["tg_b"] }),
+      { params: Promise.resolve({ contactId: "ct_a" }) });
+    expect(patched.status).toBe(200);
+    expect(state.crm_tag_links.filter((l) => l.contact_id === "ct_a")
+      .map((l) => l.tag_id)).toEqual(["tg_b"]);
+    // Empty set unassigns all; company side too.
+    await patchCompany(request("PATCH", { tagIds: [] }),
+      { params: Promise.resolve({ companyId: "co_a" }) });
+    expect(state.crm_tag_links.filter((l) => l.company_id === "co_a")).toEqual([]);
+    // Unknown / other-owner tag refused, assignments unchanged.
+    const bad = await patchContact(request("PATCH", { tagIds: ["tg_x"] }),
+      { params: Promise.resolve({ contactId: "ct_a" }) });
+    expect(bad.status).toBe(400);
+    expect(state.crm_tag_links.filter((l) => l.contact_id === "ct_a")).toHaveLength(1);
+  });
+
+  it("lists still load with empty tags before slice 4 is applied", async () => {
+    const { client } = makeClient(seed(),
+      { missingTables: ["crm_tags", "crm_tag_links"] });
+    auth(client);
+    const body = await (await getContacts(request("GET"))).json();
+    expect(body.contacts[0].tags).toEqual([]);
+    // Saving with no tags still works; assigning a tag 503s plainly.
+    const plain = await postContact(request("POST", { firstName: "Pat", tagIds: [] }));
+    expect(plain.status).toBe(200);
+    const tagged = await postContact(request("POST", { firstName: "Kim", tagIds: ["tg_a"] }));
+    expect(tagged.status).toBe(503);
+  });
+});
+
+describe("linkage API (slice 4)", () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  it("link options list only the workspace's Rental records + cost names", async () => {
+    const { client } = makeClient(seed());
+    auth(client);
+    const body = await (await getLinkOptions()).json();
+    expect(body.tenants).toEqual([
+      { id: "tn_a", name: "Sam Tenant", email: "sam@example.com" }]);
+    expect(body.vendors).toEqual([{ id: "vd_a", name: "Bayou Plumbing" }]);
+    expect(body.contractors).toEqual([{ id: "kr_a", name: "BuildCo" }]);
+    expect(body.costCompanyNames).toEqual(["Acme CPA Group"]);
+  });
+
+  it("contact links to tenant/vendor/contractor, names join, clear works", async () => {
+    const seeded = seed();
+    seeded.contacts[0].rental_tenant_id = "tn_a";
+    const { client, state } = makeClient(seeded);
+    auth(client);
+    const body = await (await getContacts(request("GET"))).json();
+    expect(body.contacts.find((c) => c.id === "ct_a").rentalTenantName)
+      .toBe("Sam Tenant");
+    const linked = await patchContact(request("PATCH", {
+      rentalVendorId: "vd_a", rentalContractorId: "kr_a",
+    }), { params: Promise.resolve({ contactId: "ct_a" }) });
+    expect(linked.status).toBe(200);
+    expect(state.crm_contacts[0]).toMatchObject({
+      rental_vendor_id: "vd_a", rental_contractor_id: "kr_a",
+    });
+    const cleared = await patchContact(request("PATCH", { rentalTenantId: null }),
+      { params: Promise.resolve({ contactId: "ct_a" }) });
+    expect(cleared.status).toBe(200);
+    expect(state.crm_contacts[0].rental_tenant_id).toBeNull();
+  });
+
+  it("refuses linking to another workspace's tenant or an unknown vendor", async () => {
+    const { client, state } = makeClient(seed());
+    auth(client);
+    const cross = await patchContact(request("PATCH", { rentalTenantId: "tn_x" }),
+      { params: Promise.resolve({ contactId: "ct_a" }) });
+    expect(cross.status).toBe(400);
+    expect((await cross.json()).error).toContain("Rental tenant was not found");
+    const unknown = await postCompany(request("POST", {
+      name: "X", rentalVendorId: "vd_missing",
+    }));
+    expect(unknown.status).toBe(400);
+    expect(state.crm_companies).toHaveLength(2);
+  });
+
+  it("company cost-company name saves and clears; vendor link names join", async () => {
+    const { client, state } = makeClient(seed());
+    auth(client);
+    const ok = await patchCompany(request("PATCH", {
+      rentalVendorId: "vd_a", costCompanyName: "Acme CPA Group",
+    }), { params: Promise.resolve({ companyId: "co_a" }) });
+    expect(ok.status).toBe(200);
+    const body = await (await getCompanies(request("GET"))).json();
+    expect(body.companies[0]).toMatchObject({
+      rentalVendorName: "Bayou Plumbing", cost_company_name: "Acme CPA Group",
+    });
+    await patchCompany(request("PATCH", { costCompanyName: "" }),
+      { params: Promise.resolve({ companyId: "co_a" }) });
+    expect(state.crm_companies[0].cost_company_name).toBeNull();
+  });
+
+  it("pre-slice-4 database: plain saves work, real links 503 (no silent drop)", async () => {
+    const { client, state } = makeClient(seed(), { missingLinkageColumns: true });
+    auth(client);
+    const plain = await postContact(request("POST", {
+      firstName: "Pat", rentalTenantId: null,
+    }));
+    expect(plain.status).toBe(200);
+    expect(state.crm_contacts.find((c) => c.first_name === "Pat"))
+      .not.toHaveProperty("rental_tenant_id");
+    const linked = await postContact(request("POST", {
+      firstName: "Kim", rentalTenantId: "tn_a",
+    }));
+    expect(linked.status).toBe(503);
+    expect(state.crm_contacts.find((c) => c.first_name === "Kim")).toBeUndefined();
+  });
+});
+
+function importRequest(fields, csv, fileName = "contacts.csv") {
+  const form = new FormData();
+  for (const [key, value] of Object.entries(fields)) form.set(key, value);
+  form.set("file", new File([csv], fileName, { type: "text/csv" }));
+  return new Request("https://test/api/forge/crm/import", {
+    method: "POST", body: form,
+  });
+}
+
+const CONTACT_CSV = [
+  "First Name,Last Name,Email,Company,Tags",
+  "Jane,Doe,jane@acmecpa.com,Acme CPA Group,CPA network",
+  "Sam,Roe,sam@newfirm.com,New Firm LLC,Classroom",
+  "Pat,Lee,not-an-email,Acme CPA Group,",
+].join("\n");
+const CONTACT_MAP = JSON.stringify({
+  firstName: "First Name", lastName: "Last Name", email: "Email",
+  company: "Company", tags: "Tags",
+});
+
+describe("CSV import API (slice 4)", () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  it("inspect returns headers, suggested mapping, samples; writes nothing", async () => {
+    const { client, state } = makeClient(seed());
+    auth(client);
+    const response = await previewImport(
+      importRequest({ target: "contacts" }, CONTACT_CSV));
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body.inspect).toBe(true);
+    expect(body.headers).toContain("First Name");
+    expect(body.suggestedColumnMap).toMatchObject({
+      firstName: "First Name", email: "Email", company: "Company",
+    });
+    expect(body.rowCount).toBe(3);
+    expect(state.crm_contacts).toHaveLength(3);
+    expect(state.crm_import_batches).toHaveLength(0);
+  });
+
+  it("preview validates rows, names companies/tags to create; writes nothing", async () => {
+    const { client, state } = makeClient(seed());
+    auth(client);
+    const body = await (await previewImport(importRequest(
+      { target: "contacts", columnMap: CONTACT_MAP }, CONTACT_CSV))).json();
+    expect(body.counts).toEqual({
+      rowCount: 3, importable: 2, errors: 1, duplicates: 0, warnings: 0,
+    });
+    expect(body.companiesToCreate).toEqual(["New Firm LLC"]);
+    expect(body.tagsToCreate).toEqual(["Classroom"]);
+    expect(body.rows[2].errors.join(" ")).toContain("email");
+    expect(state.crm_contacts).toHaveLength(3);
+    expect(state.crm_companies).toHaveLength(2);
+  });
+
+  it("confirm imports partial, creates company+tag, assigns, audits; re-import skips", async () => {
+    const { client, state } = makeClient(seed());
+    auth(client);
+    const response = await confirmImport(importRequest(
+      { target: "contacts", columnMap: CONTACT_MAP }, CONTACT_CSV));
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body.message).toBe(
+      "Imported 2 contacts; created 1 company; created 1 tag; skipped 1 row with errors.");
+    const sam = state.crm_contacts.find((c) => c.email === "sam@newfirm.com");
+    const newFirm = state.crm_companies.find((c) => c.name === "New Firm LLC");
+    expect(sam.company_id).toBe(newFirm.id);
+    expect(sam.import_row_fingerprint).toBeTruthy();
+    const classroom = state.crm_tags.find((t) => t.name === "Classroom");
+    expect(state.crm_tag_links.some(
+      (l) => l.tag_id === classroom.id && l.contact_id === sam.id)).toBe(true);
+    expect(state.crm_import_batches).toHaveLength(1);
+    expect(state.crm_import_batches[0]).toMatchObject({
+      target: "contacts", row_count: 3, imported_count: 2,
+      error_count: 1, duplicate_count: 0, companies_created: 1,
+    });
+
+    // Same file again: good rows are duplicates now, error row still errors.
+    const again = await confirmImport(importRequest(
+      { target: "contacts", columnMap: CONTACT_MAP }, CONTACT_CSV));
+    expect(again.status).toBe(400);
+    expect((await again.json()).error).toContain("no row");
+    expect(state.crm_contacts.filter((c) => c.email === "sam@newfirm.com"))
+      .toHaveLength(1);
+    expect(state.crm_import_batches).toHaveLength(1);
+  });
+
+  it("allOrNothing refuses the whole file on any row error", async () => {
+    const { client, state } = makeClient(seed());
+    auth(client);
+    const response = await confirmImport(importRequest(
+      { target: "contacts", columnMap: CONTACT_MAP, allOrNothing: "true" },
+      CONTACT_CSV));
+    expect(response.status).toBe(400);
+    expect((await response.json()).error).toContain("Nothing was imported");
+    expect(state.crm_contacts).toHaveLength(3);
+    expect(state.crm_import_batches).toHaveLength(0);
+  });
+
+  it("companies import with kind labels; identical rows in one file both post", async () => {
+    const { client, state } = makeClient(seed());
+    auth(client);
+    const csv = "Company,Type,City\nTwin Firm,Vendor,Beaumont\nTwin Firm,Vendor,Beaumont\n";
+    const map = JSON.stringify({ name: "Company", kind: "Type", city: "City" });
+    const response = await confirmImport(
+      importRequest({ target: "companies", columnMap: map }, csv, "companies.csv"));
+    expect(response.status).toBe(200);
+    expect((await response.json()).message).toBe("Imported 2 companies.");
+    expect(state.crm_companies.filter((c) => c.name === "Twin Firm")).toHaveLength(2);
+  });
+
+  it("refuses non-CSV, unmapped required field, and bad target (negative controls)", async () => {
+    const { client } = makeClient(seed());
+    auth(client);
+    expect((await previewImport(importRequest(
+      { target: "contacts" }, CONTACT_CSV, "contacts.xlsx"))).status).toBe(400);
+    expect((await previewImport(importRequest(
+      { target: "contacts", columnMap: JSON.stringify({ email: "Email" }) },
+      CONTACT_CSV))).status).toBe(400);
+    expect((await previewImport(importRequest(
+      { target: "deals" }, CONTACT_CSV))).status).toBe(400);
+    expect((await confirmImport(importRequest(
+      { target: "contacts" }, CONTACT_CSV))).status).toBe(400);
+  });
+
+  it("saved mappings: save, reuse on preview, edit, delete keeps history", async () => {
+    const { client, state } = makeClient(seed());
+    auth(client);
+    const saved = await postMapping(request("POST", {
+      name: "Address book", target: "contacts",
+      columnMap: JSON.parse(CONTACT_MAP), defaults: { relationship: "prospect" },
+    }));
+    expect(saved.status).toBe(200);
+    const mappingId = (await saved.json()).mappingId;
+    const dupe = await postMapping(request("POST", {
+      name: "address BOOK", target: "contacts", columnMap: {},
+    }));
+    expect(dupe.status).toBe(409);
+    // Same name for the other target is fine.
+    expect((await postMapping(request("POST", {
+      name: "Address book", target: "companies", columnMap: {},
+    }))).status).toBe(200);
+
+    const preview = await (await previewImport(importRequest(
+      { target: "contacts", mappingId }, CONTACT_CSV))).json();
+    expect(preview.counts.importable).toBe(2);
+    const confirmed = await confirmImport(importRequest(
+      { target: "contacts", mappingId }, CONTACT_CSV));
+    expect(confirmed.status).toBe(200);
+    expect(state.crm_contacts.find((c) => c.email === "sam@newfirm.com").relationship)
+      .toBe("prospect");
+    expect(state.crm_import_batches[0]).toMatchObject({
+      mapping_id: mappingId, mapping_name: "Address book",
+    });
+
+    const listed = await (await getMappings(
+      request("GET", undefined, "?target=contacts"))).json();
+    expect(listed.mappings.map((m) => m.name)).toEqual(["Address book"]);
+    const renamed = await patchMapping(request("PATCH", { name: "Contacts export" }),
+      { params: Promise.resolve({ mappingId }) });
+    expect(renamed.status).toBe(200);
+    const deleted = await deleteMapping(request("DELETE"),
+      { params: Promise.resolve({ mappingId }) });
+    expect(deleted.status).toBe(200);
+    expect(state.crm_import_batches[0].mapping_id).toBeNull();
+    expect(state.crm_import_batches[0].mapping_name).toBe("Address book");
+  });
+
+  it("import history lists batches; deleting a record keeps imported rows + guard", async () => {
+    const { client, state } = makeClient(seed());
+    auth(client);
+    await confirmImport(importRequest(
+      { target: "contacts", columnMap: CONTACT_MAP }, CONTACT_CSV));
+    const history = await (await getBatches()).json();
+    expect(history.batches).toHaveLength(1);
+    const batchId = history.batches[0].id;
+    const deleted = await deleteBatch(request("DELETE"),
+      { params: Promise.resolve({ batchId }) });
+    expect(deleted.status).toBe(200);
+    expect((await deleted.json()).message).toContain("2 imported contacts were kept");
+    const sam = state.crm_contacts.find((c) => c.email === "sam@newfirm.com");
+    expect(sam.import_batch_id).toBeNull();
+    expect(sam.import_row_fingerprint).toBeTruthy();
+    // Duplicate guard survives history deletion.
+    const preview = await (await previewImport(importRequest(
+      { target: "contacts", columnMap: CONTACT_MAP }, CONTACT_CSV))).json();
+    expect(preview.counts.duplicates).toBe(2);
+  });
+
+  it("import 503s plainly before slice 4 is applied", async () => {
+    const { client } = makeClient(seed(),
+      { missingTables: ["crm_tags", "crm_import_batches", "crm_import_mappings"] });
+    auth(client);
+    expect((await previewImport(importRequest(
+      { target: "contacts", columnMap: CONTACT_MAP }, CONTACT_CSV))).status).toBe(503);
+    expect((await getMappings(request("GET"))).status).toBe(503);
+    expect((await getBatches()).status).toBe(503);
   });
 });

@@ -1,4 +1,4 @@
-# FORGE CRM -- workflow acceptance (slices 1-3)
+# FORGE CRM -- workflow acceptance (slices 1-4, CRM scope complete)
 
 1. Add a CPA firm, add a CPA contact at it: confirmation reads
    "Saved contact <name> at <firm>."; company shows 1 contact.
@@ -21,3 +21,19 @@
     to Completed; reopen returns it. Edit/delete both kinds.
 11. Delete its contact/company/deal: the activity remains, links cleared.
     An unlinked note/task is allowed.
+12. Add a tag, tick it on a contact and a company: chips show on both
+    rows; tag filter narrows both lists; untick on save unassigns.
+    Delete the tag: confirmation states 1 contact + 1 company, both kept.
+    A second tag with the same name in different case is refused.
+13. Link a contact to a Rental tenant: row shows "Tenant: <name>" linking
+    to the tenant record in Rental; clear the link and it is gone.
+    Linking another workspace's tenant is refused.
+14. Import a contacts CSV: read file, match columns, preview shows the
+    bad row's error, the new company + tag that will be created, and
+    possible-duplicate warnings; confirm imports the good rows and says
+    exactly what happened. Import the same file again: rows skip as
+    already imported, nothing duplicates. All-or-nothing on: the whole
+    file refuses while any row errors.
+15. Save the mapping, reuse it on the next file, delete it: past import
+    history keeps the mapping name. Delete an import record: imported
+    contacts stay and re-import still skips them.

@@ -1,15 +1,16 @@
 import { NextResponse } from "next/server";
 import { createAuthenticatedForgeApplication } from "@/lib/supabase/createAuthenticatedForgeApplication";
 import { validateCompanyInput } from "@/domains/crm/crm";
+import {
+  MISSING_TABLE,
+  notAppliedResponse,
+  syncTagAssignments,
+  updateRecord,
+  validateLinkTargets,
+} from "../../crmRouteShared";
 
-const MISSING_TABLE = "42P01";
-
-function notAppliedResponse() {
-  return NextResponse.json(
-    { error: "CRM is not available yet — the database change for this feature has not been applied.", notApplied: true },
-    { status: 503 },
-  );
-}
+// Slice 4: tagIds present = full desired tag set; linkage ids/name
+// nullable + clearable, Rental ids validated against this workspace.
 
 export async function PATCH(request, { params }) {
   try {
@@ -17,25 +18,42 @@ export async function PATCH(request, { params }) {
     if (authenticated.response) return authenticated.response;
     const { companyId } = await params;
     const body = await request.json().catch(() => ({}));
-    const { ok, errors, value } = validateCompanyInput(body, { partial: true });
+    const { ok, errors, value, tagIds } = validateCompanyInput(body, { partial: true });
     if (!ok) return NextResponse.json({ error: Object.values(errors)[0], errors }, { status: 400 });
-    if (Object.keys(value).length === 0) {
+    if (Object.keys(value).length === 0 && tagIds === undefined) {
       return NextResponse.json({ error: "Nothing to update." }, { status: 400 });
     }
+    const linkCheck = await validateLinkTargets(
+      authenticated.supabaseClient, authenticated.effectiveOwnerId, value);
+    if (linkCheck.response) return linkCheck.response;
 
-    const patch = { ...value, updated_at: new Date().toISOString() };
-    const { data, error } = await authenticated.supabaseClient
-      .from("crm_companies")
-      .update(patch)
-      .eq("id", companyId)
-      .eq("owner_id", authenticated.effectiveOwnerId)
-      .select("id, name")
-      .maybeSingle();
-    if (error) {
-      if (error.code === MISSING_TABLE) return notAppliedResponse();
-      throw error;
+    let data = null;
+    if (Object.keys(value).length) {
+      const patch = { ...value, updated_at: new Date().toISOString() };
+      const updated = await updateRecord(
+        authenticated.supabaseClient, "crm_companies", patch,
+        companyId, authenticated.effectiveOwnerId, "id, name");
+      if (updated.response) return updated.response;
+      data = updated.data;
+      if (!data) return NextResponse.json({ error: "Company not found." }, { status: 404 });
+    } else {
+      const { data: existing, error: existingError } = await authenticated.supabaseClient
+        .from("crm_companies")
+        .select("id, name")
+        .eq("id", companyId)
+        .eq("owner_id", authenticated.effectiveOwnerId)
+        .maybeSingle();
+      if (existingError) {
+        if (existingError.code === MISSING_TABLE) return notAppliedResponse();
+        throw existingError;
+      }
+      if (!existing) return NextResponse.json({ error: "Company not found." }, { status: 404 });
+      data = existing;
     }
-    if (!data) return NextResponse.json({ error: "Company not found." }, { status: 404 });
+    const synced = await syncTagAssignments(
+      authenticated.supabaseClient, authenticated.effectiveOwnerId,
+      "company", companyId, tagIds);
+    if (synced.response) return synced.response;
     return NextResponse.json({ success: true, message: `Saved company ${data.name}.` });
   } catch (error) {
     console.error("CRM company update error", error);
