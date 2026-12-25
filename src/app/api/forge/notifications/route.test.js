@@ -1,0 +1,426 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+vi.mock("@/lib/supabase/createAuthenticatedForgeApplication", () => ({
+  createAuthenticatedForgeApplication: vi.fn(),
+}));
+import { createAuthenticatedForgeApplication } from "@/lib/supabase/createAuthenticatedForgeApplication";
+import { GET as getNotifications, POST as postNotification } from "./route";
+import { PATCH as patchNotification, DELETE as deleteNotification } from "./[notificationId]/route";
+import { GET as getSubscribers, POST as postSubscriber } from "./subscribers/route";
+import { PATCH as patchSubscriber, DELETE as deleteSubscriber } from "./subscribers/[subscriberId]/route";
+import { GET as getPreferences, PUT as putPreference } from "./preferences/route";
+import { GET as getDeliveries } from "./deliveries/route";
+
+// In-memory table double honoring the eq filters the routes actually
+// use, so a route that forgot the owner filter would visibly leak the
+// other owner's rows here. Delete simulates the FK rules: subscriber
+// delete sets notifications.subscriber_id null and cascades preferences;
+// notification delete cascades deliveries. Preference insert enforces
+// the unique (owner, subscriber, category, channel).
+function makeClient(
+  { subscribers = [], notifications = [], preferences = [], deliveries = [] } = {},
+  { missingTables = [] } = {},
+) {
+  const state = {
+    notification_subscribers: subscribers.map((row) => ({ ...row })),
+    notifications: notifications.map((row) => ({ ...row })),
+    notification_preferences: preferences.map((row) => ({ ...row })),
+    notification_deliveries: deliveries.map((row) => ({ ...row })),
+    inserted: [],
+  };
+  function deleteSideEffects(table, removed) {
+    for (const row of removed) {
+      if (table === "notification_subscribers") {
+        for (const notification of state.notifications) {
+          if (notification.owner_id === row.owner_id
+            && notification.subscriber_id === row.id) {
+            notification.subscriber_id = null;
+          }
+        }
+        state.notification_preferences = state.notification_preferences.filter(
+          (preference) => !(preference.owner_id === row.owner_id
+            && preference.subscriber_id === row.id));
+      }
+      if (table === "notifications") {
+        state.notification_deliveries = state.notification_deliveries.filter(
+          (delivery) => !(delivery.owner_id === row.owner_id
+            && delivery.notification_id === row.id));
+      }
+    }
+  }
+  function uniqueViolation(table, rows) {
+    if (table !== "notification_preferences") return null;
+    for (const row of rows) {
+      if (state.notification_preferences.some((other) =>
+        other.owner_id === row.owner_id
+        && other.subscriber_id === row.subscriber_id
+        && other.category === row.category
+        && other.channel === row.channel)) {
+        return { code: "23505" };
+      }
+    }
+    return null;
+  }
+  function from(table) {
+    const filters = [];
+    let op = "select";
+    let payload = null;
+    const matched = () =>
+      state[table].filter((row) => filters.every(([c, v]) => row[c] === v));
+    const node = {
+      select: vi.fn(() => node),
+      order: vi.fn(() => node),
+      eq: vi.fn((column, value) => { filters.push([column, value]); return node; }),
+      insert: vi.fn((value) => { op = "insert"; payload = value; return node; }),
+      update: vi.fn((value) => { op = "update"; payload = value; return node; }),
+      delete: vi.fn(() => { op = "delete"; return node; }),
+      maybeSingle: vi.fn(async () => {
+        if (missingTables.includes(table)) {
+          return { data: null, error: { code: "42P01" } };
+        }
+        const rows = matched();
+        if (op === "update") {
+          if (!rows.length) return { data: null, error: null };
+          Object.assign(rows[0], payload);
+          return { data: rows[0], error: null };
+        }
+        if (op === "delete") {
+          if (!rows.length) return { data: null, error: null };
+          state[table] = state[table].filter((row) => row !== rows[0]);
+          deleteSideEffects(table, [rows[0]]);
+          return { data: rows[0], error: null };
+        }
+        return { data: rows[0] || null, error: null };
+      }),
+      then: (resolve, reject) => {
+        let result;
+        if (missingTables.includes(table)) {
+          result = { data: null, error: { code: "42P01" } };
+        } else if (op === "insert") {
+          const rows = Array.isArray(payload) ? payload : [payload];
+          const violation = uniqueViolation(table, rows);
+          if (violation) {
+            result = { data: null, error: violation };
+          } else {
+            state.inserted.push({ table, payload });
+            for (const row of rows) state[table].push({ ...row });
+            result = { data: null, error: null };
+          }
+        } else if (op === "delete") {
+          const rows = matched();
+          state[table] = state[table].filter((row) => !rows.includes(row));
+          deleteSideEffects(table, rows);
+          result = { data: null, error: null };
+        } else if (op === "update") {
+          for (const row of matched()) Object.assign(row, payload);
+          result = { data: null, error: null };
+        } else {
+          result = { data: matched(), error: null };
+        }
+        return Promise.resolve(result).then(resolve, reject);
+      },
+    };
+    return node;
+  }
+  return { client: { from: vi.fn(from) }, state };
+}
+
+const OWNER = "user_1";
+const seed = () => ({
+  subscribers: [
+    { owner_id: OWNER, id: "sub_a", display_name: "Sam Tenant", kind: "tenant", email: "sam@example.com", phone: null, user_id: null },
+    { owner_id: OWNER, id: "sub_b", display_name: "Bayou Plumbing", kind: "vendor", email: null, phone: null, user_id: null },
+    { owner_id: "someone_else", id: "sub_x", display_name: "Not Yours", kind: "other", email: null, phone: null, user_id: null },
+  ],
+  notifications: [
+    { owner_id: OWNER, id: "n_a", subscriber_id: "sub_a", category: "rent_due", title: "Rent due Friday", body: "$1,600", link_path: "/forge/rental", read_at: null, created_at: "2026-12-24T15:00:00Z" },
+    { owner_id: OWNER, id: "n_b", subscriber_id: null, category: "system", title: "Backup done", body: null, link_path: null, read_at: "2026-12-25T15:00:00Z", created_at: "2026-12-25T15:00:00Z" },
+    { owner_id: "someone_else", id: "n_x", subscriber_id: "sub_x", category: "system", title: "Not yours", body: null, link_path: null, read_at: null, created_at: "2026-12-25T16:00:00Z" },
+  ],
+  preferences: [
+    { owner_id: OWNER, id: "pref_a", subscriber_id: "sub_a", category: "rent_due", channel: "email", enabled: false },
+    { owner_id: "someone_else", id: "pref_x", subscriber_id: "sub_x", category: "rent_due", channel: "email", enabled: false },
+  ],
+  deliveries: [
+    { owner_id: OWNER, id: "d_a", notification_id: "n_a", channel: "in_app", status: "delivered", detail: "Delivered to the in-app inbox.", attempted_at: "2026-12-24T15:00:00Z", created_at: "2026-12-24T15:00:00Z" },
+    { owner_id: "someone_else", id: "d_x", notification_id: "n_x", channel: "in_app", status: "delivered", detail: null, attempted_at: null, created_at: "2026-12-25T16:00:00Z" },
+  ],
+});
+
+function auth(client) {
+  createAuthenticatedForgeApplication.mockResolvedValue({
+    user: { id: OWNER }, effectiveOwnerId: OWNER, supabaseClient: client,
+  });
+}
+function request(method, body, query = "") {
+  return new Request(`https://test/api/forge/notifications${query}`, {
+    method, headers: { "content-type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+}
+
+describe("notifications inbox API", () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  it("GET returns only the owner's inbox, unread first, with badge count", async () => {
+    const { client } = makeClient(seed());
+    auth(client);
+    const response = await getNotifications(request("GET"));
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body.notifications.map((row) => row.id)).toEqual(["n_a", "n_b"]);
+    expect(body.notifications[0].subscriber_name).toBe("Sam Tenant");
+    expect(body.unreadCount).toBe(1);
+  });
+
+  it("GET filters by search, category, and unread; badge stays whole-inbox", async () => {
+    const { client } = makeClient(seed());
+    auth(client);
+    const bySearch = await (await getNotifications(request("GET", undefined, "?q=backup"))).json();
+    expect(bySearch.notifications.map((row) => row.id)).toEqual(["n_b"]);
+    expect(bySearch.unreadCount).toBe(1);
+    const byCategory = await (await getNotifications(request("GET", undefined, "?category=rent_due"))).json();
+    expect(byCategory.notifications.map((row) => row.id)).toEqual(["n_a"]);
+    const unread = await (await getNotifications(request("GET", undefined, "?unread=1"))).json();
+    expect(unread.notifications.map((row) => row.id)).toEqual(["n_a"]);
+  });
+
+  it("POST creates inbox row + delivery log: in-app delivered, email suppressed, sms queued log-only", async () => {
+    const { client, state } = makeClient(seed());
+    auth(client);
+    const response = await postNotification(request("POST", {
+      title: "Rent due Friday", category: "rent_due", subscriberId: "sub_a",
+      channels: ["email", "sms"],
+    }));
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body.message).toContain('Saved notification "Rent due Friday" for Sam Tenant.');
+    expect(body.message).toContain("Email suppressed by preferences");
+    expect(body.message).toContain("nothing sent");
+    const created = state.notifications.find((row) => row.id === body.notificationId);
+    expect(created).toMatchObject({ owner_id: OWNER, subscriber_id: "sub_a", read_at: null });
+    const logged = state.notification_deliveries
+      .filter((row) => row.notification_id === body.notificationId);
+    expect(logged.map((row) => [row.channel, row.status])).toEqual([
+      ["in_app", "delivered"],
+      ["email", "suppressed"],
+      ["sms", "queued"],
+    ]);
+    expect(logged[2].detail).toContain("log only");
+  });
+
+  it("POST without channels logs in-app only; unassigned defaults all enabled", async () => {
+    const { client, state } = makeClient(seed());
+    auth(client);
+    const response = await postNotification(request("POST", {
+      title: "System note", channels: ["push"],
+    }));
+    const body = await response.json();
+    const logged = state.notification_deliveries
+      .filter((row) => row.notification_id === body.notificationId);
+    expect(logged.map((row) => [row.channel, row.status])).toEqual([
+      ["in_app", "delivered"],
+      ["push", "queued"],
+    ]);
+  });
+
+  it("POST refuses blank title, bad category/link/channel, other owner's subscriber", async () => {
+    const { client, state } = makeClient(seed());
+    auth(client);
+    expect((await postNotification(request("POST", { title: " " }))).status).toBe(400);
+    expect((await postNotification(request("POST", { title: "X", category: "spam" }))).status).toBe(400);
+    expect((await postNotification(request("POST", { title: "X", linkPath: "https://evil.example" }))).status).toBe(400);
+    expect((await postNotification(request("POST", { title: "X", channels: ["pigeon"] }))).status).toBe(400);
+    expect((await postNotification(request("POST", { title: "X", subscriberId: "sub_x" }))).status).toBe(400);
+    expect(state.notifications).toHaveLength(3);
+  });
+
+  it("PATCH marks read/unread and edits; 404s on another owner's", async () => {
+    const { client, state } = makeClient(seed());
+    auth(client);
+    const read = await patchNotification(request("PATCH", { read: true }),
+      { params: Promise.resolve({ notificationId: "n_a" }) });
+    expect(read.status).toBe(200);
+    expect((await read.json()).message).toBe('Marked "Rent due Friday" as read.');
+    expect(state.notifications[0].read_at).not.toBeNull();
+    const unread = await patchNotification(request("PATCH", { read: false }),
+      { params: Promise.resolve({ notificationId: "n_a" }) });
+    expect((await unread.json()).message).toBe('Marked "Rent due Friday" as unread.');
+    expect(state.notifications[0].read_at).toBeNull();
+    const edit = await patchNotification(request("PATCH", { title: "Rent due Saturday" }),
+      { params: Promise.resolve({ notificationId: "n_a" }) });
+    expect(edit.status).toBe(200);
+    expect(state.notifications[0].title).toBe("Rent due Saturday");
+    const missing = await patchNotification(request("PATCH", { read: true }),
+      { params: Promise.resolve({ notificationId: "n_x" }) });
+    expect(missing.status).toBe(404);
+    expect(state.notifications[2].read_at).toBeNull();
+    expect((await patchNotification(request("PATCH", {}),
+      { params: Promise.resolve({ notificationId: "n_a" }) })).status).toBe(400);
+  });
+
+  it("DELETE removes the notification and its delivery log; 404 other owner", async () => {
+    const { client, state } = makeClient(seed());
+    auth(client);
+    const response = await deleteNotification(request("DELETE"),
+      { params: Promise.resolve({ notificationId: "n_a" }) });
+    expect(response.status).toBe(200);
+    expect((await response.json()).message)
+      .toBe('Deleted notification "Rent due Friday". Its delivery log went with it.');
+    expect(state.notifications.map((row) => row.id)).toEqual(["n_b", "n_x"]);
+    expect(state.notification_deliveries.map((row) => row.id)).toEqual(["d_x"]);
+    expect((await deleteNotification(request("DELETE"),
+      { params: Promise.resolve({ notificationId: "n_x" }) })).status).toBe(404);
+  });
+
+  it("503 notApplied when the migration is not applied", async () => {
+    const { client } = makeClient(seed(), {
+      missingTables: ["notifications", "notification_subscribers",
+        "notification_preferences", "notification_deliveries"],
+    });
+    auth(client);
+    const response = await getNotifications(request("GET"));
+    expect(response.status).toBe(503);
+    expect((await response.json()).notApplied).toBe(true);
+    expect((await postNotification(request("POST", { title: "X" }))).status).toBe(503);
+    expect((await getSubscribers(request("GET"))).status).toBe(503);
+    expect((await getDeliveries(request("GET"))).status).toBe(503);
+  });
+});
+
+describe("subscribers API", () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  it("GET lists only the owner's subscribers with counts, sorted by name", async () => {
+    const { client } = makeClient(seed());
+    auth(client);
+    const body = await (await getSubscribers(request("GET"))).json();
+    expect(body.subscribers.map((row) => [row.display_name, row.notificationCount, row.unreadCount]))
+      .toEqual([["Bayou Plumbing", 0, 0], ["Sam Tenant", 1, 1]]);
+    const filtered = await (await getSubscribers(request("GET", undefined, "?q=tenant"))).json();
+    expect(filtered.subscribers.map((row) => row.id)).toEqual(["sub_a"]);
+  });
+
+  it("POST creates; refuses blank name, bad kind/email", async () => {
+    const { client, state } = makeClient(seed());
+    auth(client);
+    const response = await postSubscriber(request("POST", {
+      displayName: "Casey CPA", kind: "professional", email: "casey@example.com",
+    }));
+    expect(response.status).toBe(200);
+    expect((await response.json()).message).toBe("Saved subscriber Casey CPA.");
+    expect(state.notification_subscribers.at(-1)).toMatchObject({
+      owner_id: OWNER, display_name: "Casey CPA", kind: "professional",
+    });
+    expect((await postSubscriber(request("POST", { displayName: " " }))).status).toBe(400);
+    expect((await postSubscriber(request("POST", { displayName: "X", kind: "friend" }))).status).toBe(400);
+    expect((await postSubscriber(request("POST", { displayName: "X", email: "nope" }))).status).toBe(400);
+  });
+
+  it("PATCH edits own, 404s on another owner's", async () => {
+    const { client, state } = makeClient(seed());
+    auth(client);
+    const ok = await patchSubscriber(request("PATCH", { phone: "555-0100" }),
+      { params: Promise.resolve({ subscriberId: "sub_a" }) });
+    expect(ok.status).toBe(200);
+    expect(state.notification_subscribers[0].phone).toBe("555-0100");
+    const missing = await patchSubscriber(request("PATCH", { phone: "x" }),
+      { params: Promise.resolve({ subscriberId: "sub_x" }) });
+    expect(missing.status).toBe(404);
+    expect(state.notification_subscribers[2].phone).toBeNull();
+  });
+
+  it("DELETE keeps notifications unassigned, states the count, removes preferences", async () => {
+    const { client, state } = makeClient(seed());
+    auth(client);
+    const response = await deleteSubscriber(request("DELETE"),
+      { params: Promise.resolve({ subscriberId: "sub_a" }) });
+    expect(response.status).toBe(200);
+    expect((await response.json()).message).toContain(
+      "Their 1 notification stays in the inbox, now unassigned.");
+    expect(state.notifications[0].subscriber_id).toBeNull();
+    expect(state.notification_preferences.map((row) => row.id)).toEqual(["pref_x"]);
+    expect((await deleteSubscriber(request("DELETE"),
+      { params: Promise.resolve({ subscriberId: "sub_x" }) })).status).toBe(404);
+  });
+});
+
+describe("preferences API", () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  it("GET returns the effective matrix with defaults + overrides", async () => {
+    const { client } = makeClient(seed());
+    auth(client);
+    const response = await getPreferences(request("GET", undefined, "?subscriberId=sub_a"));
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body.subscriberName).toBe("Sam Tenant");
+    expect(body.preferences).toHaveLength(40);
+    expect(body.preferences.find((row) => row.category === "rent_due" && row.channel === "email"))
+      .toEqual({ category: "rent_due", channel: "email", enabled: false, explicit: true });
+    expect(body.preferences.find((row) => row.category === "rent_due" && row.channel === "sms"))
+      .toEqual({ category: "rent_due", channel: "sms", enabled: true, explicit: false });
+  });
+
+  it("GET requires a subscriber and 404s on another owner's", async () => {
+    const { client } = makeClient(seed());
+    auth(client);
+    expect((await getPreferences(request("GET"))).status).toBe(400);
+    expect((await getPreferences(request("GET", undefined, "?subscriberId=sub_x"))).status).toBe(404);
+  });
+
+  it("PUT upserts: insert new, then update the same row", async () => {
+    const { client, state } = makeClient(seed());
+    auth(client);
+    const inserted = await putPreference(request("PUT", {
+      subscriberId: "sub_a", category: "rent_due", channel: "sms", enabled: false,
+    }));
+    expect(inserted.status).toBe(200);
+    expect((await inserted.json()).message)
+      .toBe("Text message for rent due is now off for Sam Tenant.");
+    const updated = await putPreference(request("PUT", {
+      subscriberId: "sub_a", category: "rent_due", channel: "sms", enabled: true,
+    }));
+    expect(updated.status).toBe(200);
+    const rows = state.notification_preferences
+      .filter((row) => row.subscriber_id === "sub_a" && row.channel === "sms");
+    expect(rows).toHaveLength(1);
+    expect(rows[0].enabled).toBe(true);
+    // Existing override updates in place too.
+    await putPreference(request("PUT", {
+      subscriberId: "sub_a", category: "rent_due", channel: "email", enabled: true,
+    }));
+    expect(state.notification_preferences.find((row) => row.id === "pref_a").enabled).toBe(true);
+  });
+
+  it("PUT refuses bad input and another owner's subscriber", async () => {
+    const { client } = makeClient(seed());
+    auth(client);
+    expect((await putPreference(request("PUT", {
+      subscriberId: "sub_a", category: "spam", channel: "email", enabled: false,
+    }))).status).toBe(400);
+    expect((await putPreference(request("PUT", {
+      subscriberId: "sub_a", category: "rent_due", channel: "email", enabled: "off",
+    }))).status).toBe(400);
+    expect((await putPreference(request("PUT", {
+      subscriberId: "sub_x", category: "rent_due", channel: "email", enabled: false,
+    }))).status).toBe(400);
+  });
+});
+
+describe("deliveries API", () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  it("GET lists only the owner's log with notification titles, filterable", async () => {
+    const { client } = makeClient(seed());
+    auth(client);
+    const body = await (await getDeliveries(request("GET"))).json();
+    expect(body.deliveries.map((row) => [row.id, row.notification_title]))
+      .toEqual([["d_a", "Rent due Friday"]]);
+    const filtered = await (await getDeliveries(
+      request("GET", undefined, "?status=queued"))).json();
+    expect(filtered.deliveries).toEqual([]);
+    const byNotification = await (await getDeliveries(
+      request("GET", undefined, "?notificationId=n_a"))).json();
+    expect(byNotification.deliveries).toHaveLength(1);
+  });
+});

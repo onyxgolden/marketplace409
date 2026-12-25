@@ -1,0 +1,392 @@
+// FORGE Notifications slice 1 -- inbox domain logic (pure, no I/O).
+//
+// Design reference: Novu (MIT) entity shape -- subscribers,
+// notifications, preferences, delivery status; no code copied, and the
+// enterprise folder is out. Rows come from notification_subscribers /
+// notifications / notification_preferences / notification_deliveries
+// (owner-scoped by RLS); the API routes and the screen share these
+// definitions of validity, labels, ordering, search, and delivery
+// planning so they can never drift apart.
+//
+// Slice 1 sends nothing outside the app: in-app delivery is the inbox
+// row itself; email/sms/push plan as queued log-only rows (no provider
+// connected) or suppressed rows when the subscriber's preference turned
+// that channel off for that category. Preferences are overrides only --
+// no row means enabled.
+
+export const SUBSCRIBER_KINDS = [
+  "owner",
+  "tenant",
+  "vendor",
+  "professional",
+  "other",
+];
+
+export const SUBSCRIBER_KIND_LABELS = {
+  owner: "Owner",
+  tenant: "Tenant",
+  vendor: "Vendor",
+  professional: "Professional",
+  other: "Other",
+};
+
+export const NOTIFICATION_CATEGORIES = [
+  "rent_due",
+  "rent_paid",
+  "rent_late",
+  "tenant_invite",
+  "maintenance",
+  "deal_stage",
+  "task_due",
+  "payment_failed",
+  "system",
+  "other",
+];
+
+export const NOTIFICATION_CATEGORY_LABELS = {
+  rent_due: "Rent due",
+  rent_paid: "Rent paid",
+  rent_late: "Rent late",
+  tenant_invite: "Tenant invite",
+  maintenance: "Maintenance",
+  deal_stage: "Deal stage",
+  task_due: "Task due",
+  payment_failed: "Payment failed",
+  system: "System",
+  other: "Other",
+};
+
+export const NOTIFICATION_CHANNELS = ["in_app", "email", "sms", "push"];
+
+export const NOTIFICATION_CHANNEL_LABELS = {
+  in_app: "In-app",
+  email: "Email",
+  sms: "Text message",
+  push: "Push",
+};
+
+export const DELIVERY_STATUSES = ["queued", "delivered", "failed", "suppressed"];
+
+export const DELIVERY_STATUS_LABELS = {
+  queued: "Queued",
+  delivered: "Delivered",
+  failed: "Failed",
+  suppressed: "Suppressed",
+};
+
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function trimmed(value) {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+// Optional text field: present in input -> trimmed value or null when
+// blank. Absent on create -> null default; absent on PATCH -> untouched.
+function optionalText(body, camel, snake, maxLength, label, errors, value, partial) {
+  if (!(camel in body) && !(snake in body)) {
+    if (!partial) value[snake] = null;
+    return;
+  }
+  const text = trimmed(body[camel] ?? body[snake]);
+  if (text.length > maxLength) {
+    errors[camel] = `${label} is too long (${maxLength} characters max).`;
+  } else {
+    value[snake] = text || null;
+  }
+}
+
+// Optional link id (subscriber): present -> trimmed id or null when
+// blank/cleared. Absent on create -> null; absent on PATCH -> untouched.
+function optionalLinkId(body, camel, snake, label, errors, value, partial) {
+  if (!(camel in body) && !(snake in body)) {
+    if (!partial) value[snake] = null;
+    return;
+  }
+  const id = body[camel] ?? body[snake] ?? null;
+  if (id !== null && id !== "" && (typeof id !== "string" || !id.trim())) {
+    errors[camel] = `${label} must be a ${label.toLowerCase()} or none.`;
+  } else {
+    value[snake] = id === null || id === "" ? null : id.trim();
+  }
+}
+
+// Validate a subscriber create/edit payload. Returns { ok, errors,
+// value }; value holds only fields present in the input when
+// partial=true (PATCH). Unknown fields are ignored, never passed
+// through. userId is a plain text link to an auth user (no FK) and may
+// stay blank for people without a FORGE login.
+export function validateSubscriberInput(input, { partial = false } = {}) {
+  const errors = {};
+  const value = {};
+  const body = input && typeof input === "object" ? input : {};
+
+  if (!partial || "displayName" in body || "display_name" in body) {
+    const name = trimmed(body.displayName ?? body.display_name);
+    if (!name) errors.displayName = "A subscriber name is required.";
+    else if (name.length > 200) {
+      errors.displayName = "Subscriber name is too long (200 characters max).";
+    } else value.display_name = name;
+  }
+  if (!partial || "kind" in body) {
+    const kind = body.kind ?? "other";
+    if (!SUBSCRIBER_KINDS.includes(kind)) {
+      errors.kind = `Kind must be one of: ${SUBSCRIBER_KINDS.join(", ")}.`;
+    } else {
+      value.kind = kind;
+    }
+  }
+  if ("email" in body) {
+    const email = trimmed(body.email).toLowerCase();
+    if (email && !EMAIL_PATTERN.test(email)) {
+      errors.email = "That email address does not look right.";
+    } else {
+      value.email = email || null;
+    }
+  } else if (!partial) {
+    value.email = null;
+  }
+  optionalText(body, "phone", "phone", 40, "Phone", errors, value, partial);
+  optionalText(body, "userId", "user_id", 200, "User ID", errors, value, partial);
+
+  return { ok: Object.keys(errors).length === 0, errors, value };
+}
+
+// Channels requested for a new notification: absent -> in-app only.
+// Present must be a list of known channels; in-app is always delivered
+// (the inbox row), so it is added back even if the caller omitted it.
+// Canonical channel order, deduped.
+export function validateChannels(body, errors) {
+  if (!("channels" in body) || body.channels === undefined) return ["in_app"];
+  const raw = body.channels;
+  if (!Array.isArray(raw) || raw.some((channel) => !NOTIFICATION_CHANNELS.includes(channel))) {
+    errors.channels = `Channels must be chosen from: ${NOTIFICATION_CHANNELS.join(", ")}.`;
+    return ["in_app"];
+  }
+  const wanted = new Set(["in_app", ...raw]);
+  return NOTIFICATION_CHANNELS.filter((channel) => wanted.has(channel));
+}
+
+// Validate a notification create/edit payload. Returns { ok, errors,
+// value, channels, read } -- channels only drives delivery planning on
+// create; read (true/false, PATCH only) marks read/unread and is
+// undefined when absent. linkPath must be an in-app path starting
+// with "/" so a stored link can never leave FORGE.
+export function validateNotificationInput(input, { partial = false } = {}) {
+  const errors = {};
+  const value = {};
+  const body = input && typeof input === "object" ? input : {};
+
+  if (!partial || "title" in body) {
+    const title = trimmed(body.title);
+    if (!title) errors.title = "A notification title is required.";
+    else if (title.length > 300) {
+      errors.title = "Title is too long (300 characters max).";
+    } else value.title = title;
+  }
+  optionalText(body, "body", "body", 5000, "Message", errors, value, partial);
+  if (!partial || "category" in body) {
+    const category = body.category ?? "other";
+    if (!NOTIFICATION_CATEGORIES.includes(category)) {
+      errors.category = `Category must be one of: ${NOTIFICATION_CATEGORIES.join(", ")}.`;
+    } else {
+      value.category = category;
+    }
+  }
+  optionalLinkId(body, "subscriberId", "subscriber_id", "Subscriber", errors, value, partial);
+  if ("linkPath" in body || "link_path" in body) {
+    const linkPath = trimmed(body.linkPath ?? body.link_path);
+    if (linkPath && (!linkPath.startsWith("/") || /\s/.test(linkPath))) {
+      errors.linkPath = "The link must be a FORGE path starting with / (for example /forge/rental).";
+    } else {
+      value.link_path = linkPath || null;
+    }
+  } else if (!partial) {
+    value.link_path = null;
+  }
+  const channels = validateChannels(body, errors);
+  let read;
+  if ("read" in body) {
+    if (typeof body.read !== "boolean") {
+      errors.read = "Read must be true or false.";
+    } else {
+      read = body.read;
+    }
+  }
+
+  return { ok: Object.keys(errors).length === 0, errors, value, channels, read };
+}
+
+// Validate one preference upsert: subscriber + category + channel +
+// enabled. Enabled defaults true when absent; a non-boolean is refused
+// so a stray string can never silently flip a channel.
+export function validatePreferenceInput(input) {
+  const errors = {};
+  const value = {};
+  const body = input && typeof input === "object" ? input : {};
+
+  const subscriberId = trimmed(body.subscriberId ?? body.subscriber_id);
+  if (!subscriberId) errors.subscriberId = "Choose a subscriber first.";
+  else value.subscriber_id = subscriberId;
+
+  if (!NOTIFICATION_CATEGORIES.includes(body.category)) {
+    errors.category = `Category must be one of: ${NOTIFICATION_CATEGORIES.join(", ")}.`;
+  } else {
+    value.category = body.category;
+  }
+  if (!NOTIFICATION_CHANNELS.includes(body.channel)) {
+    errors.channel = `Channel must be one of: ${NOTIFICATION_CHANNELS.join(", ")}.`;
+  } else {
+    value.channel = body.channel;
+  }
+  if ("enabled" in body && typeof body.enabled !== "boolean") {
+    errors.enabled = "Enabled must be true or false.";
+  } else {
+    value.enabled = body.enabled ?? true;
+  }
+
+  return { ok: Object.keys(errors).length === 0, errors, value };
+}
+
+// Default-on: a channel is enabled for a category unless an explicit
+// preference row (for this subscriber) turns it off.
+export function isChannelEnabled(preferences, category, channel) {
+  const row = (preferences || []).find(
+    (preference) => preference.category === category && preference.channel === channel,
+  );
+  return row ? row.enabled !== false : true;
+}
+
+// The full category x channel matrix with defaults filled in, for the
+// preferences screen/API. explicit marks rows the subscriber actually
+// set (vs the default-on fill).
+export function effectivePreferences(preferences) {
+  const rows = preferences || [];
+  const matrix = [];
+  for (const category of NOTIFICATION_CATEGORIES) {
+    for (const channel of NOTIFICATION_CHANNELS) {
+      const row = rows.find(
+        (preference) => preference.category === category && preference.channel === channel,
+      );
+      matrix.push({
+        category,
+        channel,
+        enabled: row ? row.enabled !== false : true,
+        explicit: Boolean(row),
+      });
+    }
+  }
+  return matrix;
+}
+
+// Plan the delivery-log rows for a new notification. In-app is always
+// planned (delivered, or suppressed if the subscriber turned in-app
+// off for this category -- the inbox row still exists, the log says it
+// was suppressed). Email/sms/push are planned only when requested, and
+// only ever as queued log-only rows: no provider is connected in
+// slice 1, so nothing leaves the app and the detail says so.
+export function planDeliveries(notification, preferences, channels, nowIso) {
+  const now = nowIso || new Date().toISOString();
+  const wanted = new Set(["in_app", ...(channels || [])]);
+  const category = notification?.category || "other";
+  return NOTIFICATION_CHANNELS
+    .filter((channel) => wanted.has(channel))
+    .map((channel) => {
+      const channelLabel = NOTIFICATION_CHANNEL_LABELS[channel];
+      const categoryLabel = NOTIFICATION_CATEGORY_LABELS[category] || category;
+      if (!isChannelEnabled(preferences, category, channel)) {
+        return {
+          channel,
+          status: "suppressed",
+          detail: `Suppressed: ${channelLabel.toLowerCase()} is turned off for ${categoryLabel.toLowerCase()} in this subscriber's preferences. Nothing was sent.`,
+          attempted_at: null,
+        };
+      }
+      if (channel === "in_app") {
+        return {
+          channel,
+          status: "delivered",
+          detail: "Delivered to the in-app inbox.",
+          attempted_at: now,
+        };
+      }
+      return {
+        channel,
+        status: "queued",
+        detail: `Queued (log only): no ${channelLabel.toLowerCase()} provider is connected yet, so nothing was sent.`,
+        attempted_at: null,
+      };
+    });
+}
+
+export function unreadCount(notifications) {
+  return (notifications || []).filter((notification) => !notification.read_at).length;
+}
+
+// Unread first, then newest; id tiebreak keeps the order stable.
+export function sortNotifications(notifications) {
+  return [...(notifications || [])].sort((a, b) => {
+    const unreadA = a.read_at ? 1 : 0;
+    const unreadB = b.read_at ? 1 : 0;
+    if (unreadA !== unreadB) return unreadA - unreadB;
+    const byCreated = String(b.created_at || "").localeCompare(String(a.created_at || ""));
+    if (byCreated !== 0) return byCreated;
+    return String(a.id).localeCompare(String(b.id));
+  });
+}
+
+export function filterNotifications(notifications, { search = "", category = "", unreadOnly = false } = {}) {
+  const query = trimmed(search).toLowerCase();
+  return (notifications || []).filter((notification) => {
+    if (unreadOnly && notification.read_at) return false;
+    if (category && notification.category !== category) return false;
+    if (!query) return true;
+    const haystack = [
+      notification.title,
+      notification.body,
+      NOTIFICATION_CATEGORY_LABELS[notification.category] || notification.category,
+      notification.subscriber_name,
+    ].filter(Boolean).join(" ").toLowerCase();
+    return haystack.includes(query);
+  });
+}
+
+export function withSubscriberNames(notifications, subscribers) {
+  const names = new Map((subscribers || []).map((row) => [row.id, row.display_name]));
+  return (notifications || []).map((notification) => ({
+    ...notification,
+    subscriber_name: notification.subscriber_id
+      ? names.get(notification.subscriber_id) || null
+      : null,
+  }));
+}
+
+export function sortSubscribers(subscribers) {
+  return [...(subscribers || [])].sort((a, b) =>
+    String(a.display_name || "").localeCompare(String(b.display_name || ""))
+    || String(a.id).localeCompare(String(b.id)));
+}
+
+export function filterSubscribers(subscribers, search = "") {
+  const query = trimmed(search).toLowerCase();
+  if (!query) return [...(subscribers || [])];
+  return (subscribers || []).filter((subscriber) => [
+    subscriber.display_name,
+    subscriber.email,
+    subscriber.phone,
+    SUBSCRIBER_KIND_LABELS[subscriber.kind] || subscriber.kind,
+  ].filter(Boolean).join(" ").toLowerCase().includes(query));
+}
+
+export function sortDeliveries(deliveries) {
+  return [...(deliveries || [])].sort((a, b) =>
+    String(b.created_at || "").localeCompare(String(a.created_at || ""))
+    || String(a.id).localeCompare(String(b.id)));
+}
+
+export function withNotificationTitles(deliveries, notifications) {
+  const titles = new Map((notifications || []).map((row) => [row.id, row.title]));
+  return (deliveries || []).map((delivery) => ({
+    ...delivery,
+    notification_title: titles.get(delivery.notification_id) || null,
+  }));
+}
