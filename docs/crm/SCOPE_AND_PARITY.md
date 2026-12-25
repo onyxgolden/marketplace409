@@ -9,7 +9,7 @@ Rental. Owner login (Jason + Brandy) is never subscription-gated.
 |---|---|---|
 | companies | crm_companies | 1 (built) |
 | contacts | crm_contacts | 1 (built) |
-| deals | crm_deals (pipeline/Kanban) | 2 |
+| deals | crm_deals (pipeline/Kanban) | 2 (built) |
 | contactNotes + dealNotes | crm_activities (one timeline) | 3 |
 | tasks | crm_tasks | 3 |
 | tags | crm_tags + link | 4 |

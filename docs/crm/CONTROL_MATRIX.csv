@@ -6,3 +6,8 @@ Add contact,Contacts tab,POST /api/forge/crm/contacts,first name required; compa
 Edit contact,Contacts tab,PATCH /api/forge/crm/contacts/[contactId],owner-scoped; company move validated
 Delete contact,Contacts tab,DELETE /api/forge/crm/contacts/[contactId],removes only that contact
 Search,both tabs,GET ?q= + client filter,name/company/email/label substring
+Add deal,Deals tab,POST /api/forge/crm/deals,title required; stage enum; company/contact own workspace; stage-default probability
+Edit deal,Deals tab,PATCH /api/forge/crm/deals/[dealId],owner-scoped; links validated; closed_at follows stage
+Move deal stage,Deals tab select,PATCH /api/forge/crm/deals/[dealId] {stage},probability resets to stage default unless supplied; won/lost stamps closed_at
+Delete deal,Deals tab,DELETE /api/forge/crm/deals/[dealId],removes only that deal
+Pipeline totals,Deals tab,GET /api/forge/crm/deals,per-stage + weighted; open excludes won/lost; totals ignore search

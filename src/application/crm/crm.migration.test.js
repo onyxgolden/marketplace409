@@ -63,11 +63,20 @@ function migrationSql() {
   );
 }
 
+function dealsMigrationSql() {
+  return readFileSync(
+    join(HERE, "..", "..", "..", "supabase", "migrations",
+      "20261225080000_forge_crm_deals.sql"),
+    "utf8",
+  );
+}
+
 let db;
 beforeEach(async () => {
   db = new PGlite();
   await db.exec(PREREQ_SQL);
   await db.exec(migrationSql());
+  await db.exec(dealsMigrationSql());
 }, 60000);
 afterEach(async () => {
   await db.close();
@@ -158,6 +167,92 @@ describe("crm contacts/companies migration", () => {
     try {
       await expect(db.query("select * from crm_companies")).rejects.toThrow();
       await expect(db.query("select * from crm_contacts")).rejects.toThrow();
+    } finally {
+      await db.exec("reset role;");
+    }
+  });
+});
+
+const insertDeal = (owner, id, extra = "") =>
+  `insert into crm_deals (owner_id, id, title ${extra ? `, ${extra.split("=")[0]}` : ""})
+   values ('${owner}', '${id}', 'Acme engagement' ${extra ? `, ${extra.split("=").slice(1).join("=")}` : ""})`;
+
+describe("crm deals migration (slice 2)", () => {
+  it60("stores deals with defaults, optionally linked to company + contact", async () => {
+    await asUser(OWNER_A, insertCompany(OWNER_A, "co_a"));
+    await asUser(OWNER_A, insertContact(OWNER_A, "ct_a", "co_a"));
+    await asUser(OWNER_A,
+      `insert into crm_deals (owner_id, id, title, company_id, contact_id, stage, value, probability, expected_close)
+       values ('${OWNER_A}', 'dl_a', 'Acme engagement', 'co_a', 'ct_a', 'proposal', 10000, 65, '2027-02-01')`);
+    await asUser(OWNER_A, insertDeal(OWNER_A, "dl_b"));
+    const { rows } = await asUser(OWNER_A,
+      "select id, stage, probability, closed_at from crm_deals order by id");
+    expect(rows).toEqual([
+      { id: "dl_a", stage: "proposal", probability: 65, closed_at: null },
+      { id: "dl_b", stage: "lead", probability: 10, closed_at: null },
+    ]);
+  });
+
+  it60("refuses bad stage, blank title, negative value, probability out of range", async () => {
+    await expect(asUser(OWNER_A, insertDeal(OWNER_A, "dl_a", "stage='closing'"))).rejects.toThrow();
+    await expect(asUser(OWNER_A,
+      `insert into crm_deals (owner_id, id, title) values ('${OWNER_A}', 'dl_a', '  ')`))
+      .rejects.toThrow();
+    await expect(asUser(OWNER_A, insertDeal(OWNER_A, "dl_a", "value=-5"))).rejects.toThrow();
+    await expect(asUser(OWNER_A, insertDeal(OWNER_A, "dl_a", "probability=101"))).rejects.toThrow();
+  });
+
+  it60("closed_at pairing: won/lost require it, open stages forbid it", async () => {
+    await expect(asUser(OWNER_A, insertDeal(OWNER_A, "dl_a", "stage='won'"))).rejects.toThrow();
+    await expect(asUser(OWNER_A,
+      insertDeal(OWNER_A, "dl_a", "closed_at=now()"))).rejects.toThrow();
+    await asUser(OWNER_A,
+      `insert into crm_deals (owner_id, id, title, stage, probability, closed_at)
+       values ('${OWNER_A}', 'dl_a', 'Done', 'won', 100, now())`);
+    // Reopening without clearing closed_at is refused by the same check.
+    await expect(asUser(OWNER_A,
+      "update crm_deals set stage = 'negotiation' where id = 'dl_a'")).rejects.toThrow();
+    await asUser(OWNER_A,
+      "update crm_deals set stage = 'negotiation', probability = 80, closed_at = null where id = 'dl_a'");
+    const { rows } = await asUser(OWNER_A,
+      "select stage, closed_at from crm_deals where id = 'dl_a'");
+    expect(rows).toEqual([{ stage: "negotiation", closed_at: null }]);
+  });
+
+  it60("composite FKs: a deal cannot point at another owner's company/contact", async () => {
+    await asUser(OWNER_B, insertCompany(OWNER_B, "co_b"));
+    await asUser(OWNER_B, insertContact(OWNER_B, "ct_b", "co_b"));
+    await expect(asUser(OWNER_A, insertDeal(OWNER_A, "dl_a", "company_id='co_b'"))).rejects.toThrow();
+    await expect(asUser(OWNER_A, insertDeal(OWNER_A, "dl_a", "contact_id='ct_b'"))).rejects.toThrow();
+    const { rows } = await asUser(OWNER_A, "select count(*)::int as n from crm_deals");
+    expect(rows[0].n).toBe(0);
+  });
+
+  it60("deleting company/contact keeps deals with links cleared", async () => {
+    await asUser(OWNER_A, insertCompany(OWNER_A, "co_a"));
+    await asUser(OWNER_A, insertContact(OWNER_A, "ct_a", "co_a"));
+    await asUser(OWNER_A,
+      `insert into crm_deals (owner_id, id, title, company_id, contact_id)
+       values ('${OWNER_A}', 'dl_a', 'Acme engagement', 'co_a', 'ct_a')`);
+    await asUser(OWNER_A, "delete from crm_companies where id = 'co_a'");
+    await asUser(OWNER_A, "delete from crm_contacts where id = 'ct_a'");
+    const { rows } = await asUser(OWNER_A,
+      "select owner_id, company_id, contact_id from crm_deals where id = 'dl_a'");
+    expect(rows).toEqual([{ owner_id: OWNER_A, company_id: null, contact_id: null }]);
+  });
+
+  it60("RLS: owner/co-owner see deals, stranger sees/writes nothing, anon nothing", async () => {
+    await asUser(OWNER_A, insertDeal(OWNER_A, "dl_a"));
+    expect((await asUser(OWNER_A, "select id from crm_deals")).rows).toHaveLength(1);
+    expect((await asUser(CO_OWNER, "select id from crm_deals")).rows).toHaveLength(1);
+    expect((await asUser(OWNER_B, "select id from crm_deals")).rows).toHaveLength(0);
+    await expect(asUser(OWNER_B, insertDeal(OWNER_A, "evil"))).rejects.toThrow();
+    await asUser(OWNER_B, "update crm_deals set title = 'Hacked'");
+    const { rows } = await asUser(OWNER_A, "select title from crm_deals");
+    expect(rows[0].title).toBe("Acme engagement");
+    await db.exec("set role anon;");
+    try {
+      await expect(db.query("select * from crm_deals")).rejects.toThrow();
     } finally {
       await db.exec("reset role;");
     }

@@ -241,3 +241,212 @@ export function filterContacts(contacts, query) {
       .some((field) => String(field).toLowerCase().includes(q)),
   );
 }
+
+// ---------------------------------------------------------------------------
+// Slice 2 -- deals / pipeline.
+//
+// Fixed validated stages (editable-stages-table is a cross-review flag).
+// Won/lost are terminal: closed_at is set exactly then, cleared on reopen;
+// the DB check enforces the same pairing. Probability defaults by stage; a
+// stage move resets it to the new default unless the caller supplies one.
+// Weighted value = value * probability / 100; a deal with no value weighs 0
+// in totals (never invented).
+
+export const DEAL_STAGES = [
+  "lead",
+  "contacted",
+  "meeting",
+  "proposal",
+  "negotiation",
+  "won",
+  "lost",
+];
+
+export const DEAL_STAGE_LABELS = {
+  lead: "Lead",
+  contacted: "Contacted",
+  meeting: "Meeting",
+  proposal: "Proposal",
+  negotiation: "Negotiation",
+  won: "Won",
+  lost: "Lost",
+};
+
+export const DEAL_STAGE_DEFAULT_PROBABILITY = {
+  lead: 10,
+  contacted: 25,
+  meeting: 50,
+  proposal: 65,
+  negotiation: 80,
+  won: 100,
+  lost: 0,
+};
+
+export const OPEN_DEAL_STAGES = DEAL_STAGES.filter(
+  (stage) => stage !== "won" && stage !== "lost",
+);
+
+export function isTerminalStage(stage) {
+  return stage === "won" || stage === "lost";
+}
+
+// closed_at for a deal entering `stage`: stamp now when closing (keeping an
+// existing stamp if it was already closed, e.g. won -> lost correction),
+// clear when reopening into an open stage.
+export function closedAtForStage(stage, currentClosedAt, nowIso) {
+  if (!isTerminalStage(stage)) return null;
+  return currentClosedAt || nowIso;
+}
+
+function optionalId(body, camel, snake, label, errors, value, partial) {
+  if (camel in body || snake in body) {
+    const id = body[camel] ?? body[snake] ?? null;
+    if (id !== null && (typeof id !== "string" || !id.trim())) {
+      errors[camel] = `${label} must be a ${label.toLowerCase()} or none.`;
+    } else {
+      value[snake] = id === null ? null : id.trim();
+    }
+  } else if (!partial) {
+    value[snake] = null;
+  }
+}
+
+export function validateDealInput(input, { partial = false } = {}) {
+  const errors = {};
+  const value = {};
+  const body = input && typeof input === "object" ? input : {};
+
+  if (!partial || "title" in body) {
+    const title = trimmed(body.title);
+    if (!title) errors.title = "A deal title is required.";
+    else if (title.length > 200) errors.title = "Deal title is too long (200 characters max).";
+    else value.title = title;
+  }
+  if (!partial || "stage" in body) {
+    const stage = body.stage ?? "lead";
+    if (!DEAL_STAGES.includes(stage)) {
+      errors.stage = `Stage must be one of: ${DEAL_STAGES.join(", ")}.`;
+    } else {
+      value.stage = stage;
+    }
+  }
+  if ("value" in body) {
+    const raw = body.value;
+    if (raw === null || raw === "") {
+      value.value = null;
+    } else {
+      const amount = typeof raw === "number" ? raw : Number(String(raw).replace(/[$,]/g, ""));
+      if (!Number.isFinite(amount) || amount < 0) {
+        errors.value = "Value must be a dollar amount of zero or more, or blank.";
+      } else {
+        value.value = Math.round(amount * 100) / 100;
+      }
+    }
+  } else if (!partial) {
+    value.value = null;
+  }
+  if ("probability" in body && body.probability !== null && body.probability !== "") {
+    const probability = Number(body.probability);
+    if (!Number.isInteger(probability) || probability < 0 || probability > 100) {
+      errors.probability = "Probability must be a whole percent from 0 to 100.";
+    } else {
+      value.probability = probability;
+    }
+  }
+  if ("expectedClose" in body || "expected_close" in body) {
+    const raw = trimmed(body.expectedClose ?? body.expected_close);
+    if (!raw) {
+      value.expected_close = null;
+    } else if (!/^\d{4}-\d{2}-\d{2}$/.test(raw) || Number.isNaN(Date.parse(`${raw}T00:00:00Z`))) {
+      errors.expectedClose = "Expected close must be a date like 2027-01-15, or blank.";
+    } else {
+      value.expected_close = raw;
+    }
+  } else if (!partial) {
+    value.expected_close = null;
+  }
+  optionalId(body, "companyId", "company_id", "Company", errors, value, partial);
+  optionalId(body, "contactId", "contact_id", "Contact", errors, value, partial);
+  optionalText(body, "notes", "notes", 4000, "Notes", errors, value);
+
+  return { ok: Object.keys(errors).length === 0, errors, value };
+}
+
+export function dealWeightedValue(deal) {
+  const amount = Number(deal.value);
+  if (!Number.isFinite(amount)) return 0;
+  return Math.round(amount * (Number(deal.probability) || 0)) / 100;
+}
+
+// Deals sorted for the board: stage order, then soonest expected close
+// (undated last), then title. Each carries company/contact names (null when
+// unassigned or not in the set -- never invented) and its weighted value.
+export function withDealLinks(deals, companies, contacts) {
+  const companyById = new Map(companies.map((company) => [company.id, company.name]));
+  const contactById = new Map(
+    contacts.map((contact) => [contact.id, contactDisplayName(contact)]),
+  );
+  const stageRank = (stage) => {
+    const rank = DEAL_STAGES.indexOf(stage);
+    return rank === -1 ? DEAL_STAGES.length : rank;
+  };
+  return [...deals]
+    .sort(
+      (a, b) =>
+        stageRank(a.stage) - stageRank(b.stage) ||
+        String(a.expected_close || "9999-12-31").localeCompare(
+          String(b.expected_close || "9999-12-31"),
+        ) ||
+        byName(a.title, b.title),
+    )
+    .map((deal) => ({
+      ...deal,
+      value: deal.value === null || deal.value === undefined ? null : Number(deal.value),
+      weightedValue: dealWeightedValue(deal),
+      companyName: deal.company_id ? companyById.get(deal.company_id) || null : null,
+      contactName: deal.contact_id ? contactById.get(deal.contact_id) || null : null,
+    }));
+}
+
+export function filterDeals(deals, query) {
+  const q = trimmed(query).toLowerCase();
+  if (!q) return deals;
+  return deals.filter((deal) =>
+    [deal.title, deal.companyName, deal.contactName, DEAL_STAGE_LABELS[deal.stage]]
+      .filter(Boolean)
+      .some((field) => String(field).toLowerCase().includes(q)),
+  );
+}
+
+// Per-stage count / total / weighted totals in stage order, plus the open
+// pipeline (won/lost excluded -- closed money is not pipeline).
+export function pipelineTotals(deals) {
+  const stages = DEAL_STAGES.map((stage) => {
+    const inStage = deals.filter((deal) => deal.stage === stage);
+    return {
+      stage,
+      label: DEAL_STAGE_LABELS[stage],
+      count: inStage.length,
+      total: inStage.reduce((sum, deal) => sum + (Number(deal.value) || 0), 0),
+      weighted: inStage.reduce((sum, deal) => sum + dealWeightedValue(deal), 0),
+    };
+  });
+  const open = stages.filter((entry) => OPEN_DEAL_STAGES.includes(entry.stage));
+  return {
+    stages,
+    openCount: open.reduce((sum, entry) => sum + entry.count, 0),
+    openTotal: open.reduce((sum, entry) => sum + entry.total, 0),
+    openWeighted: open.reduce((sum, entry) => sum + entry.weighted, 0),
+  };
+}
+
+export function formatMoney(amount) {
+  if (amount === null || amount === undefined || amount === "") return "—";
+  const value = Number(amount);
+  if (!Number.isFinite(value)) return "—";
+  return value.toLocaleString("en-US", {
+    style: "currency",
+    currency: "USD",
+    maximumFractionDigits: value % 1 === 0 ? 0 : 2,
+  });
+}

@@ -7,15 +7,18 @@ import { GET as getCompanies, POST as postCompany } from "./companies/route";
 import { PATCH as patchCompany, DELETE as deleteCompany } from "./companies/[companyId]/route";
 import { GET as getContacts, POST as postContact } from "./contacts/route";
 import { PATCH as patchContact, DELETE as deleteContact } from "./contacts/[contactId]/route";
+import { GET as getDeals, POST as postDeal } from "./deals/route";
+import { PATCH as patchDeal, DELETE as deleteDeal } from "./deals/[dealId]/route";
 
 // In-memory table double honoring the filters the routes actually use
 // (eq on owner_id/id/company_id, order, maybeSingle) across both tables, so
 // a route that forgot the owner filter would visibly leak the other
 // owner's rows here. Company delete simulates the FK SET NULL.
-function makeClient({ companies = [], contacts = [] } = {}, { insertError = null } = {}) {
+function makeClient({ companies = [], contacts = [], deals = [] } = {}, { insertError = null } = {}) {
   const state = {
     crm_companies: companies.map((row) => ({ ...row })),
     crm_contacts: contacts.map((row) => ({ ...row })),
+    crm_deals: deals.map((row) => ({ ...row })),
     inserted: null,
   };
   function from(table) {
@@ -45,6 +48,18 @@ function makeClient({ companies = [], contacts = [] } = {}, { insertError = null
             for (const contact of state.crm_contacts) {
               if (contact.owner_id === rows[0].owner_id && contact.company_id === rows[0].id) {
                 contact.company_id = null;
+              }
+            }
+            for (const deal of state.crm_deals) {
+              if (deal.owner_id === rows[0].owner_id && deal.company_id === rows[0].id) {
+                deal.company_id = null;
+              }
+            }
+          }
+          if (table === "crm_contacts") {
+            for (const deal of state.crm_deals) {
+              if (deal.owner_id === rows[0].owner_id && deal.contact_id === rows[0].id) {
+                deal.contact_id = null;
               }
             }
           }
@@ -82,6 +97,11 @@ const seed = () => ({
     { owner_id: OWNER, id: "ct_a", first_name: "Jane", last_name: "Doe", company_id: "co_a", relationship: "cpa" },
     { owner_id: OWNER, id: "ct_b", first_name: "Sam", last_name: null, company_id: null, relationship: "tenant" },
     { owner_id: "someone_else", id: "ct_x", first_name: "Eve", last_name: "Else", company_id: "co_x", relationship: "other" },
+  ],
+  deals: [
+    { owner_id: OWNER, id: "dl_a", title: "Acme engagement", company_id: "co_a", contact_id: "ct_a", stage: "proposal", value: 10000, probability: 65, expected_close: "2027-02-01", closed_at: null },
+    { owner_id: OWNER, id: "dl_b", title: "Closed one", company_id: null, contact_id: null, stage: "won", value: 9000, probability: 100, expected_close: null, closed_at: "2026-12-20T00:00:00Z" },
+    { owner_id: "someone_else", id: "dl_x", title: "Not yours", company_id: "co_x", contact_id: "ct_x", stage: "lead", value: 500, probability: 10, expected_close: null, closed_at: null },
   ],
 });
 
@@ -235,5 +255,112 @@ describe("contacts API", () => {
     expect(response.status).toBe(200);
     expect((await response.json()).message).toBe("Deleted contact Jane Doe.");
     expect(state.crm_contacts.map((c) => c.id)).toEqual(["ct_b", "ct_x"]);
+  });
+});
+
+describe("deals API", () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  it("GET returns only the owner's deals with links, weighted values, totals", async () => {
+    const { client } = makeClient(seed());
+    auth(client);
+    const body = await (await getDeals(request("GET"))).json();
+    expect(body.deals.map((d) => [d.title, d.companyName, d.contactName, d.weightedValue]))
+      .toEqual([
+        ["Acme engagement", "Acme CPA Group", "Jane Doe", 6500],
+        ["Closed one", null, null, 9000],
+      ]);
+    expect(body.totals).toMatchObject({ openCount: 1, openTotal: 10000, openWeighted: 6500 });
+  });
+
+  it("POST creates a deal with stage-default probability and plain-words confirmation", async () => {
+    const { client, state } = makeClient(seed());
+    auth(client);
+    const response = await postDeal(request("POST", {
+      title: "Bayou Title referral", stage: "meeting", value: 3000, companyId: "co_a",
+    }));
+    expect(response.status).toBe(200);
+    expect((await response.json()).message)
+      .toBe("Saved deal Bayou Title referral with Acme CPA Group in Meeting.");
+    expect(state.inserted.payload).toMatchObject({
+      owner_id: OWNER, stage: "meeting", probability: 50, closed_at: null,
+    });
+  });
+
+  it("POST straight into won stamps closed_at and 100% (terminal handling)", async () => {
+    const { client, state } = makeClient(seed());
+    auth(client);
+    const response = await postDeal(request("POST", { title: "Done deal", stage: "won", value: 100 }));
+    expect(response.status).toBe(200);
+    expect(state.inserted.payload.probability).toBe(100);
+    expect(state.inserted.payload.closed_at).toBeTruthy();
+  });
+
+  it("POST refuses unknown/other-owner company or contact and bad input", async () => {
+    const { client } = makeClient(seed());
+    auth(client);
+    expect((await postDeal(request("POST", { title: "X", companyId: "co_missing" }))).status).toBe(400);
+    expect((await postDeal(request("POST", { title: "X", companyId: "co_x" }))).status).toBe(400);
+    expect((await postDeal(request("POST", { title: "X", contactId: "ct_x" }))).status).toBe(400);
+    expect((await postDeal(request("POST", { title: "X", stage: "closing" }))).status).toBe(400);
+    expect((await postDeal(request("POST", { title: " " }))).status).toBe(400);
+  });
+
+  it("PATCH stage move resets probability and stamps closed_at on won", async () => {
+    const { client, state } = makeClient(seed());
+    auth(client);
+    const response = await patchDeal(request("PATCH", { stage: "won" }),
+      { params: Promise.resolve({ dealId: "dl_a" }) });
+    expect(response.status).toBe(200);
+    expect((await response.json()).message).toBe("Moved deal Acme engagement to Won.");
+    const deal = state.crm_deals.find((d) => d.id === "dl_a");
+    expect(deal.stage).toBe("won");
+    expect(deal.probability).toBe(100);
+    expect(deal.closed_at).toBeTruthy();
+  });
+
+  it("PATCH reopening a won deal clears closed_at; explicit probability wins", async () => {
+    const { client, state } = makeClient(seed());
+    auth(client);
+    const response = await patchDeal(request("PATCH", { stage: "negotiation", probability: 75 }),
+      { params: Promise.resolve({ dealId: "dl_b" }) });
+    expect(response.status).toBe(200);
+    const deal = state.crm_deals.find((d) => d.id === "dl_b");
+    expect(deal.closed_at).toBeNull();
+    expect(deal.probability).toBe(75);
+  });
+
+  it("PATCH 404s on another owner's deal and refuses cross-owner links", async () => {
+    const { client, state } = makeClient(seed());
+    auth(client);
+    expect((await patchDeal(request("PATCH", { stage: "won" }),
+      { params: Promise.resolve({ dealId: "dl_x" }) })).status).toBe(404);
+    expect(state.crm_deals.find((d) => d.id === "dl_x").stage).toBe("lead");
+    expect((await patchDeal(request("PATCH", { contactId: "ct_x" }),
+      { params: Promise.resolve({ dealId: "dl_a" }) })).status).toBe(400);
+  });
+
+  it("DELETE removes only that deal; company/contact delete keeps deals unlinked", async () => {
+    const { client, state } = makeClient(seed());
+    auth(client);
+    await deleteCompany(request("DELETE"), { params: Promise.resolve({ companyId: "co_a" }) });
+    await deleteContact(request("DELETE"), { params: Promise.resolve({ contactId: "ct_a" }) });
+    const kept = state.crm_deals.find((d) => d.id === "dl_a");
+    expect(kept).toBeTruthy();
+    expect(kept.company_id).toBeNull();
+    expect(kept.contact_id).toBeNull();
+    const response = await deleteDeal(request("DELETE"),
+      { params: Promise.resolve({ dealId: "dl_a" }) });
+    expect(response.status).toBe(200);
+    expect((await response.json()).message).toBe("Deleted deal Acme engagement.");
+    expect(state.crm_deals.map((d) => d.id)).toEqual(["dl_b", "dl_x"]);
+  });
+
+  it("returns 503 not-applied when the deals table is missing", async () => {
+    const { client } = makeClient(seed(), { insertError: { code: "42P01" } });
+    auth(client);
+    const response = await postDeal(request("POST", { title: "X" }));
+    expect(response.status).toBe(503);
+    expect((await response.json()).notApplied).toBe(true);
   });
 });

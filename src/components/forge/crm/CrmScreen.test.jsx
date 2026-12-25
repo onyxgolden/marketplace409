@@ -19,6 +19,20 @@ const CONTACTS = [
   },
 ];
 
+const DEALS = [
+  {
+    id: "dl_a", title: "Acme engagement", stage: "proposal", value: 10000,
+    probability: 65, weightedValue: 6500, company_id: "co_a",
+    companyName: "Acme CPA Group", contact_id: "ct_a", contactName: "Jane Doe",
+    expected_close: "2027-02-01",
+  },
+  {
+    id: "dl_b", title: "Closed one", stage: "won", value: 9000,
+    probability: 100, weightedValue: 9000, company_id: null,
+    companyName: null, contact_id: null, contactName: null, expected_close: null,
+  },
+];
+
 function mount() {
   const container = document.createElement("div");
   document.body.appendChild(container);
@@ -43,7 +57,9 @@ describe("CrmScreen", () => {
       json: async () =>
         String(path).includes("/companies")
           ? { success: true, companies: COMPANIES }
-          : { success: true, contacts: CONTACTS },
+          : String(path).includes("/deals")
+            ? { success: true, deals: DEALS }
+            : { success: true, contacts: CONTACTS },
     })));
   });
   afterEach(() => {
@@ -95,4 +111,29 @@ describe("CrmScreen", () => {
     await flush();
     expect(mounted.container.textContent).toContain("has not been applied");
   });
+  it("deals tab shows pipeline totals, stage groups, cards with move/edit/delete", async () => {
+    mounted = mount();
+    await flush();
+    const dealsTab = [...mounted.container.querySelectorAll("button")]
+      .find((b) => b.textContent === "Deals");
+    await act(async () => dealsTab.click());
+    const text = mounted.container.textContent;
+    expect(text).toContain("Open pipeline:");
+    expect(text).toContain("1 deal");
+    expect(text).toContain("$10,000");
+    expect(text).toContain("$6,500");
+    expect(text).toContain("Acme engagement");
+    expect(text).toContain("Proposal");
+    expect(text).toContain("Won");
+    expect(text).toContain("weighted $6,500");
+    const buttons = [...mounted.container.querySelectorAll("button")].map((b) => b.textContent);
+    expect(buttons).toContain("Add deal");
+    // Phone grouped list + wide columns both render cards (CSS hides one).
+    expect(buttons.filter((label) => label === "Delete").length).toBeGreaterThanOrEqual(2);
+    const moveSelects = [...mounted.container.querySelectorAll("select")]
+      .filter((el) => (el.getAttribute("aria-label") || "").startsWith("Move Acme engagement"));
+    expect(moveSelects.length).toBeGreaterThanOrEqual(1);
+    expect(moveSelects[0].value).toBe("proposal");
+  });
+
 });
