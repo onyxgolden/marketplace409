@@ -33,9 +33,14 @@ Vision adapter (rental documents) when structured extraction lands.
   Dec 24 stacked on #897, migration file-only (20261224150000).
   Addenda Dec 23 23:33/23:44/23:46 (projection half; daily-log half
   still queued below).
-- [ ] Daily manpower/equipment logs, weekly report, estimate-vs-billed
-  reconciliation — addenda Dec 23 23:40/23:44/23:46 (rental tiers,
-  minimums, delivery/pickup/unload/reload, fuel/operator).
+- [x] Daily manpower/equipment/material logs (estimates pinned to the
+  rate version effective on the log date), equipment rental records
+  (planned-duration estimate, actual-duration expected billed, tier
+  boundary alerts), estimate-vs-billed reconciliation
+  (estimated -> billed -> reconciled, variance/accuracy, aged items),
+  weekly report + pinned snapshots — built Dec 24 stacked on #897,
+  migration file-only (20261224160000). Addenda Dec 23 23:40/23:44/
+  23:46. Report generation only; sending is Jason-gated.
 - [ ] CSV/Excel import with saved column-mapping presets.
 - [ ] Multi-contractor master schedule read (Scheduling-owned import) —
   addendum Dec 24 00:17.

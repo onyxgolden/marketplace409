@@ -8,4 +8,5 @@
 | `/forge/cost` Budgets, forecast & variance section | Add/edit/delete budget lines; budget/committed/actual/remaining/forecast EAC (pinned ETC labeled rate-table/manual/none) + variance $/%, totals, unbudgeted scopes, revision History | Built Dec 24 stacked on #897; not-applied banner until migration applied |
 | `/forge/cost` Rate tables section | Add/edit/delete company versions + manpower/equipment/material rates inside the selected version | Built Dec 24 stacked on #897; not-applied banner until migration applied |
 | `/forge/cost` Remaining work & projection section | Add/edit/delete remaining work + lines, Run projection (pins ETC snapshot), delete projection; manual override labeled | Built Dec 24 stacked on #897; not-applied banner until migration applied |
-| `/forge/cost` (later slices) | Daily logs/weekly report/reconciliation, import | Not built — queued slices, see SCOPE_AND_PARITY.md |
+| `/forge/cost` Daily logs, rentals & reconciliation section | Add daily log (manpower/equipment/material lines, pinned estimate), mark billed/reconciled/back, delete; rental records with actual off-rent repricing; weekly report generate + pin snapshot; aged unreconciled callout | Built Dec 24 stacked on #897; not-applied banner until migration applied |
+| `/forge/cost` (later slices) | CSV/Excel import | Not built — last slice-1 piece, see SCOPE_AND_PARITY.md |

@@ -66,3 +66,32 @@
 23. Co-owner sees the same tables/work/projections; stranger/anon see
     nothing; a table or remaining-work record with pinned projections
     cannot be deleted underneath them.
+
+## Daily logs + rentals + reconciliation + weekly report (Dec 24, stacked on #897)
+
+24. Owner logs a day per company (craft headcount + ST/OT/DT total
+    hours, equipment units/planned days/operating hours, material
+    receipts); lines price as estimates from the rate version
+    effective on the log date, pinned with a snapshot; plain-words
+    "Saved daily log … estimated $…" confirmation.
+25. Equipment accrues at the planned tier (24 planned days accrues at
+    the monthly tier, not the daily rate); fuel from logged gallons
+    or burn estimate; operator adds $0 when already in the manpower
+    log (flag or same craft) — never double-counted; bare adds none.
+26. An unpriced craft/type/material refuses the log in plain words;
+    a manual estimated amount carries the line, labeled manual.
+27. When billing arrives, Mark billed (amount + invoice ref) shows
+    variance vs estimate; Mark reconciled closes the line; Back to
+    estimated clears billing fields for corrections. A billed line's
+    estimate cannot be edited until it moves back to estimated.
+28. Rental record estimates at planned duration with minimums +
+    delivery/pickup + unload/reload; setting the actual off-rent
+    reprices expected billed at the actual tier and calls out a tier
+    change; billing shows variance vs estimate and vs expected.
+29. Weekly report for a week start shows effective actual with the
+    still-estimated portion named, manpower/equipment summaries,
+    to-date variance/accuracy, aged unreconciled items, active
+    rentals, and projected final vs budget; Pin snapshot saves it.
+30. Co-owner sees the same logs/rentals/reports; stranger/anon see
+    nothing; a pinned rate table or project/code cannot be deleted
+    underneath a log or rental; deleting a log cascades its lines.

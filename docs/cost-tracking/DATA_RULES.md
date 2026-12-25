@@ -80,3 +80,45 @@
 - Budgets GET reads latest projection per remaining-work header; if the
   rates migration is not applied yet it still serves budgets with
   `etcNotApplied: true` instead of 503ing the whole section.
+- `cost_daily_logs` + `cost_daily_log_lines` (20261224160000, file-only):
+  one company/project/cost-code/date per log; pinned pricing basis
+  (rate_table_id RESTRICT + copied company/name/effective date + full
+  rate_snapshot jsonb). Lines unified manpower/equipment/material;
+  estimated_amount pinned at save (estimate_source rate_table/
+  manual_override, override required iff manual, breakdown jsonb).
+  Manpower hours are TOTAL craft hours; per-diem man-days blank =
+  headcount. Equipment daily accrual: planned total days prices the
+  cheapest tier combination (minimums enforced) amortized per planned
+  day; no planned length prices accrued days directly. Delivery/
+  pickup + unload/reload default off on daily lines (rental record
+  carries them). Fuel: logged gallons/unit win, else operating hrs x
+  burn, priced at line override or rate. Operator: operated only,
+  $0 when operator_in_manpower OR the operator craft is in the same
+  log's manpower lines (double-count guard, note in breakdown).
+  Unpriced lines refuse the save unless a manual override carries
+  them. Reconciliation estimated -> billed -> reconciled on every
+  line: DB check + domain agree (estimated carries no billing fields;
+  billed requires amount+date, no reconciled date; reconciled
+  requires all, reconciled >= billed). Backward moves clear later
+  fields. Estimate frozen once billed (pricing edits refused; move
+  back to estimated first). Variance = billed - estimated, % null at
+  zero estimate; effective actual = billed once billed, else estimate.
+- `cost_equipment_rentals`: vendor rental, on/planned-off/actual-off
+  dates (off >= on, duration = off - on days, minimum 1), pinned
+  snapshot like logs. Estimate = planned-duration tiers + minimums +
+  delivery/pickup + unload/reload; expected_billed_amount reprices
+  the actual duration (null until actual off-rent; DB check) and a
+  tier-label change flags the boundary crossing. Same reconciliation
+  flow and frozen-estimate rule; actual off-rent may still move after
+  billing. Fuel/operator stay on daily lines, not the rental record.
+- `cost_weekly_reports`: pinned snapshot (week end = start + 6 by DB
+  check, report jsonb as generated, delete + regenerate to redo).
+  Weekly report computes from logs: week estimated/billed/effective
+  actual, manpower hours by craft, equipment unit-days/operating
+  hrs/fuel, to-date position, variance + accuracy by company/kind/
+  label, aged unreconciled (estimated or billed older than threshold,
+  default 14 days), rentals active in week, projected final =
+  effective actual to date + latest pinned ETC vs budget. Log actuals
+  and cost_transactions are separate actual sources until a posting
+  rule is chosen — the report labels its source and never adds both.
+  Generation only; sending is a separate Jason-gated step.
