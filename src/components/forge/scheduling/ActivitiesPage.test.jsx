@@ -42,6 +42,27 @@ function jsonResponse(body, ok = true) {
   return Promise.resolve({ ok, json: () => Promise.resolve(body) });
 }
 
+// Deferred PATCH transport: each PATCH hangs until the test resolves it, so rapid
+// edits can be settled in any order -- the real out-of-order persist mechanism
+// (#892 fix-forward negative control), not a mocked instant success.
+function deferredPatchFetch(board) {
+  const patches = [];
+  const fetchMock = vi.fn((url, init = {}) => {
+    const method = init.method || "GET";
+    if (method === "GET") return jsonResponse({ success: true, board, isOwner: true });
+    if (method === "PATCH") {
+      return new Promise((resolve) => {
+        patches.push({ url: String(url), body: JSON.parse(init.body), resolve });
+      });
+    }
+    return jsonResponse({ success: true });
+  });
+  return { fetchMock, patches };
+}
+function settlePatch(patch, ok = true) {
+  patch.resolve({ ok, json: () => Promise.resolve(ok ? { success: true } : { error: "nope" }) });
+}
+
 function mockFetchFor(board) {
   return vi.fn((url, init = {}) => {
     const method = init.method || "GET";
@@ -272,6 +293,100 @@ describe("ActivitiesPage", () => {
 
       const message = mounted.container.querySelector("[data-scheduling-progress-save-message]");
       expect(message.textContent).toBe("Couldn't save Pour footings -- try again");
+    });
+
+    // #892 fix-forward: rapid progress edits must persist in edit order. Two PATCHes
+    // in flight at once can commit out of order on the server, leaving the older
+    // value persisted under the newer optimistic one.
+    it("serializes rapid percent edits per activity so the last edit persists last", async () => {
+      const { board } = buildFixtureBoard();
+      const { fetchMock, patches } = deferredPatchFetch(board);
+      global.fetch = fetchMock;
+      mounted = mount(<ActivitiesPage projectId="p1" />);
+      await flush();
+
+      const percentInput = tableQuery(mounted.container, '[data-scheduling-activity-percent-input="A1010"]');
+      await act(async () => { setInputValue(percentInput, "55"); });
+      await act(async () => { setInputValue(percentInput, "80"); });
+      // Only the first edit may be in flight; the second waits its turn.
+      expect(patches).toHaveLength(1);
+      expect(patches[0].body).toEqual({ percentComplete: 55 });
+
+      await act(async () => { settlePatch(patches[0]); });
+      await flush();
+      expect(patches).toHaveLength(2);
+      expect(patches[1].body).toEqual({ percentComplete: 80 });
+
+      await act(async () => { settlePatch(patches[1]); });
+      await flush();
+      expect(percentInput.value).toBe("80");
+      expect(mounted.container.querySelector("[data-scheduling-progress-save-message]").textContent).toBe("Saved Pour footings");
+    });
+
+    it("coalesces edits made while a PATCH is in flight, latest value wins", async () => {
+      const { board } = buildFixtureBoard();
+      const { fetchMock, patches } = deferredPatchFetch(board);
+      global.fetch = fetchMock;
+      mounted = mount(<ActivitiesPage projectId="p1" />);
+      await flush();
+
+      const percentInput = tableQuery(mounted.container, '[data-scheduling-activity-percent-input="A1010"]');
+      await act(async () => { setInputValue(percentInput, "5"); });
+      await act(async () => { setInputValue(percentInput, "55"); });
+      await act(async () => { setInputValue(percentInput, "80"); });
+      expect(patches).toHaveLength(1);
+
+      await act(async () => { settlePatch(patches[0]); });
+      await flush();
+      // 55 was superseded before it was ever sent; only the latest queued value goes.
+      expect(patches).toHaveLength(2);
+      expect(patches[1].body).toEqual({ percentComplete: 80 });
+      await act(async () => { settlePatch(patches[1]); });
+      await flush();
+      expect(percentInput.value).toBe("80");
+    });
+
+    it("a failed earlier edit does not roll back a newer edit that then succeeds", async () => {
+      const { board } = buildFixtureBoard();
+      const { fetchMock, patches } = deferredPatchFetch(board);
+      global.fetch = fetchMock;
+      mounted = mount(<ActivitiesPage projectId="p1" />);
+      await flush();
+
+      const percentInput = tableQuery(mounted.container, '[data-scheduling-activity-percent-input="A1010"]');
+      await act(async () => { setInputValue(percentInput, "55"); });
+      await act(async () => { setInputValue(percentInput, "80"); });
+      await act(async () => { settlePatch(patches[0], false); });
+      await flush();
+      // The newer value is still the user's intent: it goes out next, un-rolled-back.
+      expect(percentInput.value).toBe("80");
+      expect(patches).toHaveLength(2);
+      await act(async () => { settlePatch(patches[1]); });
+      await flush();
+      expect(percentInput.value).toBe("80");
+      expect(mounted.container.querySelector("[data-scheduling-progress-save-message]").textContent).toBe("Saved Pour footings");
+    });
+
+    it("a failed edit rolls back only its own field, keeping a sibling field edit", async () => {
+      const { board } = buildFixtureBoard();
+      const { fetchMock, patches } = deferredPatchFetch(board);
+      global.fetch = fetchMock;
+      mounted = mount(<ActivitiesPage projectId="p1" />);
+      await flush();
+
+      const percentInput = tableQuery(mounted.container, '[data-scheduling-activity-percent-input="A1010"]');
+      const startInput = tableQuery(mounted.container, '[data-scheduling-activity-actual-start-input="A1010"]');
+      await act(async () => { setInputValue(percentInput, "55"); });
+      await act(async () => { setInputValue(startInput, "2026-02-03"); });
+      await act(async () => { settlePatch(patches[0], false); });
+      await flush();
+      expect(patches).toHaveLength(2);
+      expect(patches[1].body).toEqual({ actualStart: "2026-02-03" });
+      await act(async () => { settlePatch(patches[1]); });
+      await flush();
+      // Percent reverted to the loaded 20; the successful date edit survives.
+      expect(percentInput.value).toBe("20");
+      expect(startInput.value).toBe("2026-02-03");
     });
 
     it("shows a derived status badge and remaining duration that update immediately after a percent-complete edit, with no separate field to set them directly", async () => {
