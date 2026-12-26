@@ -90,34 +90,66 @@ export function timePhaseBlockCents(startDate, durationDays, blockCostCents) {
  *
  * @param {Array<{id:string, label:string, taskCode:string, wbsNodeId:?string, startDate:?string, durationDays:number}>} blocks
  * @param {Array<{id:string, parentId:?string, name:string, code:string}>} wbsNodes
- * @param {Array<{blockId:string, workPackageId:string}>} assignments
+ * @param {Array<{blockId:string, workPackageId:string}>} assignments - this project's links
+ * @param {Array<{blockId:string, workPackageId:string}>} [allocationAssignments] - EVERY link
+ *   (owner-wide, across all schedules) for the packages in `assignments`. This is the allocation
+ *   domain (#896 fix-forward): a package's total is split across all of its linked blocks, so one
+ *   package linked in two schedules is never counted at full value in each. Defaults to
+ *   `assignments` for callers that already hold the whole domain.
  * @param {Map<string, {runningContractPriceCents:?number, title:string}>} packagesById
  */
-export function computeCostReadThrough({ blocks, wbsNodes, assignments, packagesById }) {
+export function computeCostReadThrough({ blocks, wbsNodes, assignments, allocationAssignments, packagesById }) {
   const packageIdByBlockId = new Map(assignments.map((a) => [a.blockId, a.workPackageId]));
+  const projectBlockIds = new Set(blocks.map((block) => block.id));
   const blockIdsByPackageId = new Map();
-  for (const assignment of assignments) {
+  for (const assignment of allocationAssignments ?? assignments) {
     const list = blockIdsByPackageId.get(assignment.workPackageId) ?? [];
-    list.push(assignment.blockId);
+    if (!list.includes(assignment.blockId)) list.push(assignment.blockId);
     blockIdsByPackageId.set(assignment.workPackageId, list);
   }
+  // Deterministic split order (sorted block ids) so the same package viewed from either
+  // schedule assigns the same share -- including the odd cent -- to the same block.
+  for (const blockIds of blockIdsByPackageId.values()) blockIds.sort();
 
-  // Per-package even split across its assigned blocks, computed once per package (never
-  // recomputed per block) so a block's share never depends on iteration order, and reassigning a
-  // block to a different package can never leave the old package's split still claiming it.
+  // Per-package even split across ALL its linked blocks (the allocation domain), computed once
+  // per package (never recomputed per block) so a block's share never depends on iteration
+  // order, and reassigning a block to a different package can never leave the old package's
+  // split still claiming it.
   const blockCostCentsById = new Map();
   const incompletePackageIds = new Set();
+  const packageAllocations = [];
   for (const [packageId, blockIds] of blockIdsByPackageId) {
     const pkg = packagesById.get(packageId);
     const totalCents = pkg?.runningContractPriceCents ?? null;
     if (totalCents === null) {
       incompletePackageIds.add(packageId);
       for (const blockId of blockIds) blockCostCentsById.set(blockId, null);
+      packageAllocations.push(Object.freeze({
+        workPackageId: packageId,
+        workPackageTitle: pkg?.title ?? null,
+        packageTotalCents: null,
+        linkedBlockCount: blockIds.length,
+        thisProjectCents: null,
+        outsideProjectCents: null,
+      }));
       continue;
     }
     const shares = splitEvenCents(totalCents, blockIds.length);
-    blockIds.forEach((blockId, index) => blockCostCentsById.set(blockId, shares[index]));
+    let thisProjectCents = 0;
+    blockIds.forEach((blockId, index) => {
+      blockCostCentsById.set(blockId, shares[index]);
+      if (projectBlockIds.has(blockId)) thisProjectCents += shares[index];
+    });
+    packageAllocations.push(Object.freeze({
+      workPackageId: packageId,
+      workPackageTitle: pkg?.title ?? null,
+      packageTotalCents: totalCents,
+      linkedBlockCount: blockIds.length,
+      thisProjectCents,
+      outsideProjectCents: totalCents - thisProjectCents,
+    }));
   }
+  const allocationByPackageId = new Map(packageAllocations.map((row) => [row.workPackageId, row]));
 
   const byActivity = blocks
     .filter((block) => packageIdByBlockId.has(block.id))
@@ -132,6 +164,10 @@ export function computeCostReadThrough({ blocks, wbsNodes, assignments, packages
         workPackageId,
         workPackageTitle: packagesById.get(workPackageId)?.title ?? null,
         costCents,
+        // Explicit split (#896): the whole package and how many linked blocks
+        // (across all schedules) its total was divided among.
+        packageTotalCents: allocationByPackageId.get(workPackageId)?.packageTotalCents ?? null,
+        packageLinkedBlockCount: allocationByPackageId.get(workPackageId)?.linkedBlockCount ?? 1,
       });
     });
 
@@ -181,9 +217,15 @@ export function computeCostReadThrough({ blocks, wbsNodes, assignments, packages
   const projectTotalCents = completeActivityCosts.reduce((sum, cents) => sum + cents, 0);
 
   const monthlyMap = new Map();
+  // Explicit unphased bucket (#896): known linked cost on a block with no start
+  // date. Distinct from unavailable (null package total -> incomplete): these
+  // cents are in projectTotalCents, just not in any month, so
+  // sum(monthlyCurve) + unphasedCents === projectTotalCents.
+  let unphasedCents = 0;
   for (const block of blocks) {
     const costCents = blockCostCentsById.get(block.id);
     if (costCents === undefined || costCents === null) continue;
+    if (!block.startDate) { unphasedCents += costCents; continue; }
     for (const { month, costCents: monthCents } of timePhaseBlockCents(block.startDate, block.durationDays, costCents)) {
       monthlyMap.set(month, (monthlyMap.get(month) ?? 0) + monthCents);
     }
@@ -197,6 +239,8 @@ export function computeCostReadThrough({ blocks, wbsNodes, assignments, packages
     byWbsNode: Object.freeze(byWbsNode),
     projectTotalCents,
     monthlyCurve: Object.freeze(monthlyCurve),
+    unphasedCents,
+    packageAllocations: Object.freeze(packageAllocations),
     incomplete: incompletePackageIds.size > 0 || anyIncompleteInWbs,
     incompletePackageIds: Object.freeze([...incompletePackageIds]),
   });

@@ -109,6 +109,12 @@ export default function CostReadThroughPanel({ projectId }) {
               <div className="min-w-0">
                 <div className="truncate font-bold text-slate-950">{row.label}</div>
                 <div className="text-xs text-slate-500">{row.taskCode}</div>
+                {row.packageLinkedBlockCount > 1 && row.packageTotalCents !== null && row.packageTotalCents !== undefined && (
+                  <div className="text-xs text-slate-500">
+                    Share of {formatMoney(row.packageTotalCents)} package, split across{" "}
+                    {row.packageLinkedBlockCount} activities in all schedules
+                  </div>
+                )}
               </div>
               <div className="flex items-center gap-2">
                 <select
@@ -154,6 +160,12 @@ export default function CostReadThroughPanel({ projectId }) {
             </li>
           ))}
           {rollup.monthlyCurve.length === 0 && <li className="p-3 text-sm text-slate-500">No dated activity assigned yet.</li>}
+          {rollup.unphasedCents > 0 && (
+            <li className="flex items-center justify-between p-3">
+              <span className="font-bold text-slate-950">No start date yet (not in any month)</span>
+              <span className="font-bold text-slate-950">{formatMoney(rollup.unphasedCents)}</span>
+            </li>
+          )}
         </ul>
       </section>
     </div>
