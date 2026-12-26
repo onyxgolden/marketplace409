@@ -2834,7 +2834,39 @@ fn evaluate_voice_availability(
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok());
     match enrollment {
-        Some(e) if e.status == "active" => (true, None),
+        Some(e) if e.status == "active" => {
+            // #872 fix-forward: "active" status alone is not
+            // availability. The voice is available for NEW synthesis
+            // only when the shared enrollment-artifact identity
+            // contract captures cleanly (active Chatterbox enrollment
+            // declaring exactly the contained conditionals.pt with a
+            // recorded digest matching its bytes). A legacy /
+            // wrong-engine / mismatched record lists as unavailable
+            // with the store's re-enroll disposition instead of
+            // offering a voice synthesis would refuse.
+            let presenter_id = presenter_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("");
+            let root = presenter_dir
+                .parent()
+                .and_then(|presenters| presenters.parent());
+            match root {
+                Some(root) => {
+                    match forge_capture_core::managed_output_store::capture_authorization(
+                        root,
+                        presenter_id,
+                    ) {
+                        Ok(_) => (true, None),
+                        Err(reason) => (false, Some(reason)),
+                    }
+                }
+                None => (
+                    false,
+                    Some("enrollment identity cannot be verified".to_string()),
+                ),
+            }
+        }
         Some(_) => (false, Some("enrollment not active".to_string())),
         None => (false, Some("not yet enrolled".to_string())),
     }
@@ -7451,18 +7483,28 @@ mod tests {
         std::fs::write(dir.join("consent-artifact.mp4"), VOICES_TEST_ARTIFACT_BYTES).unwrap();
         std::fs::write(dir.join("consent.json"), consent_json).unwrap();
         if with_active_enrollment {
+            // Contract enrollment (#872 fix-forward): Chatterbox,
+            // contained conditionals.pt, recorded digest. The consent
+            // artifact hash must be the real one for capture to bind.
+            let conditionals = b"fake chatterbox conditionals";
+            std::fs::write(dir.join("conditionals.pt"), conditionals).unwrap();
+            let conditionals_sha256 = {
+                use sha2::{Digest, Sha256};
+                format!("{:x}", Sha256::digest(conditionals))
+            };
             let enrollment = serde_json::json!({
                 "version": 1,
                 "presenter_id": presenter_id,
                 "consent_receipt_version": 1,
-                "consent_artifact_sha256": "placeholder",
-                "model_id": "openvoice-v2",
-                "model_version": "checkpoints_v2_0417",
+                "consent_artifact_sha256": voices_test_artifact_sha256_hex(),
+                "model_id": "chatterbox",
+                "model_version": "0.1.7",
                 "model_code_commit": "0000000000000000000000000000000000000000",
                 "weights_sha256": "0".repeat(64),
                 "reference_audio_sha256": "0".repeat(64),
-                "preprocessing_version": "1",
-                "speaker_embedding_path": serde_json::Value::Null,
+                "preprocessing_version": "chatterbox-prepare-conditionals-v1",
+                "speaker_embedding_path": "conditionals.pt",
+                "speaker_embedding_sha256": conditionals_sha256,
                 "reference_clip_path": "ref.wav",
                 "created_at": "2026-01-01T00:00:00Z",
                 "last_used_at": serde_json::Value::Null,
@@ -7515,6 +7557,63 @@ mod tests {
         // display_name falls back to presenter_id when the legacy file
         // carries no display_name at all.
         assert_eq!(found.display_name, "legacy-presenter");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn list_voices_legacy_enrollment_is_unavailable_with_reenroll_reason() {
+        // #872 fix-forward: an active-status LEGACY (OpenVoice)
+        // enrollment is not an available voice for new synthesis --
+        // the receipt would hash speaker_embedding.json while
+        // inference loads conditionals.pt. It lists unavailable with
+        // the re-enroll disposition, never silently available.
+        let dir = voices_test_dir("legacy-enrollment");
+        let presenters_dir = dir.join("presenters");
+        std::fs::create_dir_all(&presenters_dir).unwrap();
+        let hash = voices_test_artifact_sha256_hex();
+        write_presenter_fixture(
+            &presenters_dir,
+            "legacy-voice",
+            &format!(
+                r#"{{"version":1,"presenter_id":"legacy-voice","status":"active","scope":["voice"],"consent_artifact_path":"consent-artifact.mp4","artifact_sha256":"{hash}"}}"#
+            ),
+            false,
+        );
+        let pdir = presenters_dir.join("legacy-voice");
+        std::fs::write(pdir.join("speaker_embedding.json"), b"{\"se\": [0.1]}").unwrap();
+        std::fs::write(pdir.join("conditionals.pt"), b"conds").unwrap();
+        std::fs::write(
+            pdir.join("enrollment.json"),
+            serde_json::to_string(&serde_json::json!({
+                "version": 1, "presenter_id": "legacy-voice",
+                "consent_receipt_version": 1,
+                "consent_artifact_sha256": hash,
+                "model_id": "openvoice-v2",
+                "model_version": "checkpoints_v2_0417",
+                "model_code_commit": "0000000000000000000000000000000000000000",
+                "weights_sha256": "0".repeat(64),
+                "reference_audio_sha256": "0".repeat(64),
+                "preprocessing_version": "1",
+                "speaker_embedding_path": "speaker_embedding.json",
+                "reference_clip_path": "ref.wav",
+                "created_at": "2026-01-01T00:00:00Z",
+                "last_used_at": serde_json::Value::Null,
+                "status": "active",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let voices = list_voices_in_dir(&presenters_dir);
+        let found = voices
+            .iter()
+            .find(|v| v.presenter_id == "legacy-voice")
+            .unwrap_or_else(|| panic!("legacy presenter must be listed, got {voices:?}"));
+        assert!(!found.available, "legacy enrollment must not be available: {found:?}");
+        let reason = found.unavailable_reason.clone().unwrap_or_default();
+        assert!(reason.contains("enrollment_wrong_engine"), "reason: {reason}");
+        assert!(reason.contains("re-enroll"), "reason: {reason}");
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -7854,26 +7953,25 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
+        // Current enrollment-artifact identity contract (#872
+        // fix-forward), mirroring core's make_presenter exactly.
+        let conditionals = format!("fake chatterbox conditionals for {presenter}");
+        std::fs::write(pdir.join("conditionals.pt"), &conditionals).unwrap();
         std::fs::write(
             pdir.join("enrollment.json"),
             serde_json::to_string(&serde_json::json!({
                 "version": 1, "presenter_id": presenter,
                 "consent_receipt_version": 1, "consent_artifact_sha256": ahash,
-                "model_id": "openvoice-v2", "model_version": "v2",
+                "model_id": "chatterbox", "model_version": "0.1.7",
                 "model_code_commit": "abc123", "weights_sha256": "a".repeat(64),
-                "reference_audio_sha256": "b".repeat(64), "preprocessing_version": "1",
-                "speaker_embedding_path": "speaker_embedding.json",
+                "reference_audio_sha256": "b".repeat(64),
+                "preprocessing_version": "chatterbox-prepare-conditionals-v1",
+                "speaker_embedding_path": "conditionals.pt",
+                "speaker_embedding_sha256": fr31_sha256_hex(conditionals.as_bytes()),
                 "reference_clip_path": "reference.wav",
                 "created_at": "2026-12-01T00:00:00Z", "last_used_at": null,
                 "status": "active",
             }))
-            .unwrap(),
-        )
-        .unwrap();
-        std::fs::write(
-            pdir.join("speaker_embedding.json"),
-            serde_json::to_string(&serde_json::json!({"se": [0.1, 0.2], "model": "openvoice-v2",
-                                "reference_audio_sha256": "b".repeat(64)}))
             .unwrap(),
         )
         .unwrap();

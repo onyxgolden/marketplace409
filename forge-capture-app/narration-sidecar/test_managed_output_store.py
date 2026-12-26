@@ -2012,3 +2012,237 @@ class TestFR2FenceFailClosed:
 
 # in managed_output_test_support.py (stdlib only) so the Rust
 # cross-language tests can drive them with a plain python3.
+
+
+# --- #872 fix-forward: enrollment artifact identity -------------------------
+# ChatGPT post-merge NEEDS CHANGES (Dec 25): the authorization receipt
+# could hash a different (or absent) enrollment artifact than the
+# `conditionals.pt` inference actually consumes. One shared contract,
+# mirrored in core/src/managed_output_store.rs: a NEW authorization
+# snapshot may only be captured for an active Chatterbox enrollment
+# whose declared artifact is exactly the contained `conditionals.pt`
+# in the presenter dir, present and non-empty, with a recorded
+# `speaker_embedding_sha256` that matches the file's real bytes.
+# Legacy (pre-Chatterbox) enrollments cannot authorize new synthesis
+# or publication — re-enroll — but an already-registered legacy take
+# stays playable while consent + the legacy identity still verify.
+
+def _identity_presenter(root, *, model_id="chatterbox",
+                        declared="conditionals.pt",
+                        files=None, recorded_digest="__auto__",
+                        presenter=PRESENTER):
+    """Consent + enrollment fixture with explicit artifact identity.
+
+    `files` maps presenter-dir-relative names to real bytes written.
+    `recorded_digest`: "__auto__" records the digest of the declared
+    file's bytes when present; None omits the field; a string records
+    exactly that."""
+    pdir = root / "presenters" / presenter
+    pdir.mkdir(parents=True, exist_ok=True)
+    artifact = pdir / "consent-artifact.txt"
+    artifact.write_bytes(b"fake consent statement for " + presenter.encode())
+    ahash = sha256_file(artifact)
+    write_json(pdir / "consent.json", {
+        "version": 1, "presenter_id": presenter, "display_name": presenter,
+        "consent_artifact_path": "consent-artifact.txt",
+        "artifact_sha256": ahash, "recorded_at": "2026-12-01T00:00:00Z",
+        "reviewed_by": "self", "scope": ["voice"], "status": "active",
+        "granted_at": "2026-12-01T00:00:00Z", "revoked_at": None,
+        "revoke_reason": None,
+        "audit_events": [{"event": "consent_granted",
+                          "at": "2026-12-01T00:00:00Z",
+                          "by": "self", "detail": "fixture"}],
+    })
+    for name, data in (files or {}).items():
+        target = pdir / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+    enrollment = {
+        "version": 1, "presenter_id": presenter,
+        "consent_receipt_version": 1, "consent_artifact_sha256": ahash,
+        "model_id": model_id, "model_version": "0.1.7",
+        "model_code_commit": "abc123", "weights_sha256": "a" * 64,
+        "reference_audio_sha256": "b" * 64,
+        "preprocessing_version": "chatterbox-prepare-conditionals-v1",
+        "speaker_embedding_path": declared,
+        "reference_clip_path": "reference.wav",
+        "created_at": "2026-12-01T00:00:00Z", "last_used_at": None,
+        "status": "active",
+    }
+    if recorded_digest == "__auto__":
+        declared_bytes = (files or {}).get(declared)
+        if declared_bytes is not None:
+            enrollment["speaker_embedding_sha256"] = sha256_bytes(
+                declared_bytes)
+    elif recorded_digest is not None:
+        enrollment["speaker_embedding_sha256"] = recorded_digest
+    write_json(pdir / "enrollment.json", enrollment)
+    return pdir
+
+
+class TestEnrollmentArtifactIdentity:
+    def test_consistent_chatterbox_enrollment_captures_real_digest(self, root):
+        _identity_presenter(root, files={"conditionals.pt": b"conds-v1"})
+        snap = store.capture_authorization(root, PRESENTER)
+        assert snap["model_id"] == "chatterbox"
+        assert snap["speaker_embedding_sha256"] == sha256_bytes(b"conds-v1")
+        status, _why = store.check_authorization(root, PRESENTER, snap)
+        assert status == "ok"
+
+    def test_declared_artifact_other_than_conditionals_is_refused(self, root):
+        # The #872 defect: enrollment names other.json (unchanged),
+        # inference loads conditionals.pt (different bytes). The
+        # receipt must not attest other.json.
+        _identity_presenter(
+            root, declared="other.json",
+            files={"other.json": b"declared-bytes",
+                   "conditionals.pt": b"consumed-bytes"})
+        with pytest.raises(store.RegistryError,
+                           match="enrollment_artifact_mismatch"):
+            store.capture_authorization(root, PRESENTER)
+
+    def test_absent_artifact_never_yields_null_digest_snapshot(self, root):
+        _identity_presenter(root, files={},
+                            recorded_digest=sha256_bytes(b"conds-v1"))
+        with pytest.raises(store.RegistryError,
+                           match="enrollment_artifact_missing"):
+            store.capture_authorization(root, PRESENTER)
+
+    def test_missing_recorded_digest_is_refused_with_reenroll(self, root):
+        # Pre-fix Chatterbox enrollments carry no recorded digest:
+        # legacy record, re-enroll disposition, never silently active.
+        _identity_presenter(root, files={"conditionals.pt": b"conds-v1"},
+                            recorded_digest=None)
+        with pytest.raises(store.RegistryError,
+                           match="enrollment_artifact_digest_missing.*re-enroll"):
+            store.capture_authorization(root, PRESENTER)
+
+    def test_swapped_artifact_bytes_are_refused_at_capture(self, root):
+        _identity_presenter(
+            root, files={"conditionals.pt": b"someone-elses-conds"},
+            recorded_digest=sha256_bytes(b"conds-v1"))
+        with pytest.raises(store.RegistryError,
+                           match="enrollment_artifact_digest_mismatch"):
+            store.capture_authorization(root, PRESENTER)
+
+    def test_wrong_engine_enrollment_is_refused_with_reenroll(self, root):
+        _identity_presenter(
+            root, model_id="openvoice-v2",
+            declared="speaker_embedding.json",
+            files={"speaker_embedding.json": b'{"se": [0.1]}',
+                   "conditionals.pt": b"conds-v1"})
+        with pytest.raises(store.RegistryError,
+                           match="enrollment_wrong_engine.*re-enroll"):
+            store.capture_authorization(root, PRESENTER)
+
+    @pytest.mark.parametrize("declared", [
+        "../outside.pt", "/tmp/outside.pt", "sub/conditionals.pt",
+        "", None,
+    ])
+    def test_non_contained_or_absent_declared_path_is_refused(
+            self, root, declared):
+        outside = root / "presenters" / "outside.pt"
+        outside.parent.mkdir(parents=True, exist_ok=True)
+        outside.write_bytes(b"outside-bytes")
+        _identity_presenter(
+            root, declared=declared,
+            files={"conditionals.pt": b"conds-v1"},
+            recorded_digest=sha256_bytes(b"conds-v1"))
+        with pytest.raises(store.RegistryError,
+                           match="enrollment_artifact_mismatch"):
+            store.capture_authorization(root, PRESENTER)
+
+    @pytest.mark.skipif(os.name == "nt",
+                        reason="file symlink creation needs privilege on "
+                               "Windows; junction/symlink escape is proven "
+                               "by the Rust #[cfg(windows)] tests")
+    def test_symlinked_conditionals_escaping_presenter_dir_is_refused(
+            self, root):
+        pdir = _identity_presenter(
+            root, files={},
+            recorded_digest=sha256_bytes(b"outside-bytes"))
+        outside = root / "outside-conditionals.pt"
+        outside.write_bytes(b"outside-bytes")
+        (pdir / "conditionals.pt").symlink_to(outside)
+        with pytest.raises(store.RegistryError,
+                           match="enrollment_artifact_mismatch"):
+            store.capture_authorization(root, PRESENTER)
+
+    def test_empty_artifact_is_refused(self, root):
+        _identity_presenter(root, files={"conditionals.pt": b""},
+                            recorded_digest=sha256_bytes(b""))
+        with pytest.raises(store.RegistryError,
+                           match="enrollment_artifact_missing"):
+            store.capture_authorization(root, PRESENTER)
+
+    def test_artifact_changed_between_binding_and_publication_refuses(
+            self, root):
+        pdir = _identity_presenter(
+            root, files={"conditionals.pt": b"conds-v1"})
+        snap = store.capture_authorization(root, PRESENTER)
+        (pdir / "conditionals.pt").write_bytes(b"conds-v2-swapped")
+        status, why = store.check_authorization(root, PRESENTER, snap)
+        assert status == "mismatch", why
+        with pytest.raises(store.RegistryError):
+            store.verify_authorization(root, PRESENTER, snap)
+
+    def test_artifact_deleted_between_binding_and_publication_refuses(
+            self, root):
+        pdir = _identity_presenter(
+            root, files={"conditionals.pt": b"conds-v1"})
+        snap = store.capture_authorization(root, PRESENTER)
+        (pdir / "conditionals.pt").unlink()
+        status, why = store.check_authorization(root, PRESENTER, snap)
+        # Refused either way; unavailable (quarantine, no deletion)
+        # because a missing file is not proof of revocation.
+        assert status == "unavailable", why
+        with pytest.raises(store.RegistryError):
+            store.verify_authorization(root, PRESENTER, snap)
+
+    def _legacy_snapshot(self, root):
+        """A pre-fix authorization snapshot for a legacy OpenVoice
+        enrollment, as an already-registered take's intent carries."""
+        pdir = _identity_presenter(
+            root, model_id="openvoice-v2",
+            declared="speaker_embedding.json",
+            files={"speaker_embedding.json": b'{"se": [0.1]}'},
+            recorded_digest=None)
+        consent = json.loads((pdir / "consent.json").read_text())
+        return {
+            "consent_receipt_version": 1,
+            "consent_artifact_sha256": consent["artifact_sha256"],
+            "consent_scope": ["voice"],
+            "enrollment_status": "active",
+            "enrollment_consent_receipt_version": 1,
+            "enrollment_consent_artifact_sha256": consent["artifact_sha256"],
+            "model_id": "openvoice-v2", "model_version": "0.1.7",
+            "model_code_commit": "abc123", "weights_sha256": "a" * 64,
+            "reference_audio_sha256": "b" * 64,
+            "preprocessing_version": "chatterbox-prepare-conditionals-v1",
+            "speaker_embedding_sha256": sha256_bytes(b'{"se": [0.1]}'),
+        }
+
+    def test_legacy_registered_take_stays_playable(self, root):
+        snap = self._legacy_snapshot(root)
+        intent, _render = _drive_to_state(root, "job-a", snap, "AUDITED")
+        # Recovery finishes the pre-fix publication (legacy identity
+        # still verifies); playback then stays allowed while consent
+        # + the legacy identity still verify live.
+        report = store.recover_unresolved_intents(root)
+        assert intent["transaction_id"] in report["committed"], report
+        access = store.check_access(root, kind="job", row_id="job-a")
+        assert access["allowed"] is True, access
+
+    def test_legacy_snapshot_cannot_publish_new_work(self, root):
+        snap = self._legacy_snapshot(root)
+        with pytest.raises(store.RegistryError,
+                           match="enrollment_wrong_engine"):
+            store.publish_output(
+                root, kind="pptx", row_id="take-legacy",
+                presenter_id=PRESENTER, project_id="project-a",
+                step_id="step-1",
+                destination="PptxVideos/project-a/takes/step-1/take-legacy.wav",
+                content_sha256=sha256_bytes(b"fake wav"),
+                content_bytes=len(b"fake wav"), authorization=snap,
+                write_finals=lambda: None, mark_committed=lambda: None,
+                audit_event={"event": "pptx_output_published"})

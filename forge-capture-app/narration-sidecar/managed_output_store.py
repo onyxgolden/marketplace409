@@ -56,6 +56,25 @@ AUDIT_FILENAME = "audit-log.jsonl"
 REGISTRY_SCHEMA_VERSION = 2
 INTENT_VERSION = 1
 
+# --- enrollment artifact identity contract (#872 fix-forward) -------------
+# ONE contract, mirrored byte-for-byte in the Rust store
+# (core/src/managed_output_store.rs ENROLLMENT_MODEL_ID /
+# ENROLLMENT_ARTIFACT_NAME): the only enrollment that may authorize NEW
+# synthesis/publication is an active Chatterbox enrollment whose
+# declared `speaker_embedding_path` is exactly the contained
+# `conditionals.pt` in the presenter dir — the file inference loads —
+# present, non-empty, and carrying a recorded `speaker_embedding_sha256`
+# equal to the file's real digest. Anything else (wrong engine,
+# mismatched/non-contained declared path, absent/empty artifact,
+# missing or mismatched recorded digest) is refused with a re-enroll
+# disposition, never treated as active and never snapshotted with a
+# null digest. Legacy (pre-Chatterbox) snapshots captured before this
+# contract still VERIFY for already-registered-take playback and
+# in-flight recovery (check_authorization), but can never publish new
+# work (publish_output) or be captured fresh (capture_authorization).
+ENROLLMENT_MODEL_ID = "chatterbox"
+ENROLLMENT_ARTIFACT_NAME = "conditionals.pt"
+
 REGISTRY_LOCK_TIMEOUT_SECONDS = 30.0
 REGISTRY_LOCK_POLL_SECONDS = 0.05
 
@@ -844,19 +863,109 @@ def _read_presenter_json(root, presenter_id: str, name: str):
     return _load_json_strict(path)
 
 
-def capture_authorization(root, presenter_id: str) -> dict:
-    """Capture the exact qualified authorization identity for a presenter
-    at dispatch/start. The snapshot binds: consent receipt version +
-    artifact SHA-256 + typed scope, enrollment status + consent receipt
-    version + consent artifact SHA-256 + model id/version/code commit +
-    weights SHA-256 + reference-audio SHA-256 + preprocessing version +
-    speaker-embedding SHA-256 (when an embedding file exists).
+def _enrollment_artifact_digest(presenter_dir: Path, presenter_id: str,
+                                enrollment: dict, *,
+                                allow_legacy: bool):
+    """Digest of the enrollment artifact inference will consume, under
+    the shared identity contract (see ENROLLMENT_MODEL_ID above).
 
-    Raises RegistryError when consent is missing/revoked, the scope lacks
-    "voice", the artifact hash does not match the stored file, enrollment
-    is missing/inactive, or any identity file is corrupt. The caller must
-    NOT start model work on failure.
-    """
+    Strict (new work): wrong engine, a declared path that is not
+    exactly the contained ENROLLMENT_ARTIFACT_NAME, an absent/empty
+    artifact, and a missing/mismatched recorded digest all raise
+    RegistryError with a re-enroll disposition — the receipt can never
+    attest different (or no) bytes than inference loads.
+
+    Legacy verification only (`allow_legacy`, reached solely from
+    check_authorization with a pre-contract snapshot): the declared
+    artifact must still be a contained relative path inside the
+    presenter dir; its live digest (or None when absent, exactly as
+    the legacy snapshot recorded) is returned for comparison. A
+    non-contained declared path raises even here — playback never
+    follows an escaping path."""
+    model_id = enrollment.get("model_id")
+    declared = enrollment.get("speaker_embedding_path")
+    if allow_legacy and model_id != ENROLLMENT_MODEL_ID:
+        if declared is None or declared == "":
+            return None
+        if not isinstance(declared, str):
+            raise RegistryError(
+                f"enrollment_artifact_mismatch for presenter "
+                f"{presenter_id!r}: legacy speaker_embedding_path "
+                f"{declared!r} is not a contained relative path")
+        rel = Path(declared)
+        if rel.is_absolute() or ".." in rel.parts or rel.drive:
+            raise RegistryError(
+                f"enrollment_artifact_mismatch for presenter "
+                f"{presenter_id!r}: legacy speaker_embedding_path "
+                f"{declared!r} escapes the presenter directory")
+        artifact = presenter_dir / rel
+        if not artifact.is_file():
+            return None
+        resolved_dir = presenter_dir.resolve()
+        resolved = artifact.resolve()
+        if resolved_dir not in resolved.parents:
+            raise RegistryError(
+                f"enrollment_artifact_mismatch for presenter "
+                f"{presenter_id!r}: legacy speaker_embedding_path "
+                f"{declared!r} resolves outside the presenter directory")
+        return sha256_file(resolved)
+    if model_id != ENROLLMENT_MODEL_ID:
+        raise RegistryError(
+            f"enrollment_wrong_engine for presenter {presenter_id!r}: "
+            f"enrollment model_id {model_id!r} is not "
+            f"{ENROLLMENT_MODEL_ID!r} — re-enroll the presenter with "
+            f"the current engine before synthesizing (already-"
+            f"registered takes remain playable under the legacy policy)")
+    if declared != ENROLLMENT_ARTIFACT_NAME:
+        raise RegistryError(
+            f"enrollment_artifact_mismatch for presenter "
+            f"{presenter_id!r}: declared speaker_embedding_path "
+            f"{declared!r} does not name the enrollment artifact "
+            f"inference consumes ({ENROLLMENT_ARTIFACT_NAME!r} in the "
+            f"presenter directory) — re-enroll the presenter")
+    artifact = presenter_dir / ENROLLMENT_ARTIFACT_NAME
+    if not artifact.is_file():
+        raise RegistryError(
+            f"enrollment_artifact_missing for presenter "
+            f"{presenter_id!r}: {ENROLLMENT_ARTIFACT_NAME} is absent "
+            f"from the presenter directory — re-enroll the presenter")
+    # Containment of the RESOLVED path: a symlink/junction named
+    # conditionals.pt that points outside the presenter dir is not
+    # the contained artifact, whatever bytes it reaches.
+    resolved_dir = presenter_dir.resolve()
+    resolved = artifact.resolve()
+    if resolved.parent != resolved_dir or \
+            resolved.name != ENROLLMENT_ARTIFACT_NAME:
+        raise RegistryError(
+            f"enrollment_artifact_mismatch for presenter "
+            f"{presenter_id!r}: {ENROLLMENT_ARTIFACT_NAME} resolves "
+            f"outside the presenter directory — re-enroll the presenter")
+    data = resolved.read_bytes()
+    if not data:
+        raise RegistryError(
+            f"enrollment_artifact_missing for presenter "
+            f"{presenter_id!r}: {ENROLLMENT_ARTIFACT_NAME} is empty "
+            f"— re-enroll the presenter")
+    digest = hashlib.sha256(data).hexdigest()
+    recorded = enrollment.get("speaker_embedding_sha256")
+    if not _is_sha256_hex(recorded):
+        raise RegistryError(
+            f"enrollment_artifact_digest_missing for presenter "
+            f"{presenter_id!r}: enrollment record carries no valid "
+            f"speaker_embedding_sha256 for {ENROLLMENT_ARTIFACT_NAME} "
+            f"(legacy record) — re-enroll the presenter so the "
+            f"artifact identity is recorded")
+    if recorded != digest:
+        raise RegistryError(
+            f"enrollment_artifact_digest_mismatch for presenter "
+            f"{presenter_id!r}: {ENROLLMENT_ARTIFACT_NAME} bytes do "
+            f"not match the digest recorded at enrollment — the "
+            f"artifact was replaced; re-enroll the presenter")
+    return digest
+
+
+def _capture_authorization(root, presenter_id: str, *,
+                           allow_legacy: bool) -> dict:
     if not presenter_id_valid(presenter_id):
         raise RegistryError(f"invalid presenter id: {presenter_id!r}")
     presenter_dir = Path(root) / "presenters" / presenter_id
@@ -894,17 +1003,9 @@ def capture_authorization(root, presenter_id: str) -> dict:
         raise RegistryError(
             f"enrollment not active for presenter {presenter_id!r}: "
             f"{enrollment.get('status')!r}")
-    # The enrollment artifact's filename is engine-defined (OpenVoice
-    # wrote a JSON speaker embedding; Chatterbox writes a binary
-    # conditionals blob) -- read the actual relative path the
-    # enrollment record names, rather than hardcoding one engine's
-    # filename.
-    embedding_sha = None
-    embedding_rel = enrollment.get("speaker_embedding_path")
-    if isinstance(embedding_rel, str) and embedding_rel:
-        embedding_path = presenter_dir / embedding_rel
-        if embedding_path.is_file():
-            embedding_sha = sha256_file(embedding_path)
+    embedding_sha = _enrollment_artifact_digest(
+        presenter_dir, presenter_id, enrollment,
+        allow_legacy=allow_legacy)
     return {
         "consent_receipt_version": consent.get("version"),
         "consent_artifact_sha256": expected,
@@ -924,6 +1025,27 @@ def capture_authorization(root, presenter_id: str) -> dict:
     }
 
 
+def capture_authorization(root, presenter_id: str) -> dict:
+    """Capture the exact qualified authorization identity for a presenter
+    at dispatch/start. The snapshot binds: consent receipt version +
+    artifact SHA-256 + typed scope, enrollment status + consent receipt
+    version + consent artifact SHA-256 + model id/version/code commit +
+    weights SHA-256 + reference-audio SHA-256 + preprocessing version +
+    the enrollment artifact's SHA-256.
+
+    The artifact identity is the shared contract at ENROLLMENT_MODEL_ID
+    above: only an active Chatterbox enrollment declaring exactly the
+    contained `conditionals.pt` inference consumes, present, non-empty,
+    with a recorded digest matching its real bytes, may be captured.
+    Raises RegistryError when consent is missing/revoked, the scope
+    lacks "voice", the consent artifact hash does not match,
+    enrollment is missing/inactive/wrong-engine/mismatched/non-
+    contained, the artifact or its recorded digest is missing or
+    mismatched, or any identity file is corrupt. The caller must NOT
+    start model work on failure."""
+    return _capture_authorization(root, presenter_id, allow_legacy=False)
+
+
 # Capture failures that prove the live identity DEFINITIVELY differs
 # from the snapshot (a revoked/replaced consent, enrollment, artifact,
 # or model identity). Any other capture failure means the identity
@@ -934,6 +1056,14 @@ _DEFINITIVE_AUTHORIZATION_MISMATCH = (
     "consent scope",
     "consent_hash_mismatch",
     "enrollment not active",
+    # The live enrollment definitively is not the bound identity: a
+    # different engine, a declared artifact inference does not
+    # consume, or artifact bytes replaced since enrollment. (A merely
+    # ABSENT artifact/digest record is unavailable, not definitive:
+    # quarantine and preserve evidence, never delete on it.)
+    "enrollment_wrong_engine",
+    "enrollment_artifact_mismatch",
+    "enrollment_artifact_digest_mismatch",
 )
 
 _AUTHORIZATION_KEYS = (
@@ -971,8 +1101,16 @@ def check_authorization(root, presenter_id: str, snapshot: dict):
     """
     if not isinstance(snapshot, dict):
         return "mismatch", "authorization snapshot must be an object"
+    # A snapshot whose model_id is not the current engine could only
+    # have been captured before the artifact-identity contract: verify
+    # it under the legacy rules so already-registered takes stay
+    # playable (and in-flight recovery can finish) while consent and
+    # the legacy identity still hold. New captures and new
+    # publications never take this path.
+    allow_legacy = snapshot.get("model_id") != ENROLLMENT_MODEL_ID
     try:
-        current = capture_authorization(root, presenter_id)
+        current = _capture_authorization(
+            root, presenter_id, allow_legacy=allow_legacy)
     except RegistryError as exc:
         message = str(exc)
         if message.startswith(_DEFINITIVE_AUTHORIZATION_MISMATCH):
@@ -1415,6 +1553,21 @@ def publish_output(root, *, kind: str, row_id: str, presenter_id: str,
     must not clobber result.json, the registry row, or the previous
     take.
     """
+    # New publication requires a CURRENT-contract snapshot: a legacy
+    # (pre-Chatterbox) snapshot may verify for registered-take
+    # playback, but it can never publish new work — re-capture after
+    # re-enrollment. Checked before verify_authorization so the
+    # refusal names the disposition, not a field diff.
+    if not isinstance(authorization, dict) or \
+            authorization.get("model_id") != ENROLLMENT_MODEL_ID or \
+            not _is_sha256_hex(
+                authorization.get("speaker_embedding_sha256")):
+        raise RegistryError(
+            f"enrollment_wrong_engine for presenter {presenter_id!r}: "
+            f"publication requires a current {ENROLLMENT_MODEL_ID} "
+            f"authorization snapshot binding the "
+            f"{ENROLLMENT_ARTIFACT_NAME} digest — re-enroll the "
+            f"presenter and re-capture authorization")
     verify_authorization(root, presenter_id, authorization)
     with registry_lock(root):
         # Fence re-check under the lock: the fence write takes this

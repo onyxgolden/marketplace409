@@ -55,21 +55,26 @@ def make_presenter(root: Path, presenter: str, *, weights="a" * 64,
                           "by": "self", "detail": "fixture"}],
     }
     write_json(pdir / "consent.json", consent)
+    # Current enrollment-artifact identity contract (#872 fix-forward):
+    # active Chatterbox enrollment declaring exactly the contained
+    # conditionals.pt inference consumes, with its recorded digest.
+    conditionals = (b"fake chatterbox conditionals for "
+                    + presenter.encode())
+    (pdir / "conditionals.pt").write_bytes(conditionals)
     enrollment = {
         "version": 1, "presenter_id": presenter,
         "consent_receipt_version": 1, "consent_artifact_sha256": ahash,
-        "model_id": "openvoice-v2", "model_version": "v2",
+        "model_id": "chatterbox", "model_version": "0.1.7",
         "model_code_commit": "abc123", "weights_sha256": weights,
-        "reference_audio_sha256": ref_audio, "preprocessing_version": "1",
-        "speaker_embedding_path": "speaker_embedding.json",
+        "reference_audio_sha256": ref_audio,
+        "preprocessing_version": "chatterbox-prepare-conditionals-v1",
+        "speaker_embedding_path": "conditionals.pt",
+        "speaker_embedding_sha256": sha256_bytes(conditionals),
         "reference_clip_path": "reference.wav",
         "created_at": "2026-12-01T00:00:00Z", "last_used_at": None,
         "status": "active",
     }
     write_json(pdir / "enrollment.json", enrollment)
-    write_json(pdir / "speaker_embedding.json",
-               {"se": [0.1, 0.2], "model": "openvoice-v2",
-                "reference_audio_sha256": ref_audio})
     return store.capture_authorization(root, presenter)
 
 

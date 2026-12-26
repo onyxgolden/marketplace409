@@ -94,6 +94,17 @@ def test_enroll_presenter_saves_conditionals_via_from_local(tmp_path, monkeypatc
     assert enrollment["presenter_id"] == "tyler-welch"
     assert enrollment["preprocessing_version"] == "chatterbox-prepare-conditionals-v1"
     assert enrollment["speaker_embedding_path"] == "conditionals.pt"
+    # #872 fix-forward: enrollment records the artifact digest of the
+    # exact bytes saved, and the record on disk carries it too.
+    assert enrollment["speaker_embedding_sha256"] == \
+        lib.sha256_bytes(b"fake-conditionals")
+    on_disk = json.loads((pdir / "enrollment.json").read_text())
+    assert on_disk["speaker_embedding_sha256"] == \
+        enrollment["speaker_embedding_sha256"]
+    # And the fresh enrollment captures under the identity contract.
+    snap = store.capture_authorization(root, "tyler-welch")
+    assert snap["speaker_embedding_sha256"] == \
+        enrollment["speaker_embedding_sha256"]
     assert saved["prepare_call"] == (str(pdir / "reference.wav"),
                                      runner.CHATTERBOX_EXAGGERATION)
     assert saved["path"] == pdir / "conditionals.pt"
@@ -1100,17 +1111,20 @@ def _completion_spool(tmp_path, monkeypatch):
     # enrollment and re-checks it at publication, so the spool needs a
     # real enrollment file — the stubbed enroll_presenter does not
     # write one.
+    conditionals = b"fake chatterbox conditionals"
+    (pdir / "conditionals.pt").write_bytes(conditionals)
     (pdir / "enrollment.json").write_text(json.dumps({
         "version": 1, "presenter_id": "tyler-welch",
         "consent_receipt_version": 1,
         "consent_artifact_sha256": artifact_sha,
-        "model_id": "openvoice-v2",
-        "model_version": "checkpoints_v2_0417",
-        "model_code_commit": "74a1d147b17a8c3092dd5430504bd83ef6c7eb23",
+        "model_id": "chatterbox",
+        "model_version": runner.MODEL_VERSION,
+        "model_code_commit": runner.MODEL_CODE_COMMIT,
         "weights_sha256": runner.WEIGHTS_SHA256_PINNED,
         "reference_audio_sha256": "a" * 64,
-        "preprocessing_version": "1",
-        "speaker_embedding_path": "speaker_embedding.json",
+        "preprocessing_version": "chatterbox-prepare-conditionals-v1",
+        "speaker_embedding_path": "conditionals.pt",
+        "speaker_embedding_sha256": lib.sha256_bytes(conditionals),
         "reference_clip_path": "reference.wav",
         "created_at": "2026-12-01T00:00:00Z", "last_used_at": None,
         "status": "active"}))
@@ -1510,3 +1524,112 @@ def test_runner_process_job_rejects_missing_receipt(tmp_path, monkeypatch):
     assert not (job_dir / ".done").exists()
     assert not (job_dir / "output.mp4").exists()
 
+
+
+# --- #872 fix-forward: enrollment reuse / legacy migration ----------------
+
+def _fake_enroll_stack(monkeypatch, saved):
+    import types
+
+    class FakeConds:
+        def save(self, path):
+            saved["path"] = Path(path)
+            Path(path).write_bytes(b"re-derived-conditionals")
+
+    class FakeModel:
+        def __init__(self):
+            self.conds = None
+
+        def prepare_conditionals(self, wav_fpath, exaggeration=0.5):
+            saved["prepare_call"] = (wav_fpath, exaggeration)
+            self.conds = FakeConds()
+
+    class FakeChatterboxTTS:
+        @classmethod
+        def from_local(cls, ckpt_dir, device):
+            saved["from_local_call"] = (ckpt_dir, device)
+            return FakeModel()
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.cuda = types.SimpleNamespace(is_available=lambda: False)
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    fake_tts = types.ModuleType("chatterbox.tts")
+    fake_tts.ChatterboxTTS = FakeChatterboxTTS
+    fake_chatterbox = types.ModuleType("chatterbox")
+    fake_chatterbox.tts = fake_tts
+    monkeypatch.setitem(sys.modules, "chatterbox", fake_chatterbox)
+    monkeypatch.setitem(sys.modules, "chatterbox.tts", fake_tts)
+    monkeypatch.setattr(runner, "validate_weights_receipt",
+                        lambda *a: runner.WEIGHTS_SHA256_PINNED)
+    monkeypatch.setattr(runner, "weights_sha256",
+                        lambda *a: runner.WEIGHTS_SHA256_PINNED)
+
+
+def _enroll_fixture_presenter(root):
+    pdir = root / "presenters" / "tyler-welch"
+    pdir.mkdir(parents=True)
+    (pdir / "reference.wav").write_bytes(b"fake reference audio")
+    (pdir / "consent-artifact.mp4").write_bytes(b"fake video bytes")
+    (pdir / "consent.json").write_text(json.dumps({
+        "version": 1, "presenter_id": "tyler-welch", "status": "active",
+        "scope": ["voice"],
+        "artifact_sha256": lib.sha256_bytes(b"fake video bytes"),
+        "consent_artifact_path": "consent-artifact.mp4"}))
+    return pdir
+
+
+def test_enroll_presenter_reenrolls_legacy_enrollment(tmp_path, monkeypatch):
+    # A legacy OpenVoice enrollment marked active must not be reused:
+    # enroll_presenter re-derives Chatterbox conditionals and records
+    # the artifact digest (the migration/re-enroll disposition).
+    root = tmp_path
+    pdir = _enroll_fixture_presenter(root)
+    (pdir / "speaker_embedding.json").write_bytes(b'{"se": [0.1]}')
+    (pdir / "conditionals.pt").write_bytes(b"stale-conditionals")
+    (pdir / "enrollment.json").write_text(json.dumps({
+        "version": 1, "presenter_id": "tyler-welch", "status": "active",
+        "model_id": "openvoice-v2",
+        "speaker_embedding_path": "speaker_embedding.json"}))
+    saved = {}
+    _fake_enroll_stack(monkeypatch, saved)
+
+    enrollment = runner.enroll_presenter(root, "tyler-welch",
+                                         tmp_path / "weights")
+    assert enrollment["model_id"] == "chatterbox"
+    assert enrollment["speaker_embedding_path"] == "conditionals.pt"
+    assert enrollment["speaker_embedding_sha256"] == \
+        lib.sha256_bytes(b"re-derived-conditionals")
+    assert (pdir / "conditionals.pt").read_bytes() == \
+        b"re-derived-conditionals"
+    snap = store.capture_authorization(root, "tyler-welch")
+    assert snap["speaker_embedding_sha256"] == \
+        enrollment["speaker_embedding_sha256"]
+
+
+def test_enroll_presenter_reuses_only_contract_enrollment(
+        tmp_path, monkeypatch):
+    # A consistent contract enrollment is reused without re-deriving;
+    # the same record with its recorded digest stripped (pre-fix
+    # Chatterbox record) is re-enrolled instead of trusted.
+    root = tmp_path
+    pdir = _enroll_fixture_presenter(root)
+    saved = {}
+    _fake_enroll_stack(monkeypatch, saved)
+    first = runner.enroll_presenter(root, "tyler-welch", tmp_path / "weights")
+    assert saved["prepare_call"][0] == str(pdir / "reference.wav")
+
+    saved.clear()
+    again = runner.enroll_presenter(root, "tyler-welch", tmp_path / "weights")
+    assert again["speaker_embedding_sha256"] == \
+        first["speaker_embedding_sha256"]
+    assert "prepare_call" not in saved, "contract enrollment must be reused"
+
+    record = json.loads((pdir / "enrollment.json").read_text())
+    del record["speaker_embedding_sha256"]
+    (pdir / "enrollment.json").write_text(json.dumps(record))
+    saved.clear()
+    migrated = runner.enroll_presenter(root, "tyler-welch",
+                                       tmp_path / "weights")
+    assert "prepare_call" in saved, "digest-less record must re-enroll"
+    assert migrated["speaker_embedding_sha256"] == \
+        lib.sha256_bytes(b"re-derived-conditionals")

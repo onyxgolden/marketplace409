@@ -156,6 +156,13 @@ pub struct VoiceEnrollment {
     pub reference_audio_sha256: String,
     pub preprocessing_version: String,
     pub speaker_embedding_path: Option<String>,
+    /// SHA-256 of the enrollment artifact bytes recorded at
+    /// enrollment (#872 fix-forward identity contract). `None` on
+    /// legacy records — those must re-enroll before new synthesis;
+    /// the field round-trips through Rust rewrites (revocation) so a
+    /// rewrite never strips the recorded identity.
+    #[serde(default)]
+    pub speaker_embedding_sha256: Option<String>,
     pub reference_clip_path: String,
     /// ISO-8601 UTC, `YYYY-MM-DDTHH:MM:SSZ`.
     pub created_at: String,
@@ -675,6 +682,14 @@ pub fn revocation_plan(
     let mut deleted_assets = vec![enrollment.reference_clip_path.clone()];
     if let Some(embedding) = &enrollment.speaker_embedding_path {
         deleted_assets.push(embedding.clone());
+    }
+    // #872 fix-forward: conditionals.pt is THE enrollment artifact
+    // inference consumes, whatever a stale/mismatched record declares.
+    // Revocation always deletes it (deduped) so voice conditioning
+    // bytes never survive consent withdrawal behind bad metadata.
+    let conditionals = crate::managed_output_store::ENROLLMENT_ARTIFACT_NAME.to_string();
+    if !deleted_assets.contains(&conditionals) {
+        deleted_assets.push(conditionals);
     }
     let blocked_jobs = queued_job_ids.to_vec();
     let unpublished_outputs: Vec<String> = managed_outputs
@@ -1390,6 +1405,7 @@ pub fn execute_revocation(
             reference_audio_sha256: String::new(),
             preprocessing_version: String::new(),
             speaker_embedding_path: None,
+            speaker_embedding_sha256: None,
             reference_clip_path: "reference.wav".to_string(),
             created_at: receipt.granted_at.clone(),
             last_used_at: None,
@@ -1962,6 +1978,7 @@ mod tests {
             reference_audio_sha256: hex_64('c'),
             preprocessing_version: "v1".to_string(),
             speaker_embedding_path: Some("enrollment/tyler-welch/embedding.pt".to_string()),
+            speaker_embedding_sha256: Some(hex_64('d')),
             reference_clip_path: "enrollment/tyler-welch/reference.wav".to_string(),
             created_at: "2026-11-11T11:00:00Z".to_string(),
             last_used_at: None,
@@ -2457,12 +2474,14 @@ mod tests {
         assert_eq!(receipt.presenter_id, "tyler-welch");
         assert_eq!(receipt.revoked_at, "2026-11-12T12:00:00Z");
         assert_eq!(receipt.reason, "Presenter withdrew consent.");
-        // Only the derived assets: reference clip + embedding.
+        // Only the derived assets: reference clip + declared
+        // embedding + conditionals.pt (always, #872 fix-forward).
         assert_eq!(
             receipt.deleted_assets,
             vec![
                 "enrollment/tyler-welch/reference.wav".to_string(),
                 "enrollment/tyler-welch/embedding.pt".to_string(),
+                "conditionals.pt".to_string(),
             ]
         );
         // Never the consent artifact, source capture, or audit log.
@@ -2482,12 +2501,12 @@ mod tests {
         assert_eq!(receipt.audit_events.len(), 1);
         assert_eq!(receipt.audit_events[0].event, "consent_revoked");
         assert_eq!(receipt.audit_events[0].at, "2026-11-12T12:00:00Z");
-        assert!(receipt.audit_events[0].detail.contains('2')); // 2 deleted, 2 blocked
+        assert!(receipt.audit_events[0].detail.contains('3')); // 3 deleted, 2 blocked
         assert!(receipt.audit_events[0].detail.contains('1')); // 1 unpublished
     }
 
     #[test]
-    fn revocation_plan_without_embedding_deletes_only_clip() {
+    fn revocation_plan_without_embedding_deletes_clip_and_conditionals() {
         let mut enrollment = valid_enrollment();
         enrollment.speaker_embedding_path = None;
         let receipt = revocation_plan(
@@ -2500,7 +2519,10 @@ mod tests {
         );
         assert_eq!(
             receipt.deleted_assets,
-            vec!["enrollment/tyler-welch/reference.wav".to_string()]
+            vec![
+                "enrollment/tyler-welch/reference.wav".to_string(),
+                "conditionals.pt".to_string(),
+            ]
         );
         assert!(receipt.blocked_jobs.is_empty());
         assert!(receipt.unpublished_outputs.is_empty());
@@ -2644,6 +2666,11 @@ mod tests {
             b"fake embedding",
         )
         .unwrap();
+        // The artifact inference actually consumes, present even
+        // though this stale record declares speaker_embedding.json:
+        // revocation must delete it too (#872 fix-forward).
+        std::fs::write(presenter_dir.join("conditionals.pt"), b"fake conditionals")
+            .unwrap();
         let queued_job_id = "narr-aaaaaaaaaaaaaaaa".to_string();
         let processing_job_id = "narr-cccccccccccccccc".to_string();
         for (job_id, marker) in [
@@ -2719,6 +2746,7 @@ mod tests {
             vec![
                 "reference.wav".to_string(),
                 "speaker_embedding.json".to_string(),
+                "conditionals.pt".to_string(),
             ]
         );
         assert_eq!(receipt.blocked_jobs, vec![fx.queued_job_id.clone()]);
@@ -2744,6 +2772,7 @@ mod tests {
         assert_eq!(enrollment.status, "revoked");
         assert!(!fx.presenter_dir.join("reference.wav").exists());
         assert!(!fx.presenter_dir.join("speaker_embedding.json").exists());
+        assert!(!fx.presenter_dir.join("conditionals.pt").exists());
 
         // Queued job is blocked with an explicit failure.
         let job_dir = fx.root.join("jobs").join(&fx.queued_job_id);
@@ -2815,6 +2844,7 @@ mod tests {
             vec![
                 "reference.wav".to_string(),
                 "speaker_embedding.json".to_string(),
+                "conditionals.pt".to_string(),
             ]
         );
         assert_eq!(receipt.blocked_jobs, vec![fx.queued_job_id.clone()]);
@@ -2965,8 +2995,12 @@ mod tests {
         let receipt =
             execute_revocation(&fx.root, "tyler-welch", "Withdrawn.").unwrap();
         assert_eq!(read_consent(&fx.presenter_dir).status, "revoked");
-        // The conventional reference.wav path is still deleted.
-        assert_eq!(receipt.deleted_assets, vec!["reference.wav".to_string()]);
+        // The conventional reference.wav + conditionals.pt paths are
+        // still deleted.
+        assert_eq!(
+            receipt.deleted_assets,
+            vec!["reference.wav".to_string(), "conditionals.pt".to_string()]
+        );
         assert!(!fx.presenter_dir.join("reference.wav").exists());
     }
 
