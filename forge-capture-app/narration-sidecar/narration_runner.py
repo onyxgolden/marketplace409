@@ -43,6 +43,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from datetime import datetime, timezone
@@ -60,6 +61,7 @@ from narration_lib import (  # noqa: E402
     presenter_lock,
     resolve_contained_path,
     resolve_marker,
+    sha256_bytes,
     sha256_file,
     validate_result_dict,
     validate_script_dict,
@@ -586,8 +588,25 @@ def enroll_presenter(root: Path, presenter_id: str, weights_dir: Path,
     enrollment_path = presenter_dir / "enrollment.json"
     if enrollment_path.is_file():
         existing = load_json(enrollment_path)
-        if existing.get("status") == "active" and \
-                (presenter_dir / "conditionals.pt").is_file():
+        # Reuse ONLY under the shared enrollment-artifact identity
+        # contract (#872 fix-forward): active Chatterbox enrollment
+        # declaring exactly the contained conditionals.pt, present
+        # with a recorded digest matching its bytes — proven by the
+        # same capture_authorization dispatch will use. A legacy /
+        # wrong-engine / mismatched / digest-less record is NOT
+        # treated as active: it falls through to a fresh enrollment
+        # below (the re-enroll disposition), which re-derives the
+        # conditionals from reference.wav under the consent gate.
+        reusable = False
+        if existing.get("status") == "active":
+            try:
+                store.capture_authorization(root, presenter_id)
+                reusable = True
+            except store.RegistryError as exc:
+                log(f"enrollment for {presenter_id} does not satisfy "
+                    f"the artifact identity contract ({exc}); "
+                    f"re-enrolling")
+        if reusable:
             log(f"enrollment already active for {presenter_id}; reusing stored conditionals")
             # Refresh last_used_at under the lock with a consent
             # re-check: a revocation that landed since this job's
@@ -643,6 +662,13 @@ def enroll_presenter(root: Path, presenter_id: str, weights_dir: Path,
             raise RuntimeError(
                 f"consent preflight failed for enrollment: {reason}")
         model.conds.save(presenter_dir / "conditionals.pt")
+        # Record the artifact identity in the enrollment itself: the
+        # digest of the exact bytes just saved, under the same lock.
+        # capture_authorization refuses any enrollment whose recorded
+        # digest is missing or no longer matches the file, so a
+        # swapped conditionals.pt can never be attested as enrolled.
+        enrollment["speaker_embedding_sha256"] = sha256_file(
+            presenter_dir / "conditionals.pt")
         write_json(enrollment_path, enrollment)
     append_audit(root, {"event": "enrolled", "presenter_id": presenter_id,
                         "job_id": None})
@@ -650,12 +676,47 @@ def enroll_presenter(root: Path, presenter_id: str, weights_dir: Path,
     return enrollment
 
 
-def load_target_conditionals(root: Path, presenter_id: str, device: str):
-    """Load the presenter's stored Chatterbox conditionals (lazy import)."""
+def load_target_conditionals(root: Path, presenter_id: str, device: str,
+                             authorization: dict):
+    """Load exactly the digest-verified enrollment artifact bytes.
+
+    `authorization` is the dispatch snapshot capture_authorization
+    bound before model work. Under the presenter lock (the existing
+    authorization fence — revocation/re-enrollment serialize against
+    it) the live identity is re-verified against that snapshot, the
+    contained conditionals.pt bytes are read ONCE and their digest
+    checked against the snapshot, and inference loads a private copy
+    of those verified bytes. A declared/consumed mismatch, a swapped
+    or deleted artifact between binding and load, or a missing
+    snapshot refuses here — the model never consumes bytes the
+    receipt did not attest, whatever happens to the presenter dir
+    after the copy is made."""
     from chatterbox.tts import Conditionals
 
+    if not isinstance(authorization, dict) or \
+            not authorization.get("speaker_embedding_sha256"):
+        raise RuntimeError(
+            "enrollment_artifact_digest_missing: synthesis requires "
+            "an authorization snapshot binding the conditionals.pt "
+            "digest — re-enroll the presenter and re-capture")
     presenter_dir = root / "presenters" / presenter_id
-    return Conditionals.load(presenter_dir / "conditionals.pt", map_location=device)
+    with presenter_lock(root, presenter_id):
+        store.verify_authorization(root, presenter_id, authorization)
+        data = (presenter_dir / store.ENROLLMENT_ARTIFACT_NAME).read_bytes()
+        if sha256_bytes(data) != authorization["speaker_embedding_sha256"]:
+            raise RuntimeError(
+                "enrollment_artifact_digest_mismatch: conditionals.pt "
+                "changed between authorization binding and load — "
+                "refusing to synthesize")
+    tmp = tempfile.NamedTemporaryFile(
+        prefix="forge-conditionals-", suffix=".pt", delete=False)
+    try:
+        tmp.write(data)
+        tmp.close()
+        return Conditionals.load(Path(tmp.name), map_location=device)
+    finally:
+        tmp.close()
+        Path(tmp.name).unlink(missing_ok=True)
 
 
 # --- Result helpers ---------------------------------------------------------
@@ -890,7 +951,7 @@ def process_job(root: Path, job_dir: Path, weights_dir: Path,
         with ResourceMonitor() as monitor:
             segment_results, segment_wavs = _generate_segments(
                 root, staging_dir, script, presenter_id, weights_dir,
-                ffprobe_bin)
+                ffprobe_bin, authorization=dispatch_authorization)
             captions_path = staging_dir / "captions.vtt"
             captions_path.write_text(build_vtt(script["segments"]),
                                      encoding="utf-8")
@@ -993,7 +1054,7 @@ def _fail(root, job_dir, job_id, reason, consent_receipt_version=1,
 
 
 def _generate_segments(root, job_dir, script, presenter_id, weights_dir,
-                       ffprobe_bin):
+                       ffprobe_bin, authorization=None):
     """Chatterbox generation per segment. Returns
     (segment result dicts, [(wav_path, start_sec), ...])."""
     # Force offline model loading: Chatterbox loads from the validated
@@ -1011,7 +1072,8 @@ def _generate_segments(root, job_dir, script, presenter_id, weights_dir,
     segments_dir.mkdir(parents=True, exist_ok=True)
 
     model = ChatterboxTTS.from_local(str(weights_dir), device=device)
-    model.conds = load_target_conditionals(root, presenter_id, device)
+    model.conds = load_target_conditionals(
+        root, presenter_id, device, authorization)
 
     segment_results = []
     segment_wavs = []
@@ -1404,7 +1466,8 @@ def synthesize_text(root: Path, presenter_id: str, text: str, out_wav: Path,
     device = "cuda:0" if torch.cuda.is_available() else "cpu"
     try:
         model = ChatterboxTTS.from_local(str(weights_dir), device=device)
-        model.conds = load_target_conditionals(root, presenter_id, device)
+        model.conds = load_target_conditionals(
+            root, presenter_id, device, authorization)
 
         gen_start = time.monotonic()
         wav = model.generate(text, exaggeration=CHATTERBOX_EXAGGERATION,

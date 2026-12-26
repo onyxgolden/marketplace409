@@ -43,10 +43,24 @@ def _write_active_enrollment(pdir: Path):
     """Fix round 2 (P1.2 residual): _publish_synthesis_output now
     re-checks enrollment is active under the presenter lock, same as it
     already re-checked consent -- any test exercising the publish gate
-    for something OTHER than that new check must set this up too."""
+    for something OTHER than that new check must set this up too.
+    #872 fix-forward: the fixture is a contract enrollment -- active
+    Chatterbox, declaring exactly the contained conditionals.pt with
+    its recorded digest -- so capture_authorization binds it."""
     pdir.mkdir(parents=True, exist_ok=True)
+    conditionals = b"fake chatterbox conditionals for " + pdir.name.encode()
+    (pdir / "conditionals.pt").write_bytes(conditionals)
     (pdir / "enrollment.json").write_text(json.dumps({
         "version": 1, "presenter_id": pdir.name, "status": "active",
+        "consent_receipt_version": 1,
+        "consent_artifact_sha256": lib.sha256_bytes(b"fake video bytes"),
+        "model_id": "chatterbox", "model_version": "0.1.7",
+        "model_code_commit": "abc123", "weights_sha256": "a" * 64,
+        "reference_audio_sha256": "b" * 64,
+        "preprocessing_version": "chatterbox-prepare-conditionals-v1",
+        "speaker_embedding_path": "conditionals.pt",
+        "speaker_embedding_sha256": lib.sha256_bytes(conditionals),
+        "reference_clip_path": "reference.wav",
     }))
 
 
@@ -1082,3 +1096,122 @@ def test_synthesize_text_maps_a_failed_authorization_capture_to_a_failure_tuple(
     assert not out_wav.exists()
     assert not (takes_root / "project-a" / "takes" / "step-1" / ".tmp-att-1").exists(), \
         "a failed capture must not reserve any working area"
+
+
+# --- #872 fix-forward: inference consumes digest-verified bytes only ------
+# The receipt must attest the exact bytes Conditionals.load consumes:
+# load_target_conditionals re-verifies the dispatch snapshot under the
+# presenter lock, reads conditionals.pt once, checks its digest
+# against the snapshot, and loads a private copy of those bytes. The
+# fake Conditionals loader records the real bytes of the path it is
+# handed (the model stack itself is not the seam under test).
+
+def _fake_conditionals_module(monkeypatch, consumed):
+    import types
+
+    class FakeConditionals:
+        @staticmethod
+        def load(path, map_location=None):
+            consumed["path"] = Path(path)
+            consumed["bytes"] = Path(path).read_bytes()
+            consumed["map_location"] = map_location
+            return {"conds": consumed["bytes"]}
+
+    fake_tts = types.ModuleType("chatterbox.tts")
+    fake_tts.Conditionals = FakeConditionals
+    fake_chatterbox = types.ModuleType("chatterbox")
+    fake_chatterbox.tts = fake_tts
+    monkeypatch.setitem(sys.modules, "chatterbox", fake_chatterbox)
+    monkeypatch.setitem(sys.modules, "chatterbox.tts", fake_tts)
+
+
+def test_load_target_conditionals_consumes_exactly_the_verified_bytes(
+        tmp_path, monkeypatch):
+    root = tmp_path / "narration"
+    pdir = root / "presenters" / "tyler-welch"
+    _write_consent(pdir)
+    _write_active_enrollment(pdir)
+    authorization = store.capture_authorization(root, "tyler-welch")
+    consumed = {}
+    _fake_conditionals_module(monkeypatch, consumed)
+
+    conds = runner.load_target_conditionals(
+        root, "tyler-welch", "cpu", authorization)
+
+    expected = (pdir / "conditionals.pt").read_bytes()
+    assert consumed["bytes"] == expected
+    assert lib.sha256_bytes(consumed["bytes"]) == \
+        authorization["speaker_embedding_sha256"]
+    assert conds == {"conds": expected}
+    # A private copy, not the presenter-dir file itself: a later swap
+    # of conditionals.pt cannot change bytes already handed to load,
+    # and the copy is cleaned up after loading.
+    assert consumed["path"] != pdir / "conditionals.pt"
+    assert not consumed["path"].exists()
+
+
+def test_load_target_conditionals_refuses_artifact_swapped_after_binding(
+        tmp_path, monkeypatch):
+    root = tmp_path / "narration"
+    pdir = root / "presenters" / "tyler-welch"
+    _write_consent(pdir)
+    _write_active_enrollment(pdir)
+    authorization = store.capture_authorization(root, "tyler-welch")
+    # Changed between binding and load: inference must refuse, never
+    # consume the swapped bytes under the old receipt.
+    (pdir / "conditionals.pt").write_bytes(b"swapped-conditionals")
+    consumed = {}
+    _fake_conditionals_module(monkeypatch, consumed)
+
+    with pytest.raises(store.RegistryError,
+                       match="enrollment_artifact_digest_mismatch"):
+        runner.load_target_conditionals(
+            root, "tyler-welch", "cpu", authorization)
+    assert consumed == {}, "loader must never run on unverified bytes"
+
+
+def test_load_target_conditionals_refuses_without_a_bound_digest(
+        tmp_path, monkeypatch):
+    root = tmp_path / "narration"
+    pdir = root / "presenters" / "tyler-welch"
+    _write_consent(pdir)
+    _write_active_enrollment(pdir)
+    consumed = {}
+    _fake_conditionals_module(monkeypatch, consumed)
+    for authorization in (None, {}, {"speaker_embedding_sha256": None}):
+        with pytest.raises(RuntimeError,
+                           match="enrollment_artifact_digest_missing"):
+            runner.load_target_conditionals(
+                root, "tyler-welch", "cpu", authorization)
+    assert consumed == {}
+
+
+def test_synthesize_text_refuses_legacy_enrollment_with_reenroll_reason(
+        tmp_path, monkeypatch):
+    # Legacy OpenVoice enrollment, still marked active, conditionals.pt
+    # present: synthesis must refuse at authorization capture with the
+    # re-enroll disposition -- never synthesize under a receipt that
+    # hashes speaker_embedding.json while loading conditionals.pt.
+    root = tmp_path
+    pdir = root / "presenters" / "tyler-welch"
+    _write_consent(pdir)
+    (pdir / "speaker_embedding.json").write_bytes(b'{"se": [0.1]}')
+    (pdir / "conditionals.pt").write_bytes(b"conds")
+    (pdir / "enrollment.json").write_text(json.dumps({
+        "version": 1, "presenter_id": "tyler-welch", "status": "active",
+        "model_id": "openvoice-v2",
+        "speaker_embedding_path": "speaker_embedding.json"}))
+    local_app_data = tmp_path / "AppData" / "Local"
+    takes_root = local_app_data / "FORGE Capture" / "PptxVideos"
+    monkeypatch.setenv("LOCALAPPDATA", str(local_app_data))
+    _owned_project_step(local_app_data, project_id="project-a",
+                        step_id="step-1", slide_id="1")
+    out_wav = takes_root / "project-a" / "takes" / "step-1" / "att-1.wav"
+
+    result = runner.synthesize_text(root, "tyler-welch", "hello world",
+                                    out_wav, root / "checkpoints",
+                                    "ffprobe", attempt_id="att-1")
+    assert result["status"] == "failed"
+    assert "enrollment_wrong_engine" in result["failure_reason"]
+    assert "re-enroll" in result["failure_reason"]
+    assert not out_wav.exists()

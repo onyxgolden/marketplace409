@@ -55,6 +55,27 @@ pub const FENCES_DIRNAME: &str = "project-fences";
 pub const AUDIT_FILENAME: &str = "audit-log.jsonl";
 pub const REGISTRY_SCHEMA_VERSION: u64 = 2;
 pub const INTENT_VERSION: u64 = 1;
+
+/// Enrollment artifact identity contract (#872 fix-forward). ONE
+/// contract, mirrored byte-for-byte in the Python store
+/// (`narration-sidecar/managed_output_store.py` ENROLLMENT_MODEL_ID /
+/// ENROLLMENT_ARTIFACT_NAME): the only enrollment that may authorize
+/// NEW synthesis/publication is an active Chatterbox enrollment whose
+/// declared `speaker_embedding_path` is exactly the contained
+/// `conditionals.pt` in the presenter dir — the file inference loads —
+/// present, non-empty, and carrying a recorded
+/// `speaker_embedding_sha256` equal to the file's real digest.
+/// Anything else (wrong engine, mismatched/non-contained declared
+/// path, absent/empty artifact, missing or mismatched recorded
+/// digest) is refused with a re-enroll disposition, never treated as
+/// active and never snapshotted with a null digest. Legacy
+/// (pre-Chatterbox) snapshots captured before this contract still
+/// VERIFY for already-registered-take playback and in-flight recovery
+/// (`check_authorization`), but can never be captured fresh
+/// (`capture_authorization`); new publication is Python-side and
+/// enforces the same gate there.
+pub const ENROLLMENT_MODEL_ID: &str = "chatterbox";
+pub const ENROLLMENT_ARTIFACT_NAME: &str = "conditionals.pt";
 pub const REGISTRY_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 const REGISTRY_LOCK_POLL: Duration = Duration::from_millis(50);
 
@@ -1002,12 +1023,165 @@ fn read_presenter_json(
     }
 }
 
-/// Capture the exact qualified authorization identity for a presenter
-/// at dispatch/start. Same snapshot shape as the Python store. Fails
-/// closed when consent is missing/revoked, the scope lacks "voice",
-/// the artifact hash does not match the stored file, enrollment is
-/// missing/inactive, or any identity file is corrupt.
-pub fn capture_authorization(root: &Path, presenter_id: &str) -> Result<serde_json::Value, String> {
+/// Digest of the enrollment artifact inference will consume, under
+/// the shared identity contract (see [`ENROLLMENT_MODEL_ID`]).
+///
+/// Strict (new work): wrong engine, a declared path that is not
+/// exactly the contained [`ENROLLMENT_ARTIFACT_NAME`], an absent/empty
+/// artifact, and a missing/mismatched recorded digest all error with
+/// a re-enroll disposition — the receipt can never attest different
+/// (or no) bytes than inference loads.
+///
+/// Legacy verification only (`allow_legacy`, reached solely from
+/// [`check_authorization`] with a pre-contract snapshot): the declared
+/// artifact must still be a contained relative path inside the
+/// presenter dir; its live digest (or `None` when absent, exactly as
+/// the legacy snapshot recorded) is returned for comparison. A
+/// non-contained declared path errors even here — playback never
+/// follows an escaping path.
+fn enrollment_artifact_digest(
+    presenter_dir: &Path,
+    presenter_id: &str,
+    enrollment: &serde_json::Value,
+    allow_legacy: bool,
+) -> Result<Option<String>, String> {
+    let model_id = enrollment.get("model_id").and_then(|v| v.as_str());
+    let declared = enrollment
+        .get("speaker_embedding_path")
+        .and_then(|v| v.as_str());
+    if allow_legacy && model_id != Some(ENROLLMENT_MODEL_ID) {
+        let Some(declared) = declared.filter(|d| !d.is_empty()) else {
+            // Absent/null/empty declared path: the legacy snapshot
+            // recorded a null digest; return None for comparison. A
+            // non-string declared value is not a contained path.
+            if enrollment
+                .get("speaker_embedding_path")
+                .is_some_and(|v| !v.is_null() && !v.is_string())
+            {
+                return Err(format!(
+                    "enrollment_artifact_mismatch for presenter {presenter_id:?}: \
+                     legacy speaker_embedding_path is not a contained relative path"
+                ));
+            }
+            return Ok(None);
+        };
+        let rel = Path::new(declared);
+        let escapes = rel.is_absolute()
+            || rel.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                )
+            });
+        if escapes {
+            return Err(format!(
+                "enrollment_artifact_mismatch for presenter {presenter_id:?}: \
+                 legacy speaker_embedding_path {declared:?} escapes the presenter directory"
+            ));
+        }
+        let artifact = presenter_dir.join(rel);
+        if !artifact.is_file() {
+            return Ok(None);
+        }
+        let resolved_dir = presenter_dir
+            .canonicalize()
+            .map_err(|e| format!("cannot resolve presenter directory: {e}"))?;
+        let resolved = artifact
+            .canonicalize()
+            .map_err(|e| format!("cannot resolve enrollment artifact: {e}"))?;
+        if !resolved.starts_with(&resolved_dir) {
+            return Err(format!(
+                "enrollment_artifact_mismatch for presenter {presenter_id:?}: \
+                 legacy speaker_embedding_path {declared:?} resolves outside the \
+                 presenter directory"
+            ));
+        }
+        return sha256_file_hex(&resolved).map(Some);
+    }
+    if model_id != Some(ENROLLMENT_MODEL_ID) {
+        return Err(format!(
+            "enrollment_wrong_engine for presenter {presenter_id:?}: enrollment \
+             model_id {model_id:?} is not {ENROLLMENT_MODEL_ID:?} — re-enroll the \
+             presenter with the current engine before synthesizing \
+             (already-registered takes remain playable under the legacy policy)"
+        ));
+    }
+    if declared != Some(ENROLLMENT_ARTIFACT_NAME) {
+        return Err(format!(
+            "enrollment_artifact_mismatch for presenter {presenter_id:?}: declared \
+             speaker_embedding_path {declared:?} does not name the enrollment \
+             artifact inference consumes ({ENROLLMENT_ARTIFACT_NAME:?} in the \
+             presenter directory) — re-enroll the presenter"
+        ));
+    }
+    let artifact = presenter_dir.join(ENROLLMENT_ARTIFACT_NAME);
+    if !artifact.is_file() {
+        return Err(format!(
+            "enrollment_artifact_missing for presenter {presenter_id:?}: \
+             {ENROLLMENT_ARTIFACT_NAME} is absent from the presenter directory \
+             — re-enroll the presenter"
+        ));
+    }
+    // Containment of the RESOLVED path: a symlink/junction named
+    // conditionals.pt that points outside the presenter dir is not
+    // the contained artifact, whatever bytes it reaches.
+    let resolved_dir = presenter_dir
+        .canonicalize()
+        .map_err(|e| format!("cannot resolve presenter directory: {e}"))?;
+    let resolved = artifact
+        .canonicalize()
+        .map_err(|e| format!("cannot resolve enrollment artifact: {e}"))?;
+    if resolved.parent() != Some(resolved_dir.as_path())
+        || resolved.file_name().and_then(|n| n.to_str()) != Some(ENROLLMENT_ARTIFACT_NAME)
+    {
+        return Err(format!(
+            "enrollment_artifact_mismatch for presenter {presenter_id:?}: \
+             {ENROLLMENT_ARTIFACT_NAME} resolves outside the presenter directory \
+             — re-enroll the presenter"
+        ));
+    }
+    let data = fs::read(&resolved)
+        .map_err(|e| format!("cannot read enrollment artifact: {e}"))?;
+    if data.is_empty() {
+        return Err(format!(
+            "enrollment_artifact_missing for presenter {presenter_id:?}: \
+             {ENROLLMENT_ARTIFACT_NAME} is empty — re-enroll the presenter"
+        ));
+    }
+    let digest = sha256_hex(&data);
+    let recorded = enrollment
+        .get("speaker_embedding_sha256")
+        .and_then(|v| v.as_str());
+    match recorded {
+        Some(r) if is_sha256_hex(r) => {
+            if r != digest {
+                return Err(format!(
+                    "enrollment_artifact_digest_mismatch for presenter \
+                     {presenter_id:?}: {ENROLLMENT_ARTIFACT_NAME} bytes do not \
+                     match the digest recorded at enrollment — the artifact was \
+                     replaced; re-enroll the presenter"
+                ));
+            }
+        }
+        _ => {
+            return Err(format!(
+                "enrollment_artifact_digest_missing for presenter {presenter_id:?}: \
+                 enrollment record carries no valid speaker_embedding_sha256 for \
+                 {ENROLLMENT_ARTIFACT_NAME} (legacy record) — re-enroll the \
+                 presenter so the artifact identity is recorded"
+            ));
+        }
+    }
+    Ok(Some(digest))
+}
+
+fn capture_authorization_inner(
+    root: &Path,
+    presenter_id: &str,
+    allow_legacy: bool,
+) -> Result<serde_json::Value, String> {
     if !crate::narration::presenter_id_valid(presenter_id) {
         return Err(format!("invalid presenter id: {presenter_id:?}"));
     }
@@ -1077,22 +1251,8 @@ pub fn capture_authorization(root: &Path, presenter_id: &str) -> Result<serde_js
             enrollment.get("status")
         ));
     }
-    // The enrollment artifact's filename is engine-defined (OpenVoice wrote
-    // a JSON speaker embedding; Chatterbox writes a binary conditionals
-    // blob) -- read the actual relative path the enrollment record names,
-    // the same way `revocation_plan` already does, rather than hardcoding
-    // one engine's filename.
-    let embedding_sha = match enrollment.get("speaker_embedding_path").and_then(|v| v.as_str()) {
-        Some(rel) if !rel.is_empty() => {
-            let embedding_path = presenter_dir.join(rel);
-            if embedding_path.is_file() {
-                Some(sha256_file_hex(&embedding_path)?)
-            } else {
-                None
-            }
-        }
-        _ => None,
-    };
+    let embedding_sha =
+        enrollment_artifact_digest(&presenter_dir, presenter_id, &enrollment, allow_legacy)?;
     let mut scope_sorted = scope.clone();
     scope_sorted.sort();
     Ok(serde_json::json!({
@@ -1110,6 +1270,20 @@ pub fn capture_authorization(root: &Path, presenter_id: &str) -> Result<serde_js
         "preprocessing_version": enrollment.get("preprocessing_version"),
         "speaker_embedding_sha256": embedding_sha,
     }))
+}
+
+/// Capture the exact qualified authorization identity for a presenter
+/// at dispatch/start. Same snapshot shape as the Python store. Fails
+/// closed when consent is missing/revoked, the scope lacks "voice",
+/// the consent artifact hash does not match, enrollment is
+/// missing/inactive/wrong-engine/mismatched/non-contained, the
+/// enrollment artifact or its recorded digest is missing or
+/// mismatched, or any identity file is corrupt. Only an active
+/// Chatterbox enrollment declaring exactly the contained
+/// `conditionals.pt` inference consumes may be captured (see
+/// [`ENROLLMENT_MODEL_ID`]).
+pub fn capture_authorization(root: &Path, presenter_id: &str) -> Result<serde_json::Value, String> {
+    capture_authorization_inner(root, presenter_id, false)
 }
 
 /// Re-check the SAME authorization identities captured at dispatch.
@@ -1135,11 +1309,19 @@ pub enum AuthorizationStatus {
 /// Capture failures that prove the live identity DEFINITIVELY differs
 /// from the snapshot. Any other capture failure means the identity
 /// cannot be compared right now and is UNAVAILABLE, never a mismatch.
-const DEFINITIVE_AUTHORIZATION_MISMATCH: [&str; 4] = [
+const DEFINITIVE_AUTHORIZATION_MISMATCH: [&str; 7] = [
     "consent_revoked",
     "consent scope",
     "consent_hash_mismatch",
     "enrollment not active",
+    // The live enrollment definitively is not the bound identity: a
+    // different engine, a declared artifact inference does not
+    // consume, or artifact bytes replaced since enrollment. (A merely
+    // ABSENT artifact/digest record is unavailable, not definitive:
+    // quarantine and preserve evidence, never delete on it.)
+    "enrollment_wrong_engine",
+    "enrollment_artifact_mismatch",
+    "enrollment_artifact_digest_mismatch",
 ];
 
 const AUTHORIZATION_KEYS: [&str; 13] = [
@@ -1175,7 +1357,15 @@ pub fn check_authorization(
             "authorization snapshot must be an object".to_string(),
         );
     }
-    let current = match capture_authorization(root, presenter_id) {
+    // A snapshot whose model_id is not the current engine could only
+    // have been captured before the artifact-identity contract: verify
+    // it under the legacy rules so already-registered takes stay
+    // playable (and in-flight recovery can finish) while consent and
+    // the legacy identity still hold. New captures never take this
+    // path.
+    let allow_legacy = snapshot.get("model_id").and_then(|v| v.as_str())
+        != Some(ENROLLMENT_MODEL_ID);
+    let current = match capture_authorization_inner(root, presenter_id, allow_legacy) {
         Ok(c) => c,
         Err(message) => {
             if DEFINITIVE_AUTHORIZATION_MISMATCH
@@ -5154,24 +5344,27 @@ mod tests {
                                   "by": "self", "detail": "fixture"}],
             }),
         );
+        // Current enrollment-artifact identity contract (#872
+        // fix-forward): active Chatterbox enrollment declaring
+        // exactly the contained conditionals.pt inference consumes,
+        // with its recorded digest.
+        let conditionals = format!("fake chatterbox conditionals for {presenter}");
+        fs::write(pdir.join("conditionals.pt"), &conditionals).unwrap();
         write_json(
             &pdir.join("enrollment.json"),
             &serde_json::json!({
                 "version": 1, "presenter_id": presenter,
                 "consent_receipt_version": 1, "consent_artifact_sha256": ahash,
-                "model_id": "openvoice-v2", "model_version": "v2",
+                "model_id": "chatterbox", "model_version": "0.1.7",
                 "model_code_commit": "abc123", "weights_sha256": hex_64('a'),
-                "reference_audio_sha256": hex_64('b'), "preprocessing_version": "1",
-                "speaker_embedding_path": "speaker_embedding.json",
+                "reference_audio_sha256": hex_64('b'),
+                "preprocessing_version": "chatterbox-prepare-conditionals-v1",
+                "speaker_embedding_path": "conditionals.pt",
+                "speaker_embedding_sha256": sha256_hex(conditionals.as_bytes()),
                 "reference_clip_path": "reference.wav",
                 "created_at": "2026-12-01T00:00:00Z", "last_used_at": null,
                 "status": "active",
             }),
-        );
-        write_json(
-            &pdir.join("speaker_embedding.json"),
-            &serde_json::json!({"se": [0.1, 0.2], "model": "openvoice-v2",
-                                "reference_audio_sha256": hex_64('b')}),
         );
         capture_authorization(root, presenter).unwrap()
     }
@@ -10200,5 +10393,209 @@ mod tests {
         assert!(err.contains("transaction_id is required"), "got {err}");
         let (allowed, reason) = check_access(&root, "pptx", "take-a");
         assert!(!allowed, "got {reason}");
+    }
+
+    // --- #872 fix-forward: enrollment artifact identity ------------------
+    // Mirror of the Python TestEnrollmentArtifactIdentity battery: one
+    // shared contract, same error prefixes, same legacy disposition.
+
+    fn identity_presenter(
+        root: &Path,
+        model_id: &str,
+        declared: Option<&str>,
+        files: &[(&str, &[u8])],
+        recorded_digest: Option<Option<String>>,
+    ) -> PathBuf {
+        let presenter = "tyler-welch";
+        let pdir = root.join("presenters").join(presenter);
+        fs::create_dir_all(&pdir).unwrap();
+        let artifact = pdir.join("consent-artifact.txt");
+        fs::write(&artifact, format!("fake consent statement for {presenter}")).unwrap();
+        let ahash = sha256_file_hex(&artifact).unwrap();
+        write_json(
+            &pdir.join("consent.json"),
+            &serde_json::json!({
+                "version": 1, "presenter_id": presenter, "display_name": presenter,
+                "consent_artifact_path": "consent-artifact.txt",
+                "artifact_sha256": ahash, "recorded_at": "2026-12-01T00:00:00Z",
+                "reviewed_by": "self", "scope": ["voice"], "status": "active",
+                "granted_at": "2026-12-01T00:00:00Z", "revoked_at": null,
+                "revoke_reason": null,
+                "audit_events": [{"event": "consent_granted", "at": "2026-12-01T00:00:00Z",
+                                  "by": "self", "detail": "fixture"}],
+            }),
+        );
+        for (name, data) in files {
+            let target = pdir.join(name);
+            fs::create_dir_all(target.parent().unwrap()).unwrap();
+            fs::write(&target, data).unwrap();
+        }
+        let mut enrollment = serde_json::json!({
+            "version": 1, "presenter_id": presenter,
+            "consent_receipt_version": 1, "consent_artifact_sha256": ahash,
+            "model_id": model_id, "model_version": "0.1.7",
+            "model_code_commit": "abc123", "weights_sha256": hex_64('a'),
+            "reference_audio_sha256": hex_64('b'),
+            "preprocessing_version": "chatterbox-prepare-conditionals-v1",
+            "speaker_embedding_path": declared,
+            "reference_clip_path": "reference.wav",
+            "created_at": "2026-12-01T00:00:00Z", "last_used_at": null,
+            "status": "active",
+        });
+        // recorded_digest: None = auto (digest of declared bytes when
+        // present); Some(None) = omit the field; Some(Some(d)) = exact.
+        match recorded_digest {
+            None => {
+                if let Some((_, data)) = files.iter().find(|(n, _)| Some(*n) == declared) {
+                    enrollment["speaker_embedding_sha256"] =
+                        serde_json::Value::String(sha256_hex(data));
+                }
+            }
+            Some(Some(d)) => {
+                enrollment["speaker_embedding_sha256"] = serde_json::Value::String(d);
+            }
+            Some(None) => {}
+        }
+        write_json(&pdir.join("enrollment.json"), &enrollment);
+        pdir
+    }
+
+    #[test]
+    fn fix872_consistent_chatterbox_enrollment_captures_real_digest() {
+        let root = temp_dir();
+        identity_presenter(&root, "chatterbox", Some("conditionals.pt"),
+                           &[("conditionals.pt", b"conds-v1")], None);
+        let snap = capture_authorization(&root, "tyler-welch").unwrap();
+        assert_eq!(snap["model_id"], "chatterbox");
+        assert_eq!(snap["speaker_embedding_sha256"], sha256_hex(b"conds-v1"));
+        let (status, why) = check_authorization(&root, "tyler-welch", &snap);
+        assert_eq!(status, AuthorizationStatus::Ok, "{why}");
+    }
+
+    #[test]
+    fn fix872_declared_artifact_other_than_conditionals_is_refused() {
+        let root = temp_dir();
+        identity_presenter(&root, "chatterbox", Some("other.json"),
+                           &[("other.json", b"declared-bytes"),
+                             ("conditionals.pt", b"consumed-bytes")], None);
+        let err = capture_authorization(&root, "tyler-welch").unwrap_err();
+        assert!(err.starts_with("enrollment_artifact_mismatch"), "{err}");
+    }
+
+    #[test]
+    fn fix872_absent_artifact_never_yields_null_digest_snapshot() {
+        let root = temp_dir();
+        identity_presenter(&root, "chatterbox", Some("conditionals.pt"), &[],
+                           Some(Some(sha256_hex(b"conds-v1"))));
+        let err = capture_authorization(&root, "tyler-welch").unwrap_err();
+        assert!(err.starts_with("enrollment_artifact_missing"), "{err}");
+    }
+
+    #[test]
+    fn fix872_missing_recorded_digest_is_refused_with_reenroll() {
+        let root = temp_dir();
+        identity_presenter(&root, "chatterbox", Some("conditionals.pt"),
+                           &[("conditionals.pt", b"conds-v1")], Some(None));
+        let err = capture_authorization(&root, "tyler-welch").unwrap_err();
+        assert!(err.starts_with("enrollment_artifact_digest_missing"), "{err}");
+        assert!(err.contains("re-enroll"), "{err}");
+    }
+
+    #[test]
+    fn fix872_swapped_artifact_bytes_are_refused_at_capture() {
+        let root = temp_dir();
+        identity_presenter(&root, "chatterbox", Some("conditionals.pt"),
+                           &[("conditionals.pt", b"someone-elses-conds")],
+                           Some(Some(sha256_hex(b"conds-v1"))));
+        let err = capture_authorization(&root, "tyler-welch").unwrap_err();
+        assert!(err.starts_with("enrollment_artifact_digest_mismatch"), "{err}");
+    }
+
+    #[test]
+    fn fix872_wrong_engine_enrollment_is_refused_with_reenroll() {
+        let root = temp_dir();
+        identity_presenter(&root, "openvoice-v2", Some("speaker_embedding.json"),
+                           &[("speaker_embedding.json", b"{\"se\": [0.1]}"),
+                             ("conditionals.pt", b"conds-v1")], None);
+        let err = capture_authorization(&root, "tyler-welch").unwrap_err();
+        assert!(err.starts_with("enrollment_wrong_engine"), "{err}");
+        assert!(err.contains("re-enroll"), "{err}");
+    }
+
+    #[test]
+    fn fix872_non_contained_or_absent_declared_path_is_refused() {
+        for declared in [Some("../outside.pt"), Some("sub/conditionals.pt"),
+                         Some(""), None] {
+            let root = temp_dir();
+            let outside = root.join("presenters").join("outside.pt");
+            fs::create_dir_all(outside.parent().unwrap()).unwrap();
+            fs::write(&outside, b"outside-bytes").unwrap();
+            identity_presenter(&root, "chatterbox", declared,
+                               &[("conditionals.pt", b"conds-v1")],
+                               Some(Some(sha256_hex(b"conds-v1"))));
+            let err = capture_authorization(&root, "tyler-welch").unwrap_err();
+            assert!(err.starts_with("enrollment_artifact_mismatch"),
+                    "declared {declared:?}: {err}");
+        }
+        // Absolute declared path (platform-shaped).
+        let root = temp_dir();
+        let outside = root.join("outside.pt");
+        fs::write(&outside, b"outside-bytes").unwrap();
+        identity_presenter(&root, "chatterbox",
+                           Some(outside.to_str().unwrap()),
+                           &[("conditionals.pt", b"conds-v1")],
+                           Some(Some(sha256_hex(b"conds-v1"))));
+        let err = capture_authorization(&root, "tyler-welch").unwrap_err();
+        assert!(err.starts_with("enrollment_artifact_mismatch"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fix872_symlinked_conditionals_escaping_presenter_dir_is_refused() {
+        let root = temp_dir();
+        let pdir = identity_presenter(&root, "chatterbox",
+                                      Some("conditionals.pt"), &[],
+                                      Some(Some(sha256_hex(b"outside-bytes"))));
+        let outside = root.join("outside-conditionals.pt");
+        fs::write(&outside, b"outside-bytes").unwrap();
+        std::os::unix::fs::symlink(&outside, pdir.join("conditionals.pt")).unwrap();
+        let err = capture_authorization(&root, "tyler-welch").unwrap_err();
+        assert!(err.starts_with("enrollment_artifact_mismatch"), "{err}");
+    }
+
+    #[test]
+    fn fix872_empty_artifact_is_refused() {
+        let root = temp_dir();
+        identity_presenter(&root, "chatterbox", Some("conditionals.pt"),
+                           &[("conditionals.pt", b"")],
+                           Some(Some(sha256_hex(b""))));
+        let err = capture_authorization(&root, "tyler-welch").unwrap_err();
+        assert!(err.starts_with("enrollment_artifact_missing"), "{err}");
+    }
+
+    #[test]
+    fn fix872_artifact_changed_between_binding_and_publication_refuses() {
+        let root = temp_dir();
+        let pdir = identity_presenter(&root, "chatterbox",
+                                      Some("conditionals.pt"),
+                                      &[("conditionals.pt", b"conds-v1")], None);
+        let snap = capture_authorization(&root, "tyler-welch").unwrap();
+        fs::write(pdir.join("conditionals.pt"), b"conds-v2-swapped").unwrap();
+        let (status, why) = check_authorization(&root, "tyler-welch", &snap);
+        assert_eq!(status, AuthorizationStatus::Mismatch, "{why}");
+        assert!(verify_authorization(&root, "tyler-welch", &snap).is_err());
+    }
+
+    #[test]
+    fn fix872_artifact_deleted_between_binding_and_publication_refuses() {
+        let root = temp_dir();
+        let pdir = identity_presenter(&root, "chatterbox",
+                                      Some("conditionals.pt"),
+                                      &[("conditionals.pt", b"conds-v1")], None);
+        let snap = capture_authorization(&root, "tyler-welch").unwrap();
+        fs::remove_file(pdir.join("conditionals.pt")).unwrap();
+        let (status, why) = check_authorization(&root, "tyler-welch", &snap);
+        assert_eq!(status, AuthorizationStatus::Unavailable, "{why}");
+        assert!(verify_authorization(&root, "tyler-welch", &snap).is_err());
     }
 }
