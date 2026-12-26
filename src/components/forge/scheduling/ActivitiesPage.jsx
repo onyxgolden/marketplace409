@@ -1,7 +1,8 @@
 "use client";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import Link from "next/link";
 import { usePersistedBoard } from "./usePersistedBoard";
+import { applyProgressRollback, createProgressPatchQueue } from "./progressPatchQueue";
 import {
   ACTIVITY_STATUS_LABELS, addDependency, deriveActivityStatus, remainingDurationWeeks, removeDependency, RELATIONSHIP_TYPES,
 } from "./schedulingBoardState";
@@ -418,15 +419,26 @@ export default function ActivitiesPage({ projectId }) {
   // which BUILD_CONTRACT.md's save-confirmation rule doesn't allow. Names the activity, never
   // its raw taskCode -- same "names not IDs" rule the delete modal already follows.
   const [progressSaveMessage, setProgressSaveMessage] = useState("");
-  // Per-activity PATCH sequencing (#892 fix-forward): at most one progress PATCH per
-  // taskCode is ever in flight, so rapid edits (percent input fires per keystroke)
-  // persist in edit order instead of racing -- two in-flight PATCHes can commit out
-  // of order and leave the older value persisted under the newer optimistic one.
-  // Edits made while a PATCH is in flight coalesce into one follow-up PATCH carrying
-  // the latest value per field. `confirmed` is the last server-acknowledged override
-  // per taskCode: a failed PATCH rolls back only its own fields, to confirmed values,
-  // and never touches a newer queued edit or a sibling field.
-  const progressPatchQueuesRef = useRef({});
+  // Per-activity PATCH sequencing (#894 fix-forward, shared mechanism in
+  // progressPatchQueue.js): at most one progress PATCH per taskCode in flight,
+  // edits persist in edit order, a failure rolls back only its own fields to
+  // last server-confirmed values, and "Saved" is claimed only once the queue
+  // drains with no failure -- never for a superseded intermediate state, and
+  // never over a failure that a later sibling success would otherwise hide.
+  const [progressPatchQueue] = useState(() => createProgressPatchQueue({
+    send: (taskCode, patch, meta) => fetch(`/api/forge/scheduling/${meta.projectId}/blocks/${encodeURIComponent(taskCode)}`, {
+      method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(patch),
+    }),
+    onFailure: (taskCode, rollback, { name }) => {
+      setProgressOverrides((current) => ({ ...current, [taskCode]: applyProgressRollback(current[taskCode], rollback) }));
+      setProgressSaveMessage(`Couldn't save ${name} -- try again`);
+    },
+    onDrained: (taskCode, { ok }, { name }) => {
+      if (!ok) return; // the failure message stands; Saved would be a lie
+      setProgressSaveMessage(`Saved ${name}`);
+      setTimeout(() => setProgressSaveMessage((current) => (current === `Saved ${name}` ? "" : current)), 1800);
+    },
+    }));
 
   // Column visibility is a per-project view preference (localStorage), not board data -- loaded
   // after mount so server-rendered markup and the first client render agree (both start from
@@ -441,46 +453,7 @@ export default function ActivitiesPage({ projectId }) {
   function updateBlockProgress(row, patch) {
     const taskCode = row.code;
     setProgressOverrides((current) => ({ ...current, [taskCode]: { ...current[taskCode], ...patch } }));
-    const queues = progressPatchQueuesRef.current;
-    if (!queues[taskCode]) queues[taskCode] = { inFlight: false, pending: null, confirmed: {} };
-    const queue = queues[taskCode];
-    queue.pending = { ...queue.pending, ...patch };
-    if (queue.inFlight) return;
-    queue.inFlight = true;
-    (async () => {
-      while (queue.pending) {
-        const sending = queue.pending;
-        queue.pending = null;
-        try {
-          const response = await fetch(`/api/forge/scheduling/${projectId}/blocks/${encodeURIComponent(taskCode)}`, {
-            method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(sending),
-          });
-          if (!response.ok) throw new Error("Unable to update progress");
-          queue.confirmed = { ...queue.confirmed, ...sending };
-          // Confirm in plain words only once the queue drains -- a "Saved" for a
-          // superseded intermediate value would claim more than the server holds.
-          if (!queue.pending) {
-            setProgressSaveMessage(`Saved ${row.name}`);
-            setTimeout(() => setProgressSaveMessage((current) => (current === `Saved ${row.name}` ? "" : current)), 1800);
-          }
-        } catch {
-          // Roll back only the failed fields that no newer queued edit supersedes,
-          // to their last confirmed values; queued edits and sibling fields stand.
-          const superseded = queue.pending || {};
-          setProgressOverrides((current) => {
-            const next = { ...current[taskCode] };
-            for (const field of Object.keys(sending)) {
-              if (field in superseded) continue;
-              if (field in queue.confirmed) next[field] = queue.confirmed[field];
-              else delete next[field];
-            }
-            return { ...current, [taskCode]: next };
-          });
-          setProgressSaveMessage(`Couldn't save ${row.name} -- try again`);
-        }
-      }
-      queue.inFlight = false;
-    })();
+    progressPatchQueue.enqueue(taskCode, patch, { name: row.name, projectId });
   }
 
   function toggleColumn(key) {

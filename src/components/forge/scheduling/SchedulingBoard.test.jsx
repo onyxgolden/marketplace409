@@ -1150,6 +1150,122 @@ describe("SchedulingBoard — phone compact view", () => {
     unmount(mounted);
   });
 
+  // #894 fix-forward: the drawer's progress PATCH path gets the same per-activity
+  // sequencing + field-scoped rollback as ActivitiesPage. Deferred transport holds
+  // PATCH responses and settles them out of order against the real save path.
+  function deferredPatchBoardFetch() {
+    const patches = [];
+    const loaded = loadedExampleBoard();
+    stubMatchMedia(true);
+    global.fetch = vi.fn((url, init) => {
+      if (url === "/api/forge/scheduling/resources") return jsonResponse({ success: true, resources: [] });
+      if (url === "/api/forge/scheduling/cost-accounts") return jsonResponse({ success: true, costAccounts: [] });
+      if (init?.method === "PUT") return jsonResponse({ success: true, boardRevision: 2 });
+      if (init?.method === "PATCH") {
+        return new Promise((resolve, reject) => {
+          patches.push({ url, body: JSON.parse(init.body), resolve, reject });
+        });
+      }
+      if (typeof url === "string" && url.startsWith("/api/forge/scheduling/")) return jsonResponse({ success: true, board: loaded, isOwner: true });
+      return new Promise(() => {});
+    });
+    return patches;
+  }
+  function setDateValue(input, value) {
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
+    act(() => {
+      setter.call(input, value);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  }
+  async function openDrawer(mounted) {
+    const block = mounted.container.querySelector('[data-block-id="b2"]');
+    act(() => { block.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
+    await flush();
+    expect(mounted.container.querySelector("[data-scheduling-drawer]")).toBeTruthy();
+  }
+  const settleBoardPatch = (patch, ok) =>
+    patch.resolve({ ok, status: ok ? 200 : 500, json: () => Promise.resolve({}) });
+
+  it("#894: a delayed actual-start failure in the drawer does not erase a successful actual-finish edit", async () => {
+    const patches = deferredPatchBoardFetch();
+    const mounted = mount(<SchedulingBoard projectId="schedule_project_1" />);
+    await flush();
+    await openDrawer(mounted);
+
+    setDateValue(mounted.container.querySelector("[data-scheduling-actual-start-input]"), "2026-09-01");
+    await flush();
+    setDateValue(mounted.container.querySelector("[data-scheduling-actual-finish-input]"), "2026-09-20");
+    await flush();
+
+    if (patches.length === 2) {
+      settleBoardPatch(patches[1], true);
+      await flush();
+      settleBoardPatch(patches[0], false);
+      await flush();
+    } else {
+      expect(patches).toHaveLength(1);
+      settleBoardPatch(patches[0], false);
+      await flush();
+      expect(patches).toHaveLength(2);
+      settleBoardPatch(patches[1], true);
+      await flush();
+    }
+
+    expect(mounted.container.querySelector("[data-scheduling-actual-finish-input]").value).toBe("2026-09-20");
+    expect(mounted.container.querySelector("[data-scheduling-actual-start-input]").value).toBe("");
+    expect(mounted.container.querySelector("[data-scheduling-progress-save-status]").textContent)
+      .toBe("Couldn't save Conceptual Design — try again");
+    unmount(mounted);
+  });
+
+  it("#894: same-field drawer date edits persist in edit order and Saved waits for the queue to drain", async () => {
+    const patches = deferredPatchBoardFetch();
+    const mounted = mount(<SchedulingBoard projectId="schedule_project_1" />);
+    await flush();
+    await openDrawer(mounted);
+
+    setDateValue(mounted.container.querySelector("[data-scheduling-actual-start-input]"), "2026-09-01");
+    await flush();
+    setDateValue(mounted.container.querySelector("[data-scheduling-actual-start-input]"), "2026-09-02");
+    await flush();
+
+    expect(patches).toHaveLength(1);
+    expect(patches[0].body).toEqual({ actualStart: "2026-09-01" });
+
+    settleBoardPatch(patches[0], true);
+    await flush();
+    expect(patches).toHaveLength(2);
+    expect(patches[1].body).toEqual({ actualStart: "2026-09-02" });
+    expect(mounted.container.querySelector("[data-scheduling-progress-save-status]")?.textContent || "")
+      .not.toBe("Saved Conceptual Design");
+
+    settleBoardPatch(patches[1], true);
+    await flush();
+    expect(mounted.container.querySelector("[data-scheduling-actual-start-input]").value).toBe("2026-09-02");
+    expect(mounted.container.querySelector("[data-scheduling-progress-save-status]").textContent)
+      .toBe("Saved Conceptual Design");
+    unmount(mounted);
+  });
+
+  it("#894: a rejected progress PATCH fetch rolls back only its field and reports the failure", async () => {
+    const patches = deferredPatchBoardFetch();
+    const mounted = mount(<SchedulingBoard projectId="schedule_project_1" />);
+    await flush();
+    await openDrawer(mounted);
+
+    setDateValue(mounted.container.querySelector("[data-scheduling-actual-start-input]"), "2026-09-01");
+    await flush();
+    expect(patches).toHaveLength(1);
+    patches[0].reject(new Error("network down"));
+    await flush();
+
+    expect(mounted.container.querySelector("[data-scheduling-actual-start-input]").value).toBe("");
+    expect(mounted.container.querySelector("[data-scheduling-progress-save-status]").textContent)
+      .toBe("Couldn't save Conceptual Design — try again");
+    unmount(mounted);
+  });
+
   it("keeps the desktop layout intact when the media query does not match", async () => {
     stubMatchMedia(false);
     mockBoardFetch([]);
