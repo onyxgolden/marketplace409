@@ -17,6 +17,7 @@ import {
   suggestSuccessors, todayISO, undoHistory, validateCustomChipDraft, visibleWeekIndices,
 } from "./schedulingBoardState";
 import { buildNextStartColumnLookup } from "./successorLookup";
+import { applyProgressRollback, createProgressPatchQueue } from "./progressPatchQueue";
 
 function isTypingTarget(el) {
   return !!el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT" || el.isContentEditable);
@@ -233,26 +234,32 @@ export default function SchedulingBoard({ projectId }) {
       return next;
     });
   }
-  // Optimistic: applied to progressOverrides immediately, PATCHed in the background. On failure
-  // the override is rolled back and a console error logged -- matching this API's established
-  // best-effort-with-logging philosophy for everything that isn't the board save itself.
-  // Returns whether the PATCH succeeded, so a caller (the drawer's own plain-words save
-  // confirmation on phone) can report it without re-deriving success from a side effect.
-  async function updateBlockProgress(taskCode, patch) {
-    const previous = progressOverrides[taskCode];
-    setProgressOverrides((current) => ({ ...current, [taskCode]: { ...current[taskCode], ...patch } }));
-    const response = await fetch(`/api/forge/scheduling/${projectId}/blocks/${encodeURIComponent(taskCode)}`, {
+  // Optimistic: applied to progressOverrides immediately, PATCHed in the background
+  // through the shared per-activity queue (progressPatchQueue.js, #894 fix-forward):
+  // at most one PATCH per taskCode in flight, edits persist in edit order, and a
+  // failure -- including a rejected fetch, which previously escaped uncaught and
+  // left the optimistic value standing -- rolls back only its own fields to last
+  // server-confirmed values, never a sibling edit that already succeeded.
+  // Returns a promise resolving when this activity's queue drains (true only if
+  // nothing in the drain failed), so a caller (the drawer's own plain-words save
+  // confirmation on phone) never claims "Saved" for a superseded state.
+  const [progressPatchQueue] = useState(() => createProgressPatchQueue({
+    send: (taskCode, patch, meta) => fetch(`/api/forge/scheduling/${meta.projectId}/blocks/${encodeURIComponent(taskCode)}`, {
       method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(patch),
-    });
-    if (!response.ok) {
+    }),
+    onConfirmed: (taskCode, patch, meta) => {
+      // Progress (percent complete / actual dates) feeds the drift report's
+      // completed-item exclusion and actual-date preference -- refresh the badge.
+      meta.onConfirmed?.();
+    },
+    onFailure: (taskCode, rollback) => {
       console.error("Unable to update progress for", taskCode);
-      setProgressOverrides((current) => ({ ...current, [taskCode]: previous }));
-      return false;
-    }
-    // Progress (percent complete / actual dates) feeds the drift report's
-    // completed-item exclusion and actual-date preference -- refresh the badge.
-    refreshDriftBadge();
-    return true;
+      setProgressOverrides((current) => ({ ...current, [taskCode]: applyProgressRollback(current[taskCode], rollback) }));
+    },
+    }));
+  function updateBlockProgress(taskCode, patch) {
+    setProgressOverrides((current) => ({ ...current, [taskCode]: { ...current[taskCode], ...patch } }));
+    return progressPatchQueue.enqueue(taskCode, patch, { projectId, onConfirmed: refreshDriftBadge });
   }
   const [showCriticalPath, setShowCriticalPath] = useState(false);
   // Baseline drift badge: read-only count of drifted activities (major count for
