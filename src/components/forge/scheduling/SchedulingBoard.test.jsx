@@ -608,7 +608,7 @@ describe("SchedulingBoard — phone compact view", () => {
   // edits still go through the board PUT above; percent-complete/actual-date edits are a
   // separate per-block PATCH -- see updateBlockProgress) so a test can assert a phone edit
   // actually reached the server, not just updated local state.
-  function mockBoardFetch(putCalls, boardOverrides = {}, patchCalls = [], { isOwner = true, patchOk = true } = {}) {
+  function mockBoardFetch(putCalls, boardOverrides = {}, patchCalls = [], { isOwner = true, patchOk = true, patchRejects = false } = {}) {
     const loaded = loadedExampleBoard(boardOverrides);
     global.fetch = vi.fn((url, init) => {
       if (url === "/api/forge/scheduling/resources") return jsonResponse({ success: true, resources: [] });
@@ -616,6 +616,7 @@ describe("SchedulingBoard — phone compact view", () => {
       if (init?.method === "PUT") { putCalls.push(url); return jsonResponse({ success: true, boardRevision: 2 }); }
       if (init?.method === "PATCH") {
         patchCalls.push({ url, body: init.body ? JSON.parse(init.body) : null });
+        if (patchRejects) return Promise.reject(new TypeError("Failed to fetch"));
         return patchOk ? jsonResponse({ success: true }) : Promise.resolve({ ok: false, json: () => Promise.resolve({}) });
       }
       if (typeof url === "string" && url.startsWith("/api/forge/scheduling/")) return jsonResponse({ success: true, board: loaded, isOwner });
@@ -813,6 +814,28 @@ describe("SchedulingBoard — phone compact view", () => {
     await flush();
     const status = mounted.container.querySelector("[data-scheduling-progress-save-status]");
     expect(status.textContent).toBe("Couldn't save Conceptual Design — try again");
+    unmount(mounted);
+  });
+
+  // #895 fix-forward: a rejected fetch (phone network loss) is not an HTTP
+  // non-OK -- it throws. Pre-fix it escaped updateBlockProgress uncaught:
+  // optimistic percent stood, reportProgressSave never ran, no status.
+  it("rolls back and reports plain-words failure when the progress PATCH fetch rejects on phone (#895)", async () => {
+    const patchCalls = [];
+    const mounted = await mountCompact([], { cpm: { byTaskCode: { A1070: { percentComplete: 40 } } } }, patchCalls, { patchRejects: true });
+    const block = mounted.container.querySelector('[data-block-id="b2"]');
+    act(() => { block.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
+    await flush();
+    const plusTen = [...mounted.container.querySelectorAll("button")].find((b) => b.getAttribute("aria-label") === "Increase percent complete");
+    await act(async () => { plusTen.dispatchEvent(new MouseEvent("click", { bubbles: true })); await Promise.resolve(); });
+    await flush();
+    expect(patchCalls).toHaveLength(1);
+    expect(patchCalls[0].body).toEqual({ percentComplete: 50 });
+    const status = mounted.container.querySelector("[data-scheduling-progress-save-status]");
+    expect(status.textContent).toBe("Couldn't save Conceptual Design — try again");
+    // Rolled back to the server-confirmed 40, not the optimistic 50.
+    expect(mounted.container.querySelector("[data-scheduling-percent-input]").value).toBe("40");
+    expect(mounted.container.querySelector('[data-block-id="b2"] [data-scheduling-progress-fill]').getAttribute("data-progress-percent")).toBe("40");
     unmount(mounted);
   });
 

@@ -241,12 +241,36 @@ export default function SchedulingBoard({ projectId }) {
   async function updateBlockProgress(taskCode, patch) {
     const previous = progressOverrides[taskCode];
     setProgressOverrides((current) => ({ ...current, [taskCode]: { ...current[taskCode], ...patch } }));
-    const response = await fetch(`/api/forge/scheduling/${projectId}/blocks/${encodeURIComponent(taskCode)}`, {
-      method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(patch),
+    // #895 fix-forward: a rejected fetch (phone network loss) throws instead of
+    // resolving non-OK. Catch it like the HTTP failure below -- roll back and
+    // return false so the drawer reports plain-words failure instead of the
+    // optimistic edit standing unacknowledged. Rollback is field-scoped: only
+    // fields still holding this patch's optimistic value revert, so a sibling
+    // edit that landed meanwhile is never erased. No silent retry: a transport
+    // failure is unconfirmed, and the status tells the user to try again.
+    const rollbackPatch = () => setProgressOverrides((current) => {
+      const override = { ...current[taskCode] };
+      for (const field of Object.keys(patch)) {
+        if (override[field] === patch[field]) {
+          if (previous && field in previous) override[field] = previous[field];
+          else delete override[field];
+        }
+      }
+      return { ...current, [taskCode]: override };
     });
+    let response;
+    try {
+      response = await fetch(`/api/forge/scheduling/${projectId}/blocks/${encodeURIComponent(taskCode)}`, {
+        method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(patch),
+      });
+    } catch (error) {
+      console.error("Unable to update progress for", taskCode, error);
+      rollbackPatch();
+      return false;
+    }
     if (!response.ok) {
       console.error("Unable to update progress for", taskCode);
-      setProgressOverrides((current) => ({ ...current, [taskCode]: previous }));
+      rollbackPatch();
       return false;
     }
     // Progress (percent complete / actual dates) feeds the drift report's
