@@ -192,6 +192,9 @@ describe("rate tables API", () => {
     const response = await listTables(request("GET"));
     expect(response.status).toBe(503);
     expect((await response.json()).notApplied).toBe(true);
+    const pgrst = makeClient(seed(), { selectError: { code: "PGRST205", message: "Could not find the table 'public.cost_rate_tables' in the schema cache" } });
+    auth(pgrst.client);
+    expect((await listTables(request("GET"))).status).toBe(503);
   });
 
   it("delete in use becomes plain 409; clean delete works", async () => {
@@ -404,5 +407,8 @@ describe("remaining work + projections API", () => {
     const response = await listRemaining(request("GET", undefined, "https://test/x"));
     expect(response.status).toBe(503);
     expect((await response.json()).notApplied).toBe(true);
+    const pgrst = makeClient(seed(), { selectError: { code: "PGRST205", message: "Could not find the table 'public.cost_remaining_work' in the schema cache" } });
+    auth(pgrst.client);
+    expect((await listRemaining(request("GET", undefined, "https://test/x"))).status).toBe(503);
   });
 });

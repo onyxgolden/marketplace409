@@ -4,6 +4,7 @@ import {
   ACTIVITY_TYPE_LABELS,
   validateActivityInput,
 } from "@/domains/crm/crm";
+import { isMissingTable } from "../../crmRouteShared";
 
 // PATCH edits an activity; { completed: true|false } alone is the task
 // complete/reopen action. Type changes re-pair the dates: becoming a task
@@ -12,7 +13,6 @@ import {
 // merged row is re-checked here and the DB checks enforce it again.
 
 const FK_VIOLATION = "23503";
-const MISSING_TABLE = "42P01";
 
 function notAppliedResponse() {
   return NextResponse.json(
@@ -47,7 +47,7 @@ export async function PATCH(request, { params }) {
         .eq("id", value[field])
         .maybeSingle();
       if (error) {
-        if (error.code === MISSING_TABLE) return notAppliedResponse();
+        if (isMissingTable(error)) return notAppliedResponse();
         throw error;
       }
       if (!data) return NextResponse.json({ error: message }, { status: 400 });
@@ -60,7 +60,7 @@ export async function PATCH(request, { params }) {
       .eq("owner_id", authenticated.effectiveOwnerId)
       .maybeSingle();
     if (currentError) {
-      if (currentError.code === MISSING_TABLE) return notAppliedResponse();
+      if (isMissingTable(currentError)) return notAppliedResponse();
       throw currentError;
     }
     if (!current) return NextResponse.json({ error: "Activity not found." }, { status: 404 });
@@ -115,7 +115,7 @@ export async function PATCH(request, { params }) {
         return NextResponse.json(
           { error: "That contact, company, or deal was not found." }, { status: 400 });
       }
-      if (error.code === MISSING_TABLE) return notAppliedResponse();
+      if (isMissingTable(error)) return notAppliedResponse();
       throw error;
     }
     if (!data) return NextResponse.json({ error: "Activity not found." }, { status: 404 });
@@ -150,7 +150,7 @@ export async function DELETE(request, { params }) {
       .select("id, type, subject")
       .maybeSingle();
     if (error) {
-      if (error.code === MISSING_TABLE) return notAppliedResponse();
+      if (isMissingTable(error)) return notAppliedResponse();
       throw error;
     }
     if (!data) return NextResponse.json({ error: "Activity not found." }, { status: 404 });

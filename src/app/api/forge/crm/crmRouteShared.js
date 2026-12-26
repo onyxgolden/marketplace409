@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { isMissingTableError } from "@/lib/supabase/isMissingTableError";
 
 // Shared plumbing for FORGE CRM routes (slice 4): not-applied handling,
 // tag assignment sync, and Rental linkage validation. Owner-scoped by
@@ -8,8 +9,22 @@ import { NextResponse } from "next/server";
 
 export const FK_VIOLATION = "23503";
 export const UNIQUE_VIOLATION = "23505";
-export const MISSING_TABLE = "42P01";
-export const MISSING_COLUMN = "42703";
+
+// PostgREST reports a missing table/column through its schema cache
+// (PGRST205/PGRST204), not the Postgres 42P01/42703 codes -- checking
+// only the Postgres codes turned every not-applied degradation into a
+// 500 in production (Dec 25: CRM applied, Cost not, so contacts died
+// on cost_rate_tables). isMissingTableError recognizes both table
+// shapes. CRM additionally treats a missing slice-4 linkage column
+// as not-applied, so the column check lives here, not in the shared
+// helper (which deliberately excludes missing columns).
+export function isMissingTable(error) {
+  return isMissingTableError(error);
+}
+
+export function isMissingColumn(error) {
+  return Boolean(error) && (error.code === "42703" || error.code === "PGRST204");
+}
 
 export function notAppliedResponse() {
   return NextResponse.json(
@@ -19,7 +34,7 @@ export function notAppliedResponse() {
 }
 
 export function isMissing(error) {
-  return error && (error.code === MISSING_TABLE || error.code === MISSING_COLUMN);
+  return isMissingTable(error) || isMissingColumn(error);
 }
 
 // Tags + links for the workspace, or null when the slice-4 migration is
@@ -147,7 +162,7 @@ const LINKAGE_COLUMNS = [
 export async function insertRecord(supabaseClient, table, row) {
   const { error } = await supabaseClient.from(table).insert(row);
   if (!error) return { ok: true };
-  if (error.code === MISSING_COLUMN) {
+  if (isMissingColumn(error)) {
     const hasLink = LINKAGE_COLUMNS.some((column) => row[column]);
     if (hasLink) return { response: notAppliedResponse() };
     const stripped = { ...row };
@@ -178,7 +193,7 @@ export async function updateRecord(supabaseClient, table, patch, recordId, owner
     .maybeSingle();
   const { data, error } = await run(patch);
   if (!error) return { ok: true, data };
-  if (error.code === MISSING_COLUMN) {
+  if (isMissingColumn(error)) {
     const hasLink = LINKAGE_COLUMNS.some((column) => patch[column]);
     if (hasLink) return { response: notAppliedResponse() };
     const stripped = { ...patch };

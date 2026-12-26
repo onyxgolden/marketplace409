@@ -117,6 +117,9 @@ describe("GET /api/forge/cost/commitments", () => {
     const response = await GET(request("GET"));
     expect(response.status).toBe(503);
     expect((await response.json()).notApplied).toBe(true);
+    const pgrst = makeClient(seed(), { selectError: { code: "PGRST205", message: "Could not find the table 'public.cost_commitments' in the schema cache" } });
+    auth(pgrst.client);
+    expect((await GET(request("GET"))).status).toBe(503);
   });
 });
 
@@ -162,6 +165,9 @@ describe("POST /api/forge/cost/commitments", () => {
     expect((await response.json()).error).toMatch(/does not add up/);
     const missing = makeClient(seed(), { insertError: { code: "42P01", message: "missing" } });
     auth(missing.client);
+    expect((await POST(request("POST", validBody))).status).toBe(503);
+    const pgrst = makeClient(seed(), { insertError: { code: "PGRST205", message: "Could not find the table 'public.cost_commitments' in the schema cache" } });
+    auth(pgrst.client);
     expect((await POST(request("POST", validBody))).status).toBe(503);
   });
 });

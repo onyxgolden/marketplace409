@@ -1,11 +1,11 @@
 import { NextResponse } from "next/server";
 import { createAuthenticatedForgeApplication } from "@/lib/supabase/createAuthenticatedForgeApplication";
 import { validateCostCodeInput, wouldCreateCycle } from "@/domains/cost-tracking/costCodes";
+import { isMissingTable } from "../../costRouteShared";
 
 const UNIQUE_VIOLATION = "23505";
 const FK_VIOLATION = "23503";
 const CHECK_VIOLATION = "23514";
-const MISSING_TABLE = "42P01";
 
 async function authenticatedContext() {
   return createAuthenticatedForgeApplication();
@@ -38,7 +38,7 @@ export async function PATCH(request, { params }) {
         .select("id, parent_id")
         .eq("owner_id", authenticated.effectiveOwnerId);
       if (rowsError) {
-        if (rowsError.code === MISSING_TABLE) return notAppliedResponse();
+        if (isMissingTable(rowsError)) return notAppliedResponse();
         throw rowsError;
       }
       if (!(rows || []).some((row) => row.id === value.parent_id)) {
@@ -73,7 +73,7 @@ export async function PATCH(request, { params }) {
           { status: 400 },
         );
       }
-      if (error.code === MISSING_TABLE) return notAppliedResponse();
+      if (isMissingTable(error)) return notAppliedResponse();
       throw error;
     }
     if (!data) return NextResponse.json({ error: "Cost code not found." }, { status: 404 });
@@ -100,7 +100,7 @@ export async function DELETE(request, { params }) {
       .eq("parent_id", codeId)
       .limit(1);
     if (childrenError) {
-      if (childrenError.code === MISSING_TABLE) return notAppliedResponse();
+      if (isMissingTable(childrenError)) return notAppliedResponse();
       throw childrenError;
     }
     if ((children || []).length > 0) {
@@ -124,7 +124,7 @@ export async function DELETE(request, { params }) {
           { status: 409 },
         );
       }
-      if (error.code === MISSING_TABLE) return notAppliedResponse();
+      if (isMissingTable(error)) return notAppliedResponse();
       throw error;
     }
     if (!data) return NextResponse.json({ error: "Cost code not found." }, { status: 404 });

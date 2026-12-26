@@ -6,13 +6,13 @@ import {
   closedAtForStage,
   validateDealInput,
 } from "@/domains/crm/crm";
+import { isMissingTable } from "../../crmRouteShared";
 
 // PATCH edits a deal; a stage-only PATCH is the board's stage move. Moving
 // stage resets probability to the new stage default unless the caller
 // supplies one, and stamps/clears closed_at for won/lost vs reopen.
 
 const FK_VIOLATION = "23503";
-const MISSING_TABLE = "42P01";
 
 function notAppliedResponse() {
   return NextResponse.json(
@@ -41,7 +41,7 @@ export async function PATCH(request, { params }) {
         .eq("id", value.company_id)
         .maybeSingle();
       if (companyError) {
-        if (companyError.code === MISSING_TABLE) return notAppliedResponse();
+        if (isMissingTable(companyError)) return notAppliedResponse();
         throw companyError;
       }
       if (!company) return NextResponse.json({ error: "That company was not found." }, { status: 400 });
@@ -54,7 +54,7 @@ export async function PATCH(request, { params }) {
         .eq("id", value.contact_id)
         .maybeSingle();
       if (contactError) {
-        if (contactError.code === MISSING_TABLE) return notAppliedResponse();
+        if (isMissingTable(contactError)) return notAppliedResponse();
         throw contactError;
       }
       if (!contact) return NextResponse.json({ error: "That contact was not found." }, { status: 400 });
@@ -70,7 +70,7 @@ export async function PATCH(request, { params }) {
         .eq("owner_id", authenticated.effectiveOwnerId)
         .maybeSingle();
       if (currentError) {
-        if (currentError.code === MISSING_TABLE) return notAppliedResponse();
+        if (isMissingTable(currentError)) return notAppliedResponse();
         throw currentError;
       }
       if (!current) return NextResponse.json({ error: "Deal not found." }, { status: 404 });
@@ -91,7 +91,7 @@ export async function PATCH(request, { params }) {
       if (error.code === FK_VIOLATION) {
         return NextResponse.json({ error: "That company or contact was not found." }, { status: 400 });
       }
-      if (error.code === MISSING_TABLE) return notAppliedResponse();
+      if (isMissingTable(error)) return notAppliedResponse();
       throw error;
     }
     if (!data) return NextResponse.json({ error: "Deal not found." }, { status: 404 });
@@ -122,7 +122,7 @@ export async function DELETE(request, { params }) {
       .select("id, title")
       .maybeSingle();
     if (error) {
-      if (error.code === MISSING_TABLE) return notAppliedResponse();
+      if (isMissingTable(error)) return notAppliedResponse();
       throw error;
     }
     if (!data) return NextResponse.json({ error: "Deal not found." }, { status: 404 });

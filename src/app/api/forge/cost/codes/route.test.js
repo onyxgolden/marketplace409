@@ -7,7 +7,7 @@ import { PATCH, DELETE } from "./[codeId]/route";
 // In-memory table double that honors the filters the routes actually use
 // (eq on owner_id/id/parent_id, order, limit, maybeSingle) so a route that
 // forgot the owner filter would visibly leak the other owner's rows here.
-function makeClient(rows, { insertError = null } = {}) {
+function makeClient(rows, { insertError = null, selectError = null } = {}) {
   const state = { rows: rows.map((row) => ({ ...row })), inserted: null, updated: null, deleted: null };
   function from() {
     const filters = [];
@@ -47,6 +47,8 @@ function makeClient(rows, { insertError = null } = {}) {
             state.rows.push({ ...payload });
             result = { data: null, error: null };
           }
+        } else if (selectError) {
+          result = { data: null, error: selectError };
         } else {
           let matched = state.rows.filter((row) => filters.every(([c, v]) => row[c] === v));
           if (limitCount !== null) matched = matched.slice(0, limitCount);
@@ -89,6 +91,18 @@ describe("GET /api/forge/cost/codes", () => {
     expect(response.status).toBe(200);
     const body = await response.json();
     expect(body.costCodes.map((entry) => [entry.code, entry.depth])).toEqual([["01", 0], ["01-100", 1]]);
+  });
+
+  it("503 notApplied when the table does not exist yet (42P01 and PGRST205)", async () => {
+    const pg = makeClient(seed(), { selectError: { code: "42P01", message: "missing" } });
+    auth(pg.client);
+    expect((await GET()).status).toBe(503);
+    // PostgREST schema-cache shape (production before Cost applies).
+    const pgrst = makeClient(seed(), { selectError: { code: "PGRST205", message: "Could not find the table 'public.cost_codes' in the schema cache" } });
+    auth(pgrst.client);
+    const response = await GET();
+    expect(response.status).toBe(503);
+    expect((await response.json()).notApplied).toBe(true);
   });
 });
 
