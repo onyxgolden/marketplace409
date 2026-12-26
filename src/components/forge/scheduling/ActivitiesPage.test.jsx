@@ -397,5 +397,160 @@ describe("ActivitiesPage", () => {
 
       expect(promptSpy).not.toHaveBeenCalled();
     });
+
+    // #894 fix-forward: actual-date edits share the progress PATCH path. Deferred
+    // transport holds PATCH responses and settles them out of order against the real
+    // save path -- the exact race the slice-4 verdict named.
+    function deferredPatchFetch(board) {
+      const patches = [];
+      global.fetch = vi.fn((url, init = {}) => {
+        const method = init.method || "GET";
+        if (method === "GET") return jsonResponse({ success: true, board, isOwner: true });
+        if (method === "PUT") return jsonResponse({ success: true, boardRevision: 1 });
+        if (method === "PATCH") {
+          return new Promise((resolve) => {
+            patches.push({ url, body: JSON.parse(init.body), resolve });
+          });
+        }
+        return jsonResponse({ success: true });
+      });
+      return patches;
+    }
+    const settlePatch = (patch, ok, status = ok ? 200 : 500) =>
+      patch.resolve({ ok, status, json: () => Promise.resolve({}) });
+
+    it("#894: a delayed actual-start failure does not erase a successful actual-finish edit", async () => {
+      const { board } = buildFixtureBoard();
+      const patches = deferredPatchFetch(board);
+      mounted = mount(<ActivitiesPage projectId="p1" />);
+      await flush();
+
+      const startInput = tableQuery(mounted.container, '[data-scheduling-activity-actual-start-input="A1010"]');
+      const finishInput = tableQuery(mounted.container, '[data-scheduling-activity-actual-finish-input="A1010"]');
+      await act(async () => { setInputValue(startInput, "2026-02-03"); });
+      await act(async () => { setInputValue(finishInput, "2026-02-10"); });
+
+      if (patches.length === 2) {
+        // Unsequenced: finish succeeds first, then the delayed start failure lands.
+        settlePatch(patches[1], true);
+        await flush();
+        settlePatch(patches[0], false);
+        await flush();
+      } else {
+        // Sequenced: start is in flight alone, finish queued behind it.
+        expect(patches).toHaveLength(1);
+        settlePatch(patches[0], false);
+        await flush();
+        expect(patches).toHaveLength(2);
+        settlePatch(patches[1], true);
+        await flush();
+      }
+
+      // The successful sibling edit stands; only the failed field rolls back, and
+      // the message stays honest about the failure instead of claiming Saved.
+      expect(tableQuery(mounted.container, '[data-scheduling-activity-actual-finish-input="A1010"]').value).toBe("2026-02-10");
+      expect(tableQuery(mounted.container, '[data-scheduling-activity-actual-start-input="A1010"]').value).toBe("");
+      expect(mounted.container.querySelector("[data-scheduling-progress-save-message]").textContent)
+        .toBe("Couldn't save Pour footings -- try again");
+    });
+
+    it("#894: same-field date edits persist in edit order and Saved waits for the queue to drain", async () => {
+      const { board } = buildFixtureBoard();
+      const patches = deferredPatchFetch(board);
+      mounted = mount(<ActivitiesPage projectId="p1" />);
+      await flush();
+
+      const startInput = tableQuery(mounted.container, '[data-scheduling-activity-actual-start-input="A1010"]');
+      await act(async () => { setInputValue(startInput, "2026-02-03"); });
+      await act(async () => { setInputValue(startInput, "2026-02-04"); });
+
+      // At most one PATCH in flight per row: the second edit queues, so it can
+      // never commit ahead of (and then be overwritten by) the first.
+      expect(patches).toHaveLength(1);
+      expect(patches[0].body).toEqual({ actualStart: "2026-02-03" });
+
+      settlePatch(patches[0], true);
+      await flush();
+      expect(patches).toHaveLength(2);
+      expect(patches[1].body).toEqual({ actualStart: "2026-02-04" });
+      // No Saved claim while a newer edit is still unacknowledged.
+      expect(mounted.container.querySelector("[data-scheduling-progress-save-message]")?.textContent || "")
+        .not.toBe("Saved Pour footings");
+
+      settlePatch(patches[1], true);
+      await flush();
+      expect(tableQuery(mounted.container, '[data-scheduling-activity-actual-start-input="A1010"]').value).toBe("2026-02-04");
+      expect(mounted.container.querySelector("[data-scheduling-progress-save-message]").textContent)
+        .toBe("Saved Pour footings");
+    });
+
+    it("#894: adding a row then editing its actual date before the row syncs (PATCH 404) still saves", async () => {
+      const { board } = buildFixtureBoard();
+      let synced = false;
+      const patchBodies = [];
+      global.fetch = vi.fn((url, init = {}) => {
+        const method = init.method || "GET";
+        if (method === "GET") return jsonResponse({ success: true, board, isOwner: true });
+        if (method === "PUT") { synced = true; return jsonResponse({ success: true, boardRevision: 1 }); }
+        if (method === "PATCH") {
+          patchBodies.push(JSON.parse(init.body));
+          // The relational row exists only after the board autosave syncs it.
+          return synced
+            ? jsonResponse({ success: true })
+            : Promise.resolve({ ok: false, status: 404, json: () => Promise.resolve({ error: "Block not found" }) });
+        }
+        return jsonResponse({ success: true });
+      });
+      mounted = mount(<ActivitiesPage projectId="p1" />);
+      await flush();
+
+      const wbsSelect = [...mounted.container.querySelectorAll("select")]
+        .find((s) => [...s.options].some((o) => o.textContent.includes("Phase 1")));
+      const phaseOption = [...wbsSelect.options].find((o) => o.textContent.includes("Phase 1"));
+      await act(async () => {
+        wbsSelect.value = phaseOption.value;
+        wbsSelect.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      const nameInput = mounted.container.querySelector('input[placeholder="e.g. Pour footings"]');
+      await act(async () => { setInputValue(nameInput, "New pour"); });
+      const addButton = [...mounted.container.querySelectorAll("button")].find((b) => b.textContent === "+ Add activity");
+      await act(async () => { click(addButton); });
+      await flush();
+      expect(tableActivityNames(mounted.container)).toContain("New pour");
+
+      // Edit the date immediately -- before the 500ms-debounced board autosave
+      // has created the schedule_blocks row, so the first PATCH 404s.
+      const startInput = tableQuery(mounted.container, '[data-scheduling-activity-actual-start-input="A1040"]');
+      expect(startInput).toBeTruthy();
+      await act(async () => { setInputValue(startInput, "2026-03-02"); });
+      await act(async () => { await new Promise((r) => setTimeout(r, 2000)); });
+      await flush();
+
+      expect(patchBodies.length).toBeGreaterThanOrEqual(2);
+      expect(tableQuery(mounted.container, '[data-scheduling-activity-actual-start-input="A1040"]').value).toBe("2026-03-02");
+      expect(mounted.container.querySelector("[data-scheduling-progress-save-message]").textContent)
+        .toBe("Saved New pour");
+    });
+
+    it("#894: after reload, actual dates, percent and derived status read back from the relational row", async () => {
+      const { board } = buildFixtureBoard();
+      const reloaded = {
+        ...board,
+        blocks: board.blocks.map((b) => (b.taskCode === "A1010"
+          ? { ...b, percentComplete: 100, actualStart: "2026-02-03", actualFinish: "2026-02-10" }
+          : b)),
+        cpm: { byTaskCode: { ...board.cpm.byTaskCode,
+          A1010: { ...board.cpm.byTaskCode.A1010, percentComplete: 100, actualStart: "2026-02-03", actualFinish: "2026-02-10" } } },
+      };
+      global.fetch = mockFetchFor(reloaded);
+      mounted = mount(<ActivitiesPage projectId="p1" />);
+      await flush();
+
+      expect(tableQuery(mounted.container, '[data-scheduling-activity-actual-start-input="A1010"]').value).toBe("2026-02-03");
+      expect(tableQuery(mounted.container, '[data-scheduling-activity-actual-finish-input="A1010"]').value).toBe("2026-02-10");
+      expect(tableQuery(mounted.container, '[data-scheduling-activity-percent-input="A1010"]').value).toBe("100");
+      expect(tableQuery(mounted.container, '[data-scheduling-activity-progress-status="A1010"]').textContent).toBe("Complete");
+      expect(tableQuery(mounted.container, '[data-scheduling-activity-remaining="A1010"]').textContent).toBe("0");
+    });
   });
 });
