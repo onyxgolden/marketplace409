@@ -270,6 +270,9 @@ describe("daily logs API", () => {
     const notApplied = await listLogs(request("GET"));
     expect(notApplied.status).toBe(503);
     expect((await notApplied.json()).notApplied).toBe(true);
+    const pgrst = makeClient(seed(), { selectError: { code: "PGRST205", message: "Could not find the table 'public.cost_daily_logs' in the schema cache" } });
+    auth(pgrst.client);
+    expect((await listLogs(request("GET"))).status).toBe(503);
   });
 });
 

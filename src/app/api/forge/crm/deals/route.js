@@ -9,12 +9,12 @@ import {
   validateDealInput,
   withDealLinks,
 } from "@/domains/crm/crm";
+import { isMissingTable } from "../crmRouteShared";
 
 // FORGE CRM slice 2 -- deals / pipeline (route /forge/crm). Same gate as
 // contacts/companies: auth + RLS, no appKey entitlement yet (standing flag).
 
 const FK_VIOLATION = "23503";
-const MISSING_TABLE = "42P01";
 
 function notAppliedResponse() {
   return NextResponse.json(
@@ -34,7 +34,7 @@ export async function GET(request) {
       .select("*")
       .eq("owner_id", authenticated.effectiveOwnerId);
     if (error) {
-      if (error.code === MISSING_TABLE) return notAppliedResponse();
+      if (isMissingTable(error)) return notAppliedResponse();
       throw error;
     }
     const { data: companies, error: companiesError } = await authenticated.supabaseClient
@@ -42,7 +42,7 @@ export async function GET(request) {
       .select("id, name")
       .eq("owner_id", authenticated.effectiveOwnerId);
     if (companiesError) {
-      if (companiesError.code === MISSING_TABLE) return notAppliedResponse();
+      if (isMissingTable(companiesError)) return notAppliedResponse();
       throw companiesError;
     }
     const { data: contacts, error: contactsError } = await authenticated.supabaseClient
@@ -50,7 +50,7 @@ export async function GET(request) {
       .select("id, first_name, last_name")
       .eq("owner_id", authenticated.effectiveOwnerId);
     if (contactsError) {
-      if (contactsError.code === MISSING_TABLE) return notAppliedResponse();
+      if (isMissingTable(contactsError)) return notAppliedResponse();
       throw contactsError;
     }
     const linked = withDealLinks(deals || [], companies || [], contacts || []);
@@ -83,7 +83,7 @@ export async function POST(request) {
         .eq("id", value.company_id)
         .maybeSingle();
       if (companyError) {
-        if (companyError.code === MISSING_TABLE) return notAppliedResponse();
+        if (isMissingTable(companyError)) return notAppliedResponse();
         throw companyError;
       }
       if (!company) return NextResponse.json({ error: "That company was not found." }, { status: 400 });
@@ -97,7 +97,7 @@ export async function POST(request) {
         .eq("id", value.contact_id)
         .maybeSingle();
       if (contactError) {
-        if (contactError.code === MISSING_TABLE) return notAppliedResponse();
+        if (isMissingTable(contactError)) return notAppliedResponse();
         throw contactError;
       }
       if (!contact) return NextResponse.json({ error: "That contact was not found." }, { status: 400 });
@@ -118,7 +118,7 @@ export async function POST(request) {
       if (error.code === FK_VIOLATION) {
         return NextResponse.json({ error: "That company or contact was not found." }, { status: 400 });
       }
-      if (error.code === MISSING_TABLE) return notAppliedResponse();
+      if (isMissingTable(error)) return notAppliedResponse();
       throw error;
     }
     const at = companyName ? ` with ${companyName}` : "";

@@ -211,6 +211,9 @@ describe("cost import preview/confirm", () => {
     const notApplied = await previewImport(upload(CSV, mapped()));
     expect(notApplied.status).toBe(503);
     expect((await notApplied.json()).notApplied).toBe(true);
+    const pgrst = makeClient(seed(), { selectError: { code: "PGRST205", message: "Could not find the table 'public.cost_import_batches' in the schema cache" } });
+    auth(pgrst.client);
+    expect((await previewImport(upload(CSV, mapped()))).status).toBe(503);
   });
 });
 

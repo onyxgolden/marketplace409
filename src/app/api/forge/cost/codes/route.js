@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { createAuthenticatedForgeApplication } from "@/lib/supabase/createAuthenticatedForgeApplication";
 import { flattenCostCodeTree, validateCostCodeInput } from "@/domains/cost-tracking/costCodes";
+import { isMissingTable } from "../costRouteShared";
 
 // FORGE Cost Tracking slice 1 -- cost code tree (route /forge/cost).
 // Owner-scoped by RLS (has_workspace_access); every query also filters by
@@ -11,7 +12,6 @@ import { flattenCostCodeTree, validateCostCodeInput } from "@/domains/cost-track
 
 const UNIQUE_VIOLATION = "23505";
 const FK_VIOLATION = "23503";
-const MISSING_TABLE = "42P01";
 
 async function authenticatedContext() {
   return createAuthenticatedForgeApplication();
@@ -35,7 +35,7 @@ export async function GET() {
       .order("sort_order")
       .order("code");
     if (error) {
-      if (error.code === MISSING_TABLE) return notAppliedResponse();
+      if (isMissingTable(error)) return notAppliedResponse();
       throw error;
     }
     return NextResponse.json({ success: true, costCodes: flattenCostCodeTree(data || []) });
@@ -61,7 +61,7 @@ export async function POST(request) {
         .eq("id", value.parent_id)
         .maybeSingle();
       if (parentError) {
-        if (parentError.code === MISSING_TABLE) return notAppliedResponse();
+        if (isMissingTable(parentError)) return notAppliedResponse();
         throw parentError;
       }
       if (!parent) return NextResponse.json({ error: "That parent cost code was not found." }, { status: 400 });
@@ -83,7 +83,7 @@ export async function POST(request) {
       if (error.code === FK_VIOLATION) {
         return NextResponse.json({ error: "That parent cost code was not found." }, { status: 400 });
       }
-      if (error.code === MISSING_TABLE) return notAppliedResponse();
+      if (isMissingTable(error)) return notAppliedResponse();
       throw error;
     }
     return NextResponse.json({ success: true, costCodeId: costCode.id, message: `Saved cost code ${value.code} — ${value.name}.` });

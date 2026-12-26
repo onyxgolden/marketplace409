@@ -8,6 +8,7 @@ import {
   validateActivityInput,
   withActivityLinks,
 } from "@/domains/crm/crm";
+import { isMissingTable } from "../crmRouteShared";
 
 // FORGE CRM slice 3 -- activities / tasks, one timeline (route /forge/crm).
 // Same gate as slices 1-2: auth + RLS, no appKey entitlement yet (standing
@@ -16,7 +17,6 @@ import {
 // contact/company/deal clears the link, history survives.
 
 const FK_VIOLATION = "23503";
-const MISSING_TABLE = "42P01";
 
 function notAppliedResponse() {
   return NextResponse.json(
@@ -31,7 +31,7 @@ async function loadRows(authenticated, table, columns) {
     .select(columns)
     .eq("owner_id", authenticated.effectiveOwnerId);
   if (error) {
-    if (error.code === MISSING_TABLE) return { missing: true, rows: [] };
+    if (isMissingTable(error)) return { missing: true, rows: [] };
     throw error;
   }
   return { missing: false, rows: data || [] };
@@ -101,7 +101,7 @@ export async function POST(request) {
         .eq("id", value[field])
         .maybeSingle();
       if (error) {
-        if (error.code === MISSING_TABLE) return notAppliedResponse();
+        if (isMissingTable(error)) return notAppliedResponse();
         throw error;
       }
       if (!data) return NextResponse.json({ error: message }, { status: 400 });
@@ -131,7 +131,7 @@ export async function POST(request) {
         return NextResponse.json(
           { error: "That contact, company, or deal was not found." }, { status: 400 });
       }
-      if (error.code === MISSING_TABLE) return notAppliedResponse();
+      if (isMissingTable(error)) return notAppliedResponse();
       throw error;
     }
     return NextResponse.json({

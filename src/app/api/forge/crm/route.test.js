@@ -31,7 +31,14 @@ function makeClient(
     tags = [], tagLinks = [], mappings = [], batches = [],
     tenants = [], vendors = [], contractors = [], rateTables = [],
   } = {},
-  { insertError = null, missingTables = [], missingLinkageColumns = false } = {},
+  {
+    insertError = null, missingTables = [], missingLinkageColumns = false,
+    // PostgREST reports a missing table as PGRST205 and a missing column
+    // as PGRST204 (schema cache), not the Postgres 42P01/42703 codes --
+    // regression tests pass those realistic shapes in here.
+    missingTableError = { code: "42P01" },
+    missingColumnError = { code: "42703" },
+  } = {},
 ) {
   const state = {
     crm_companies: companies.map((row) => ({ ...row })),
@@ -125,14 +132,14 @@ function makeClient(
       delete: vi.fn(() => { op = "delete"; return node; }),
       maybeSingle: vi.fn(async () => {
         if (missingTables.includes(table)) {
-          return { data: null, error: { code: "42P01" } };
+          return { data: null, error: missingTableError };
         }
         const rows = matched();
         if (op === "update") {
           if (!rows.length) return { data: null, error: null };
           if (missingLinkageColumns
             && LINKAGE_KEYS.some((key) => key in payload)) {
-            return { data: null, error: { code: "42703" } };
+            return { data: null, error: missingColumnError };
           }
           const violation = uniqueViolation(table, [{ ...rows[0], ...payload }]);
           if (violation) return { data: null, error: violation };
@@ -186,13 +193,13 @@ function makeClient(
       then: (resolve, reject) => {
         let result;
         if (missingTables.includes(table)) {
-          result = { data: null, error: { code: "42P01" } };
+          result = { data: null, error: missingTableError };
         } else if (op === "insert") {
           const rows = Array.isArray(payload) ? payload : [payload];
           if (insertError) result = { data: null, error: insertError };
           else if (missingLinkageColumns
             && rows.some((row) => LINKAGE_KEYS.some((key) => key in row))) {
-            result = { data: null, error: { code: "42703" } };
+            result = { data: null, error: missingColumnError };
           } else {
             const violation = uniqueViolation(table, rows);
             if (violation) result = { data: null, error: violation };
@@ -220,6 +227,19 @@ function makeClient(
   }
   return { client: { from: vi.fn(from) }, state };
 }
+
+// Realistic PostgREST schema-cache error shapes (production, Dec 25:
+// CRM applied, Cost not applied -> cost_rate_tables answered PGRST205).
+const PGRST205 = (table) => ({
+  code: "PGRST205",
+  message: `Could not find the table 'public.${table}' in the schema cache`,
+  details: null, hint: null,
+});
+const PGRST204 = {
+  code: "PGRST204",
+  message: "Could not find the 'rental_tenant_id' column of 'crm_contacts' in the schema cache",
+  details: null, hint: null,
+};
 
 const OWNER = "user_1";
 const seed = () => ({
@@ -354,6 +374,9 @@ describe("companies API", () => {
     const response = await postCompany(request("POST", { name: "X" }));
     expect(response.status).toBe(503);
     expect((await response.json()).notApplied).toBe(true);
+    const pgrst = makeClient(seed(), { insertError: PGRST205("crm_companies") });
+    auth(pgrst.client);
+    expect((await postCompany(request("POST", { name: "X" }))).status).toBe(503);
   });
 });
 
@@ -526,6 +549,9 @@ describe("deals API", () => {
     const response = await postDeal(request("POST", { title: "X" }));
     expect(response.status).toBe(503);
     expect((await response.json()).notApplied).toBe(true);
+    const pgrst = makeClient(seed(), { insertError: PGRST205("crm_deals") });
+    auth(pgrst.client);
+    expect((await postDeal(request("POST", { title: "X" }))).status).toBe(503);
   });
 });
 
@@ -698,6 +724,9 @@ describe("activities API (slice 3)", () => {
     const response = await postActivity(request("POST", { subject: "X" }));
     expect(response.status).toBe(503);
     expect((await response.json()).notApplied).toBe(true);
+    const pgrst = makeClient(seed(), { insertError: PGRST205("crm_activities") });
+    auth(pgrst.client);
+    expect((await postActivity(request("POST", { subject: "X" }))).status).toBe(503);
   });
 });
 
@@ -757,6 +786,13 @@ describe("tags API (slice 4)", () => {
   it("returns 503 not-applied when the tags table is missing", async () => {
     const { client } = makeClient(seed(), { missingTables: ["crm_tags", "crm_tag_links"] });
     auth(client);
+    expect((await getTags()).status).toBe(503);
+    expect((await postTag(request("POST", { name: "X" }))).status).toBe(503);
+    const pgrst = makeClient(seed(), {
+      missingTables: ["crm_tags", "crm_tag_links"],
+      missingTableError: PGRST205("crm_tags"),
+    });
+    auth(pgrst.client);
     expect((await getTags()).status).toBe(503);
     expect((await postTag(request("POST", { name: "X" }))).status).toBe(503);
   });
@@ -890,6 +926,64 @@ describe("linkage API (slice 4)", () => {
     expect(plain.status).toBe(200);
     expect(state.crm_contacts.find((c) => c.first_name === "Pat"))
       .not.toHaveProperty("rental_tenant_id");
+    const linked = await postContact(request("POST", {
+      firstName: "Kim", rentalTenantId: "tn_a",
+    }));
+    expect(linked.status).toBe(503);
+    expect(state.crm_contacts.find((c) => c.first_name === "Kim")).toBeUndefined();
+  });
+});
+
+describe("PostgREST missing-schema codes (PGRST205/PGRST204 regression)", () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  it("contacts/companies/link-options degrade when cost_rate_tables is missing (PGRST205)", async () => {
+    // Production shape Dec 25: CRM applied, Cost not applied, so
+    // fetchLinkOptions' cost_rate_tables query answers PGRST205. Lists
+    // must still load (cost names simply empty), never 500.
+    const { client } = makeClient(seed(), {
+      missingTables: ["cost_rate_tables"],
+      missingTableError: PGRST205("cost_rate_tables"),
+    });
+    auth(client);
+    const contacts = await getContacts(request("GET"));
+    expect(contacts.status).toBe(200);
+    expect((await contacts.json()).contacts).toHaveLength(2);
+    const companies = await getCompanies(request("GET"));
+    expect(companies.status).toBe(200);
+    expect((await companies.json()).companies).toHaveLength(1);
+    const options = await getLinkOptions();
+    expect(options.status).toBe(200);
+    const body = await options.json();
+    expect(body.costCompanyNames).toEqual([]);
+    expect(body.tenants).toHaveLength(1);
+  });
+
+  it("contacts GET 503s (not 500) when crm_contacts itself is missing (PGRST205)", async () => {
+    const { client } = makeClient(seed(), {
+      missingTables: ["crm_contacts"],
+      missingTableError: PGRST205("crm_contacts"),
+    });
+    auth(client);
+    const response = await getContacts(request("GET"));
+    expect(response.status).toBe(503);
+    expect((await response.json()).notApplied).toBe(true);
+  });
+
+  it("pre-slice-4 linkage columns as PGRST204: plain saves work, real links 503", async () => {
+    const { client, state } = makeClient(seed(), {
+      missingLinkageColumns: true, missingColumnError: PGRST204,
+    });
+    auth(client);
+    const plain = await postContact(request("POST", {
+      firstName: "Pat", rentalTenantId: null,
+    }));
+    expect(plain.status).toBe(200);
+    const patched = await patchContact(request("PATCH", {
+      title: "CPA", rentalTenantId: null,
+    }), { params: Promise.resolve({ contactId: "ct_a" }) });
+    expect(patched.status).toBe(200);
+    expect(state.crm_contacts[0].title).toBe("CPA");
     const linked = await postContact(request("POST", {
       firstName: "Kim", rentalTenantId: "tn_a",
     }));

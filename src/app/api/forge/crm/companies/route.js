@@ -13,6 +13,7 @@ import {
   fetchLinkOptions,
   fetchTagsAndLinks,
   insertRecord,
+  isMissingTable,
   syncTagAssignments,
   validateLinkTargets,
 } from "../crmRouteShared";
@@ -25,7 +26,6 @@ import {
 // subscription-gated). Auth + RLS is the gate until the entitlement slice
 // lands (flagged in docs/crm/).
 
-const MISSING_TABLE = "42P01";
 
 function notAppliedResponse() {
   return NextResponse.json(
@@ -52,7 +52,7 @@ export async function GET(request) {
       .eq("owner_id", authenticated.effectiveOwnerId)
       .order("name");
     if (error) {
-      if (error.code === MISSING_TABLE) return notAppliedResponse();
+      if (isMissingTable(error)) return notAppliedResponse();
       throw error;
     }
     const { data: contacts, error: contactsError } = await authenticated.supabaseClient
@@ -60,7 +60,7 @@ export async function GET(request) {
       .select("id, company_id")
       .eq("owner_id", authenticated.effectiveOwnerId);
     if (contactsError) {
-      if (contactsError.code === MISSING_TABLE) return notAppliedResponse();
+      if (isMissingTable(contactsError)) return notAppliedResponse();
       throw contactsError;
     }
     // Slice 3: last contacted (latest call/email/meeting); a not-yet-applied
@@ -71,7 +71,7 @@ export async function GET(request) {
       .select("company_id, type, occurred_at")
       .eq("owner_id", authenticated.effectiveOwnerId);
     if (activitiesError) {
-      if (activitiesError.code !== MISSING_TABLE) throw activitiesError;
+      if (!isMissingTable(activitiesError)) throw activitiesError;
     } else {
       lastContacted = lastContactedBy(activities || [], "company_id");
     }

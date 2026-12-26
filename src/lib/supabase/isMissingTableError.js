@@ -8,9 +8,10 @@
 // does not exist") is a real schema-drift bug, not a missing
 // migration, and must keep reaching the ordinary 500 path — as must
 // authorization (42501), syntax (42601), connectivity, and
-// constraint failures. Callers: field verifications (FV-1) and bank
-// reconciliation; the other per-module copies predate this helper
-// and stay untouched.
+// constraint failures. Callers: field verifications (FV-1), bank
+// reconciliation, and the CRM/Cost route-shared helpers (adopted
+// Dec 25 after PGRST205 turned their not-applied 503s into 500s);
+// the other per-module copies predate this helper and stay untouched.
 export function isMissingTableError(error) {
   const text = `${error?.code || ""} ${error?.message || ""}`;
   return /42P01|PGRST205|relation .* does not exist|Could not find the table/i.test(text);

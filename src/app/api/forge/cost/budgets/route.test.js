@@ -140,6 +140,9 @@ describe("GET /api/forge/cost/budgets", () => {
     const response = await GET(request("GET"));
     expect(response.status).toBe(503);
     expect((await response.json()).notApplied).toBe(true);
+    const pgrst = makeClient(seed(), { selectError: { code: "PGRST205", message: "Could not find the table 'public.cost_budget_lines' in the schema cache" } });
+    auth(pgrst.client);
+    expect((await GET(request("GET"))).status).toBe(503);
   });
 });
 

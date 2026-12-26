@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { createAuthenticatedForgeApplication } from "@/lib/supabase/createAuthenticatedForgeApplication";
 import { validateCompanyInput } from "@/domains/crm/crm";
 import {
-  MISSING_TABLE,
+  isMissingTable,
   notAppliedResponse,
   syncTagAssignments,
   updateRecord,
@@ -44,7 +44,7 @@ export async function PATCH(request, { params }) {
         .eq("owner_id", authenticated.effectiveOwnerId)
         .maybeSingle();
       if (existingError) {
-        if (existingError.code === MISSING_TABLE) return notAppliedResponse();
+        if (isMissingTable(existingError)) return notAppliedResponse();
         throw existingError;
       }
       if (!existing) return NextResponse.json({ error: "Company not found." }, { status: 404 });
@@ -75,7 +75,7 @@ export async function DELETE(request, { params }) {
       .eq("owner_id", authenticated.effectiveOwnerId)
       .eq("company_id", companyId);
     if (contactsError) {
-      if (contactsError.code === MISSING_TABLE) return notAppliedResponse();
+      if (isMissingTable(contactsError)) return notAppliedResponse();
       throw contactsError;
     }
     const contactCount = (contacts || []).length;
@@ -88,7 +88,7 @@ export async function DELETE(request, { params }) {
       .select("id, name")
       .maybeSingle();
     if (error) {
-      if (error.code === MISSING_TABLE) return notAppliedResponse();
+      if (isMissingTable(error)) return notAppliedResponse();
       throw error;
     }
     if (!data) return NextResponse.json({ error: "Company not found." }, { status: 404 });

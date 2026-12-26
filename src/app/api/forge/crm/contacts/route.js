@@ -11,7 +11,7 @@ import {
   withTags,
 } from "@/domains/crm/crm";
 import {
-  MISSING_TABLE,
+  isMissingTable,
   fetchLinkOptions,
   fetchTagsAndLinks,
   insertRecord,
@@ -39,7 +39,7 @@ export async function GET(request) {
       .select("*")
       .eq("owner_id", authenticated.effectiveOwnerId);
     if (error) {
-      if (error.code === MISSING_TABLE) return notAppliedResponse();
+      if (isMissingTable(error)) return notAppliedResponse();
       throw error;
     }
     const { data: companies, error: companiesError } = await authenticated.supabaseClient
@@ -47,7 +47,7 @@ export async function GET(request) {
       .select("id, name")
       .eq("owner_id", authenticated.effectiveOwnerId);
     if (companiesError) {
-      if (companiesError.code === MISSING_TABLE) return notAppliedResponse();
+      if (isMissingTable(companiesError)) return notAppliedResponse();
       throw companiesError;
     }
     // Slice 3: last contacted (latest call/email/meeting). If the
@@ -59,7 +59,7 @@ export async function GET(request) {
       .select("contact_id, type, occurred_at")
       .eq("owner_id", authenticated.effectiveOwnerId);
     if (activitiesError) {
-      if (activitiesError.code !== MISSING_TABLE) throw activitiesError;
+      if (!isMissingTable(activitiesError)) throw activitiesError;
     } else {
       lastContacted = lastContactedBy(activities || [], "contact_id");
     }
@@ -109,7 +109,7 @@ export async function POST(request) {
         .eq("id", value.company_id)
         .maybeSingle();
       if (companyError) {
-        if (companyError.code === MISSING_TABLE) return notAppliedResponse();
+        if (isMissingTable(companyError)) return notAppliedResponse();
         throw companyError;
       }
       if (!company) return NextResponse.json({ error: "That company was not found." }, { status: 400 });

@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { createAuthenticatedForgeApplication } from "@/lib/supabase/createAuthenticatedForgeApplication";
+import { isMissingTableError } from "@/lib/supabase/isMissingTableError";
 
 // Shared plumbing for Cost Tracking transaction/budget routes. Same rules as
 // the cost-code routes: auth via createAuthenticatedForgeApplication, every
@@ -10,7 +11,6 @@ import { createAuthenticatedForgeApplication } from "@/lib/supabase/createAuthen
 export const UNIQUE_VIOLATION = "23505";
 export const FK_VIOLATION = "23503";
 export const CHECK_VIOLATION = "23514";
-export const MISSING_TABLE = "42P01";
 
 export async function authenticatedContext() {
   return createAuthenticatedForgeApplication();
@@ -23,8 +23,13 @@ export function notAppliedResponse() {
   );
 }
 
+// PostgREST reports a missing table through its schema cache
+// (PGRST205), not the Postgres 42P01 code -- checking only 42P01
+// turned the designed not-applied 503 into a 500 in production
+// (Dec 25). isMissingTableError recognizes both shapes. Missing
+// columns stay a 500 here (no column degradation in Cost).
 export function isMissingTable(error) {
-  return error && error.code === MISSING_TABLE;
+  return isMissingTableError(error);
 }
 
 // Verify each referenced record exists in this workspace before writing, so
