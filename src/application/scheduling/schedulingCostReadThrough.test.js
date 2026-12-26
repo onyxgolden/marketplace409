@@ -110,6 +110,7 @@ describe("getProjectCostReadThrough", () => {
         chain({ data: titleRows, error: null }), // package titles
         chain({ data: { id: "pkg_struct", status: "in_progress" }, error: null }), // requirePackage(pkg_struct)
         chain({ data: { id: "pkg_mep", status: "in_progress" }, error: null }), // requirePackage(pkg_mep)
+        chain({ data: assignmentsRows, error: null }), // allocation domain: all links for these packages (#896)
       ],
       [
         { data: estimateSnapshot({ currentCents: 250001, approvedChangeOrderCents: null }), error: null },
@@ -159,6 +160,7 @@ describe("getProjectCostReadThrough", () => {
         chain({ data: [{ id: "a1", block_id: "blk_1", work_package_id: "pkg_struct", created_at: "t0", updated_at: "t0" }], error: null }),
         chain({ data: [{ id: "pkg_struct", title: "Structural Package" }], error: null }),
         chain({ data: { id: "pkg_struct", status: "draft" }, error: null }),
+        chain({ data: [{ id: "a1", block_id: "blk_1", work_package_id: "pkg_struct", created_at: "t0", updated_at: "t0" }], error: null }), // allocation domain (#896)
       ],
       [{ data: estimateSnapshot({ currentCents: null, approvedChangeOrderCents: null }), error: null }],
     );
@@ -229,5 +231,87 @@ describe("unassignBlock", () => {
     const db = mockDb([chain({ data: null, error: { code: "42P01", message: "relation does not exist" } })]);
     const result = await unassignBlock(db, { ownerId: OWNER, blockId: "blk_1" });
     expect(result.httpStatus).toBe(503);
+  });
+});
+
+describe("cross-project package allocation (#896 fix-forward)", () => {
+  // Real filtering fake: eq/in actually filter the seeded rows, so the two
+  // getProjectCostReadThrough calls below see exactly what production queries
+  // would return for each project. Package total comes from the REAL
+  // getChangeOrderSummary over the rpc snapshot ($100.01 control estimate).
+  function filteringDb({ assignments, packages, snapshotCents }) {
+    const tables = {
+      schedule_work_package_assignments: assignments,
+      forge_work_packages: packages,
+    };
+    return {
+      from(table) {
+        let rows = [...(tables[table] ?? [])];
+        const node = {
+          select: () => node,
+          order: () => node,
+          eq: (col, val) => { rows = rows.filter((r) => r[col] === val); return node; },
+          in: (col, vals) => { rows = rows.filter((r) => vals.includes(r[col])); return node; },
+          maybeSingle: async () => ({ data: rows[0] ?? null, error: null }),
+          single: async () => ({ data: rows[0] ?? null, error: null }),
+          then: (resolve) => resolve({ data: rows, error: null }),
+        };
+        return node;
+      },
+      rpc: async () => ({
+        data: estimateSnapshot({ currentCents: snapshotCents, approvedChangeOrderCents: null }),
+        error: null,
+      }),
+    };
+  }
+
+  const SHARED_ASSIGNMENTS = [
+    { id: "a_a", owner_id: OWNER, block_id: "blk_a1", work_package_id: "pkg_shared", created_at: "t0", updated_at: "t0" },
+    { id: "a_b", owner_id: OWNER, block_id: "blk_b1", work_package_id: "pkg_shared", created_at: "t0", updated_at: "t0" },
+    // Same package, different owner: must never enter this owner's allocation domain.
+    { id: "a_x", owner_id: "owner_2", block_id: "blk_x1", work_package_id: "pkg_shared", created_at: "t0", updated_at: "t0" },
+  ];
+  const SHARED_PACKAGES = [{ id: "pkg_shared", owner_id: OWNER, title: "Shared Package", status: "in_progress" }];
+  const projectBlocks = (id) => [{
+    id, task_code: "A1000", label: `Activity ${id}`, wbs_node_id: null,
+    start_date: "2026-03-01", duration_days: 10,
+  }];
+
+  it("one $100.01 package linked in two schedules totals $100.01 across both, never $100.01 each", async () => {
+    const db = filteringDb({ assignments: SHARED_ASSIGNMENTS, packages: SHARED_PACKAGES, snapshotCents: 10001 });
+    const projectA = await getProjectCostReadThrough(db, { ownerId: OWNER, blocks: projectBlocks("blk_a1"), wbsNodes: [] });
+    const projectB = await getProjectCostReadThrough(db, { ownerId: OWNER, blocks: projectBlocks("blk_b1"), wbsNodes: [] });
+
+    // Exact split, deterministic from either side: blk_a1 sorts first, gets the odd cent.
+    expect(projectA.result.projectTotalCents).toBe(5001);
+    expect(projectB.result.projectTotalCents).toBe(5000);
+    expect(projectA.result.projectTotalCents + projectB.result.projectTotalCents).toBe(10001);
+
+    // The split is explicit, not silent: each side names the package total,
+    // the allocation domain size, and the cents allocated outside this project.
+    for (const [project, ownCents, outsideCents] of [[projectA, 5001, 5000], [projectB, 5000, 5001]]) {
+      const allocation = project.result.packageAllocations.find((row) => row.workPackageId === "pkg_shared");
+      expect(allocation.packageTotalCents).toBe(10001);
+      expect(allocation.linkedBlockCount).toBe(2);
+      expect(allocation.thisProjectCents).toBe(ownCents);
+      expect(allocation.outsideProjectCents).toBe(outsideCents);
+      const activity = project.result.byActivity[0];
+      expect(activity.packageTotalCents).toBe(10001);
+      expect(activity.packageLinkedBlockCount).toBe(2);
+    }
+  });
+
+  it("known linked cost with no start date lands in an explicit unphased bucket, distinct from unavailable", async () => {
+    const db = filteringDb({
+      assignments: [SHARED_ASSIGNMENTS[0]],
+      packages: SHARED_PACKAGES,
+      snapshotCents: 10001,
+    });
+    const undated = [{ ...projectBlocks("blk_a1")[0], start_date: null }];
+    const project = await getProjectCostReadThrough(db, { ownerId: OWNER, blocks: undated, wbsNodes: [] });
+    expect(project.result.projectTotalCents).toBe(10001);
+    expect(project.result.monthlyCurve).toEqual([]);
+    expect(project.result.unphasedCents).toBe(10001);
+    expect(project.result.incomplete).toBe(false);
   });
 });

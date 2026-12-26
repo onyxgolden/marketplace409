@@ -118,10 +118,29 @@ export async function getProjectCostReadThrough(db, { ownerId, blocks, wbsNodes 
     }
   }
 
+  // Allocation domain (#896 fix-forward): every owner-scoped link for these
+  // packages, across ALL schedules -- not just this project's blocks. Without
+  // this, a package linked in two schedules was split over only the current
+  // project's links and counted at full value in each. Owner scope is the
+  // authorization boundary: another owner's links never enter the split.
+  let allocationAssignments = assignments;
+  if (packageIds.length > 0) {
+    const { data: allRows, error: allError } = await db
+      .from(ASSIGNMENTS_TABLE)
+      .select("id, block_id, work_package_id, created_at, updated_at")
+      .eq("owner_id", ownerId)
+      .in("work_package_id", packageIds);
+    if (allError) throw allError;
+    allocationAssignments = (allRows ?? []).map(toCamelAssignment);
+  }
+
   const result = computeCostReadThrough({
     blocks: blocks.map(toCamelBlock),
     wbsNodes: wbsNodes.map(toCamelWbsNode),
     assignments: assignments.map((assignment) => ({ blockId: assignment.blockId, workPackageId: assignment.workPackageId })),
+    allocationAssignments: allocationAssignments.map((assignment) => ({
+      blockId: assignment.blockId, workPackageId: assignment.workPackageId,
+    })),
     packagesById,
   });
 
