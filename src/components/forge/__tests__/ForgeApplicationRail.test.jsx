@@ -211,6 +211,11 @@ describe(
         expect(markup).toContain(
           'data-expanded="false"',
         );
+        // Live-check Dec 27: expanded sticky h-screen aside had
+        // overflow visible, so entries below the fold were unreachable.
+        expect(markup).toContain(
+          "overflow-y-auto overscroll-contain",
+        );
         expect(markup).toContain(
           "Open Forge navigation",
         );
