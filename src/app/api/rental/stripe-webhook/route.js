@@ -7,6 +7,8 @@ import { isWebhookEventAlreadySettled, webhookLivemodeMatchesServerMode } from "
 import { queueOwnerPaymentNotificationForWebhookEvent } from "@/application/rental/queueOwnerPaymentNotification";
 import { queuePaymentReceiptNotificationForWebhookEvent } from "@/application/private-financing/queuePaymentReceiptNotification";
 import { queueTenantPaymentReceiptForWebhookEvent } from "@/application/rental/queueTenantPaymentReceipt";
+import { queuePaymentFailedNotification } from "@/application/notifications/queuePaymentFailedNotification";
+import { createResendRentalEmailProvider } from "@/infrastructure/notifications/ResendRentalEmailProvider";
 import { projectStripePayment, projectStripeFeeCredit, projectStripeRefund } from "@/domains/private-financing/stripePaymentProjection";
 
 export const runtime = "nodejs";
@@ -257,6 +259,31 @@ export async function POST(request) {
       // depth.
       if (!processedPrivateFinancing) {
         await queueOwnerPaymentNotificationForWebhookEvent(supabase, normalized, provider.mode);
+      }
+      // FORGE Notifications first trigger (Novu slice 2): a rental
+      // payment failure also lands in the notifications inbox + email
+      // for owner subscribers. Never throws, deduped by provider event
+      // id, and a no-op until the notifications migrations are applied
+      // AND FORGE_NOTIFICATIONS_EMAIL_ENABLED=true -- no production
+      // behavior change from this wiring alone.
+      if (
+        !processedPrivateFinancing
+        && normalized.eventType === "payment_intent.payment_failed"
+        && !normalized.paymentId?.startsWith("reservation_payment_")
+      ) {
+        let emailProvider = null;
+        try {
+          emailProvider = createResendRentalEmailProvider();
+        } catch {
+          emailProvider = null;
+        }
+        await queuePaymentFailedNotification(supabase, {
+          ownerId: landlordAccount.owner_id,
+          providerEventId: normalized.providerEventId,
+          amountCents: normalized.amountCents,
+          failureCode: normalized.failureCode,
+          provider: emailProvider,
+        });
       }
       // Personal-loan payment receipts: queue AFTER the projection succeeds,
       // only for succeeded borrower payments. The helper owns the payment

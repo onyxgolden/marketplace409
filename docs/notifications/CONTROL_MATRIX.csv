@@ -1,0 +1,16 @@
+control,screen,api,rule
+Inbox list,Inbox,GET /api/forge/notifications,owner-scoped; unread first then newest; unreadCount is whole inbox
+Search/filter inbox,Inbox,GET ?q=&category=&unread=1,title/body/category/subscriber substring; category enum; unread-only
+Add notification,New notification form,POST /api/forge/notifications,title required; category enum; subscriber own workspace; link path starts with /
+Delivery planning,New notification form,POST {channels},in-app always; email/sms/push only when requested; queued log-only or suppressed by preference; no real sends
+Mark read/unread,Inbox row,PATCH /api/forge/notifications/[notificationId] {read},read_at stamps/clears; owner-scoped; 404 other owner
+Edit notification,Inbox row + form,PATCH /api/forge/notifications/[notificationId],title/body/category/link/subscriber editable; subscriber validated
+Delete notification,Inbox row,DELETE /api/forge/notifications/[notificationId],delivery log cascades; plain-words confirmation
+Add subscriber,Subscribers,POST /api/forge/notifications/subscribers,name required; kind enum; email format when present
+Edit subscriber,Subscribers,PATCH /api/forge/notifications/subscribers/[subscriberId],owner-scoped; 404 other owner
+Delete subscriber,Subscribers,DELETE /api/forge/notifications/subscribers/[subscriberId],notifications kept unassigned with count stated; preferences removed
+List subscribers,Subscribers,GET /api/forge/notifications/subscribers,sorted by name; notification + unread counts; ?q= search
+View preferences,Channel preferences,GET /api/forge/notifications/preferences?subscriberId=,effective category x channel matrix; default-on; explicit marks overrides
+Toggle preference,Channel preferences matrix,PUT /api/forge/notifications/preferences,upsert one category/channel; unique per subscriber; plain-words on/off
+Delivery log,Delivery log,GET /api/forge/notifications/deliveries,newest first; titles joined; ?notificationId= and ?status= filters
+Not applied,whole screen,all routes 503,plain-words banner until migration 20261225130000 is applied on Jason's word

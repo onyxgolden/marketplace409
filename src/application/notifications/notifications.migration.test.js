@@ -1,0 +1,330 @@
+// FORGE Notifications slice 1 -- migration proof against real
+// PostgreSQL (PGlite). Applies the SHIPPED migration SQL read from disk
+// and proves:
+//   - shape: subscriber, notification (optionally for a subscriber),
+//     preference override, delivery log row; kind/category/channel/
+//     status enums, blank names/titles, bad email, non-path link refused;
+//   - composite FKs: notification/preference cannot point at another
+//     owner's subscriber, delivery cannot point at another owner's
+//     notification, even on a direct write;
+//   - delete rules: deleting a subscriber keeps notifications with
+//     subscriber_id null and removes preferences; deleting a
+//     notification removes its delivery log;
+//   - preference uniqueness: one row per subscriber/category/channel;
+//   - RLS: owner sees own rows, co-owner (has_workspace_access) sees the
+//     shared workspace, stranger sees nothing and cannot write into it,
+//     anon has no table access at all.
+// Roles, auth.uid(), workspace_members, and has_workspace_access() mirror
+// production (20260829000100); only those prerequisites are stubbed.
+
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { PGlite } from "@electric-sql/pglite";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const it60 = (name, fn) => it(name, fn, 60000);
+const OWNER_A = "11111111-1111-4111-8111-111111111111";
+const OWNER_B = "22222222-2222-4222-8222-222222222222";
+const CO_OWNER = "33333333-3333-4333-8333-333333333333";
+
+const PREREQ_SQL = `
+  create role anon nologin;
+  create role authenticated nologin;
+  create role service_role nologin;
+  create schema auth;
+  create or replace function auth.uid() returns uuid language sql stable as $$
+    select nullif(current_setting('app.test_uid', true), '')::uuid
+  $$;
+  create table workspace_members (
+    owner_id text not null,
+    member_user_id uuid not null,
+    status text not null,
+    role text not null
+  );
+  create or replace function public.has_workspace_access(p_owner_id text)
+  returns boolean language sql stable security definer
+  set search_path = public set row_security = off as $$
+    select p_owner_id = auth.uid()::text
+      or exists (
+        select 1 from workspace_members
+        where owner_id = p_owner_id
+          and member_user_id = auth.uid()
+          and status = 'active'
+          and role = 'co_owner'
+      );
+  $$;
+  revoke all on function public.has_workspace_access(text) from public;
+  grant execute on function public.has_workspace_access(text) to authenticated;
+  insert into workspace_members values ('${OWNER_A}', '${CO_OWNER}', 'active', 'co_owner');
+`;
+
+function migrationSql() {
+  return readFileSync(
+    join(HERE, "..", "..", "..", "supabase", "migrations",
+      "20261225130000_forge_notifications_inbox.sql"),
+    "utf8",
+  );
+}
+
+function slice2MigrationSql() {
+  return readFileSync(
+    join(HERE, "..", "..", "..", "supabase", "migrations",
+      "20261225140000_forge_notifications_email.sql"),
+    "utf8",
+  );
+}
+
+let db;
+beforeEach(async () => {
+  db = new PGlite();
+  await db.exec(PREREQ_SQL);
+  await db.exec(migrationSql());
+  await db.exec(slice2MigrationSql());
+}, 60000);
+afterEach(async () => {
+  await db.close();
+}, 60000);
+
+async function asUser(uid, sql) {
+  await db.exec(`set role authenticated; select set_config('app.test_uid', '${uid}', false);`);
+  try {
+    return await db.query(sql);
+  } finally {
+    await db.exec(`reset role; select set_config('app.test_uid', '', false);`);
+  }
+}
+
+const insertSubscriber = (owner, id, name = "Sam Tenant", kind = "tenant") =>
+  `insert into notification_subscribers (owner_id, id, display_name, kind)
+   values ('${owner}', '${id}', '${name}', '${kind}')`;
+const insertNotification = (owner, id, subscriberId = null, category = "rent_due") =>
+  `insert into notifications (owner_id, id, subscriber_id, category, title)
+   values ('${owner}', '${id}', ${subscriberId ? `'${subscriberId}'` : "null"}, '${category}', 'Rent due Friday')`;
+const insertPreference = (owner, id, subscriberId, category = "rent_due", channel = "email", enabled = "false") =>
+  `insert into notification_preferences (owner_id, id, subscriber_id, category, channel, enabled)
+   values ('${owner}', '${id}', '${subscriberId}', '${category}', '${channel}', ${enabled})`;
+const insertDelivery = (owner, id, notificationId, channel = "in_app", status = "delivered") =>
+  `insert into notification_deliveries (owner_id, id, notification_id, channel, status)
+   values ('${owner}', '${id}', '${notificationId}', '${channel}', '${status}')`;
+
+describe("notifications inbox migration", () => {
+  it60("stores subscribers, notifications, preferences, deliveries with defaults", async () => {
+    await asUser(OWNER_A, insertSubscriber(OWNER_A, "sub_a"));
+    await asUser(OWNER_A, insertNotification(OWNER_A, "n_a", "sub_a"));
+    await asUser(OWNER_A, insertNotification(OWNER_A, "n_b", null, "system"));
+    await asUser(OWNER_A, insertPreference(OWNER_A, "pref_a", "sub_a"));
+    await asUser(OWNER_A, insertDelivery(OWNER_A, "d_a", "n_a"));
+    await asUser(OWNER_A, insertDelivery(OWNER_A, "d_b", "n_a", "email", "suppressed"));
+    const notifications = await asUser(OWNER_A,
+      "select id, subscriber_id, read_at from notifications order by id");
+    expect(notifications.rows).toEqual([
+      { id: "n_a", subscriber_id: "sub_a", read_at: null },
+      { id: "n_b", subscriber_id: null, read_at: null },
+    ]);
+    const preferences = await asUser(OWNER_A,
+      "select category, channel, enabled from notification_preferences");
+    expect(preferences.rows).toEqual([
+      { category: "rent_due", channel: "email", enabled: false },
+    ]);
+    const deliveries = await asUser(OWNER_A,
+      "select channel, status from notification_deliveries order by id");
+    expect(deliveries.rows).toEqual([
+      { channel: "in_app", status: "delivered" },
+      { channel: "email", status: "suppressed" },
+    ]);
+    // Minimal insert defaults: kind other, category other, enabled true,
+    // delivery status queued.
+    await asUser(OWNER_A,
+      `insert into notification_subscribers (owner_id, id, display_name)
+       values ('${OWNER_A}', 'sub_min', 'Minimal')`);
+    await asUser(OWNER_A,
+      `insert into notifications (owner_id, id, title)
+       values ('${OWNER_A}', 'n_min', 'Hi')`);
+    await asUser(OWNER_A,
+      `insert into notification_preferences (owner_id, id, subscriber_id, category, channel)
+       values ('${OWNER_A}', 'pref_min', 'sub_min', 'system', 'push')`);
+    await asUser(OWNER_A,
+      `insert into notification_deliveries (owner_id, id, notification_id, channel)
+       values ('${OWNER_A}', 'd_min', 'n_min', 'push')`);
+    const defaults = await asUser(OWNER_A,
+      `select (select kind from notification_subscribers where id = 'sub_min') as kind,
+              (select category from notifications where id = 'n_min') as category,
+              (select enabled from notification_preferences where id = 'pref_min') as enabled,
+              (select status from notification_deliveries where id = 'd_min') as status`);
+    expect(defaults.rows).toEqual([
+      { kind: "other", category: "other", enabled: true, status: "queued" },
+    ]);
+    // Same subscriber id under a different owner is a different workspace.
+    await asUser(OWNER_B, insertSubscriber(OWNER_B, "sub_a"));
+  });
+
+  it60("refuses bad enums, blank name/title, bad email, non-path link (negative controls)", async () => {
+    await expect(asUser(OWNER_A, insertSubscriber(OWNER_A, "sub_a", "X", "friend"))).rejects.toThrow();
+    await expect(asUser(OWNER_A,
+      `insert into notification_subscribers (owner_id, id, display_name)
+       values ('${OWNER_A}', 'sub_a', '  ')`)).rejects.toThrow();
+    await expect(asUser(OWNER_A,
+      `insert into notification_subscribers (owner_id, id, display_name, email)
+       values ('${OWNER_A}', 'sub_a', 'X', 'not-an-email')`)).rejects.toThrow();
+    await expect(asUser(OWNER_A, insertNotification(OWNER_A, "n_a", null, "spam"))).rejects.toThrow();
+    await expect(asUser(OWNER_A,
+      `insert into notifications (owner_id, id, title)
+       values ('${OWNER_A}', 'n_a', '  ')`)).rejects.toThrow();
+    await expect(asUser(OWNER_A,
+      `insert into notifications (owner_id, id, title, link_path)
+       values ('${OWNER_A}', 'n_a', 'Hi', 'https://evil.example')`)).rejects.toThrow();
+    await asUser(OWNER_A, insertSubscriber(OWNER_A, "sub_a"));
+    await expect(asUser(OWNER_A,
+      insertPreference(OWNER_A, "pref_a", "sub_a", "rent_due", "pigeon"))).rejects.toThrow();
+    await expect(asUser(OWNER_A,
+      insertPreference(OWNER_A, "pref_a", "sub_a", "spam", "email"))).rejects.toThrow();
+    await asUser(OWNER_A, insertNotification(OWNER_A, "n_a", "sub_a"));
+    await expect(asUser(OWNER_A,
+      insertDelivery(OWNER_A, "d_a", "n_a", "pigeon", "delivered"))).rejects.toThrow();
+    await expect(asUser(OWNER_A,
+      insertDelivery(OWNER_A, "d_a", "n_a", "email", "sent"))).rejects.toThrow();
+  });
+
+  it60("composite FKs: nothing can point at another owner's subscriber/notification", async () => {
+    await asUser(OWNER_B, insertSubscriber(OWNER_B, "sub_b"));
+    await asUser(OWNER_B, insertNotification(OWNER_B, "n_b", "sub_b"));
+    // OWNER_A rows referencing OWNER_B's ids: no such (owner_id, id)
+    // pair exists for A, so each FK refuses it.
+    await expect(asUser(OWNER_A, insertNotification(OWNER_A, "n_a", "sub_b"))).rejects.toThrow();
+    await expect(asUser(OWNER_A, insertPreference(OWNER_A, "pref_a", "sub_b"))).rejects.toThrow();
+    await expect(asUser(OWNER_A, insertDelivery(OWNER_A, "d_a", "n_b"))).rejects.toThrow();
+    const counts = await asUser(OWNER_A,
+      `select (select count(*)::int from notifications) as n,
+              (select count(*)::int from notification_preferences) as p,
+              (select count(*)::int from notification_deliveries) as d`);
+    expect(counts.rows).toEqual([{ n: 0, p: 0, d: 0 }]);
+  });
+
+  it60("deleting a subscriber keeps notifications unassigned and removes preferences", async () => {
+    await asUser(OWNER_A, insertSubscriber(OWNER_A, "sub_a"));
+    await asUser(OWNER_A, insertNotification(OWNER_A, "n_a", "sub_a"));
+    await asUser(OWNER_A, insertPreference(OWNER_A, "pref_a", "sub_a"));
+    await asUser(OWNER_A, "delete from notification_subscribers where id = 'sub_a'");
+    const kept = await asUser(OWNER_A,
+      "select owner_id, subscriber_id from notifications where id = 'n_a'");
+    expect(kept.rows).toEqual([{ owner_id: OWNER_A, subscriber_id: null }]);
+    const preferences = await asUser(OWNER_A,
+      "select count(*)::int as n from notification_preferences");
+    expect(preferences.rows[0].n).toBe(0);
+  });
+
+  it60("deleting a notification removes its delivery log", async () => {
+    await asUser(OWNER_A, insertNotification(OWNER_A, "n_a"));
+    await asUser(OWNER_A, insertDelivery(OWNER_A, "d_a", "n_a"));
+    await asUser(OWNER_A, "delete from notifications where id = 'n_a'");
+    const deliveries = await asUser(OWNER_A,
+      "select count(*)::int as n from notification_deliveries");
+    expect(deliveries.rows[0].n).toBe(0);
+  });
+
+  it60("preference unique: one row per subscriber/category/channel", async () => {
+    await asUser(OWNER_A, insertSubscriber(OWNER_A, "sub_a"));
+    await asUser(OWNER_A, insertPreference(OWNER_A, "pref_a", "sub_a"));
+    await expect(asUser(OWNER_A,
+      insertPreference(OWNER_A, "pref_b", "sub_a", "rent_due", "email", "true")))
+      .rejects.toThrow();
+    // A different channel or category is a different preference.
+    await asUser(OWNER_A, insertPreference(OWNER_A, "pref_c", "sub_a", "rent_due", "sms"));
+    await asUser(OWNER_A, insertPreference(OWNER_A, "pref_d", "sub_a", "rent_paid", "email"));
+    const { rows } = await asUser(OWNER_A,
+      "select count(*)::int as n from notification_preferences");
+    expect(rows[0].n).toBe(3);
+  });
+
+  it60("RLS: owner and co-owner see the inbox, stranger sees and writes nothing", async () => {
+    await asUser(OWNER_A, insertSubscriber(OWNER_A, "sub_a"));
+    await asUser(OWNER_A, insertNotification(OWNER_A, "n_a", "sub_a"));
+    await asUser(OWNER_A, insertPreference(OWNER_A, "pref_a", "sub_a"));
+    await asUser(OWNER_A, insertDelivery(OWNER_A, "d_a", "n_a"));
+    for (const table of [
+      "notification_subscribers", "notifications",
+      "notification_preferences", "notification_deliveries",
+    ]) {
+      expect((await asUser(OWNER_A, `select id from ${table}`)).rows).toHaveLength(1);
+      expect((await asUser(CO_OWNER, `select id from ${table}`)).rows).toHaveLength(1);
+      expect((await asUser(OWNER_B, `select id from ${table}`)).rows).toHaveLength(0);
+    }
+    await expect(asUser(OWNER_B, insertSubscriber(OWNER_A, "evil"))).rejects.toThrow();
+    await expect(asUser(OWNER_B, insertNotification(OWNER_A, "evil"))).rejects.toThrow();
+    await asUser(OWNER_B, "update notifications set title = 'Hacked'");
+    await asUser(OWNER_B, "delete from notifications");
+    const { rows } = await asUser(OWNER_A, "select title from notifications");
+    expect(rows).toEqual([{ title: "Rent due Friday" }]);
+  });
+
+  it60("anon has no access to any table at all", async () => {
+    await db.exec("set role anon;");
+    try {
+      for (const table of [
+        "notification_subscribers", "notifications",
+        "notification_preferences", "notification_deliveries",
+      ]) {
+        await expect(db.query(`select * from ${table}`)).rejects.toThrow();
+      }
+    } finally {
+      await db.exec("reset role;");
+    }
+  });
+
+  it60("slice 2: dedupe key unique per owner, null keys never collide", async () => {
+    await asUser(OWNER_A, insertSubscriber(OWNER_A, "sub_a", "Jason", "owner"));
+    const insertDeduped = (owner, id, key) =>
+      `insert into notifications (owner_id, id, subscriber_id, category, title, dedupe_key)
+       values ('${owner}', '${id}', 'sub_a', 'payment_failed', 'Payment failed', ${key ? `'${key}'` : "null"})`;
+    await asUser(OWNER_A, insertDeduped(OWNER_A, "n_1", "payment_failed:evt_1:sub_a"));
+    // Same event again for the same owner: refused by the index.
+    await expect(asUser(OWNER_A,
+      insertDeduped(OWNER_A, "n_2", "payment_failed:evt_1:sub_a"))).rejects.toThrow();
+    // Null dedupe keys (manual notifications) never collide.
+    await asUser(OWNER_A, insertDeduped(OWNER_A, "n_3", null));
+    await asUser(OWNER_A, insertDeduped(OWNER_A, "n_4", null));
+    // Same key under another owner is a different workspace.
+    await asUser(OWNER_B, insertSubscriber(OWNER_B, "sub_a", "Other", "owner"));
+    await asUser(OWNER_B, insertDeduped(OWNER_B, "n_1", "payment_failed:evt_1:sub_a"));
+  });
+
+  it60("slice 2: delivery attempts default 0, negative refused, message id stored", async () => {
+    await asUser(OWNER_A, insertNotification(OWNER_A, "n_a", null, "system"));
+    await asUser(OWNER_A, insertDelivery(OWNER_A, "d_a", "n_a", "email", "queued"));
+    const rows = await asUser(OWNER_A,
+      "select attempts, provider_message_id from notification_deliveries where id = 'd_a'");
+    expect(rows.rows).toEqual([{ attempts: 0, provider_message_id: null }]);
+    await asUser(OWNER_A,
+      `update notification_deliveries
+       set status = 'delivered', attempts = 1, provider_message_id = 'msg_1'
+       where id = 'd_a'`);
+    await expect(asUser(OWNER_A,
+      "update notification_deliveries set attempts = -1 where id = 'd_a'"))
+      .rejects.toThrow();
+  });
+
+  it60("slice 2: templates one per category, RLS owner/co-owner/stranger, anon denied", async () => {
+    const insertTemplate = (owner, id, category = "payment_failed") =>
+      `insert into notification_templates (owner_id, id, category, subject, body)
+       values ('${owner}', '${id}', '${category}', '{{title}}', '{{body}}')`;
+    await asUser(OWNER_A, insertTemplate(OWNER_A, "t_a"));
+    await expect(asUser(OWNER_A, insertTemplate(OWNER_A, "t_b"))).rejects.toThrow();
+    await expect(asUser(OWNER_A, insertTemplate(OWNER_A, "t_c", "nope"))).rejects.toThrow();
+    const ownerRows = await asUser(OWNER_A, "select id from notification_templates");
+    expect(ownerRows.rows).toEqual([{ id: "t_a" }]);
+    const coOwnerRows = await asUser(CO_OWNER, "select id from notification_templates");
+    expect(coOwnerRows.rows).toEqual([{ id: "t_a" }]);
+    const strangerRows = await asUser(OWNER_B, "select id from notification_templates");
+    expect(strangerRows.rows).toEqual([]);
+    await expect(asUser(OWNER_B, insertTemplate(OWNER_A, "t_x", "system")))
+      .rejects.toThrow();
+    await db.exec("set role anon;");
+    try {
+      await expect(db.query("select id from notification_templates")).rejects.toThrow();
+    } finally {
+      await db.exec("reset role;");
+    }
+  });
+});
