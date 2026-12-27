@@ -33,6 +33,23 @@ beforeEach(() => {
       },
       "/api/forge/publishing/tags": { success: true, tags: [] },
       "/api/forge/publishing/authors": { success: true, authors: [] },
+      "/api/forge/publishing/newsletter": {
+        success: true,
+        emailGateEnabled: false,
+        recipientCounts: { eligible: 1, excluded: 0 },
+        templates: [],
+        builtInTemplate: { name: "Built-in default", subject: "{{post_title}}" },
+        placeholders: ["{{post_title}}", "{{unsubscribe_url}}", "{{physical_address}}"],
+        sends: [{
+          id: "s1", post_title: "Hello FORGE", status: "queued",
+          detail: "Email sending is not turned on yet",
+          counts: { total: 1, queued: 1, delivered: 0, failed: 0, suppressed: 0 },
+        }],
+        deliveries: [{
+          id: "d1", email: "member@example.com", status: "queued",
+          attempts: 0, detail: null,
+        }],
+      },
       "/api/forge/publishing/members": {
         success: true,
         counts: { total: 1, free: 1, comped: 0, unsubscribed: 0, suppressed: 0, crmLinked: 0 },
@@ -61,12 +78,12 @@ describe("PublishingScreen", () => {
   it("shows editor, preview, tabs, and existing posts", async () => {
     await render();
     expect(container.textContent).toContain("Publishing");
-    expect(container.textContent).toContain("Public pages and signups stay off");
+    expect(container.textContent).toContain("email sending stay off");
     expect(container.textContent).toContain("Hello FORGE");
     expect(container.textContent).toContain("Preview");
     const tabs = [...container.querySelectorAll('[role="tab"]')]
       .map((tab) => tab.textContent);
-    expect(tabs).toEqual(["Posts", "Tags", "Authors", "Members"]);
+    expect(tabs).toEqual(["Posts", "Tags", "Authors", "Members", "Newsletter"]);
     const buttons = [...container.querySelectorAll("button")]
       .map((button) => button.textContent);
     expect(buttons).toContain("Save post");
@@ -89,6 +106,27 @@ describe("PublishingScreen", () => {
     expect(buttons).toContain("Save member");
     expect(buttons).toContain("Inspect file");
     expect(buttons).toContain("Edit");
+    expect(buttons).toContain("Delete");
+  });
+
+  it("newsletter tab shows gate-off banner, send panel, log, and templates", async () => {
+    await render();
+    const newsletterTab = [...container.querySelectorAll('[role="tab"]')]
+      .find((tab) => tab.textContent === "Newsletter");
+    await act(async () => { newsletterTab.click(); });
+    expect(container.textContent).toContain("Email sending is not turned on yet");
+    expect(container.textContent).toContain("would receive a send now");
+    expect(container.textContent).toContain("Send a post");
+    expect(container.textContent).toContain("Email log");
+    expect(container.textContent).toContain("member@example.com");
+    expect(container.textContent).toContain("Physical mailing address");
+    expect(container.textContent).toContain("built-in default");
+    const buttons = [...container.querySelectorAll("button")]
+      .map((button) => button.textContent);
+    expect(buttons).toContain("Queue send");
+    expect(buttons).toContain("Try dispatch");
+    expect(buttons).toContain("Retry");
+    expect(buttons).toContain("Add template");
     expect(buttons).toContain("Delete");
   });
 

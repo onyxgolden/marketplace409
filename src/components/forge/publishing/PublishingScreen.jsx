@@ -1,10 +1,12 @@
 "use client";
 
-// FORGE Publishing slices 1-3 -- posts/pages/tags/authors + markdown
-// editor + free members (/forge/publishing). 360px-usable, 44px touch
-// targets, plain-words confirmations, everything editable incl. delete
-// (counts stated by the API). Public pages (slice 2) and signups
-// (slice 3) stay OFF until their env gates are flipped.
+// FORGE Publishing slices 1-4 -- posts/pages/tags/authors + markdown
+// editor + free members + newsletter email (/forge/publishing).
+// 360px-usable, 44px touch targets, plain-words confirmations,
+// everything editable incl. delete (counts stated by the API). Public
+// pages (slice 2), signups (slice 3), and newsletter sending (slice 4)
+// stay OFF until their env gates are flipped; with the email gate off
+// sends queue honestly and nothing goes out.
 
 import { useState } from "react";
 import { useStaleWhileRevalidate } from "@/hooks/useStaleWhileRevalidate";
@@ -22,6 +24,13 @@ const EMPTY_POST = {
 };
 const EMPTY_TAG = { name: "", slug: "", color: "", description: "" };
 const EMPTY_AUTHOR = { displayName: "", slug: "", bio: "", email: "" };
+const EMPTY_TEMPLATE = {
+  name: "", subject: "{{post_title}}",
+  body: "Hi {{member_name}},\n\n{{post_title}}\n\n{{post_excerpt}}\n\n"
+    + "Read it here: {{post_url}}\n\n---\n"
+    + "Unsubscribe: {{unsubscribe_url}}\n{{physical_address}}",
+  physicalAddress: "", isDefault: false,
+};
 const EMPTY_MEMBER = {
   email: "", name: "", status: "free", source: "manual", notes: "",
   crmContactId: "", subscribedAt: "", unsubscribed: false,
@@ -37,6 +46,7 @@ async function api(path, options = {}) {
   if (!response.ok) {
     const error = new Error(body.error || "Something went wrong. Try again.");
     error.notApplied = Boolean(body.notApplied);
+    error.body = body;
     throw error;
   }
   return body;
@@ -48,6 +58,7 @@ async function apiForm(path, formData) {
   if (!response.ok) {
     const error = new Error(body.error || "Something went wrong. Try again.");
     error.notApplied = Boolean(body.notApplied);
+    error.body = body;
     throw error;
   }
   return body;
@@ -116,6 +127,10 @@ export default function PublishingScreen() {
   const [importMap, setImportMap] = useState({});
   const [importPreview, setImportPreview] = useState(null);
   const [importAllOrNothing, setImportAllOrNothing] = useState(false);
+  const [sendPostId, setSendPostId] = useState("");
+  const [sendTemplateId, setSendTemplateId] = useState("");
+  const [templateForm, setTemplateForm] = useState(EMPTY_TEMPLATE);
+  const [editingTemplateId, setEditingTemplateId] = useState(null);
 
   const posts = useStaleWhileRevalidate("publishing-posts",
     () => api("/api/forge/publishing/posts"));
@@ -125,6 +140,8 @@ export default function PublishingScreen() {
     () => api("/api/forge/publishing/authors"));
   const members = useStaleWhileRevalidate("publishing-members",
     () => api("/api/forge/publishing/members"));
+  const newsletter = useStaleWhileRevalidate("publishing-newsletter",
+    () => api("/api/forge/publishing/newsletter"));
 
   // SWR cache stores errors as message strings (CRM/Cost pattern).
   const errorText = (error) => (typeof error === "string"
@@ -145,6 +162,7 @@ export default function PublishingScreen() {
       if (after) after();
       await Promise.all([
         posts.refresh(), tags.refresh(), authors.refresh(), members.refresh(),
+        newsletter.refresh(),
       ]);
     } catch (error) {
       setNotice({ ok: false, text: error.message });
@@ -315,6 +333,51 @@ export default function PublishingScreen() {
     );
   }
 
+  function queueSend() {
+    run(async () => {
+      const payload = {
+        postId: sendPostId, templateId: sendTemplateId || null,
+      };
+      try {
+        return await api("/api/forge/publishing/newsletter", {
+          method: "POST", body: JSON.stringify(payload),
+        });
+      } catch (error) {
+        if (error.body?.needsConfirmResend
+          && window.confirm(`${error.message} Email it again?`)) {
+          return api("/api/forge/publishing/newsletter", {
+            method: "POST",
+            body: JSON.stringify({ ...payload, confirmResend: true }),
+          });
+        }
+        throw error;
+      }
+    });
+  }
+
+  function editTemplate(template) {
+    setEditingTemplateId(template.id);
+    setTemplateForm({
+      name: template.name, subject: template.subject, body: template.body,
+      physicalAddress: template.physical_address || "",
+      isDefault: Boolean(template.is_default),
+    });
+    setTab("newsletter");
+  }
+
+  function saveTemplate() {
+    run(
+      () => (editingTemplateId
+        ? api(`/api/forge/publishing/newsletter/templates/${editingTemplateId}`, {
+          method: "PATCH", body: JSON.stringify(templateForm),
+        })
+        : api("/api/forge/publishing/newsletter/templates", {
+          method: "POST", body: JSON.stringify(templateForm),
+        })),
+      () => { setTemplateForm(EMPTY_TEMPLATE); setEditingTemplateId(null); },
+    );
+  }
+
   function confirmDelete(label, action) {
     if (window.confirm(`Delete ${label}? This cannot be undone.`)) run(action);
   }
@@ -335,11 +398,12 @@ export default function PublishingScreen() {
     <main style={styles.wrap}>
       <h1 style={{ marginBottom: 4 }}>Publishing</h1>
       <p style={{ marginTop: 0, color: "#475569" }}>
-        Posts, pages, and free members live here. Public pages and
-        signups stay off until you turn them on.
+        Posts, pages, free members, and the newsletter live here.
+        Public pages, signups, and email sending stay off until you
+        turn them on.
       </p>
       <div style={styles.row} role="tablist" aria-label="Publishing sections">
-        {[["posts", "Posts"], ["tags", "Tags"], ["authors", "Authors"], ["members", "Members"]].map(
+        {[["posts", "Posts"], ["tags", "Tags"], ["authors", "Authors"], ["members", "Members"], ["newsletter", "Newsletter"]].map(
           ([key, label]) => (
             <button
               key={key}
@@ -865,6 +929,241 @@ export default function PublishingScreen() {
                       type="button" style={styles.button} disabled={busy}
                       onClick={() => confirmDelete(`member "${member.name || member.email}"`,
                         () => api(`/api/forge/publishing/members/${member.id}`, { method: "DELETE" }))}
+                    >
+                      Delete
+                    </button>
+                  </div>
+                </article>
+              ))}
+            </>
+          )}
+        </section>
+      )}
+
+      {tab === "newsletter" && (
+        <section>
+          <h2>Newsletter email</h2>
+          {isNotApplied(newsletter.error) ? (
+            <p>
+              Newsletter email is not available yet — the database change
+              for this feature has not been applied.
+            </p>
+          ) : (
+            <>
+              <p role="status" style={{
+                padding: 10, borderRadius: 8,
+                background: newsletter.data?.emailGateEnabled ? "#dcfce7" : "#fef9c3",
+              }}
+              >
+                {newsletter.data?.emailGateEnabled
+                  ? "Email sending is ON. Sending a post emails every free and comped member who has not unsubscribed or been suppressed."
+                  : "Email sending is not turned on yet. You can queue a send and it will wait — nothing goes out until sending is turned on."}
+              </p>
+              <p style={{ color: "#475569" }}>
+                {(newsletter.data?.recipientCounts?.eligible ?? 0)} member(s) would
+                receive a send now; {(newsletter.data?.recipientCounts?.excluded ?? 0)}
+                {" "}unsubscribed/suppressed member(s) would be skipped and logged.
+                Anyone who unsubscribes after queueing is still skipped at send time.
+              </p>
+
+              <h3>Send a post</h3>
+              <Field label="Published post">
+                <select
+                  style={styles.input} value={sendPostId}
+                  onChange={(event) => setSendPostId(event.target.value)}
+                >
+                  <option value="">Pick a published post…</option>
+                  {(posts.data?.posts || [])
+                    .filter((post) => post.kind === "post" && post.status === "published")
+                    .map((post) => (
+                      <option key={post.id} value={post.id}>{post.title}</option>
+                    ))}
+                </select>
+              </Field>
+              <Field label="Email template">
+                <select
+                  style={styles.input} value={sendTemplateId}
+                  onChange={(event) => setSendTemplateId(event.target.value)}
+                >
+                  <option value="">Default template (or built-in)</option>
+                  {(newsletter.data?.templates || []).map((template) => (
+                    <option key={template.id} value={template.id}>
+                      {template.name}{template.is_default ? " (default)" : ""}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+              <div style={{ ...styles.row, marginTop: 10 }}>
+                <button
+                  type="button" style={styles.primary}
+                  disabled={busy || !sendPostId} onClick={queueSend}
+                >
+                  {newsletter.data?.emailGateEnabled ? "Send to members" : "Queue send"}
+                </button>
+              </div>
+
+              <h3>Sends</h3>
+              {(newsletter.data?.sends || []).length === 0 && <p>No sends yet.</p>}
+              {(newsletter.data?.sends || []).map((send) => (
+                <article key={send.id} style={styles.card}>
+                  <strong>{send.post_title}</strong>
+                  <div style={{ color: "#475569" }}>
+                    {send.status} · {send.counts.delivered} delivered ·{" "}
+                    {send.counts.queued} queued · {send.counts.failed} failed ·{" "}
+                    {send.counts.suppressed} suppressed
+                    {send.detail ? ` — ${send.detail}` : ""}
+                  </div>
+                  <div style={{ ...styles.row, marginTop: 8 }}>
+                    <button
+                      type="button" style={styles.button} disabled={busy}
+                      onClick={() => run(() => api(
+                        `/api/forge/publishing/newsletter/${send.id}/dispatch`,
+                        { method: "POST", body: "{}" }))}
+                    >
+                      {newsletter.data?.emailGateEnabled ? "Dispatch / resume" : "Try dispatch"}
+                    </button>
+                    <button
+                      type="button" style={styles.button} disabled={busy}
+                      onClick={() => confirmDelete(`the "${send.post_title}" send and its log`,
+                        () => api(`/api/forge/publishing/newsletter/${send.id}`,
+                          { method: "DELETE" }))}
+                    >
+                      Delete
+                    </button>
+                  </div>
+                </article>
+              ))}
+
+              <h3>Email log</h3>
+              {(newsletter.data?.deliveries || []).length === 0 && <p>No log rows yet.</p>}
+              {(newsletter.data?.deliveries || []).slice(0, 100).map((row) => (
+                <article key={row.id} style={styles.card}>
+                  <strong>{row.email}</strong>{" — "}{row.status}
+                  <div style={{ color: "#475569" }}>
+                    Attempts: {row.attempts} of 3
+                    {row.detail ? ` · ${row.detail}` : ""}
+                  </div>
+                  <div style={{ ...styles.row, marginTop: 8 }}>
+                    {(row.status === "queued" || row.status === "failed")
+                      && row.attempts < 3 && (
+                      <button
+                        type="button" style={styles.button} disabled={busy}
+                        onClick={() => run(() => api(
+                          `/api/forge/publishing/newsletter/deliveries/${row.id}/retry`,
+                          { method: "POST", body: "{}" }))}
+                      >
+                        Retry
+                      </button>
+                    )}
+                    <button
+                      type="button" style={styles.button} disabled={busy}
+                      onClick={() => confirmDelete(`the log row for ${row.email}`,
+                        () => api(
+                          `/api/forge/publishing/newsletter/deliveries/${row.id}`,
+                          { method: "DELETE" }))}
+                    >
+                      Delete
+                    </button>
+                  </div>
+                </article>
+              ))}
+
+              <h3>{editingTemplateId ? "Edit template" : "New template"}</h3>
+              <p style={{ color: "#475569" }}>
+                Placeholders: {(newsletter.data?.placeholders || []).join(" ")}.
+                The unsubscribe link and mailing address are added automatically
+                if you leave them out. A physical mailing address is required by
+                law before the first send — that address is your call to fill in.
+                Before the first real send, newsletter mail should also move to
+                its own sending subdomain so it cannot hurt tenant email.
+              </p>
+              <Field label="Template name">
+                <input
+                  style={styles.input} value={templateForm.name}
+                  onChange={(event) => setTemplateForm(
+                    { ...templateForm, name: event.target.value })}
+                />
+              </Field>
+              <Field label="Subject">
+                <input
+                  style={styles.input} value={templateForm.subject}
+                  onChange={(event) => setTemplateForm(
+                    { ...templateForm, subject: event.target.value })}
+                />
+              </Field>
+              <Field label="Body">
+                <textarea
+                  style={{ ...styles.input, minHeight: 180, fontFamily: "monospace" }}
+                  value={templateForm.body}
+                  onChange={(event) => setTemplateForm(
+                    { ...templateForm, body: event.target.value })}
+                />
+              </Field>
+              <Field label="Physical mailing address (required before first send)">
+                <input
+                  style={styles.input} value={templateForm.physicalAddress}
+                  placeholder="Street, City, ST ZIP"
+                  onChange={(event) => setTemplateForm(
+                    { ...templateForm, physicalAddress: event.target.value })}
+                />
+              </Field>
+              <div style={{ ...styles.row, marginTop: 10 }}>
+                <label style={styles.check}>
+                  <input
+                    type="checkbox" checked={templateForm.isDefault}
+                    onChange={(event) => setTemplateForm(
+                      { ...templateForm, isDefault: event.target.checked })}
+                  />
+                  Use as default
+                </label>
+                <button
+                  type="button" style={styles.primary}
+                  disabled={busy} onClick={saveTemplate}
+                >
+                  {editingTemplateId ? "Save template" : "Add template"}
+                </button>
+                {editingTemplateId && (
+                  <button
+                    type="button" style={styles.button}
+                    onClick={() => {
+                      setEditingTemplateId(null);
+                      setTemplateForm(EMPTY_TEMPLATE);
+                    }}
+                  >
+                    Cancel edit
+                  </button>
+                )}
+              </div>
+
+              <h3>Saved templates</h3>
+              {(newsletter.data?.templates || []).length === 0 && (
+                <p>
+                  None saved — sends use the built-in default
+                  ({newsletter.data?.builtInTemplate?.subject || "{{post_title}}"}),
+                  which still needs a mailing address before anything can send.
+                </p>
+              )}
+              {(newsletter.data?.templates || []).map((template) => (
+                <article key={template.id} style={styles.card}>
+                  <strong>{template.name}</strong>
+                  {template.is_default ? " (default)" : ""}
+                  <div style={{ color: "#475569" }}>
+                    Subject: {template.subject}
+                    {" · "}Address: {template.physical_address || "not set — sending is blocked"}
+                  </div>
+                  <div style={{ ...styles.row, marginTop: 8 }}>
+                    <button
+                      type="button" style={styles.button}
+                      onClick={() => editTemplate(template)}
+                    >
+                      Edit
+                    </button>
+                    <button
+                      type="button" style={styles.button} disabled={busy}
+                      onClick={() => confirmDelete(`template "${template.name}"`,
+                        () => api(
+                          `/api/forge/publishing/newsletter/templates/${template.id}`,
+                          { method: "DELETE" }))}
                     >
                       Delete
                     </button>
