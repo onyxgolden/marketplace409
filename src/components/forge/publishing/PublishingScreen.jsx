@@ -1,15 +1,19 @@
 "use client";
 
-// FORGE Publishing slice 1 -- posts/pages/tags/authors + markdown editor
-// (/forge/publishing). 360px-usable, 44px touch targets, plain-words
-// confirmations, everything editable incl. delete (counts stated by the
-// API). No public routes yet -- public rendering is slice 2, gate OFF.
+// FORGE Publishing slices 1-3 -- posts/pages/tags/authors + markdown
+// editor + free members (/forge/publishing). 360px-usable, 44px touch
+// targets, plain-words confirmations, everything editable incl. delete
+// (counts stated by the API). Public pages (slice 2) and signups
+// (slice 3) stay OFF until their env gates are flipped.
 
 import { useState } from "react";
 import { useStaleWhileRevalidate } from "@/hooks/useStaleWhileRevalidate";
 import {
   STATUS_LABELS, VISIBILITY_LABELS, renderMarkdown, slugify,
 } from "@/domains/publishing/publishing";
+import {
+  MEMBER_SOURCE_LABELS, MEMBER_STATUS_LABELS,
+} from "@/domains/publishing/members";
 
 const TOUCH = 44;
 const EMPTY_POST = {
@@ -18,12 +22,28 @@ const EMPTY_POST = {
 };
 const EMPTY_TAG = { name: "", slug: "", color: "", description: "" };
 const EMPTY_AUTHOR = { displayName: "", slug: "", bio: "", email: "" };
+const EMPTY_MEMBER = {
+  email: "", name: "", status: "free", source: "manual", notes: "",
+  crmContactId: "", subscribedAt: "", unsubscribed: false,
+  suppressionReason: "",
+};
 
 async function api(path, options = {}) {
   const response = await fetch(path, {
     headers: { "Content-Type": "application/json" },
     ...options,
   });
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const error = new Error(body.error || "Something went wrong. Try again.");
+    error.notApplied = Boolean(body.notApplied);
+    throw error;
+  }
+  return body;
+}
+
+async function apiForm(path, formData) {
+  const response = await fetch(path, { method: "POST", body: formData });
   const body = await response.json().catch(() => ({}));
   if (!response.ok) {
     const error = new Error(body.error || "Something went wrong. Try again.");
@@ -89,6 +109,13 @@ export default function PublishingScreen() {
   const [editingTagId, setEditingTagId] = useState(null);
   const [authorForm, setAuthorForm] = useState(EMPTY_AUTHOR);
   const [editingAuthorId, setEditingAuthorId] = useState(null);
+  const [memberForm, setMemberForm] = useState(EMPTY_MEMBER);
+  const [editingMemberId, setEditingMemberId] = useState(null);
+  const [importFile, setImportFile] = useState(null);
+  const [importInspect, setImportInspect] = useState(null);
+  const [importMap, setImportMap] = useState({});
+  const [importPreview, setImportPreview] = useState(null);
+  const [importAllOrNothing, setImportAllOrNothing] = useState(false);
 
   const posts = useStaleWhileRevalidate("publishing-posts",
     () => api("/api/forge/publishing/posts"));
@@ -96,6 +123,8 @@ export default function PublishingScreen() {
     () => api("/api/forge/publishing/tags"));
   const authors = useStaleWhileRevalidate("publishing-authors",
     () => api("/api/forge/publishing/authors"));
+  const members = useStaleWhileRevalidate("publishing-members",
+    () => api("/api/forge/publishing/members"));
 
   // SWR cache stores errors as message strings (CRM/Cost pattern).
   const errorText = (error) => (typeof error === "string"
@@ -114,7 +143,9 @@ export default function PublishingScreen() {
       const body = await action();
       setNotice({ ok: true, text: body.message || "Saved." });
       if (after) after();
-      await Promise.all([posts.refresh(), tags.refresh(), authors.refresh()]);
+      await Promise.all([
+        posts.refresh(), tags.refresh(), authors.refresh(), members.refresh(),
+      ]);
     } catch (error) {
       setNotice({ ok: false, text: error.message });
     } finally {
@@ -188,6 +219,102 @@ export default function PublishingScreen() {
     );
   }
 
+  function editMember(member) {
+    setEditingMemberId(member.id);
+    setMemberForm({
+      email: member.email, name: member.name || "",
+      status: member.status, source: member.source,
+      notes: member.notes || "",
+      crmContactId: member.crm_contact_id || "",
+      subscribedAt: toLocalInput(member.subscribed_at),
+      unsubscribed: Boolean(member.unsubscribed_at),
+      suppressionReason: member.suppression_reason || "",
+    });
+    setTab("members");
+  }
+
+  function saveMember() {
+    const payload = {
+      email: memberForm.email,
+      name: memberForm.name,
+      status: memberForm.status,
+      source: memberForm.source,
+      notes: memberForm.notes,
+      crmContactId: memberForm.crmContactId || null,
+      subscribedAt: memberForm.subscribedAt
+        ? new Date(memberForm.subscribedAt).toISOString() : undefined,
+      unsubscribedAt: memberForm.unsubscribed
+        ? (editingMemberId ? undefined : new Date().toISOString())
+        : null,
+      suppressionReason: memberForm.suppressionReason,
+    };
+    // Editing an already-unsubscribed member keeps the original date:
+    // only send unsubscribedAt when the checkbox state changed it.
+    if (editingMemberId && memberForm.unsubscribed) {
+      const existing = (members.data?.members || [])
+        .find((member) => member.id === editingMemberId);
+      payload.unsubscribedAt = existing?.unsubscribed_at
+        || new Date().toISOString();
+    }
+    run(
+      () => (editingMemberId
+        ? api(`/api/forge/publishing/members/${editingMemberId}`, {
+          method: "PATCH", body: JSON.stringify(payload),
+        })
+        : api("/api/forge/publishing/members", {
+          method: "POST", body: JSON.stringify(payload),
+        })),
+      () => { setMemberForm(EMPTY_MEMBER); setEditingMemberId(null); },
+    );
+  }
+
+  function importFormData(withMap) {
+    const formData = new FormData();
+    formData.append("file", importFile);
+    if (withMap) formData.append("columnMap", JSON.stringify(importMap));
+    if (importAllOrNothing) formData.append("allOrNothing", "true");
+    return formData;
+  }
+
+  function inspectImport() {
+    if (!importFile) return;
+    run(async () => {
+      const body = await apiForm(
+        "/api/forge/publishing/members/import/preview", importFormData(false));
+      setImportInspect(body);
+      setImportMap(body.suggestedColumnMap || {});
+      setImportPreview(null);
+      return { message: `Found ${body.rowCount} rows in ${body.fileName}. Match the columns, then preview.` };
+    });
+  }
+
+  function previewImport() {
+    if (!importFile) return;
+    run(async () => {
+      const body = await apiForm(
+        "/api/forge/publishing/members/import/preview", importFormData(true));
+      setImportPreview(body);
+      return {
+        message: `Preview: ${body.counts.importable} to import, `
+          + `${body.counts.duplicates} duplicates to skip, `
+          + `${body.counts.errors} rows with errors. Nothing imported yet.`,
+      };
+    });
+  }
+
+  function confirmImport() {
+    if (!importFile) return;
+    run(
+      () => apiForm("/api/forge/publishing/members/import", importFormData(true)),
+      () => {
+        setImportFile(null);
+        setImportInspect(null);
+        setImportMap({});
+        setImportPreview(null);
+      },
+    );
+  }
+
   function confirmDelete(label, action) {
     if (window.confirm(`Delete ${label}? This cannot be undone.`)) run(action);
   }
@@ -208,11 +335,11 @@ export default function PublishingScreen() {
     <main style={styles.wrap}>
       <h1 style={{ marginBottom: 4 }}>Publishing</h1>
       <p style={{ marginTop: 0, color: "#475569" }}>
-        Posts and pages live here. Nothing is public yet — public pages
-        arrive in the next slice, off until you turn them on.
+        Posts, pages, and free members live here. Public pages and
+        signups stay off until you turn them on.
       </p>
       <div style={styles.row} role="tablist" aria-label="Publishing sections">
-        {[["posts", "Posts"], ["tags", "Tags"], ["authors", "Authors"]].map(
+        {[["posts", "Posts"], ["tags", "Tags"], ["authors", "Authors"], ["members", "Members"]].map(
           ([key, label]) => (
             <button
               key={key}
@@ -274,7 +401,7 @@ export default function PublishingScreen() {
                 ))}
               </select>
             </Field>
-            <Field label="Who can read it (later slices)">
+            <Field label="Who can read it">
               <select
                 style={styles.input} value={postForm.visibility}
                 onChange={(e) => setPostForm({ ...postForm, visibility: e.target.value })}
@@ -528,6 +655,224 @@ export default function PublishingScreen() {
               </div>
             </article>
           ))}
+        </section>
+      )}
+
+      {tab === "members" && (
+        <section>
+          <h2>Free members</h2>
+          {isNotApplied(members.error) ? (
+            <p>
+              Members are not available yet — the database change for
+              this feature has not been applied.
+            </p>
+          ) : (
+            <>
+              <p style={{ color: "#475569" }}>
+                {(members.data?.counts?.total || 0)} members
+                {" · "}{(members.data?.counts?.free || 0)} free
+                {" · "}{(members.data?.counts?.comped || 0)} comped
+                {" · "}{(members.data?.counts?.unsubscribed || 0)} unsubscribed
+                {" · "}{(members.data?.counts?.suppressed || 0)} suppressed
+                {" · "}{(members.data?.counts?.crmLinked || 0)} linked to CRM.
+                Members-only posts open for a signed-in account whose
+                confirmed email matches a member below. No email is
+                sent from here.
+              </p>
+              <h3>{editingMemberId ? "Edit member" : "New member"}</h3>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(150px,1fr))", gap: 10 }}>
+                <Field label="Email">
+                  <input
+                    style={styles.input} value={memberForm.email} type="email"
+                    onChange={(e) => setMemberForm({ ...memberForm, email: e.target.value })}
+                    placeholder="member@example.com"
+                  />
+                </Field>
+                <Field label="Name (optional)">
+                  <input
+                    style={styles.input} value={memberForm.name}
+                    onChange={(e) => setMemberForm({ ...memberForm, name: e.target.value })}
+                  />
+                </Field>
+                <Field label="Status">
+                  <select
+                    style={styles.input} value={memberForm.status}
+                    onChange={(e) => setMemberForm({ ...memberForm, status: e.target.value })}
+                  >
+                    {Object.entries(MEMBER_STATUS_LABELS).map(([value, label]) => (
+                      <option key={value} value={value}>{label}</option>
+                    ))}
+                  </select>
+                </Field>
+                <Field label="Source">
+                  <select
+                    style={styles.input} value={memberForm.source}
+                    onChange={(e) => setMemberForm({ ...memberForm, source: e.target.value })}
+                  >
+                    {Object.entries(MEMBER_SOURCE_LABELS).map(([value, label]) => (
+                      <option key={value} value={value}>{label}</option>
+                    ))}
+                  </select>
+                </Field>
+                <Field label="CRM contact (optional)">
+                  <select
+                    style={styles.input} value={memberForm.crmContactId}
+                    onChange={(e) => setMemberForm({ ...memberForm, crmContactId: e.target.value })}
+                  >
+                    <option value="">Not linked</option>
+                    {(members.data?.crmContacts || []).map((contact) => (
+                      <option key={contact.id} value={contact.id}>
+                        {contact.name}{contact.email ? ` (${contact.email})` : ""}
+                      </option>
+                    ))}
+                  </select>
+                </Field>
+                <Field label="Subscribed date">
+                  <input
+                    type="datetime-local" style={styles.input}
+                    value={memberForm.subscribedAt}
+                    onChange={(e) => setMemberForm({ ...memberForm, subscribedAt: e.target.value })}
+                  />
+                </Field>
+              </div>
+              <Field label="Notes (optional)">
+                <input
+                  style={styles.input} value={memberForm.notes}
+                  onChange={(e) => setMemberForm({ ...memberForm, notes: e.target.value })}
+                />
+              </Field>
+              <Field label="Suppression reason (blocks email and members-only reading; blank = not suppressed)">
+                <input
+                  style={styles.input} value={memberForm.suppressionReason}
+                  onChange={(e) => setMemberForm({ ...memberForm, suppressionReason: e.target.value })}
+                  placeholder="e.g. Hard bounce"
+                />
+              </Field>
+              <label style={{ ...styles.check, marginTop: 10 }}>
+                <input
+                  type="checkbox" checked={memberForm.unsubscribed}
+                  onChange={(e) => setMemberForm({ ...memberForm, unsubscribed: e.target.checked })}
+                />
+                Unsubscribed
+              </label>
+              <div style={{ ...styles.row, marginTop: 12 }}>
+                <button type="button" style={styles.primary} disabled={busy} onClick={saveMember}>
+                  {editingMemberId ? "Save changes" : "Save member"}
+                </button>
+                {editingMemberId && (
+                  <button
+                    type="button" style={styles.button}
+                    onClick={() => { setMemberForm(EMPTY_MEMBER); setEditingMemberId(null); }}
+                  >
+                    Cancel editing
+                  </button>
+                )}
+              </div>
+
+              <h3>Import members from CSV</h3>
+              <p style={{ color: "#475569" }}>
+                Pick a .csv file, match its columns, preview, then
+                import. Rows already members or already imported skip
+                instead of duplicating.
+              </p>
+              <input
+                type="file" accept=".csv,.tsv,.txt" style={{ minHeight: TOUCH }}
+                onChange={(e) => {
+                  setImportFile(e.target.files?.[0] || null);
+                  setImportInspect(null);
+                  setImportPreview(null);
+                }}
+              />
+              <div style={{ ...styles.row, marginTop: 8 }}>
+                <button type="button" style={styles.button} disabled={busy || !importFile} onClick={inspectImport}>
+                  Inspect file
+                </button>
+                {importInspect && (
+                  <button type="button" style={styles.button} disabled={busy} onClick={previewImport}>
+                    Preview import
+                  </button>
+                )}
+                {importPreview && (
+                  <button type="button" style={styles.primary} disabled={busy} onClick={confirmImport}>
+                    Import {importPreview.counts.importable} members
+                  </button>
+                )}
+              </div>
+              {importInspect && (
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(150px,1fr))", gap: 10 }}>
+                  {(importInspect.fields || []).map((field) => (
+                    <Field key={field.key} label={`${field.label}${field.required ? " (required)" : ""}`}>
+                      <select
+                        style={styles.input} value={importMap[field.key] || ""}
+                        onChange={(e) => setImportMap({ ...importMap, [field.key]: e.target.value })}
+                      >
+                        <option value="">Not in file</option>
+                        {(importInspect.headers || []).map((header) => (
+                          <option key={header} value={header}>{header}</option>
+                        ))}
+                      </select>
+                    </Field>
+                  ))}
+                </div>
+              )}
+              {importInspect && (
+                <label style={{ ...styles.check, marginTop: 10 }}>
+                  <input
+                    type="checkbox" checked={importAllOrNothing}
+                    onChange={(e) => setImportAllOrNothing(e.target.checked)}
+                  />
+                  All or nothing (any row error stops the import)
+                </label>
+              )}
+              {importPreview && (
+                <div>
+                  <p>
+                    Preview: {importPreview.counts.importable} to import,{" "}
+                    {importPreview.counts.duplicates} duplicates to skip,{" "}
+                    {importPreview.counts.errors} rows with errors.
+                    Nothing imported yet.
+                  </p>
+                  {(importPreview.rows || []).slice(0, 50).map((row) => (
+                    <div key={row.rowNumber} style={styles.card}>
+                      Row {row.rowNumber}: {row.label || row.email || "—"}
+                      {row.duplicate ? " (duplicate, will skip)" : ""}
+                      {row.errors?.length ? ` — ${row.errors.join(" ")}` : ""}
+                      {row.warnings?.length ? ` — ${row.warnings.join(" ")}` : ""}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <h3>All members</h3>
+              {(members.data?.members || []).length === 0 && <p>No members yet.</p>}
+              {(members.data?.members || []).map((member) => (
+                <article key={member.id} style={styles.card}>
+                  <strong>{member.name || member.email}</strong>
+                  {" — "}{member.email}
+                  <div style={{ color: "#475569" }}>
+                    {member.state_label}
+                    {" · "}{MEMBER_SOURCE_LABELS[member.source] || member.source}
+                    {member.crm_contact_name
+                      ? ` · CRM: ${member.crm_contact_name}` : ""}
+                    {member.suppression_reason
+                      ? ` · Suppressed: ${member.suppression_reason}` : ""}
+                  </div>
+                  <div style={{ ...styles.row, marginTop: 8 }}>
+                    <button type="button" style={styles.button} onClick={() => editMember(member)}>
+                      Edit
+                    </button>
+                    <button
+                      type="button" style={styles.button} disabled={busy}
+                      onClick={() => confirmDelete(`member "${member.name || member.email}"`,
+                        () => api(`/api/forge/publishing/members/${member.id}`, { method: "DELETE" }))}
+                    >
+                      Delete
+                    </button>
+                  </div>
+                </article>
+              ))}
+            </>
+          )}
         </section>
       )}
     </main>

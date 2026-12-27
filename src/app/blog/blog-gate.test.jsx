@@ -16,10 +16,13 @@ import BlogPostPage from "./[slug]/page.jsx";
 import BlogTagPage from "./tag/[slug]/page.jsx";
 import BlogAuthorPage from "./author/[slug]/page.jsx";
 import { GET as rssGET } from "./rss.xml/route.js";
+import BlogJoinPage from "./join/page.jsx";
 
 afterEach(() => {
   delete process.env.FORGE_PUBLISHING_PUBLIC_ENABLED;
   delete process.env.FORGE_PUBLISHING_OWNER_ID;
+  delete process.env.FORGE_PUBLISHING_SIGNUP_ENABLED;
+  delete process.env.SUPABASE_SERVICE_ROLE_KEY;
 });
 
 describe("/blog gate OFF (default)", () => {
@@ -31,6 +34,13 @@ describe("/blog gate OFF (default)", () => {
       .rejects.toThrow("NEXT_NOT_FOUND");
     await expect(BlogAuthorPage({ params: Promise.resolve({ slug: "jason" }) }))
       .rejects.toThrow("NEXT_NOT_FOUND");
+  });
+
+  it("join page 404s with signup gate OFF (default)", () => {
+    expect(() => BlogJoinPage()).toThrow("NEXT_NOT_FOUND");
+    process.env.FORGE_PUBLISHING_SIGNUP_ENABLED = "true";
+    // Gate on but owner unpinned / no service key: still 404.
+    expect(() => BlogJoinPage()).toThrow("NEXT_NOT_FOUND");
   });
 
   it("RSS 404s", async () => {

@@ -33,6 +33,16 @@ beforeEach(() => {
       },
       "/api/forge/publishing/tags": { success: true, tags: [] },
       "/api/forge/publishing/authors": { success: true, authors: [] },
+      "/api/forge/publishing/members": {
+        success: true,
+        counts: { total: 1, free: 1, comped: 0, unsubscribed: 0, suppressed: 0, crmLinked: 0 },
+        crmContacts: [],
+        members: [{
+          id: "m1", email: "member@example.com", name: "Member Person",
+          status: "free", source: "signup", state_label: "Free member",
+          crm_contact_id: null, crm_contact_name: null,
+        }],
+      },
     };
     return {
       ok: true, status: 200,
@@ -51,15 +61,33 @@ describe("PublishingScreen", () => {
   it("shows editor, preview, tabs, and existing posts", async () => {
     await render();
     expect(container.textContent).toContain("Publishing");
-    expect(container.textContent).toContain("Nothing is public yet");
+    expect(container.textContent).toContain("Public pages and signups stay off");
     expect(container.textContent).toContain("Hello FORGE");
     expect(container.textContent).toContain("Preview");
     const tabs = [...container.querySelectorAll('[role="tab"]')]
       .map((tab) => tab.textContent);
-    expect(tabs).toEqual(["Posts", "Tags", "Authors"]);
+    expect(tabs).toEqual(["Posts", "Tags", "Authors", "Members"]);
     const buttons = [...container.querySelectorAll("button")]
       .map((button) => button.textContent);
     expect(buttons).toContain("Save post");
+    expect(buttons).toContain("Edit");
+    expect(buttons).toContain("Delete");
+  });
+
+  it("members tab lists members with counts and import controls", async () => {
+    await render();
+    const membersTab = [...container.querySelectorAll('[role="tab"]')]
+      .find((tab) => tab.textContent === "Members");
+    await act(async () => { membersTab.click(); });
+    expect(container.textContent).toContain("Free members");
+    expect(container.textContent).toContain("Member Person");
+    expect(container.textContent).toContain("member@example.com");
+    expect(container.textContent).toContain("1 members");
+    expect(container.textContent).toContain("Import members from CSV");
+    const buttons = [...container.querySelectorAll("button")]
+      .map((button) => button.textContent);
+    expect(buttons).toContain("Save member");
+    expect(buttons).toContain("Inspect file");
     expect(buttons).toContain("Edit");
     expect(buttons).toContain("Delete");
   });

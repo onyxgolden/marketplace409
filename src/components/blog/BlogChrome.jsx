@@ -50,6 +50,7 @@ export function PostList({ posts, tags, authors }) {
               <Link href={`/blog/${view.slug}`}>{view.title}</Link>
             </h2>
             <p style={{ margin: "0 0 8px", color: "#555", fontSize: 14 }}>
+              {post.visibility === "members" ? "Members only · " : ""}
               {formatBlogDate(view.published_at)}
               {postAuthors.length ? (
                 <> by {postAuthors.map((author, index) => (

@@ -1,12 +1,12 @@
 import { notFound } from "next/navigation";
 import { BLOG_BASE_URL } from "@/domains/publishing/publicPublishing";
-import { loadPublicBlog } from "@/lib/publishing/publicBlog";
+import { loadBlogForViewer } from "@/lib/publishing/memberBlog";
 import { BlogShell, PostList } from "@/components/blog/BlogChrome";
 
 export const dynamic = "force-dynamic";
 
 async function findTag(slug) {
-  const blog = await loadPublicBlog();
+  const blog = await loadBlogForViewer();
   if (!blog) return null;
   const tag = blog.tags.find((row) => row.slug === slug);
   return tag ? { blog, tag } : null;
