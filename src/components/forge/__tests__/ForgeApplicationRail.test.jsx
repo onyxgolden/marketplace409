@@ -22,6 +22,7 @@ import ThemeProvider from "@/components/theme/ThemeProvider";
 import ForgeApplicationRail, {
   FORGE_APPLICATIONS,
   isForgeApplicationActive,
+  isPromotedSubtree,
 } from "../ForgeApplicationRail.jsx";
 
 describe(
@@ -47,6 +48,7 @@ describe(
           "Doc-to-Overview",
           "Publishing",
           "Timekeeper",
+          "Notifications",
           "Connections",
           "Results",
           "Import",
@@ -60,6 +62,23 @@ describe(
           Object.isFrozen(
             FORGE_APPLICATIONS,
           ),
+        ).toBe(true);
+      },
+    );
+
+    it(
+      "keeps Notifications inside the Forge rail (no own layout, so not a promoted subtree)",
+      () => {
+        // Like Cost/CRM/Doc-to-Overview/Publishing/Timekeeper, Notifications
+        // has no nested WorkspaceShell layout: PROMOTED_PREFIXES would strip
+        // the rail, All-apps back button, and account menu from its page.
+        expect(isPromotedSubtree("/forge/notifications")).toBe(false);
+        const entry = FORGE_APPLICATIONS.find(
+          (application) => application.href === "/forge/notifications",
+        );
+        expect(entry?.label).toBe("Notifications");
+        expect(
+          isForgeApplicationActive("/forge/notifications", entry),
         ).toBe(true);
       },
     );
