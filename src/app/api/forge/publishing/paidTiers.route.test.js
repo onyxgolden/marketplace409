@@ -92,10 +92,56 @@ function makeClient(seed = {}, { missingTables = [] } = {}) {
     };
     return builder;
   }
+  // In-memory stand-in for the #917 intent RPCs (real SQL proof in
+  // paidTiers.migration.test.js): one open intent per member.
+  const intents = new Map();
   return {
-    from, state, rpcCalls,
+    from, state, rpcCalls, intents,
     rpc: vi.fn(async (name, args) => {
       rpcCalls.push([name, args]);
+      if (name === "publishing_reserve_checkout_intent") {
+        const member = state.publishing_members
+          .find((row) => row.id === args.p_member_id);
+        const live = state.publishing_subscriptions.some(
+          (row) => row.member_id === args.p_member_id
+            && ["active", "past_due", "incomplete"].includes(row.status));
+        if (live) return { data: { outcome: "already_subscribed" }, error: null };
+        if (member?.status === "comped") {
+          return { data: { outcome: "comped" }, error: null };
+        }
+        const open = intents.get(args.p_member_id);
+        if (open) {
+          if (open.tier_id !== args.p_tier_id
+            || open.billing_interval !== args.p_interval) {
+            return {
+              data: { outcome: "intent_conflict", expires_at: open.expires_at },
+              error: null,
+            };
+          }
+          return { data: { outcome: "reuse", ...open }, error: null };
+        }
+        const intent = {
+          intent_id: `intent-${args.p_member_id}`,
+          idempotency_key: `publishing-checkout-key-${args.p_member_id}`,
+          checkout_url: null, stripe_session_id: null,
+          tier_id: args.p_tier_id, billing_interval: args.p_interval,
+          expires_at: "2026-12-27T12:00:00Z",
+        };
+        intents.set(args.p_member_id, intent);
+        return { data: { outcome: "reserved", ...intent }, error: null };
+      }
+      if (name === "publishing_record_checkout_session") {
+        for (const intent of intents.values()) {
+          if (intent.intent_id === args.p_intent_id) {
+            intent.checkout_url = args.p_checkout_url;
+            intent.stripe_session_id = args.p_session_id;
+          }
+        }
+        return {
+          data: { outcome: "recorded", checkout_url: args.p_checkout_url },
+          error: null,
+        };
+      }
       return { data: { duplicate: false, applied: true }, error: null };
     }),
   };
@@ -239,8 +285,48 @@ describe("checkout gate", () => {
     expect(sessionParams.customer_email).toBe("member@example.com");
     expect(sessionParams.metadata).toEqual({
       forge_owner_id: OWNER, forge_member_id: "m1", forge_tier_id: "tier-1",
+      forge_intent_id: "intent-m1",
     });
     expect(sessionParams.subscription_data.metadata).toEqual(sessionParams.metadata);
+    // Durable intent key, not a fresh random key per POST (#917 P1).
+    expect(stripeState.checkoutCreate.mock.calls[0][1]).toEqual({
+      idempotencyKey: "publishing-checkout-key-m1",
+    });
+  });
+
+  it("double checkout: retry reuses link, parallel-safe, already-subscribed refused", async () => {
+    process.env.FORGE_PUBLISHING_PAID_ENABLED = "true";
+    const client = makeClient({
+      publishing_tiers: [TIER],
+      publishing_members: [MEMBER, { ...MEMBER, id: "m2", email: "sub@example.com", status: "paid" }],
+      publishing_subscriptions: [{
+        owner_id: OWNER, id: "s2", member_id: "m2", tier_id: "tier-1",
+        status: "active", current_period_end: "2027-01-26T12:00:00Z",
+      }],
+    });
+    auth(client);
+    stripeState.checkoutCreate.mockResolvedValue({
+      id: "cs_test_1", url: "https://checkout.stripe.com/c/pay/cs_test_1",
+    });
+    const first = await postCheckout(req({ tierId: "tier-1", memberId: "m1" }));
+    expect(first.status).toBe(200);
+    // Lost-response retry: same link back, NO second Stripe create.
+    const retry = await postCheckout(req({ tierId: "tier-1", memberId: "m1" }));
+    const retryBody = await retry.json();
+    expect(retry.status).toBe(200);
+    expect(retryBody.reused).toBe(true);
+    expect(retryBody.checkoutUrl).toBe((await first.json()).checkoutUrl);
+    expect(stripeState.checkoutCreate).toHaveBeenCalledTimes(1);
+    // Different interval while link open: conflict, still one create.
+    const conflict = await postCheckout(
+      req({ tierId: "tier-1", memberId: "m1", interval: "yearly" }));
+    expect(conflict.status).toBe(409);
+    expect(stripeState.checkoutCreate).toHaveBeenCalledTimes(1);
+    // Already subscribed: refused, no Stripe call.
+    const already = await postCheckout(req({ tierId: "tier-1", memberId: "m2" }));
+    expect(already.status).toBe(409);
+    expect((await already.json()).alreadySubscribed).toBe(true);
+    expect(stripeState.checkoutCreate).toHaveBeenCalledTimes(1);
   });
 
   it("gate ON but no Stripe price id / comped member: refused, no Stripe call", async () => {
@@ -264,7 +350,8 @@ describe("stripe webhook", () => {
     text: async () => body,
   });
   const checkoutEvent = {
-    id: "evt_test_1", type: "checkout.session.completed", created: 1798000000,
+    id: "evt_test_1", type: "checkout.session.completed",
+    created: Math.floor(Date.now() / 1000),
     data: {
       object: {
         id: "cs_test_1", customer: "cus_test_1", subscription: "sub_test_1",

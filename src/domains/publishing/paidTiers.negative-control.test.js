@@ -114,3 +114,73 @@ describe("shipped paid-tier rules close the hazards", () => {
     expect(replay.state.processedEventIds).toEqual(["evt_test_1"]);
   });
 });
+
+// --- Fix-forward #917 hazards ---------------------------------------------
+// Hazard D: distinct stale webhook (delayed checkout completion)
+//   applied after a newer deletion restores revoked access.
+// Hazard E: checkout with a fresh random idempotency key per POST
+//   mints two payable links (route/RPC proof in migration + route
+//   tests; here the ordering half).
+describe("fix-forward #917: stale distinct events never re-grant", () => {
+  const META917 = {
+    forge_owner_id: "owner-1", forge_member_id: "m-free",
+    forge_tier_id: "tier-1",
+  };
+  const JAN1 = Math.floor(Date.parse("2027-01-01T12:00:00Z") / 1000);
+  const JAN31 = Math.floor(Date.parse("2027-01-31T12:00:00Z") / 1000);
+  const FEB15 = Math.floor(Date.parse("2027-02-15T12:00:00Z") / 1000);
+  const checkout917 = (id, created, subId = "sub_917") => ({
+    id, type: "checkout.session.completed", created,
+    data: { object: {
+      id: `cs_${id}`, customer: "cus_917", subscription: subId,
+      payment_status: "paid", metadata: META917,
+    } },
+  });
+  const deleted917 = {
+    id: "evt_del_917", type: "customer.subscription.deleted", created: JAN31,
+    data: { object: {
+      id: "sub_917", customer: "cus_917", status: "canceled",
+      current_period_end: JAN31, ended_at: JAN31, metadata: META917,
+    } },
+  };
+
+  it("D: Jan 31 deletion, then delayed distinct Jan 1 checkout = stale, no access", () => {
+    const start = {
+      member: { ...FREE }, subscription: null, processedEventIds: [],
+    };
+    const paid = applyStripeEvent(start, checkout917("evt_co_917", JAN1),
+      new Date(JAN1 * 1000));
+    expect(paid.state.member.status).toBe("paid");
+    const revoked = applyStripeEvent(paid.state, deleted917,
+      new Date(JAN31 * 1000));
+    expect(revoked.state.member.status).toBe("free");
+    // Distinct event id, older created: the exact ChatGPT replay.
+    const stale = applyStripeEvent(revoked.state,
+      checkout917("evt_co_917_delayed", JAN1), new Date(FEB15 * 1000));
+    expect(stale.applied).toBe(false);
+    expect(stale.stale).toBe(true);
+    expect(stale.state.member.status).toBe("free");
+    expect(stale.state.subscription.status).toBe("canceled");
+    expect(memberHasPaidAccess(
+      { status: "paid" }, stale.state.subscription,
+      new Date(FEB15 * 1000))).toBe(false);
+  });
+
+  it("D2: legitimate re-subscribe (new sub, newer event) applies", () => {
+    const start = {
+      member: { ...FREE }, subscription: null, processedEventIds: [],
+    };
+    const paid = applyStripeEvent(start, checkout917("evt_a", JAN1),
+      new Date(JAN1 * 1000));
+    const revoked = applyStripeEvent(paid.state, deleted917,
+      new Date(JAN31 * 1000));
+    const again = applyStripeEvent(revoked.state,
+      checkout917("evt_b", FEB15, "sub_917_new"), new Date(FEB15 * 1000));
+    expect(again.applied).toBe(true);
+    expect(again.state.member.status).toBe("paid");
+    expect(again.state.subscription.stripe_subscription_id).toBe("sub_917_new");
+    // Provisional grant is bounded, not indefinite.
+    expect(memberHasPaidAccess({ status: "paid" }, again.state.subscription,
+      new Date(FEB15 * 1000 + 25 * 60 * 60 * 1000))).toBe(false);
+  });
+});

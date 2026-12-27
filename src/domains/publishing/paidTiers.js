@@ -22,6 +22,18 @@
 // Webhook projection is idempotent by Stripe event id: applying the
 // same event twice changes nothing the second time (Stripe retries
 // deliveries; a replay must never double-grant).
+//
+// Fix-forward #917 (ChatGPT NEEDS CHANGES Dec 27, 2 P1s):
+//   * Ordering: distinct events can arrive out of order. The
+//     projection carries Stripe's event.created; an event older
+//     than the last applied one for the member (or same-second and
+//     re-granting over a revocation) is stale and changes nothing.
+//     A checkout completion's null period end grants only inside a
+//     bounded provisional window, never indefinitely.
+//   * One subscription per member: checkout first reserves ONE
+//     durable intent (publishing_reserve_checkout_intent); retries
+//     and parallel POSTs reuse it and its Stripe idempotency key,
+//     an already-subscribed member gets no second payable link.
 
 export const SUBSCRIPTION_STATUSES = [
   "active", "past_due", "canceled", "expired", "incomplete",
@@ -201,10 +213,16 @@ export function memberHasPaidAccess(member, subscription, now = new Date()) {
   const insidePeriod = periodEnd !== null
     && Number.isFinite(periodEnd) && periodEnd > now.getTime();
   if (subscription.status === "active") {
+    if (periodEnd !== null) return insidePeriod;
     // Active with no period end on file (checkout just completed,
-    // subscription event not landed yet) still opens; an active row
-    // whose period already ended is stale and does not.
-    return periodEnd === null || insidePeriod;
+    // subscription event not landed yet) opens ONLY inside the
+    // bounded provisional window stamped at checkout completion --
+    // a null period is never an indefinite grant (#917 P1).
+    const provisionalUntil = subscription.provisional_until
+      ? new Date(subscription.provisional_until).getTime()
+      : null;
+    return provisionalUntil !== null && Number.isFinite(provisionalUntil)
+      && provisionalUntil > now.getTime();
   }
   if (subscription.status === "past_due" || subscription.status === "canceled") {
     return insidePeriod;
@@ -238,6 +256,7 @@ function metadataOf(object) {
     ownerId: trimmed(metadata.forge_owner_id) || null,
     memberId: trimmed(metadata.forge_member_id) || null,
     tierId: trimmed(metadata.forge_tier_id) || null,
+    intentId: trimmed(metadata.forge_intent_id) || null,
   };
 }
 
@@ -278,6 +297,11 @@ export function projectStripeEvent(event, existing = null, now = new Date()) {
   const base = {
     eventId: event.id,
     eventType: event.type,
+    // Stripe's own event timestamp (unix seconds) -- the ordering
+    // key the durable boundary compares before applying (#917 P1).
+    eventCreated: Number.isFinite(event.created) ? event.created : null,
+    intentId: meta.intentId || null,
+    stripeSessionId: null,
     ownerId: meta.ownerId || existing?.owner_id || null,
     memberId: meta.memberId || existing?.member_id || null,
     tierId: meta.tierId || existing?.tier_id || null,
@@ -288,17 +312,42 @@ export function projectStripeEvent(event, existing = null, now = new Date()) {
     currentPeriodEnd: existing?.current_period_end || null,
     cancelAtPeriodEnd: Boolean(existing?.cancel_at_period_end),
     canceledAt: existing?.canceled_at || null,
+    provisionalUntil: existing?.provisional_until || null,
   };
+
+  if (event.type === "checkout.session.expired") {
+    // Intent-only: frees the member's one checkout slot; never
+    // touches subscription state.
+    base.stripeSessionId = object.id || null;
+    if (!base.ownerId || !base.memberId) return null;
+    base.intentOnly = true;
+    base.intentStatus = "expired";
+    base.memberStatus = null;
+    return base;
+  }
 
   if (event.type === "checkout.session.completed") {
     base.stripeSubscriptionId = stripeId(object.subscription);
+    base.stripeSessionId = object.id || null;
     if (!base.ownerId || !base.memberId || !base.stripeSubscriptionId) return null;
+    const sameSubscription = existing
+      && existing.stripe_subscription_id === base.stripeSubscriptionId;
     // Paid checkout opens access now; the subscription.created event
     // that follows fills in the period end. Unpaid sessions wait.
+    // A completion for the SAME subscription never erases a known
+    // period end or cancellation (#917 P1); a new subscription
+    // (legitimate re-subscribe) starts provisional, bounded 24h.
     base.status = object.payment_status === "paid" ? "active" : "incomplete";
-    base.currentPeriodEnd = null;
-    base.cancelAtPeriodEnd = false;
-    base.canceledAt = null;
+    if (!sameSubscription) {
+      base.currentPeriodEnd = null;
+      base.cancelAtPeriodEnd = false;
+      base.canceledAt = null;
+      const baseMs = base.eventCreated !== null
+        ? base.eventCreated * 1000 : now.getTime();
+      base.provisionalUntil = base.status === "active"
+        ? new Date(baseMs + 24 * 60 * 60 * 1000).toISOString()
+        : null;
+    }
   } else if (event.type.startsWith("customer.subscription.")) {
     base.stripeSubscriptionId = object.id || null;
     if (!base.stripeSubscriptionId) return null;
@@ -346,9 +395,11 @@ export function projectStripeEvent(event, existing = null, now = new Date()) {
     return null;
   }
 
+  if (base.currentPeriodEnd) base.provisionalUntil = null;
   base.memberStatus = memberStatusForSubscription({
     status: base.status,
     current_period_end: base.currentPeriodEnd,
+    provisional_until: base.provisionalUntil,
   }, now);
   return base;
 }
@@ -365,6 +416,30 @@ export function applyStripeEvent(state, event, now = new Date()) {
   if (!projection) {
     return { state, applied: false, duplicate: false, projection: null };
   }
+  // Ordering guard (#917 P1): a distinct event older than the last
+  // applied one is stale -- recorded as processed, changes nothing.
+  // Same-second re-grant over a revocation is stale too (Stripe
+  // created has second granularity; a deletion and the checkout it
+  // revokes cannot legitimately share a second in that order).
+  // The SQL RPC enforces the identical rule atomically.
+  const lastCreated = state?.subscription?.last_event_created ?? null;
+  if (!projection.intentOnly && lastCreated !== null
+    && (projection.eventCreated === null
+      || projection.eventCreated < lastCreated
+      || (projection.eventCreated === lastCreated
+        && projection.memberStatus === "paid"
+        && ["canceled", "expired"].includes(state.subscription.status)))) {
+    return {
+      state: { ...state, processedEventIds: [...processed, event.id] },
+      applied: false, duplicate: false, stale: true, projection,
+    };
+  }
+  if (projection.intentOnly) {
+    return {
+      state: { ...state, processedEventIds: [...processed, event.id] },
+      applied: true, duplicate: false, projection,
+    };
+  }
   const subscription = {
     owner_id: projection.ownerId,
     member_id: projection.memberId,
@@ -375,6 +450,10 @@ export function applyStripeEvent(state, event, now = new Date()) {
     current_period_end: projection.currentPeriodEnd,
     cancel_at_period_end: projection.cancelAtPeriodEnd,
     canceled_at: projection.canceledAt,
+    provisional_until: projection.provisionalUntil,
+    last_event_created: projection.eventCreated
+      ?? state?.subscription?.last_event_created ?? null,
+    last_event_id: event.id,
   };
   const member = state?.member
     ? {
