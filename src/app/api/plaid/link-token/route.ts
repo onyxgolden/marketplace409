@@ -34,7 +34,13 @@ export async function POST() {
           clientName: "409 Marketplace",
           language: "en",
           countryCodes: [CountryCode.Us],
+          // FORGE Financial only -- never Rental/Stripe payments.
+          // Transactions is the one required product; Investments
+          // (Fidelity/E*TRADE holdings) and Liabilities (card/loan
+          // detail) are optional so checking-only institutions
+          // (DuGood, Capital One checking, Rave) still connect.
           products: [Products.Transactions],
+          optionalProducts: [Products.Investments, Products.Liabilities],
         });
 
     return NextResponse.json({
