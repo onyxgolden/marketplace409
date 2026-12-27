@@ -60,6 +60,11 @@ export const FORGE_APPLICATIONS =
       shortLabel: "WP",
     }),
     Object.freeze({
+      href: "/forge/cost",
+      label: "Cost Tracking",
+      shortLabel: "CT",
+    }),
+    Object.freeze({
       href: "/forge/connections",
       label: "Connections",
       shortLabel: "C",

@@ -42,6 +42,7 @@ describe(
           "Budget",
           "Property",
           "Work Packages",
+          "Cost Tracking",
           "Connections",
           "Results",
           "Import",
