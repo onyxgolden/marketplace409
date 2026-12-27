@@ -86,30 +86,100 @@ export async function POST(request) {
         { status: 400 });
     }
 
+    // ONE-SUBSCRIPTION GUARD (#917 P1): reserve/reuse the member's
+    // single durable checkout intent BEFORE any Stripe call. Lost
+    // responses and parallel POSTs reuse the same intent and the
+    // same Stripe idempotency key; already-subscribed members are
+    // refused here and at the persistence boundary.
+    const { data: reserve, error: reserveError } = await authenticated
+      .supabaseClient.rpc("publishing_reserve_checkout_intent", {
+        p_owner_id: ownerId,
+        p_member_id: member.id,
+        p_tier_id: tier.id,
+        p_interval: interval,
+      });
+    if (reserveError) {
+      if (isMissing(reserveError) || ["PGRST202", "42883"].includes(reserveError.code)) return notAppliedResponse();
+      throw reserveError;
+    }
+    if (reserve?.outcome === "already_subscribed") {
+      return NextResponse.json(
+        {
+          error: `${member.email} already has a subscription — `
+            + "no second checkout link was created.",
+          alreadySubscribed: true,
+        },
+        { status: 409 });
+    }
+    if (reserve?.outcome === "intent_conflict") {
+      return NextResponse.json(
+        {
+          error: `${member.email} already has an open checkout link `
+            + "for a different tier/interval. It expires "
+            + `${reserve.expires_at || "soon"}; reuse it or wait for `
+            + "expiry before creating another.",
+          intentConflict: true,
+        },
+        { status: 409 });
+    }
+    if (!["reserved", "reuse"].includes(reserve?.outcome)
+      || !reserve.intent_id || !reserve.idempotency_key) {
+      return NextResponse.json(
+        { error: "Unable to reserve a checkout link. Try again." },
+        { status: 502 });
+    }
+    if (reserve.checkout_url) {
+      return NextResponse.json({
+        success: true,
+        reused: true,
+        checkoutUrl: reserve.checkout_url,
+        message: `Existing checkout link reused for ${member.email} `
+          + `(${tier.name}, ${interval}) — no second link was created.`,
+      });
+    }
+
     const stripe = publishingStripeClient();
     const metadata = {
       forge_owner_id: ownerId,
       forge_member_id: member.id,
       forge_tier_id: tier.id,
+      forge_intent_id: reserve.intent_id,
     };
     const siteUrl = publishingSiteUrl();
+    const expiresAt = reserve.expires_at
+      ? Math.floor(new Date(reserve.expires_at).getTime() / 1000)
+      : null;
     const session = await stripe.checkout.sessions.create({
       mode: "subscription",
       line_items: [{ price: priceId, quantity: 1 }],
       customer_email: member.email,
       metadata,
       subscription_data: { metadata },
+      ...(expiresAt ? { expires_at: expiresAt } : {}),
       success_url: `${siteUrl}/blog?checkout=success`,
       cancel_url: `${siteUrl}/blog?checkout=canceled`,
-    }, { idempotencyKey: `publishing-checkout-${crypto.randomUUID()}` });
+    }, { idempotencyKey: reserve.idempotency_key });
     if (!session?.url) {
       return NextResponse.json(
         { error: "Stripe did not return a checkout link. Try again." },
         { status: 502 });
     }
+    const { data: recorded, error: recordError } = await authenticated
+      .supabaseClient.rpc("publishing_record_checkout_session", {
+        p_owner_id: ownerId,
+        p_intent_id: reserve.intent_id,
+        p_session_id: session.id,
+        p_checkout_url: session.url,
+      });
+    if (recordError) {
+      if (isMissing(recordError) || ["PGRST202", "42883"].includes(recordError.code)) return notAppliedResponse();
+      throw recordError;
+    }
+    const checkoutUrl = recorded?.checkout_url || session.url;
     return NextResponse.json({
       success: true,
-      checkoutUrl: session.url,
+      reused: reserve.outcome === "reuse",
+      checkoutUrl,
       message: `Checkout link created for ${member.email} `
         + `(${tier.name}, ${interval}). They are charged only if they `
         + "complete checkout.",

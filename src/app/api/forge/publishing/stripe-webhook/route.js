@@ -104,6 +104,7 @@ export async function POST(request) {
       success: true,
       duplicate: Boolean(data?.duplicate),
       applied: Boolean(data?.applied),
+      ...(data?.reason ? { reason: data.reason } : {}),
     });
   } catch (error) {
     console.error("Publishing Stripe webhook error", error);

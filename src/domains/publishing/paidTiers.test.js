@@ -97,7 +97,15 @@ describe("memberHasPaidAccess", () => {
   it("paid needs a live subscription; stale active does not open", () => {
     expect(memberHasPaidAccess({ status: "paid" }, null, NOW)).toBe(false);
     expect(memberHasPaidAccess({ status: "paid" }, sub("active", FUTURE), NOW)).toBe(true);
-    expect(memberHasPaidAccess({ status: "paid" }, sub("active", null), NOW)).toBe(true);
+    // #917 P1: null period alone never grants; only the bounded
+    // provisional window stamped at checkout completion does.
+    expect(memberHasPaidAccess({ status: "paid" }, sub("active", null), NOW)).toBe(false);
+    expect(memberHasPaidAccess({ status: "paid" },
+      { status: "active", current_period_end: null, provisional_until: FUTURE },
+      NOW)).toBe(true);
+    expect(memberHasPaidAccess({ status: "paid" },
+      { status: "active", current_period_end: null, provisional_until: PAST },
+      NOW)).toBe(false);
     expect(memberHasPaidAccess({ status: "paid" }, sub("active", PAST), NOW)).toBe(false);
   });
 

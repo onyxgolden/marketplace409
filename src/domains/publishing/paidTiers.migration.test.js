@@ -79,6 +79,7 @@ describe("publishing paid tiers (shipped slice 5 migration)", () => {
     await db.exec(migrationSql("20261226200000_forge_publishing_members.sql"));
     await db.exec(migrationSql("20261226210000_forge_publishing_newsletter.sql"));
     await db.exec(migrationSql("20261226220000_forge_publishing_paid_tiers.sql"));
+    await db.exec(migrationSql("20261227020000_forge_publishing_paid_fix917.sql"));
     await db.exec(`
       insert into auth.users (id, email, email_confirmed_at) values
         ('${FREE_UID}', 'free@example.com', now()),
@@ -257,5 +258,114 @@ describe("publishing paid tiers (shipped slice 5 migration)", () => {
     const { rows } = await db.query(
       "select count(*)::int as n from publishing_subscriptions where tier_id is null");
     expect(rows[0].n).toBe(5);
+  });
+
+  // Fix-forward #917 P1-1: distinct stale event cannot restore
+  // revoked access through the actual RPC; re-subscribe can.
+  it60("stale distinct checkout after deletion is refused; re-subscribe applies", async () => {
+    const JAN1 = Math.floor(Date.parse("2027-01-01T12:00:00Z") / 1000);
+    const JAN31 = Math.floor(Date.parse("2027-01-31T12:00:00Z") / 1000);
+    const FEB15 = Math.floor(Date.parse("2027-02-15T12:00:00Z") / 1000);
+    const proj = (over) => JSON.stringify({
+      ownerId: OWNER, memberId: "m-free", tierId: "tier-1",
+      stripeCustomerId: "cus_917", stripeSubscriptionId: "sub_917",
+      status: "active", currentPeriodEnd: null,
+      provisionalUntil: "2027-01-02T12:00:00Z",
+      cancelAtPeriodEnd: false, canceledAt: null,
+      memberStatus: "paid", eventCreated: JAN1, ...over,
+    }).replace(/'/g, "''");
+    const apply = async (eventId, type, projection) => {
+      const { rows } = await asRole(db, "service_role",
+        `select public.publishing_apply_stripe_event(
+           '${eventId}', '${type}', '{}'::jsonb, '${projection}'::jsonb) as result`);
+      return rows[0].result;
+    };
+    expect(await apply("evt_917_co", "checkout.session.completed", proj({})))
+      .toEqual({ duplicate: false, applied: true });
+    expect(await apply("evt_917_del", "customer.subscription.deleted", proj({
+      status: "canceled", currentPeriodEnd: "2027-01-31T12:00:00Z",
+      provisionalUntil: null, canceledAt: "2027-01-31T12:00:00Z",
+      memberStatus: "free", eventCreated: JAN31,
+    }))).toEqual({ duplicate: false, applied: true });
+    // Delayed distinct Jan 1 checkout: stale, nothing restored.
+    expect(await apply("evt_917_stale", "checkout.session.completed", proj({})))
+      .toEqual({ duplicate: false, applied: false, reason: "stale_event" });
+    // Same-ID replay of the stale event dedupes.
+    expect(await apply("evt_917_stale", "checkout.session.completed", proj({})))
+      .toEqual({ duplicate: true, applied: false });
+    const mid = await db.query(
+      `select m.status as member_status, s.status as sub_status,
+              s.current_period_end is not null as period_kept
+         from publishing_members m
+         join publishing_subscriptions s
+           on s.owner_id = m.owner_id and s.member_id = m.id
+        where m.id = 'm-free'`);
+    expect(mid.rows[0]).toEqual({
+      member_status: "free", sub_status: "canceled", period_kept: true,
+    });
+    // Legitimate re-subscribe: new subscription, newer event.
+    expect(await apply("evt_917_re", "checkout.session.completed", proj({
+      stripeSubscriptionId: "sub_917_new", eventCreated: FEB15,
+      provisionalUntil: "2027-02-16T12:00:00Z",
+    }))).toEqual({ duplicate: false, applied: true });
+    const after = await db.query(
+      "select status from publishing_members where id = 'm-free'");
+    expect(after.rows[0].status).toBe("paid");
+  });
+
+  // Fix-forward #917 P1-2: one durable intent per member.
+  it60("checkout intent: reserve/reuse/conflict/already-subscribed/expire", async () => {
+    const reserve = async (memberId, tierId = "tier-1", interval = "monthly") => {
+      const { rows } = await asRole(db, "authenticated",
+        `select public.publishing_reserve_checkout_intent(
+           '${OWNER}', '${memberId}', '${tierId}', '${interval}') as result`,
+        OWNER);
+      return rows[0].result;
+    };
+    const first = await reserve("m-free");
+    expect(first.outcome).toBe("reserved");
+    expect(first.idempotency_key).toMatch(/^publishing-checkout-/);
+    // Retry / parallel POST: same intent, same key.
+    const retry = await reserve("m-free");
+    expect(retry.outcome).toBe("reuse");
+    expect(retry.intent_id).toBe(first.intent_id);
+    expect(retry.idempotency_key).toBe(first.idempotency_key);
+    // Different interval while a link is open: conflict, no 2nd link.
+    expect((await reserve("m-free", "tier-1", "yearly")).outcome)
+      .toBe("intent_conflict");
+    // Record session; reuse now returns the same URL.
+    const { rows: rec } = await asRole(db, "authenticated",
+      `select public.publishing_record_checkout_session(
+         '${OWNER}', '${first.intent_id}', 'cs_917',
+         'https://checkout.stripe.com/c/pay/cs_917') as result`, OWNER);
+    expect(rec[0].result.outcome).toBe("recorded");
+    const reuse = await reserve("m-free");
+    expect(reuse.checkout_url).toContain("cs_917");
+    // Already-subscribed and comped members get no link.
+    expect((await reserve("m-active")).outcome).toBe("already_subscribed");
+    expect((await reserve("m-pastdue")).outcome).toBe("already_subscribed");
+    expect((await reserve("m-cancelin")).outcome).toBe("already_subscribed");
+    expect((await reserve("m-comped")).outcome).toBe("comped");
+    // Expired intent frees the slot for a fresh reservation.
+    await db.query(
+      `update publishing_checkout_intents
+          set expires_at = now() - interval '1 minute'
+        where id = '${first.intent_id}'`);
+    const fresh = await reserve("m-free", "tier-1", "yearly");
+    expect(fresh.outcome).toBe("reserved");
+    expect(fresh.intent_id).not.toBe(first.intent_id);
+    // Partial unique index: a second open intent is impossible.
+    await expect(db.query(
+      `insert into publishing_checkout_intents
+         (owner_id, id, member_id, tier_id, billing_interval,
+          idempotency_key, expires_at)
+       values ('${OWNER}', 'intent-dup', 'm-free', 'tier-1', 'monthly',
+               'key-dup', now() + interval '1 hour')`)).rejects.toThrow();
+    // Anon cannot reserve or read intents.
+    await expect(asRole(db, "anon",
+      `select public.publishing_reserve_checkout_intent(
+         '${OWNER}', 'm-free', 'tier-1', 'monthly')`)).rejects.toThrow();
+    await expect(asRole(db, "anon",
+      "select * from publishing_checkout_intents")).rejects.toThrow();
   });
 });
