@@ -12,12 +12,12 @@ vi.mock("next/navigation", () => ({
 
 import PlannerNavBar from "./PlannerNavBar.jsx";
 
-function render() {
+function render(props = {}) {
   const container = document.createElement("div");
   document.body.appendChild(container);
   const root = createRoot(container);
   act(() => {
-    root.render(<PlannerNavBar />);
+    root.render(<PlannerNavBar {...props} />);
   });
   return { container, root };
 }
@@ -110,5 +110,23 @@ describe("PlannerNavBar", () => {
     // Same href (the scope is carried), but the list entry is not the
     // active one while the inbox scope is selected.
     expect(listLink.getAttribute("aria-current")).toBeNull();
+  });
+
+  it("shows no Manual link by default (hidden from non-owners)", () => {
+    const { container } = render();
+    const hrefs = [...container.querySelectorAll("a")].map((a) => a.getAttribute("href"));
+    expect(hrefs).not.toContain("/forge/work/manual");
+    expect(container.textContent).not.toContain("Manual");
+  });
+
+  it("shows the Manual tab only when the server layout passes showManual", () => {
+    mockPathname = "/forge/work/manual";
+    const { container } = render({ showManual: true });
+    const manual = [...container.querySelectorAll("a")].find(
+      (a) => a.getAttribute("href") === "/forge/work/manual",
+    );
+    expect(manual).toBeTruthy();
+    expect(manual.textContent).toContain("Manual");
+    expect(manual.getAttribute("aria-current")).toBe("page");
   });
 });

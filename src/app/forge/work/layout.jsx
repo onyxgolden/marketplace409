@@ -2,6 +2,7 @@ import { Suspense } from "react";
 import WorkspaceShell from "@/components/workspace-shell";
 import { isProgrammerAuthorized } from "@/lib/supabase/loadProgrammerAuthorization";
 import PlannerNavBar from "@/components/work-management/PlannerNavBar";
+import { isManualHouseholdActor } from "@/domains/manual/manualAccess";
 import PlannerProjectScopeBar from "@/components/work-management/PlannerProjectScopeBar";
 
 // Promoted out of Forge's own ForgeApplicationRail into its own sibling
@@ -19,13 +20,15 @@ import PlannerProjectScopeBar from "@/components/work-management/PlannerProjectS
 // Document library, Admin, New package) that WorkspaceShell doesn't know
 // about — it only handles cross-app chrome, not a single app's own views.
 export default async function WorkPackagePlannerLayout({ children }) {
+  // Hidden Manual tab: only the owning household gets the link.
+  const showManual = await isManualHouseholdActor();
   return (
     <WorkspaceShell forgeCommandPalette isProgrammer={await isProgrammerAuthorized()}>
       <Suspense fallback={null}>
         <PlannerProjectScopeBar />
       </Suspense>
       <Suspense fallback={null}>
-        <PlannerNavBar />
+        <PlannerNavBar showManual={showManual} />
       </Suspense>
       {children}
     </WorkspaceShell>
