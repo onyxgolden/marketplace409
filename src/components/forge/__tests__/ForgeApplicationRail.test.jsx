@@ -43,6 +43,7 @@ describe(
           "Property",
           "Work Packages",
           "Cost Tracking",
+          "CRM",
           "Connections",
           "Results",
           "Import",
