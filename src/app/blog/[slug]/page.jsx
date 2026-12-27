@@ -4,18 +4,18 @@ import { renderMarkdown } from "@/domains/publishing/publishing";
 import {
   postJsonLd, postMetadata, publicPostView,
 } from "@/domains/publishing/publicPublishing";
-import {
-  authorsForPost, loadPublicBlog, tagsForPost,
-} from "@/lib/publishing/publicBlog";
+import { authorsForPost, tagsForPost } from "@/lib/publishing/publicBlog";
+import { loadBlogForViewer } from "@/lib/publishing/memberBlog";
 import { BlogShell, formatBlogDate } from "@/components/blog/BlogChrome";
 
-// Public post/page (slice 2). Only loader output renders, and the loader
-// is gate-off/null by default and re-filtered -- a draft slug 404s the
-// same as a slug that never existed (no existence oracle).
+// Public post/page (slice 2) + members-only posts (slice 3). Only
+// loader output renders: a proven member sees public+members, everyone
+// else public only, and a draft/members slug 404s the same as a slug
+// that never existed (no existence oracle).
 export const dynamic = "force-dynamic";
 
 async function findPost(slug) {
-  const blog = await loadPublicBlog();
+  const blog = await loadBlogForViewer();
   if (!blog) return null;
   const post = blog.posts.find((row) => row.slug === slug);
   return post ? { blog, post } : null;
@@ -25,7 +25,11 @@ export async function generateMetadata({ params }) {
   const { slug } = await params;
   const found = await findPost(slug);
   if (!found) return { title: "Not found" };
-  return postMetadata(found.post, authorsForPost(found.blog, found.post));
+  const metadata = postMetadata(found.post, authorsForPost(found.blog, found.post));
+  if (found.post.visibility === "members") {
+    return { ...metadata, robots: { index: false, follow: false } };
+  }
+  return metadata;
 }
 
 export default async function BlogPostPage({ params }) {
@@ -48,6 +52,7 @@ export default async function BlogPostPage({ params }) {
       <article>
         <h1 style={{ fontSize: 34, margin: "0 0 8px", lineHeight: 1.2 }}>{view.title}</h1>
         <p style={{ color: "#555", fontSize: 14, marginTop: 0 }}>
+          {post.visibility === "members" ? "Members only · " : ""}
           {formatBlogDate(view.published_at)}
           {authors.length ? (
             <> by {authors.map((author, index) => (

@@ -2,10 +2,11 @@ import { notFound } from "next/navigation";
 import {
   BLOG_BASE_URL, BLOG_DESCRIPTION, BLOG_TITLE,
 } from "@/domains/publishing/publicPublishing";
-import { loadPublicBlog } from "@/lib/publishing/publicBlog";
+import { loadBlogForViewer } from "@/lib/publishing/memberBlog";
 import { BlogShell, PostList } from "@/components/blog/BlogChrome";
 
-// Public blog index (slice 2). Gate OFF (default) = 404, zero change.
+// Public blog index (slice 2); a proven member also sees members-only
+// posts here (slice 3). Gate OFF (default) = 404, zero change.
 export const dynamic = "force-dynamic";
 
 export const metadata = {
@@ -25,7 +26,7 @@ export const metadata = {
 };
 
 export default async function BlogIndexPage() {
-  const blog = await loadPublicBlog();
+  const blog = await loadBlogForViewer();
   if (!blog) notFound();
   const posts = blog.posts.filter((post) => post.kind === "post");
   return (

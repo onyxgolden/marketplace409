@@ -1,10 +1,11 @@
 import { NextResponse } from "next/server";
 import { isMissingTableError } from "@/lib/supabase/isMissingTableError";
 
-// Shared plumbing for FORGE Publishing routes (slice 1). Owner-scoped by
-// RLS (has_workspace_access); every query also filters by
+// Shared plumbing for FORGE Publishing routes (slices 1-3). Owner-scoped
+// by RLS (has_workspace_access); every query also filters by
 // effectiveOwnerId. No appKey gate yet (flagged, same as CRM/Cost):
-// auth + RLS is the gate. No anon/public read path in slice 1.
+// auth + RLS is the gate. Public/member read paths are the slice 2/3
+// RPCs, never these routes.
 
 export const UNIQUE_VIOLATION = "23505";
 export const FK_VIOLATION = "23503";
@@ -81,6 +82,49 @@ export async function syncAssignments(supabaseClient, ownerId, postId, kind, ids
       if (isMissing(insertError)) return { response: notAppliedResponse() };
       throw insertError;
     }
+  }
+  return { ok: true };
+}
+
+// Slice 3 CRM contact link options. CRM is a cross-app read: if its
+// tables are not applied, members still load (link names blank) rather
+// than 500ing the host app (Dec 25 CRM/Cost coupling lesson).
+export async function loadCrmContactOptions(supabaseClient, ownerId) {
+  const { data, error } = await supabaseClient
+    .from("crm_contacts")
+    .select("id, first_name, last_name, email")
+    .eq("owner_id", ownerId);
+  if (error) {
+    if (isMissing(error)) return { contacts: [], unavailable: true };
+    throw error;
+  }
+  const contacts = (data || []).map((contact) => ({
+    id: contact.id,
+    name: [contact.first_name, contact.last_name].filter(Boolean).join(" "),
+    email: contact.email || null,
+  })).sort((a, b) => a.name.localeCompare(b.name));
+  return { contacts, unavailable: false };
+}
+
+// Refuse a CRM link that is not a contact in this workspace before
+// anything writes (the composite FK is the backstop). Returns
+// { ok } or { response }.
+export async function checkCrmContactLink(supabaseClient, ownerId, crmContactId) {
+  if (!crmContactId) return { ok: true };
+  const { contacts, unavailable } = await loadCrmContactOptions(
+    supabaseClient, ownerId);
+  if (unavailable) {
+    return {
+      response: NextResponse.json(
+        { error: "CRM contacts are not available yet, so this member cannot be linked." },
+        { status: 503 }),
+    };
+  }
+  if (!contacts.some((contact) => contact.id === crmContactId)) {
+    return {
+      response: NextResponse.json(
+        { error: "That CRM contact was not found." }, { status: 400 }),
+    };
   }
   return { ok: true };
 }

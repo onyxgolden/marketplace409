@@ -1,12 +1,12 @@
 import { notFound } from "next/navigation";
 import { BLOG_BASE_URL } from "@/domains/publishing/publicPublishing";
-import { loadPublicBlog } from "@/lib/publishing/publicBlog";
+import { loadBlogForViewer } from "@/lib/publishing/memberBlog";
 import { BlogShell, PostList } from "@/components/blog/BlogChrome";
 
 export const dynamic = "force-dynamic";
 
 async function findAuthor(slug) {
-  const blog = await loadPublicBlog();
+  const blog = await loadBlogForViewer();
   if (!blog) return null;
   const author = blog.authors.find((row) => row.slug === slug);
   return author ? { blog, author } : null;
