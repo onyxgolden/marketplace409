@@ -50,6 +50,24 @@ beforeEach(() => {
           attempts: 0, detail: null,
         }],
       },
+      "/api/forge/publishing/tiers": {
+        success: true,
+        paidGateEnabled: false,
+        counts: { tiers: 1, paying: 1, pastDue: 0 },
+        tiers: [{
+          id: "tier-1", name: "Supporter", price_label: "$10/month",
+          monthly_cents: 1000, yearly_cents: null, active: true,
+          sort_order: 0, subscriber_count: 1, live_subscriber_count: 1,
+          stripe_monthly_price_id: "price_test_monthly",
+        }],
+        subscriptions: [{
+          id: "s1", member_id: "m1", tier_id: "tier-1", status: "active",
+          status_label: "Paying", member_email: "member@example.com",
+          member_name: "Member Person", tier_name: "Supporter",
+          current_period_end: "2027-01-26T12:00:00Z",
+          cancel_at_period_end: false,
+        }],
+      },
       "/api/forge/publishing/members": {
         success: true,
         counts: { total: 1, free: 1, comped: 0, unsubscribed: 0, suppressed: 0, crmLinked: 0 },
@@ -78,12 +96,13 @@ describe("PublishingScreen", () => {
   it("shows editor, preview, tabs, and existing posts", async () => {
     await render();
     expect(container.textContent).toContain("Publishing");
-    expect(container.textContent).toContain("email sending stay off");
+    expect(container.textContent).toContain("paid checkout");
+    expect(container.textContent).toContain("stay off until you turn them on");
     expect(container.textContent).toContain("Hello FORGE");
     expect(container.textContent).toContain("Preview");
     const tabs = [...container.querySelectorAll('[role="tab"]')]
       .map((tab) => tab.textContent);
-    expect(tabs).toEqual(["Posts", "Tags", "Authors", "Members", "Newsletter"]);
+    expect(tabs).toEqual(["Posts", "Tags", "Authors", "Members", "Newsletter", "Tiers"]);
     const buttons = [...container.querySelectorAll("button")]
       .map((button) => button.textContent);
     expect(buttons).toContain("Save post");
@@ -96,7 +115,7 @@ describe("PublishingScreen", () => {
     const membersTab = [...container.querySelectorAll('[role="tab"]')]
       .find((tab) => tab.textContent === "Members");
     await act(async () => { membersTab.click(); });
-    expect(container.textContent).toContain("Free members");
+    expect(container.textContent).toContain("Members");
     expect(container.textContent).toContain("Member Person");
     expect(container.textContent).toContain("member@example.com");
     expect(container.textContent).toContain("1 members");
@@ -128,6 +147,25 @@ describe("PublishingScreen", () => {
     expect(buttons).toContain("Retry");
     expect(buttons).toContain("Add template");
     expect(buttons).toContain("Delete");
+  });
+
+  it("tiers tab shows gate-off banner, tier, checkout, subscriptions", async () => {
+    await render();
+    const tiersTab = [...container.querySelectorAll('[role="tab"]')]
+      .find((tab) => tab.textContent === "Tiers");
+    await act(async () => { tiersTab.click(); });
+    expect(container.textContent).toContain("Paid tiers");
+    expect(container.textContent)
+      .toContain("Paid memberships are not turned on yet");
+    expect(container.textContent).toContain("Supporter");
+    expect(container.textContent).toContain("$10/month");
+    expect(container.textContent).toContain("1 live subscriber");
+    expect(container.textContent).toContain("Checkout link for a member");
+    expect(container.textContent).toContain("Paying");
+    const buttons = [...container.querySelectorAll("button")]
+      .map((button) => button.textContent);
+    expect(buttons).toContain("Save new tier");
+    expect(buttons).toContain("Create checkout link");
   });
 
   it("shows plain-words not-applied state pre-migration", async () => {

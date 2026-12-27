@@ -24,7 +24,7 @@ describe("validateMemberInput", () => {
 
   it("refuses paid in plain words and bad emails", () => {
     expect(validateMemberInput({ email: "a@b.co", status: "paid" }).errors.status)
-      .toMatch(/Paid memberships are not available yet/);
+      .toMatch(/Paid status comes from a Stripe subscription/);
     expect(validateMemberInput({ email: "nope" }).ok).toBe(false);
     expect(validateMemberInput({}).errors.email).toMatch(/Give the member an email/);
     expect(validateMemberInput({ email: "a@b.co", status: "comped" }).ok).toBe(true);
@@ -110,7 +110,7 @@ describe("memberCounts", () => {
       { status: "comped", unsubscribed_at: past },
       { status: "free", suppressed_at: past },
     ])).toEqual({
-      total: 3, free: 2, comped: 1, unsubscribed: 1, suppressed: 1, crmLinked: 1,
+      total: 3, free: 2, comped: 1, paid: 0, unsubscribed: 1, suppressed: 1, crmLinked: 1,
     });
   });
 });
@@ -149,7 +149,7 @@ describe("CSV member import preview", () => {
       .toEqual(["new@example.com", "comped@example.com"]);
     expect(posting[1].value.status).toBe("comped");
     expect(posting[0].value.source).toBe("import");
-    expect(preview.rows[3].errors[0]).toMatch(/Paid memberships are not available/);
+    expect(preview.rows[3].errors[0]).toMatch(/Paid status comes from a Stripe subscription/);
   });
 
   it("fingerprint dedupe: re-importing the same rows skips", () => {
