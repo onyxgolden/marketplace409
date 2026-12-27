@@ -59,6 +59,25 @@ describe("loadMemberBlog (fail-closed)", () => {
     expect(JSON.stringify(blog)).not.toContain("SECRET");
   });
 
+  it("paid-access bundle keeps the paid post; without the flag it drops", async () => {
+    const paidBundle = {
+      ...memberBundle,
+      member: { name: "Paid Person", status: "paid", has_paid_access: true },
+    };
+    const blog = await loadMemberBlog(
+      ON, clientReturning({ data: paidBundle, error: null }));
+    expect(blog.posts.map((post) => post.slug).sort())
+      .toEqual(["members-post", "paid", "public"]);
+    const noFlag = {
+      ...memberBundle,
+      member: { name: "Paid Person", status: "paid", has_paid_access: false },
+    };
+    const denied = await loadMemberBlog(
+      ON, clientReturning({ data: noFlag, error: null }));
+    expect(denied.posts.map((post) => post.slug)).not.toContain("paid");
+    expect(JSON.stringify(denied)).not.toContain("SECRET PAID");
+  });
+
   it("non-member bundle, RPC error, and throws all return null", async () => {
     expect(await loadMemberBlog(ON, clientReturning({
       data: { member: null, posts: [], tags: [], authors: [] }, error: null,

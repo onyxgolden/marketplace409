@@ -166,7 +166,7 @@ describe("members CRUD", () => {
     expect(response.status).toBe(400);
     response = await postMember(req({ email: "paid@example.com", status: "paid" }));
     expect(response.status).toBe(400);
-    expect((await response.json()).error).toMatch(/Paid memberships are not available/);
+    expect((await response.json()).error).toMatch(/Paid status comes from a Stripe subscription/);
   });
 
   it("PATCH edits incl. unsubscribe/suppression; DELETE states kept counts", async () => {

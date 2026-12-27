@@ -10,10 +10,14 @@
 // sent in this slice; unsubscribed_at / suppression fields are stored
 // ready for slice 4 and already revoke members-only reading.
 
+// Statuses an owner may set by hand. "paid" exists from slice 5 but
+// is set only by the Stripe webhook projection -- hand-setting it
+// would grant paid access with no subscription behind it.
 export const MEMBER_STATUSES = ["free", "comped"];
 export const MEMBER_STATUS_LABELS = {
   free: "Free member",
   comped: "Comped member",
+  paid: "Paid member",
 };
 export const MEMBER_SOURCES = ["manual", "signup", "import"];
 export const MEMBER_SOURCE_LABELS = {
@@ -61,7 +65,7 @@ export function validateMemberInput(body = {}, { partial = false, existing = nul
   if (!partial || "status" in body) {
     const status = trimmed(body.status) || "free";
     if (status === "paid") {
-      errors.status = "Paid memberships are not available yet — use free or comped.";
+      errors.status = "Paid status comes from a Stripe subscription — use free or comped here.";
     } else if (!MEMBER_STATUSES.includes(status)) {
       errors.status = "Status must be free or comped.";
     } else value.status = status;
@@ -156,20 +160,27 @@ export function validateSignupInput(body = {}) {
 }
 
 // The members visibility rule, mirrored in SQL: published + due, and
-// visibility public for anyone, members only for a proven member, paid
-// for nobody yet (slice 5). Draft/scheduled/future stay hidden.
-export function isMemberVisible(post, { isMember = false } = {}, now = new Date()) {
+// visibility public for anyone, members only for a proven member,
+// paid only when memberHasPaidAccess (paidTiers.js) says yes --
+// comped, or paid with a live subscription. Draft/scheduled/future
+// stay hidden.
+export function isMemberVisible(
+  post, { isMember = false, hasPaidAccess = false } = {}, now = new Date(),
+) {
   if (!post || post.status !== "published" || !post.published_at) return false;
   const publishedAt = new Date(post.published_at).getTime();
   if (!Number.isFinite(publishedAt) || publishedAt > now.getTime()) return false;
   if (post.visibility === "public") return true;
   if (post.visibility === "members") return Boolean(isMember);
+  if (post.visibility === "paid") return Boolean(isMember && hasPaidAccess);
   return false;
 }
 
-export function filterMemberPosts(posts, { isMember = false } = {}, now = new Date()) {
+export function filterMemberPosts(
+  posts, { isMember = false, hasPaidAccess = false } = {}, now = new Date(),
+) {
   return (posts || [])
-    .filter((post) => isMemberVisible(post, { isMember }, now))
+    .filter((post) => isMemberVisible(post, { isMember, hasPaidAccess }, now))
     .sort((a, b) => String(b.published_at).localeCompare(String(a.published_at)));
 }
 
@@ -185,6 +196,7 @@ export function memberCounts(members) {
     total: rows.length,
     free: rows.filter((row) => row.status === "free").length,
     comped: rows.filter((row) => row.status === "comped").length,
+    paid: rows.filter((row) => row.status === "paid").length,
     unsubscribed: rows.filter((row) => row.unsubscribed_at).length,
     suppressed: rows.filter((row) => row.suppressed_at).length,
     crmLinked: rows.filter((row) => row.crm_contact_id).length,
@@ -274,7 +286,7 @@ export function previewMemberImport(table, columnMap, {
         (candidate) => candidate === statusCell
           || normalizeHeader(MEMBER_STATUS_LABELS[candidate]) === statusCell);
       if (statusCell === "paid" || statusCell === "paid member") {
-        errors.push("Paid memberships are not available yet — import as free or comped.");
+        errors.push("Paid status comes from a Stripe subscription — import as free or comped.");
       } else if (!match) {
         errors.push(`Status "${cellText(row, columnMap, "status")}" is not free or comped.`);
       } else status = match;

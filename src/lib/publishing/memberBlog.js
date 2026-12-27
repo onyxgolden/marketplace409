@@ -12,7 +12,9 @@ import { loadPublicBlog, publicBlogConfig } from "./publicBlog";
 // publishing_member_bundle RPC (identity proven in SQL from
 // auth.uid + confirmed email), and the result is re-filtered in JS
 // (filterMemberPosts) so the SQL rule and the JS rule must both pass
-// before anything renders. Paid posts are dropped by both layers.
+// before anything renders. Paid posts render only when the bundle
+// says has_paid_access (comped, or paid with a live subscription);
+// the JS re-filter drops them otherwise.
 
 export async function loadMemberBlog(env = process.env, clientFactory = null) {
   const config = publicBlogConfig(env);
@@ -28,7 +30,10 @@ export async function loadMemberBlog(env = process.env, clientFactory = null) {
     const { data, error } = await supabase
       .rpc("publishing_member_bundle", { p_owner_id: config.ownerId });
     if (error || !data || !data.member) return null;
-    const posts = filterMemberPosts(data.posts || [], { isMember: true });
+    const posts = filterMemberPosts(data.posts || [], {
+      isMember: true,
+      hasPaidAccess: data.member.has_paid_access === true,
+    });
     const usedTagIds = new Set(posts.flatMap((post) => post.tag_ids || []));
     const usedAuthorIds = new Set(posts.flatMap((post) => post.author_ids || []));
     return {

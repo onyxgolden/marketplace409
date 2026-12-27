@@ -1,12 +1,13 @@
 "use client";
 
-// FORGE Publishing slices 1-4 -- posts/pages/tags/authors + markdown
-// editor + free members + newsletter email (/forge/publishing).
+// FORGE Publishing slices 1-5 -- posts/pages/tags/authors + markdown
+// editor + members + newsletter email + paid tiers (/forge/publishing).
 // 360px-usable, 44px touch targets, plain-words confirmations,
 // everything editable incl. delete (counts stated by the API). Public
-// pages (slice 2), signups (slice 3), and newsletter sending (slice 4)
-// stay OFF until their env gates are flipped; with the email gate off
-// sends queue honestly and nothing goes out.
+// pages (slice 2), signups (slice 3), newsletter sending (slice 4),
+// and paid checkout (slice 5) stay OFF until their env gates are
+// flipped; with a gate off the screen says so and nothing goes out
+// and nobody is charged.
 
 import { useState } from "react";
 import { useStaleWhileRevalidate } from "@/hooks/useStaleWhileRevalidate";
@@ -16,6 +17,7 @@ import {
 import {
   MEMBER_SOURCE_LABELS, MEMBER_STATUS_LABELS,
 } from "@/domains/publishing/members";
+import { centsToDollarsInput } from "@/domains/publishing/paidTiers";
 
 const TOUCH = 44;
 const EMPTY_POST = {
@@ -30,6 +32,11 @@ const EMPTY_TEMPLATE = {
     + "Read it here: {{post_url}}\n\n---\n"
     + "Unsubscribe: {{unsubscribe_url}}\n{{physical_address}}",
   physicalAddress: "", isDefault: false,
+};
+const EMPTY_TIER = {
+  name: "", description: "", monthlyDollars: "", yearlyDollars: "",
+  stripeProductId: "", stripeMonthlyPriceId: "", stripeYearlyPriceId: "",
+  active: true, sortOrder: 0,
 };
 const EMPTY_MEMBER = {
   email: "", name: "", status: "free", source: "manual", notes: "",
@@ -131,6 +138,12 @@ export default function PublishingScreen() {
   const [sendTemplateId, setSendTemplateId] = useState("");
   const [templateForm, setTemplateForm] = useState(EMPTY_TEMPLATE);
   const [editingTemplateId, setEditingTemplateId] = useState(null);
+  const [tierForm, setTierForm] = useState(EMPTY_TIER);
+  const [editingTierId, setEditingTierId] = useState(null);
+  const [checkoutMemberId, setCheckoutMemberId] = useState("");
+  const [checkoutTierId, setCheckoutTierId] = useState("");
+  const [checkoutInterval, setCheckoutInterval] = useState("monthly");
+  const [checkoutUrl, setCheckoutUrl] = useState("");
 
   const posts = useStaleWhileRevalidate("publishing-posts",
     () => api("/api/forge/publishing/posts"));
@@ -142,6 +155,8 @@ export default function PublishingScreen() {
     () => api("/api/forge/publishing/members"));
   const newsletter = useStaleWhileRevalidate("publishing-newsletter",
     () => api("/api/forge/publishing/newsletter"));
+  const tiers = useStaleWhileRevalidate("publishing-tiers",
+    () => api("/api/forge/publishing/tiers"));
 
   // SWR cache stores errors as message strings (CRM/Cost pattern).
   const errorText = (error) => (typeof error === "string"
@@ -162,7 +177,7 @@ export default function PublishingScreen() {
       if (after) after();
       await Promise.all([
         posts.refresh(), tags.refresh(), authors.refresh(), members.refresh(),
-        newsletter.refresh(),
+        newsletter.refresh(), tiers.refresh(),
       ]);
     } catch (error) {
       setNotice({ ok: false, text: error.message });
@@ -378,6 +393,68 @@ export default function PublishingScreen() {
     );
   }
 
+  function editTier(tier) {
+    setEditingTierId(tier.id);
+    setTierForm({
+      name: tier.name,
+      description: tier.description || "",
+      monthlyDollars: centsToDollarsInput(tier.monthly_cents),
+      yearlyDollars: centsToDollarsInput(tier.yearly_cents),
+      stripeProductId: tier.stripe_product_id || "",
+      stripeMonthlyPriceId: tier.stripe_monthly_price_id || "",
+      stripeYearlyPriceId: tier.stripe_yearly_price_id || "",
+      active: tier.active !== false,
+      sortOrder: tier.sort_order || 0,
+    });
+    setTab("tiers");
+  }
+
+  function saveTier() {
+    const payload = {
+      ...tierForm,
+      yearlyDollars: tierForm.yearlyDollars || null,
+      sortOrder: Number(tierForm.sortOrder) || 0,
+    };
+    run(
+      () => (editingTierId
+        ? api(`/api/forge/publishing/tiers/${editingTierId}`, {
+          method: "PATCH", body: JSON.stringify(payload),
+        })
+        : api("/api/forge/publishing/tiers", {
+          method: "POST", body: JSON.stringify(payload),
+        })),
+      () => { setTierForm(EMPTY_TIER); setEditingTierId(null); },
+    );
+  }
+
+  function createCheckoutLink() {
+    setCheckoutUrl("");
+    run(async () => {
+      const body = await api("/api/forge/publishing/checkout", {
+        method: "POST",
+        body: JSON.stringify({
+          memberId: checkoutMemberId,
+          tierId: checkoutTierId,
+          interval: checkoutInterval,
+        }),
+      });
+      setCheckoutUrl(body.checkoutUrl || "");
+      return body;
+    });
+  }
+
+  // Comp toggle: comped reads paid posts free; un-comping returns the
+  // member to free (a live Stripe subscription re-pays them via the
+  // webhook). Paid status itself is never hand-set here.
+  function toggleComp(member) {
+    run(() => api(`/api/forge/publishing/members/${member.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({
+        status: member.status === "comped" ? "free" : "comped",
+      }),
+    }));
+  }
+
   function confirmDelete(label, action) {
     if (window.confirm(`Delete ${label}? This cannot be undone.`)) run(action);
   }
@@ -398,12 +475,12 @@ export default function PublishingScreen() {
     <main style={styles.wrap}>
       <h1 style={{ marginBottom: 4 }}>Publishing</h1>
       <p style={{ marginTop: 0, color: "#475569" }}>
-        Posts, pages, free members, and the newsletter live here.
-        Public pages, signups, and email sending stay off until you
-        turn them on.
+        Posts, pages, members, the newsletter, and paid tiers live
+        here. Public pages, signups, email sending, and paid checkout
+        stay off until you turn them on.
       </p>
       <div style={styles.row} role="tablist" aria-label="Publishing sections">
-        {[["posts", "Posts"], ["tags", "Tags"], ["authors", "Authors"], ["members", "Members"], ["newsletter", "Newsletter"]].map(
+        {[["posts", "Posts"], ["tags", "Tags"], ["authors", "Authors"], ["members", "Members"], ["newsletter", "Newsletter"], ["tiers", "Tiers"]].map(
           ([key, label]) => (
             <button
               key={key}
@@ -724,7 +801,7 @@ export default function PublishingScreen() {
 
       {tab === "members" && (
         <section>
-          <h2>Free members</h2>
+          <h2>Members</h2>
           {isNotApplied(members.error) ? (
             <p>
               Members are not available yet — the database change for
@@ -736,6 +813,7 @@ export default function PublishingScreen() {
                 {(members.data?.counts?.total || 0)} members
                 {" · "}{(members.data?.counts?.free || 0)} free
                 {" · "}{(members.data?.counts?.comped || 0)} comped
+                {" · "}{(members.data?.counts?.paid || 0)} paid
                 {" · "}{(members.data?.counts?.unsubscribed || 0)} unsubscribed
                 {" · "}{(members.data?.counts?.suppressed || 0)} suppressed
                 {" · "}{(members.data?.counts?.crmLinked || 0)} linked to CRM.
@@ -763,9 +841,11 @@ export default function PublishingScreen() {
                     style={styles.input} value={memberForm.status}
                     onChange={(e) => setMemberForm({ ...memberForm, status: e.target.value })}
                   >
-                    {Object.entries(MEMBER_STATUS_LABELS).map(([value, label]) => (
-                      <option key={value} value={value}>{label}</option>
-                    ))}
+                    {Object.entries(MEMBER_STATUS_LABELS)
+                      .filter(([value]) => value !== "paid")
+                      .map(([value, label]) => (
+                        <option key={value} value={value}>{label}</option>
+                      ))}
                   </select>
                 </Field>
                 <Field label="Source">
@@ -927,6 +1007,12 @@ export default function PublishingScreen() {
                     </button>
                     <button
                       type="button" style={styles.button} disabled={busy}
+                      onClick={() => toggleComp(member)}
+                    >
+                      {member.status === "comped" ? "Remove comp" : "Comp (free paid access)"}
+                    </button>
+                    <button
+                      type="button" style={styles.button} disabled={busy}
                       onClick={() => confirmDelete(`member "${member.name || member.email}"`,
                         () => api(`/api/forge/publishing/members/${member.id}`, { method: "DELETE" }))}
                     >
@@ -956,7 +1042,7 @@ export default function PublishingScreen() {
               }}
               >
                 {newsletter.data?.emailGateEnabled
-                  ? "Email sending is ON. Sending a post emails every free and comped member who has not unsubscribed or been suppressed."
+                  ? "Email sending is ON. Sending a post emails every free, comped, and paid member who has not unsubscribed or been suppressed."
                   : "Email sending is not turned on yet. You can queue a send and it will wait — nothing goes out until sending is turned on."}
               </p>
               <p style={{ color: "#475569" }}>
@@ -1167,6 +1253,240 @@ export default function PublishingScreen() {
                     >
                       Delete
                     </button>
+                  </div>
+                </article>
+              ))}
+            </>
+          )}
+        </section>
+      )}
+
+      {tab === "tiers" && (
+        <section>
+          <h2>Paid tiers</h2>
+          {isNotApplied(tiers.error) ? (
+            <p>
+              Paid tiers are not available yet — the database change for
+              this feature has not been applied.
+            </p>
+          ) : (
+            <>
+              <p role="status" style={{
+                padding: 10, borderRadius: 8,
+                background: tiers.data?.paidGateEnabled ? "#dcfce7" : "#fef9c3",
+              }}
+              >
+                {tiers.data?.paidGateEnabled
+                  ? "Paid checkout is ON. Creating a checkout link below lets that member subscribe through Stripe; they are charged only if they complete checkout."
+                  : "Paid memberships are not turned on yet. You can set up tiers now — nobody can check out and nobody is charged until checkout is turned on."}
+              </p>
+              <p style={{ color: "#475569" }}>
+                Paid posts open for comped members and for paid members
+                whose subscription is paying. If a card payment fails,
+                access stays until the paid period ends; a canceled
+                subscription loses paid posts when its period ends.
+                {" "}{(tiers.data?.counts?.paying || 0)} paying
+                {" · "}{(tiers.data?.counts?.pastDue || 0)} past due.
+              </p>
+
+              <h3>{editingTierId ? "Edit tier" : "New tier"}</h3>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(150px,1fr))", gap: 10 }}>
+                <Field label="Tier name">
+                  <input
+                    style={styles.input} value={tierForm.name}
+                    onChange={(e) => setTierForm({ ...tierForm, name: e.target.value })}
+                    placeholder="Supporter"
+                  />
+                </Field>
+                <Field label="Monthly price ($)">
+                  <input
+                    style={styles.input} value={tierForm.monthlyDollars}
+                    inputMode="decimal"
+                    onChange={(e) => setTierForm({ ...tierForm, monthlyDollars: e.target.value })}
+                    placeholder="10"
+                  />
+                </Field>
+                <Field label="Yearly price ($, optional)">
+                  <input
+                    style={styles.input} value={tierForm.yearlyDollars}
+                    inputMode="decimal"
+                    onChange={(e) => setTierForm({ ...tierForm, yearlyDollars: e.target.value })}
+                    placeholder="100"
+                  />
+                </Field>
+                <Field label="Sort order">
+                  <input
+                    style={styles.input} value={tierForm.sortOrder} type="number" min="0"
+                    onChange={(e) => setTierForm({ ...tierForm, sortOrder: e.target.value })}
+                  />
+                </Field>
+              </div>
+              <Field label="Description (optional)">
+                <input
+                  style={styles.input} value={tierForm.description}
+                  onChange={(e) => setTierForm({ ...tierForm, description: e.target.value })}
+                />
+              </Field>
+              <p style={{ color: "#475569" }}>
+                Stripe ids come from Stripe (test mode first): create the
+                product and prices there, then paste the ids here. The
+                amount a member pays is the Stripe price — keep it
+                matching the prices above.
+              </p>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(150px,1fr))", gap: 10 }}>
+                <Field label="Stripe product id (prod_…)">
+                  <input
+                    style={styles.input} value={tierForm.stripeProductId}
+                    onChange={(e) => setTierForm({ ...tierForm, stripeProductId: e.target.value })}
+                  />
+                </Field>
+                <Field label="Stripe monthly price id (price_…)">
+                  <input
+                    style={styles.input} value={tierForm.stripeMonthlyPriceId}
+                    onChange={(e) => setTierForm({ ...tierForm, stripeMonthlyPriceId: e.target.value })}
+                  />
+                </Field>
+                <Field label="Stripe yearly price id (price_…)">
+                  <input
+                    style={styles.input} value={tierForm.stripeYearlyPriceId}
+                    onChange={(e) => setTierForm({ ...tierForm, stripeYearlyPriceId: e.target.value })}
+                  />
+                </Field>
+              </div>
+              <label style={{ ...styles.check, marginTop: 10 }}>
+                <input
+                  type="checkbox" checked={tierForm.active}
+                  onChange={(e) => setTierForm({ ...tierForm, active: e.target.checked })}
+                />
+                Active (open for new checkouts)
+              </label>
+              <div style={{ ...styles.row, marginTop: 12 }}>
+                <button type="button" style={styles.primary} disabled={busy} onClick={saveTier}>
+                  {editingTierId ? "Save tier" : "Save new tier"}
+                </button>
+                {editingTierId && (
+                  <button
+                    type="button" style={styles.button}
+                    onClick={() => { setTierForm(EMPTY_TIER); setEditingTierId(null); }}
+                  >
+                    Cancel editing
+                  </button>
+                )}
+              </div>
+
+              <h3>All tiers</h3>
+              {(tiers.data?.tiers || []).length === 0 && <p>No tiers yet.</p>}
+              {(tiers.data?.tiers || []).map((tier) => (
+                <article key={tier.id} style={styles.card}>
+                  <strong>{tier.name}</strong>
+                  {" — "}{tier.price_label}
+                  {tier.active ? "" : " (archived)"}
+                  <div style={{ color: "#475569" }}>
+                    {tier.live_subscriber_count} live subscriber
+                    {tier.live_subscriber_count === 1 ? "" : "s"}
+                    {" · "}{tier.subscriber_count} total
+                    {" · "}{tier.stripe_monthly_price_id
+                      ? "Stripe monthly price set"
+                      : "no Stripe monthly price id yet — checkout not ready"}
+                  </div>
+                  <div style={{ ...styles.row, marginTop: 8 }}>
+                    <button type="button" style={styles.button} onClick={() => editTier(tier)}>
+                      Edit
+                    </button>
+                    <button
+                      type="button" style={styles.button} disabled={busy}
+                      onClick={() => confirmDelete(
+                        `tier "${tier.name}" (${tier.live_subscriber_count} live subscribers — with live subscribers it is archived instead, and they keep access)`,
+                        () => api(`/api/forge/publishing/tiers/${tier.id}`, { method: "DELETE" }))}
+                    >
+                      Delete
+                    </button>
+                  </div>
+                </article>
+              ))}
+
+              <h3>Checkout link for a member</h3>
+              <p style={{ color: "#475569" }}>
+                Pick a member and tier; the link goes to Stripe checkout.
+                Send it to the member — they pay there, and paid posts
+                open for them automatically.
+              </p>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(150px,1fr))", gap: 10 }}>
+                <Field label="Member">
+                  <select
+                    style={styles.input} value={checkoutMemberId}
+                    onChange={(e) => setCheckoutMemberId(e.target.value)}
+                  >
+                    <option value="">Pick a member</option>
+                    {(members.data?.members || [])
+                      .filter((member) => member.status !== "comped")
+                      .map((member) => (
+                        <option key={member.id} value={member.id}>
+                          {member.name || member.email} ({member.email})
+                        </option>
+                      ))}
+                  </select>
+                </Field>
+                <Field label="Tier">
+                  <select
+                    style={styles.input} value={checkoutTierId}
+                    onChange={(e) => setCheckoutTierId(e.target.value)}
+                  >
+                    <option value="">Pick a tier</option>
+                    {(tiers.data?.tiers || [])
+                      .filter((tier) => tier.active)
+                      .map((tier) => (
+                        <option key={tier.id} value={tier.id}>
+                          {tier.name} — {tier.price_label}
+                        </option>
+                      ))}
+                  </select>
+                </Field>
+                <Field label="Billing">
+                  <select
+                    style={styles.input} value={checkoutInterval}
+                    onChange={(e) => setCheckoutInterval(e.target.value)}
+                  >
+                    <option value="monthly">Monthly</option>
+                    <option value="yearly">Yearly</option>
+                  </select>
+                </Field>
+              </div>
+              <div style={{ ...styles.row, marginTop: 12 }}>
+                <button
+                  type="button" style={styles.primary}
+                  disabled={busy || !checkoutMemberId || !checkoutTierId}
+                  onClick={createCheckoutLink}
+                >
+                  Create checkout link
+                </button>
+              </div>
+              {checkoutUrl && (
+                <p role="status">
+                  Checkout link:{" "}
+                  <a href={checkoutUrl} target="_blank" rel="noreferrer">
+                    {checkoutUrl}
+                  </a>
+                </p>
+              )}
+
+              <h3>Subscriptions</h3>
+              {(tiers.data?.subscriptions || []).length === 0 && (
+                <p>No subscriptions yet.</p>
+              )}
+              {(tiers.data?.subscriptions || []).map((subscription) => (
+                <article key={subscription.id} style={styles.card}>
+                  <strong>
+                    {subscription.member_name || subscription.member_email || subscription.member_id}
+                  </strong>
+                  {" — "}{subscription.tier_name || "tier removed"}
+                  <div style={{ color: "#475569" }}>
+                    {subscription.status_label}
+                    {subscription.current_period_end
+                      ? ` · paid through ${new Date(subscription.current_period_end).toLocaleDateString()}`
+                      : ""}
+                    {subscription.cancel_at_period_end
+                      ? " · cancels at period end" : ""}
                   </div>
                 </article>
               ))}

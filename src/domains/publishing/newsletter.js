@@ -56,8 +56,8 @@ export function memberEmailBlock(member) {
     return `Suppressed${member.suppression_reason ? `: ${member.suppression_reason}` : ""} — not emailed.`;
   }
   if (member.unsubscribed_at) return "Unsubscribed — not emailed.";
-  if (!["free", "comped"].includes(member.status)) {
-    return "Not a free or comped member — not emailed.";
+  if (!["free", "comped", "paid"].includes(member.status)) {
+    return "Not a free, comped, or paid member — not emailed.";
   }
   return null;
 }
