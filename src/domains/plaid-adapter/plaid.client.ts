@@ -61,6 +61,13 @@ export type PlaidLinkTokenRequest = {
   language: string;
   countryCodes: CountryCode[];
   products: Products[];
+  /**
+   * Best-effort products (e.g. Investments, Liabilities): Plaid attempts
+   * them where the institution/account supports them, and failure to
+   * support them does not block Item creation -- so a checking-only
+   * institution still connects on the required products alone.
+   */
+  optionalProducts?: Products[];
 };
 
 export type PlaidPublicTokenExchangeRequest = {
@@ -126,6 +133,10 @@ export async function createPlaidLinkToken(
     language: request.language,
     country_codes: request.countryCodes,
     products: request.products,
+    ...(request.optionalProducts !== undefined &&
+    request.optionalProducts.length > 0
+      ? { optional_products: request.optionalProducts }
+      : {}),
   });
 
   return response.data.link_token;

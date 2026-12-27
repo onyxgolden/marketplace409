@@ -43,6 +43,34 @@ describe("createPlaidLinkToken", () => {
       products: ["transactions"],
     });
   });
+
+  it("requests Investments and Liabilities as optional, never required", async () => {
+    const client = {
+      linkTokenCreate: vi.fn().mockResolvedValue({
+        data: { link_token: "link-sandbox-456" },
+      }),
+    };
+
+    await createPlaidLinkToken(client, {
+      userId: "user_1",
+      clientName: "FORGE",
+      language: "en",
+      countryCodes: [CountryCode.Us],
+      products: [Products.Transactions],
+      optionalProducts: [Products.Investments, Products.Liabilities],
+    });
+
+    // Checking-only institutions must not fail: investments/liabilities ride
+    // optional_products, and products stays transactions-only.
+    expect(client.linkTokenCreate).toHaveBeenCalledWith({
+      user: { client_user_id: "user_1" },
+      client_name: "FORGE",
+      language: "en",
+      country_codes: ["US"],
+      products: ["transactions"],
+      optional_products: ["investments", "liabilities"],
+    });
+  });
 });
 
 describe("exchangePlaidPublicToken", () => {

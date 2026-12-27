@@ -118,11 +118,11 @@ export default function PlaidConnectButton() {
   return (
     <div className="rounded-3xl border border-slate-200 bg-white p-6 shadow-sm dark:bg-slate-900 dark:border-slate-800">
       <div className="text-sm uppercase tracking-wide text-slate-500 dark:text-slate-400">
-        Bank Connection
+        FORGE Financial · Plaid
       </div>
 
       <div className="mt-2 text-2xl font-black text-slate-950 dark:text-slate-50">
-        Secure Bank Connection
+        Connect via Plaid
       </div>
 
       <div className="mt-3 inline-flex rounded-full border border-emerald-200 bg-emerald-50 px-3 py-1 text-xs font-black uppercase tracking-wide text-emerald-800 dark:border-emerald-800/40 dark:bg-emerald-950/30 dark:text-emerald-300">
@@ -141,7 +141,7 @@ export default function PlaidConnectButton() {
           <ul className="mt-3 space-y-2 text-sm text-slate-700 dark:text-slate-300">
             <li>• Import authorized transaction history.</li>
             <li>• Build financial reports and cash-flow insights.</li>
-            <li>• Support rental and business performance tracking.</li>
+            <li>• Track investments and liabilities where supported.</li>
             <li>• Power forecasting and explainable recommendations.</li>
           </ul>
         </div>
@@ -182,7 +182,7 @@ export default function PlaidConnectButton() {
           ? "Preparing..."
           : status === "exchanging"
             ? "Securing..."
-            : "Connect Bank"}
+            : "Connect via Plaid"}
       </button>
 
       <p className="mt-4 text-xs leading-5 text-slate-500 dark:text-slate-400">
