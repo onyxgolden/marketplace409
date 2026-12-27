@@ -75,6 +75,11 @@ export const FORGE_APPLICATIONS =
       shortLabel: "DO",
     }),
     Object.freeze({
+      href: "/forge/publishing",
+      label: "Publishing",
+      shortLabel: "Pb",
+    }),
+    Object.freeze({
       href: "/forge/connections",
       label: "Connections",
       shortLabel: "C",

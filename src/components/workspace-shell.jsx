@@ -6,20 +6,24 @@ import { useEffect, useRef, useState } from "react";
 import {
   Bell,
   Building2,
+  Calculator,
   ClipboardList,
   Code2,
   DraftingCompass,
+  FileSearch,
   GanttChart,
   Hammer,
   Landmark,
   LayoutGrid,
   Menu,
   Moon,
+  Newspaper,
   Settings,
   Store,
   Sun,
   Tent,
   UserRound,
+  Users,
   X,
 } from "lucide-react";
 
@@ -30,7 +34,7 @@ import ThemeToggle from "@/components/theme/ThemeToggle";
 import { WORKSPACES, isWorkspaceActive } from "@/lib/workspaces";
 import CommandPaletteHost, { CommandPaletteTrigger } from "@/components/forge/CommandPalette";
 
-const WORKSPACE_ICONS = { Store, Building2, Hammer, GanttChart, DraftingCompass, Code2, Landmark, Tent, ClipboardList };
+const WORKSPACE_ICONS = { Store, Building2, Hammer, GanttChart, DraftingCompass, Code2, Landmark, Tent, ClipboardList, Calculator, Users, FileSearch, Newspaper };
 
 // Named export so ForgeApplicationRail can render the identical
 // cross-workspace switcher above its own Forge-internal sub-nav, instead

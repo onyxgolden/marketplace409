@@ -3,7 +3,7 @@ import { WORKSPACES, findActiveWorkspace, isWorkspaceActive } from "./workspaces
 
 describe("WORKSPACES", () => {
   it("lists Marketplace, Rentals, Private Financing, Reservations, Forge, Scheduling, Work Packages, Designer, then Dev, in that order", () => {
-    expect(WORKSPACES.map((w) => w.id)).toEqual(["marketplace", "rentals", "private-financing", "reservations", "forge", "scheduling", "work-packages", "designer", "dev"]);
+    expect(WORKSPACES.map((w) => w.id)).toEqual(["marketplace", "rentals", "private-financing", "reservations", "forge", "scheduling", "work-packages", "designer", "cost", "crm", "doc-overview", "publishing", "dev"]);
   });
 
   it("is frozen, and gives every workspace an id, name, href, iconName, and description", () => {
@@ -92,6 +92,17 @@ describe("findActiveWorkspace", () => {
     expect(findActiveWorkspace("/forge/work")?.id).toBe("work-packages");
     expect(findActiveWorkspace("/forge/work/forge_wp_1")?.id).toBe("work-packages");
     expect(findActiveWorkspace("/forge/work-packages/forge_wp_1/takeoff")?.id).toBe("work-packages");
+  });
+
+  it("finds the Dec 2026 apps for their routes, not Forge (chooser regression: Cost/CRM/Doc/Publishing were rail-only)", () => {
+    expect(findActiveWorkspace("/forge/cost")?.id).toBe("cost");
+    expect(findActiveWorkspace("/forge/crm")?.id).toBe("crm");
+    expect(findActiveWorkspace("/forge/doc-overview")?.id).toBe("doc-overview");
+    expect(findActiveWorkspace("/forge/publishing")?.id).toBe("publishing");
+    const forge = WORKSPACES.find((w) => w.id === "forge");
+    for (const route of ["/forge/cost", "/forge/crm", "/forge/doc-overview", "/forge/publishing"]) {
+      expect(isWorkspaceActive(route, forge)).toBe(false);
+    }
   });
 
   it("finds Forge for an ordinary Forge route", () => {

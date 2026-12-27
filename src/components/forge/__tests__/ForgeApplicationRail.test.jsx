@@ -45,6 +45,7 @@ describe(
           "Cost Tracking",
           "CRM",
           "Doc-to-Overview",
+          "Publishing",
           "Connections",
           "Results",
           "Import",
