@@ -16,12 +16,27 @@ export const RENTAL_QUIZ_OFFER = "Free for your first unit; founding pricing loc
 export const RENTAL_QUIZ_TAG = "rental-quiz";
 export const RENTAL_QUIZ_SIGNUP_PATH = "/auth";
 
-// Screenshot collage placeholders from the plan's capture list. These are
-// labeled slots for real FORGE screens (demo data) -- capture is a
-// follow-up; nothing here claims a screen that does not exist.
+// Screenshot collage: real FORGE Rental Manager screens, captured at a
+// phone-width viewport (~355px) from production (Dec 27, 2026 capture --
+// see results/claude/rental-quiz-screenshots-dec27.md in the ops drop).
+// Demo/masked data only -- see that file for exactly what each image
+// shows and how real data was masked before capture. "maintenance" has
+// no image yet: production had zero maintenance requests to capture and
+// seeding one just for a screenshot is out of scope for this slice, so
+// it stays a text-only placeholder until a real thread exists to shoot.
 export const RENTAL_QUIZ_SCREENSHOTS = [
-  { id: "rent-roll", label: "Rent roll", caption: "Paid and late at a glance" },
-  { id: "receipt", label: "Tenant payment receipt", caption: "Every payment, documented" },
+  {
+    id: "rent-roll",
+    label: "Rent roll",
+    caption: "Paid and late at a glance",
+    image: "/quiz/rental/rent-roll.png",
+  },
+  {
+    id: "receipt",
+    label: "Tenant payment receipt",
+    caption: "Every payment, documented",
+    image: "/quiz/rental/receipt.png",
+  },
   { id: "maintenance", label: "Maintenance thread", caption: "Requests tracked to done" },
 ];
 
