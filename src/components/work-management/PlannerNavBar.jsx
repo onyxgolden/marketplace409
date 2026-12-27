@@ -23,7 +23,10 @@ const LINKS = [
   { href: "/forge/work/new", label: "New package" },
 ];
 
-export default function PlannerNavBar() {
+// showManual is passed by the server layouts only when the actor is
+// the owning household (hidden Manual tab, Jason Dec 27 2026). It
+// defaults false so the Manual link never renders for anyone else.
+export default function PlannerNavBar({ showManual = false }) {
   const pathname = usePathname();
   const searchParams = useSearchParams();
   const workspace = searchParams.get("workspace");
@@ -43,10 +46,14 @@ export default function PlannerNavBar() {
     return query ? `${path}?${query}` : path;
   }
 
+  const links = showManual
+    ? [...LINKS, { href: "/forge/work/manual", label: "Manual" }]
+    : LINKS;
+
   return (
     <nav aria-label="Work Package Planner" className="border-b border-slate-200 bg-white">
       <div className="mx-auto flex w-full max-w-7xl flex-wrap items-center gap-1 px-4 py-2">
-        {LINKS.map((link) => {
+        {links.map((link) => {
           const { href, label } = link;
           const active = link.forgeProject
             ? pathname === "/forge/work" && forgeProject === "unassigned"

@@ -2,6 +2,7 @@ import { Suspense } from "react";
 import WorkspaceShell from "@/components/workspace-shell";
 import { isProgrammerAuthorized } from "@/lib/supabase/loadProgrammerAuthorization";
 import PlannerNavBar from "@/components/work-management/PlannerNavBar";
+import { isManualHouseholdActor } from "@/domains/manual/manualAccess";
 
 // /forge/work-packages is the takeoff-page sibling of /forge/work (see
 // src/lib/workspaces.js:89-98 — both belong to the same Planner workspace;
@@ -13,10 +14,12 @@ import PlannerNavBar from "@/components/work-management/PlannerNavBar";
 // same gap src/app/forge/work/layout.jsx just closed for the list/detail
 // pages. This closes it the same way, for the same reason.
 export default async function WorkPackagesPlannerLayout({ children }) {
+  // Hidden Manual tab: only the owning household gets the link.
+  const showManual = await isManualHouseholdActor();
   return (
     <WorkspaceShell forgeCommandPalette isProgrammer={await isProgrammerAuthorized()}>
       <Suspense fallback={null}>
-        <PlannerNavBar />
+        <PlannerNavBar showManual={showManual} />
       </Suspense>
       {children}
     </WorkspaceShell>
