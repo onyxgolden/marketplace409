@@ -80,6 +80,11 @@ export const FORGE_APPLICATIONS =
       shortLabel: "Pb",
     }),
     Object.freeze({
+      href: "/forge/timekeeper",
+      label: "Timekeeper",
+      shortLabel: "TK",
+    }),
+    Object.freeze({
       href: "/forge/connections",
       label: "Connections",
       shortLabel: "C",

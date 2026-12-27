@@ -46,6 +46,7 @@ describe(
           "CRM",
           "Doc-to-Overview",
           "Publishing",
+          "Timekeeper",
           "Connections",
           "Results",
           "Import",

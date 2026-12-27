@@ -8,6 +8,7 @@ import {
   Building2,
   Calculator,
   ClipboardList,
+  Clock,
   Code2,
   DraftingCompass,
   FileSearch,
@@ -34,7 +35,7 @@ import ThemeToggle from "@/components/theme/ThemeToggle";
 import { WORKSPACES, isWorkspaceActive } from "@/lib/workspaces";
 import CommandPaletteHost, { CommandPaletteTrigger } from "@/components/forge/CommandPalette";
 
-const WORKSPACE_ICONS = { Store, Building2, Hammer, GanttChart, DraftingCompass, Code2, Landmark, Tent, ClipboardList, Calculator, Users, FileSearch, Newspaper };
+const WORKSPACE_ICONS = { Store, Building2, Hammer, GanttChart, DraftingCompass, Code2, Landmark, Tent, ClipboardList, Clock, Calculator, Users, FileSearch, Newspaper };
 
 // Named export so ForgeApplicationRail can render the identical
 // cross-workspace switcher above its own Forge-internal sub-nav, instead
