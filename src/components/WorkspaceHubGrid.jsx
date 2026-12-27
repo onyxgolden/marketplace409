@@ -2,9 +2,9 @@
 
 import { useState } from "react";
 import Link from "next/link";
-import { ArrowRight, Building2, Calculator, ClipboardList, Clock, Code2, DraftingCompass, FileSearch, GanttChart, Hammer, HeartPulse, Landmark, Newspaper, Star, Store, Tent, Users } from "lucide-react";
+import { ArrowRight, Bell, Building2, Calculator, ClipboardList, Clock, Code2, DraftingCompass, FileSearch, GanttChart, Hammer, HeartPulse, Landmark, Newspaper, Star, Store, Tent, Users } from "lucide-react";
 
-const ICONS = { Store, Building2, Hammer, GanttChart, DraftingCompass, Code2, HeartPulse, Landmark, Tent, ClipboardList, Clock, Calculator, Users, FileSearch, Newspaper };
+const ICONS = { Store, Building2, Hammer, GanttChart, DraftingCompass, Code2, HeartPulse, Landmark, Tent, ClipboardList, Clock, Bell, Calculator, Users, FileSearch, Newspaper };
 
 function FavoriteStar({ workspaceId, isFavorite, saving, onToggle }) {
   return (

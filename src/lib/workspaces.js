@@ -62,8 +62,6 @@ export const WORKSPACES = Object.freeze([
   // to ForgeApplicationRail's internal list -- never here -- so the
   // choose-workspace picker (and every WorkspaceLinks switcher) could not
   // show them (Jason, Dec 27 S26). Every new app ships in BOTH lists.
-  // Notifications (#899) joins here at its merge; a tile for an
-  // unmerged route would 404.
   Object.freeze({
     id: "cost",
     name: "Cost Tracking",
@@ -100,6 +98,13 @@ export const WORKSPACES = Object.freeze([
     description: "Turnaround crew sheets, per diem, OT and ADP export.",
   }),
   Object.freeze({
+    id: "notifications",
+    name: "Notifications",
+    href: "/forge/notifications",
+    iconName: "Bell",
+    description: "Inbox, subscribers, preferences, and delivery log.",
+  }),
+  Object.freeze({
     id: "dev",
     name: "Dev",
     href: "/forge/developer",
@@ -112,7 +117,7 @@ export const WORKSPACES = Object.freeze([
 // sibling workspace (see that file's PROMOTED_PREFIXES) -- "Forge" must not
 // read as active on any of these even though they share the /forge/* URL
 // prefix, or the wrong tile would highlight.
-const PROMOTED_OUT_OF_FORGE = ["/forge/rental", "/forge/developer", "/forge/scheduling", "/forge/designer", "/forge/private-financing", "/forge/reservations", "/forge/work", "/forge/work-packages", "/forge/cost", "/forge/crm", "/forge/doc-overview", "/forge/publishing", "/forge/timekeeper"];
+const PROMOTED_OUT_OF_FORGE = ["/forge/rental", "/forge/developer", "/forge/scheduling", "/forge/designer", "/forge/private-financing", "/forge/reservations", "/forge/work", "/forge/work-packages", "/forge/cost", "/forge/crm", "/forge/doc-overview", "/forge/publishing", "/forge/timekeeper", "/forge/notifications"];
 
 export function isWorkspaceActive(pathname, workspace) {
   if (!pathname) return false;
