@@ -44,6 +44,7 @@ describe(
           "Work Packages",
           "Cost Tracking",
           "CRM",
+          "Doc-to-Overview",
           "Connections",
           "Results",
           "Import",
