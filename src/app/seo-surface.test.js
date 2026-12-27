@@ -140,7 +140,7 @@ describe("launch-polish SEO surface", () => {
 
   it("sitemap lists real public routes as absolute URLs", async () => {
     const { default: sitemap } = await import("./sitemap.js");
-    const entries = sitemap();
+    const entries = await sitemap();
     const urls = entries.map((e) => e.url);
     for (const route of [
       "/",
