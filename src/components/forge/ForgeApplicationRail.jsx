@@ -392,13 +392,26 @@ export default function ForgeApplicationRail({
       </aside>
 
       <div className="min-w-0 flex-1">
-        <header className="sticky top-0 z-40 flex items-center justify-between border-b border-slate-200 bg-white/95 px-4 py-3 shadow-sm backdrop-blur dark:border-slate-800 dark:bg-slate-950/95 lg:hidden">
-          <Link
-            href="/forge"
-            className="font-black tracking-[0.16em] text-slate-950 dark:text-white"
-          >
-            FORGE
-          </Link>
+        <header className="sticky top-0 z-40 flex items-center justify-between gap-2 border-b border-slate-200 bg-white/95 px-4 py-3 shadow-sm backdrop-blur dark:border-slate-800 dark:bg-slate-950/95 lg:hidden">
+          {/* Always-visible way back to the choose-application workspace on
+              phone (Jason, Dec 26): every Forge app shares this shell, so
+              Cost/CRM/Doc-to-Overview/Publishing/Notifications all get it
+              without opening the drawer first. */}
+          <div className="flex min-w-0 items-center gap-2">
+            <Link
+              href="/?chooseWorkspace=1"
+              className="flex min-h-11 shrink-0 items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-2.5 text-sm font-black text-slate-950 dark:border-slate-700 dark:bg-slate-900 dark:text-white"
+            >
+              <LayoutGrid aria-hidden="true" className="h-4 w-4" />
+              All apps
+            </Link>
+            <Link
+              href="/forge"
+              className="truncate font-black tracking-[0.16em] text-slate-950 dark:text-white"
+            >
+              FORGE
+            </Link>
+          </div>
 
           <div className="flex items-center gap-2">
             {/* Phone users previously had no way to reach the account menu at all -- sign-out
