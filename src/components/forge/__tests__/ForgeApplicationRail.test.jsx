@@ -243,6 +243,35 @@ describe(
     );
 
     it(
+      "shows All apps in the phone header without opening the drawer (new apps: Cost/CRM/Doc-to-Overview/Publishing/Notifications)",
+      () => {
+        const markup =
+          renderToStaticMarkup(
+            <ThemeProvider>
+              <ForgeApplicationRail>
+                <main>
+                  Cost workspace
+                </main>
+              </ForgeApplicationRail>
+            </ThemeProvider>,
+          );
+
+        // Static markup renders the desktop rail + phone header; the phone
+        // drawer is closed and absent. Two chooseWorkspace links therefore
+        // prove one lives in the always-visible phone header, not only
+        // buried two taps deep in the drawer (Jason, Dec 26).
+        const links =
+          markup.match(/<a[^>]*href="\/\?chooseWorkspace=1"[^>]*>/g) ?? [];
+        expect(links.length).toBeGreaterThanOrEqual(2);
+        // Phone header button is a 44px touch target with a plain label.
+        expect(
+          links.some((link) => link.includes("min-h-11")),
+        ).toBe(true);
+        expect(markup).toContain("All apps");
+      },
+    );
+
+    it(
       "hides the Dev link by default: the developer page 404s for non-programmers",
       () => {
         const markup =
