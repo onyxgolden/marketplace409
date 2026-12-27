@@ -76,6 +76,18 @@ export default function RentalQuiz({ utm = {} }) {
             key={shot.id}
             style={{ margin: 0, border: "1px solid #ddd", borderRadius: 12, padding: 16, minHeight: 140, boxSizing: "border-box" }}
           >
+            {shot.image ? (
+              // Small static marketing screenshot -- next/image isn't worth
+              // the setup here (fixed-size public asset, no responsive srcset).
+              <img
+                src={shot.image}
+                alt={shot.label}
+                style={{
+                  display: "block", width: "100%", height: 120, objectFit: "cover",
+                  objectPosition: "top", borderRadius: 8, marginBottom: 10,
+                }}
+              />
+            ) : null}
             <div style={{ fontWeight: 700, marginBottom: 6 }}>{shot.label}</div>
             <figcaption style={{ color: "#555", fontSize: 14 }}>{shot.caption}</figcaption>
           </figure>
