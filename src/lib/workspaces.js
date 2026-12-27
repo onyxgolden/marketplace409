@@ -58,6 +58,40 @@ export const WORKSPACES = Object.freeze([
     iconName: "DraftingCompass",
     description: "Room and layout designer — 2D floor plans with 3D preview.",
   }),
+  // Dec 2026 apps: merged + live by direct URL, but originally added only
+  // to ForgeApplicationRail's internal list -- never here -- so the
+  // choose-workspace picker (and every WorkspaceLinks switcher) could not
+  // show them (Jason, Dec 27 S26). Every new app ships in BOTH lists.
+  // Timekeeper (#919) and Notifications (#899) join here at their merges;
+  // tiles for unmerged routes would 404.
+  Object.freeze({
+    id: "cost",
+    name: "Cost Tracking",
+    href: "/forge/cost",
+    iconName: "Calculator",
+    description: "Job cost codes, commitments, variance and EAC.",
+  }),
+  Object.freeze({
+    id: "crm",
+    name: "CRM",
+    href: "/forge/crm",
+    iconName: "Users",
+    description: "Contacts, companies, deals pipeline, and follow-ups.",
+  }),
+  Object.freeze({
+    id: "doc-overview",
+    name: "Doc-to-Overview",
+    href: "/forge/doc-overview",
+    iconName: "FileSearch",
+    description: "Turn documents into a plain-words overview.",
+  }),
+  Object.freeze({
+    id: "publishing",
+    name: "Publishing",
+    href: "/forge/publishing",
+    iconName: "Newspaper",
+    description: "Posts, pages, members, and newsletter.",
+  }),
   Object.freeze({
     id: "dev",
     name: "Dev",
@@ -71,7 +105,7 @@ export const WORKSPACES = Object.freeze([
 // sibling workspace (see that file's PROMOTED_PREFIXES) -- "Forge" must not
 // read as active on any of these even though they share the /forge/* URL
 // prefix, or the wrong tile would highlight.
-const PROMOTED_OUT_OF_FORGE = ["/forge/rental", "/forge/developer", "/forge/scheduling", "/forge/designer", "/forge/private-financing", "/forge/reservations", "/forge/work", "/forge/work-packages"];
+const PROMOTED_OUT_OF_FORGE = ["/forge/rental", "/forge/developer", "/forge/scheduling", "/forge/designer", "/forge/private-financing", "/forge/reservations", "/forge/work", "/forge/work-packages", "/forge/cost", "/forge/crm", "/forge/doc-overview", "/forge/publishing"];
 
 export function isWorkspaceActive(pathname, workspace) {
   if (!pathname) return false;

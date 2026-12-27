@@ -1,7 +1,11 @@
 import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
+import { WORKSPACES } from "@/lib/workspaces";
 
-const VALID_WORKSPACE_IDS = new Set(["marketplace", "rentals", "forge", "scheduling", "dev", "health"]);
+// Derived from the registry so a new workspace tile can be favorited the
+// day it ships (the old hardcoded list silently rejected newer tiles).
+// "health" is a dashboard tile, not a workspace, so it stays explicit.
+const VALID_WORKSPACE_IDS = new Set([...WORKSPACES.map((workspace) => workspace.id), "health"]);
 
 async function requireUser(supabase) {
   const { data: { user }, error } = await supabase.auth.getUser();
