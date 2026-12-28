@@ -29,6 +29,7 @@ beforeEach(() => {
           id: "p1", title: "Hello FORGE", slug: "hello-forge", kind: "post",
           status: "draft", visibility: "public", reading_time_minutes: 1,
           body_markdown: "# Hi", tag_ids: [], author_ids: [],
+          updated_at: "2026-12-26T00:00:00.123456+00:00",
         }],
       },
       "/api/forge/publishing/tags": { success: true, tags: [] },
@@ -166,6 +167,109 @@ describe("PublishingScreen", () => {
       .map((button) => button.textContent);
     expect(buttons).toContain("Save new tier");
     expect(buttons).toContain("Create checkout link");
+  });
+
+  // #945 fix-forward: editPost carries the opened updated_at
+  // verbatim into PATCH; a conflict keeps the edit form intact.
+  function stubPatch(patchResponse) {
+    const calls = [];
+    vi.stubGlobal("fetch", vi.fn(async (path, options = {}) => {
+      calls.push([path, options]);
+      if (options.method === "PATCH") return patchResponse;
+      const payloads = {
+        "/api/forge/publishing/posts": {
+          success: true,
+          posts: [{
+            id: "p1", title: "Hello FORGE", slug: "hello-forge",
+            kind: "post", status: "draft", visibility: "public",
+            reading_time_minutes: 1, body_markdown: "# Hi",
+            tag_ids: [], author_ids: [],
+            updated_at: "2026-12-26T00:00:00.123456+00:00",
+          }],
+        },
+        "/api/forge/publishing/tags": { success: true, tags: [] },
+        "/api/forge/publishing/authors": { success: true, authors: [] },
+        "/api/forge/publishing/members": {
+          success: true, members: [], crmContacts: [],
+          counts: { total: 0, free: 0, comped: 0, unsubscribed: 0, suppressed: 0, crmLinked: 0 },
+        },
+        "/api/forge/publishing/newsletter": {
+          success: true, emailGateEnabled: false,
+          recipientCounts: { eligible: 0, excluded: 0 },
+          templates: [], sends: [], deliveries: [], placeholders: [],
+        },
+        "/api/forge/publishing/tiers": {
+          success: true, paidGateEnabled: false, tiers: [],
+          subscriptions: [],
+          counts: { tiers: 0, paying: 0, pastDue: 0 },
+        },
+      };
+      return {
+        ok: true, status: 200,
+        json: async () => payloads[path] || { success: true },
+      };
+    }));
+    return calls;
+  }
+
+  async function editTitleAndSave(newTitle) {
+    await render();
+    const edit = [...container.querySelectorAll("button")]
+      .find((button) => button.textContent === "Edit");
+    await act(async () => { edit.click(); });
+    const input = container.querySelector(
+      'input[placeholder="Post title"]');
+    expect(input.value).toBe("Hello FORGE");
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(
+        window.HTMLInputElement.prototype, "value").set;
+      setter.call(input, newTitle);
+      input.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
+    const save = [...container.querySelectorAll("button")]
+      .find((button) => button.textContent === "Save changes");
+    await act(async () => { save.click(); });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    return input;
+  }
+
+  it("edit save carries the opened version verbatim in PATCH", async () => {
+    const calls = stubPatch({
+      ok: true, status: 200,
+      json: async () => ({
+        success: true, message: 'Saved "A edit" as draft.',
+        updatedAt: "2026-12-26T01:00:00.654321+00:00",
+      }),
+    });
+    await editTitleAndSave("A edit");
+    const patch = calls.find(([, options]) => options.method === "PATCH");
+    expect(patch[0]).toBe("/api/forge/publishing/posts/p1");
+    const body = JSON.parse(patch[1].body);
+    expect(body.title).toBe("A edit");
+    expect(body.expectedUpdatedAt).toBe("2026-12-26T00:00:00.123456+00:00");
+    expect(container.textContent).toContain('Saved "A edit" as draft.');
+  });
+
+  it("conflict keeps the edit form and says edits survive", async () => {
+    stubPatch({
+      ok: false, status: 409,
+      json: async () => ({
+        error: "This post was changed by someone else since it was "
+          + "opened. Nothing was saved. Reload and try again.",
+        conflict: true,
+      }),
+    });
+    const input = await editTitleAndSave("A stale edit");
+    expect(container.textContent).toContain("changed by someone else");
+    expect(container.textContent).toContain("Your edits are still in the form");
+    // Form not cleared, still editing the same post.
+    expect(input.value).toBe("A stale edit");
+    const buttons = [...container.querySelectorAll("button")]
+      .map((button) => button.textContent);
+    expect(buttons).toContain("Save changes");
+    expect(buttons).toContain("Cancel editing");
   });
 
   it("shows plain-words not-applied state pre-migration", async () => {

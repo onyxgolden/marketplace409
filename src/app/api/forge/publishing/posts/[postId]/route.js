@@ -6,11 +6,27 @@ import {
 } from "../../publishingRouteShared";
 
 // Edit + delete one post/page. Edit is one atomic RPC (#909
-// fix-forward) carrying the loaded updated_at as the version guard:
-// columns + both assignment sets validate completely, then commit
-// together or not at all; a concurrent save that landed first is a
-// plain-words 409. Delete removes only its tag/author assignments;
-// the confirmation states both counts.
+// fix-forward) carrying the EDITOR's opened updated_at as the
+// version guard (#945 fix-forward): the version must arrive in the
+// PATCH body, verbatim from the GET/list the editor opened -- never
+// substituted with a freshly loaded stamp, which would bless a
+// stale full-form save over a newer one after editor think time.
+// Missing/invalid version fails closed before any RPC call.
+// Columns + both assignment sets validate completely, then commit
+// together or not at all; a save that landed first is a plain-words
+// 409 with nothing saved. Delete removes only its tag/author
+// assignments; the confirmation states both counts.
+
+// The editor's version stamp, verbatim (no Date round-trip, which
+// would truncate microseconds). Sanity only: the RPC's equality
+// check against the locked row is the actual guard, so a parseable
+// but wrong stamp still conflicts there.
+function editorVersion(body) {
+  const version = body?.expectedUpdatedAt;
+  if (typeof version !== "string" || !version || version.length > 64
+    || Number.isNaN(Date.parse(version))) return null;
+  return version;
+}
 
 async function loadPost(supabaseClient, ownerId, postId) {
   const { data, error } = await supabaseClient
@@ -38,6 +54,15 @@ export async function PATCH(request, { params }) {
     const loaded = await loadPost(authenticated.supabaseClient, ownerId, postId);
     if (loaded.response) return loaded.response;
     const body = await request.json().catch(() => ({}));
+    const expectedUpdatedAt = editorVersion(body);
+    if (!expectedUpdatedAt) {
+      return NextResponse.json({
+        error: "This post was opened without its version stamp, so it "
+          + "cannot be saved safely. Nothing was saved. Reload the "
+          + "post and try again.",
+        conflict: true,
+      }, { status: 409 });
+    }
     const { ok, errors, value } = validatePostInput(
       body, { partial: true, existing: loaded.post });
     if (!ok) return NextResponse.json({ error: Object.values(errors)[0], errors }, { status: 400 });
@@ -49,9 +74,9 @@ export async function PATCH(request, { params }) {
       authenticated.supabaseClient, ownerId, {
         postId,
         create: false,
-        // Verbatim version stamp from the loaded row (no Date
-        // round-trip, which would truncate microseconds).
-        expectedUpdatedAt: loaded.post.updated_at,
+        // The editor's opened version, verbatim from the request
+        // body -- NOT loaded.post.updated_at (see header).
+        expectedUpdatedAt,
         columns,
         tagIds,
         authorIds,
@@ -62,6 +87,10 @@ export async function PATCH(request, { params }) {
     if (saved.response) return saved.response;
     return NextResponse.json({
       success: true,
+      postId: saved.data.id,
+      // New version stamp, so the editor's next save (or a reload)
+      // carries the current version, never the just-consumed one.
+      updatedAt: saved.data.updated_at,
       message: `Saved "${saved.data.title}" as ${saved.data.status}.`,
     });
   } catch (error) {

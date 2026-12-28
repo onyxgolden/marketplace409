@@ -23,6 +23,10 @@ const TOUCH = 44;
 const EMPTY_POST = {
   title: "", slug: "", kind: "post", status: "draft", visibility: "public",
   bodyMarkdown: "", excerpt: "", publishedAt: "", tagIds: [], authorIds: [],
+  // Version stamp of the post as opened for editing (#945): carried
+  // verbatim into PATCH so a stale form cannot overwrite a newer
+  // save. Null for a new post.
+  expectedUpdatedAt: null,
 };
 const EMPTY_TAG = { name: "", slug: "", color: "", description: "" };
 const EMPTY_AUTHOR = { displayName: "", slug: "", bio: "", email: "" };
@@ -180,7 +184,19 @@ export default function PublishingScreen() {
         newsletter.refresh(), tiers.refresh(),
       ]);
     } catch (error) {
-      setNotice({ ok: false, text: error.message });
+      // Conflict (#945): the edit form is NOT cleared (after() runs
+      // only on success), so the editor's words survive; refresh the
+      // list underneath so re-opening carries the newer version.
+      if (error.body?.conflict) {
+        setNotice({
+          ok: false,
+          text: `${error.message} Your edits are still in the form — `
+            + "reload the post to see the newer version before saving again.",
+        });
+        await posts.refresh().catch(() => {});
+      } else {
+        setNotice({ ok: false, text: error.message });
+      }
     } finally {
       setBusy(false);
     }
@@ -203,6 +219,8 @@ export default function PublishingScreen() {
       bodyMarkdown: post.body_markdown || "", excerpt: post.excerpt || "",
       publishedAt: toLocalInput(post.published_at),
       tagIds: post.tag_ids || [], authorIds: post.author_ids || [],
+      // Verbatim opened version (no Date round-trip: microseconds).
+      expectedUpdatedAt: post.updated_at ?? null,
     });
     setTab("posts");
   }
@@ -210,6 +228,9 @@ export default function PublishingScreen() {
   function savePost() {
     const payload = {
       ...postForm,
+      // Only an edit carries a version; a create has none to guard.
+      expectedUpdatedAt: editingPostId
+        ? postForm.expectedUpdatedAt : undefined,
       slug: postForm.slug || slugify(postForm.title),
       publishedAt: postForm.publishedAt
         ? new Date(postForm.publishedAt).toISOString() : null,

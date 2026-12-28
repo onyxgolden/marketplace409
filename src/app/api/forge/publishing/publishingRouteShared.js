@@ -85,7 +85,11 @@ export async function savePostAtomic(supabaseClient, ownerId, {
     if (at >= 0) {
       return {
         response: NextResponse.json(
-          { error: message.slice(at + prefix.length) }, { status }),
+          {
+            error: message.slice(at + prefix.length),
+            // Lets the editor keep its form and say so (#945).
+            ...(status === 409 ? { conflict: true } : {}),
+          }, { status }),
       };
     }
   }

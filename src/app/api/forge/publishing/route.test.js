@@ -288,10 +288,16 @@ describe("posts", () => {
     const client = makeClient({ publishing_posts: [{ ...seedPost }] });
     auth(client);
     let body = await (await patchPost(
-      req({ status: "published" }), params({ postId: "p1" }))).json();
+      req({ status: "published", expectedUpdatedAt: seedPost.updated_at }),
+      params({ postId: "p1" }))).json();
     expect(body.message).toMatch(/as published/);
+    // New stamp returned; the consumed version is never reusable.
+    expect(body.updatedAt).toBeTruthy();
+    expect(body.updatedAt).not.toBe(seedPost.updated_at);
     expect(client.state.publishing_posts[0].published_at).toBeTruthy();
-    await patchPost(req({ status: "draft" }), params({ postId: "p1" }));
+    await patchPost(
+      req({ status: "draft", expectedUpdatedAt: body.updatedAt }),
+      params({ postId: "p1" }));
     expect(client.state.publishing_posts[0].published_at).toBeNull();
   });
 
@@ -355,6 +361,7 @@ describe("atomic post save (#909)", () => {
     const response = await patchPost(req({
       title: "Renamed", status: "published",
       tagIds: ["t2"], authorIds: ["nope"],
+      expectedUpdatedAt: seedPost.updated_at,
     }), params({ postId: "p1" }));
     expect(response.status).toBe(400);
     expect(client.state).toEqual(before);
@@ -377,6 +384,7 @@ describe("atomic post save (#909)", () => {
     const before = structuredClone(patchClient.state);
     expect((await patchPost(req({
       title: "Renamed", tagIds: ["t2"], authorIds: ["a2"],
+      expectedUpdatedAt: seedPost.updated_at,
     }), params({ postId: "p1" }))).status).toBe(500);
     // Existing assignments survive the failed replacement.
     expect(patchClient.state).toEqual(before);
@@ -385,15 +393,22 @@ describe("atomic post save (#909)", () => {
   it("concurrent PATCHes: one whole save wins, the other is a 409", async () => {
     const client = seeded();
     auth(client);
+    // Both editors opened the same version.
     const [first, second] = await Promise.all([
-      patchPost(req({ title: "First", tagIds: ["t2"], authorIds: ["a2"] }),
-        params({ postId: "p1" })),
-      patchPost(req({ title: "Second", tagIds: [], authorIds: [] }),
-        params({ postId: "p1" })),
+      patchPost(req({
+        title: "First", tagIds: ["t2"], authorIds: ["a2"],
+        expectedUpdatedAt: seedPost.updated_at,
+      }), params({ postId: "p1" })),
+      patchPost(req({
+        title: "Second", tagIds: [], authorIds: [],
+        expectedUpdatedAt: seedPost.updated_at,
+      }), params({ postId: "p1" })),
     ]);
     expect([first.status, second.status].sort()).toEqual([200, 409]);
     const loser = first.status === 409 ? first : second;
-    expect((await loser.json()).error).toMatch(/changed by someone else/);
+    const loserBody = await loser.json();
+    expect(loserBody.error).toMatch(/changed by someone else/);
+    expect(loserBody.conflict).toBe(true);
     const post = client.state.publishing_posts[0];
     const tagIds = client.state.publishing_post_tags.map((link) => link.tag_id);
     const authorIds = client.state.publishing_post_authors
@@ -413,12 +428,21 @@ describe("atomic post save (#909)", () => {
   it("assignment-only PATCH bumps updated_at; [] clears, absent leaves", async () => {
     const client = seeded();
     auth(client);
-    expect((await patchPost(
-      req({ tagIds: [] }), params({ postId: "p1" }))).status).toBe(200);
+    const cleared = await patchPost(
+      req({ tagIds: [], expectedUpdatedAt: seedPost.updated_at }),
+      params({ postId: "p1" }));
+    expect(cleared.status).toBe(200);
+    const { updatedAt } = await cleared.json();
     expect(client.state.publishing_post_tags).toHaveLength(0);
     expect(client.state.publishing_post_authors).toHaveLength(1);
     expect(client.state.publishing_posts[0].updated_at)
       .not.toBe(seedPost.updated_at);
+    // Absent assignment sets leave both untouched (new version).
+    expect((await patchPost(
+      req({ title: "Hello", expectedUpdatedAt: updatedAt }),
+      params({ postId: "p1" }))).status).toBe(200);
+    expect(client.state.publishing_post_tags).toHaveLength(0);
+    expect(client.state.publishing_post_authors).toHaveLength(1);
   });
 
   it("missing save RPC (both error families) -> 503, nothing saved", async () => {
@@ -433,12 +457,99 @@ describe("atomic post save (#909)", () => {
       expect(create.status).toBe(503);
       expect((await create.json()).notApplied).toBe(true);
       const patch = await patchPost(
-        req({ title: "Renamed" }), params({ postId: "p1" }));
+        req({ title: "Renamed", expectedUpdatedAt: seedPost.updated_at }),
+        params({ postId: "p1" }));
       expect(patch.status).toBe(503);
       expect((await patch.json()).notApplied).toBe(true);
       expect(client.state).toEqual(before);
       expect(client.directWrites).toEqual([]);
     }
+  });
+
+  // #945 fix-forward: the version guard must be the EDITOR's opened
+  // version, carried in the PATCH body. Before this, PATCH loaded the
+  // current row on arrival and presented its fresh stamp to the RPC,
+  // so a stale full form silently replaced a newer save.
+  it("sequential two editors: stale full-form save is a 409, newer save intact", async () => {
+    const client = seeded();
+    auth(client);
+    // Both editors opened v1. B saves first: content, visibility,
+    // status, and both assignment sets change.
+    const bSave = await patchPost(req({
+      title: "B title", bodyMarkdown: "B body", status: "published",
+      visibility: "members", tagIds: ["t2"], authorIds: ["a2"],
+      expectedUpdatedAt: seedPost.updated_at,
+    }), params({ postId: "p1" }));
+    expect(bSave.status).toBe(200);
+    const bBody = await bSave.json();
+    expect(bBody.updatedAt).not.toBe(seedPost.updated_at);
+    // A submits its v1-based full form after think time.
+    const aStale = await patchPost(req({
+      title: "A stale", bodyMarkdown: "A body", status: "draft",
+      visibility: "paid", tagIds: ["t1"], authorIds: ["a1"],
+      expectedUpdatedAt: seedPost.updated_at,
+    }), params({ postId: "p1" }));
+    expect(aStale.status).toBe(409);
+    const aBody = await aStale.json();
+    expect(aBody.error).toMatch(/changed by someone else/);
+    expect(aBody.conflict).toBe(true);
+    // Exactly B's whole save survives; nothing of A's landed.
+    const post = client.state.publishing_posts[0];
+    expect(post.title).toBe("B title");
+    expect(post.body_markdown).toBe("B body");
+    expect(post.status).toBe("published");
+    expect(post.visibility).toBe("members");
+    expect(post.updated_at).toBe(bBody.updatedAt);
+    expect(client.state.publishing_post_tags.map((link) => link.tag_id))
+      .toEqual(["t2"]);
+    expect(client.state.publishing_post_authors.map((link) => link.author_id))
+      .toEqual(["a2"]);
+    // A reloads (new stamp) and can then save.
+    const aReloaded = await patchPost(req({
+      title: "A after reload", expectedUpdatedAt: bBody.updatedAt,
+    }), params({ postId: "p1" }));
+    expect(aReloaded.status).toBe(200);
+    expect(client.state.publishing_posts[0].title).toBe("A after reload");
+    expect(client.directWrites).toEqual([]);
+  });
+
+  it("missing/invalid editor version fails closed: 409, no RPC, no change", async () => {
+    for (const body of [
+      { title: "Renamed" },
+      { title: "Renamed", expectedUpdatedAt: null },
+      { title: "Renamed", expectedUpdatedAt: "" },
+      { title: "Renamed", expectedUpdatedAt: 12345 },
+      { title: "Renamed", expectedUpdatedAt: "not-a-date" },
+    ]) {
+      const client = seeded();
+      auth(client);
+      const before = structuredClone(client.state);
+      const response = await patchPost(req(body), params({ postId: "p1" }));
+      expect(response.status).toBe(409);
+      const responseBody = await response.json();
+      expect(responseBody.error).toMatch(/version stamp/);
+      expect(responseBody.conflict).toBe(true);
+      expect(client.state).toEqual(before);
+      expect(client.rpcCalls).toHaveLength(0);
+      expect(client.directWrites).toEqual([]);
+    }
+  });
+
+  it("editor version passes verbatim (microseconds), never as a column", async () => {
+    const version = "2026-12-26T00:00:00.123456+00:00";
+    const client = makeClient({
+      publishing_posts: [{ ...seedPost, updated_at: version }],
+    });
+    auth(client);
+    const response = await patchPost(req({
+      title: "Renamed", expectedUpdatedAt: version,
+    }), params({ postId: "p1" }));
+    expect(response.status).toBe(200);
+    expect(client.rpcCalls).toHaveLength(1);
+    const [, rpcParams] = client.rpcCalls[0];
+    expect(rpcParams.p_expected_updated_at).toBe(version);
+    expect(rpcParams.p_columns).not.toHaveProperty("expectedUpdatedAt");
+    expect(rpcParams.p_columns).not.toHaveProperty("expected_updated_at");
   });
 });
 
