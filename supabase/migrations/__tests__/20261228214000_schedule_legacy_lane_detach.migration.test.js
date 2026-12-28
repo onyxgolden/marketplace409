@@ -9,7 +9,7 @@
 //
 // This fixture installs the REAL cascade FKs (as the #951 fixture),
 // runs the shipped chain (20261110060000 -> 20261222020000 ->
-// 20261225213000 -> 20261228200000 -> 20261228210000) through the
+// 20261225213000 -> 20261228200000 -> 20261228214000) through the
 // REAL save_schedule_project_board RPC at the CURRENT revision, and
 // proves the retained legacy row is detached (lane/start null) with
 // same-row identity, percent/actuals and all child links intact.
@@ -25,7 +25,7 @@ const priorSql = readFileSync(new URL("../20261110060000_convert_scheduling_poli
 const unifySql = readFileSync(new URL("../20261222020000_schedule_unify_activity_blocks.sql", import.meta.url), "utf8");
 const percentSql = readFileSync(new URL("../20261225213000_schedule_legacy_percent_ownership.sql", import.meta.url), "utf8");
 const cascadeSql = readFileSync(new URL("../20261228200000_schedule_wbs_cascade_detach.sql", import.meta.url), "utf8");
-const fixSql = readFileSync(new URL("../20261228210000_schedule_legacy_lane_detach.sql", import.meta.url), "utf8");
+const fixSql = readFileSync(new URL("../20261228214000_schedule_legacy_lane_detach.sql", import.meta.url), "utf8");
 const fixSqlNoComments = fixSql.replace(/--.*$/gm, "");
 
 describe("fix migration file -- static shape", () => {
