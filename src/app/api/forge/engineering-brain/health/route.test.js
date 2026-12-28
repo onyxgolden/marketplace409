@@ -12,6 +12,7 @@ function fakeQuery(result) {
   const builder = {
     select: () => builder,
     eq: () => builder,
+    not: () => builder,
     order: () => builder,
     limit: () => builder,
     range: () => builder,
@@ -26,6 +27,7 @@ const runRow = {
   commit_sha: "sha1",
   extractor_version: 2,
   generated_at: new Date().toISOString(),
+  completed_at: new Date().toISOString(),
 };
 
 const bugRows = [

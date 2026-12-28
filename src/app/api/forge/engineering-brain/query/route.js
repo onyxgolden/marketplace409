@@ -3,7 +3,7 @@ import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { ProgrammerAuthorizationApplication } from "@/application/developer/ProgrammerAuthorizationApplication";
 
-import { fetchLatestRun, fetchAllRecordsForRun, fetchBugFixesForRun } from "../../../../../../scripts/engineering-brain/persistence/readEngineeringBrainFromSupabase.mjs";
+import { fetchLatestRunStatus, fetchAllRecordsForRun, fetchBugFixesForRun } from "../../../../../../scripts/engineering-brain/persistence/readEngineeringBrainFromSupabase.mjs";
 import { runQuery } from "../../../../../../scripts/engineering-brain/query/runQuery.mjs";
 import { searchBugCatalog } from "../../../../../../scripts/engineering-brain/query/searchBugCatalog.mjs";
 
@@ -35,9 +35,17 @@ export async function GET(request) {
   const maxResultsParam = Number(searchParams.get("maxResults"));
   const maxResults = Number.isFinite(maxResultsParam) && maxResultsParam > 0 ? Math.min(maxResultsParam, 100) : 30;
 
-  const latestRun = await fetchLatestRun(supabase);
+  // Serve only the last verified complete run (#944 fencing): a partial or legacy
+  // latest run is labelled as such, never silently presented as the published index.
+  const runStatus = await fetchLatestRunStatus(supabase);
+  const latestRun = runStatus.run;
   if (!latestRun) {
-    return NextResponse.json({ error: "No indexed run found yet. Run the sync workflow first." }, { status: 404 });
+    return NextResponse.json({
+      error: runStatus.status === "none"
+        ? "No indexed run found yet. Run the sync workflow first."
+        : `No verified complete indexed run yet (newest run is ${runStatus.status}). Run the sync workflow to publish one.`,
+      runStatus: runStatus.status,
+    }, { status: 404 });
   }
 
   let records;
@@ -81,6 +89,9 @@ export async function GET(request) {
       generatedAt: latestRun.generated_at,
       commitSha: latestRun.commit_sha,
       extractorVersion: latestRun.extractor_version,
+      status: "complete",
+      completedAt: latestRun.completed_at ?? null,
+      newerUnverifiedStatus: runStatus.newerUnverifiedStatus,
     },
     ...result,
     related_fixes: relatedFixes,

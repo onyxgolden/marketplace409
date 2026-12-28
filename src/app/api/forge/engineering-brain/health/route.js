@@ -4,7 +4,7 @@ import { createClient } from "@/lib/supabase/server";
 import { ProgrammerAuthorizationApplication } from "@/application/developer/ProgrammerAuthorizationApplication";
 
 import {
-  fetchLatestRun,
+  fetchLatestRunStatus,
   countBugFixesForRun,
   fetchBugFixesForRun,
 } from "../../../../../../scripts/engineering-brain/persistence/readEngineeringBrainFromSupabase.mjs";
@@ -47,8 +47,15 @@ export async function GET(request) {
   const capabilities = getRegistry();
 
   let latestRun = null;
+  let runStatus = "unavailable";
+  let newerUnverifiedStatus = null;
   try {
-    latestRun = await fetchLatestRun(supabase);
+    // Only a verified complete run counts as the index; a legacy/in-progress newest
+    // run is labelled in the response, never presented as published (#944 fencing).
+    const status = await fetchLatestRunStatus(supabase);
+    latestRun = status.run;
+    runStatus = status.status;
+    newerUnverifiedStatus = status.newerUnverifiedStatus;
   } catch {
     latestRun = null; // fail closed: aggregateHealth marks index "unavailable"
   }
@@ -135,6 +142,8 @@ export async function GET(request) {
 
   return NextResponse.json({
     success: true,
+    runStatus,
+    newerUnverifiedStatus,
     health,
     findings,
     triage,
