@@ -22,13 +22,13 @@ import {
 //   keys (run_id, id), surfacing Postgres 23505 unique violations;
 // - upsert on conflict (run_id, id), update().eq().is().select(), delete().eq().in();
 // - on-delete-cascade from engineering_brain_runs to its child tables;
-// - the engineering_brain_publish_and_prune RPC as migrations 20261228150000 + 20261228210000
+// - the engineering_brain_publish_and_prune RPC as migrations 20261228150000 + 20261228220000
 //   define it: keep_count < 2 refused, expected counts + source identity required for new
 //   publication, child counts AND recomputed content digest verified before completed_at is
 //   stamped, every other complete run re-verified before any prune, only complete runs
 //   ranked/counted/deleted, published run protected, publication+prune serialized (a mutex
 //   stands in for the advisory lock);
-// - the 20261228210000 publish fence: child insert/upsert/delete against a published run is
+// - the 20261228220000 publish fence: child insert/upsert/delete against a published run is
 //   refused with BRAIN_PUBLISHED_IMMUTABLE, and run identity cannot be rebound once claimed.
 //   (The SQL triggers/locks themselves are proven against real Postgres separately; this fake
 //   models their observable contract for the JS interleavings.)

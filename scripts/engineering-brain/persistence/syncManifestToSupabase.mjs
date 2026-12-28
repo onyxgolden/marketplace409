@@ -32,7 +32,7 @@ const BATCH_SIZE = 500;
 // bug_catalog_digest, and bug_catalog_head (the actual checkout HEAD the catalog was mined
 // from). Claiming/repairing an existing run stamps that identity atomically and only when the
 // stored identity is absent (legacy) or identical; a divergent writer fails loudly with
-// BRAIN_IDENTITY_MISMATCH and writes/publishes/prunes nothing. Migration 20261228210000 adds
+// BRAIN_IDENTITY_MISMATCH and writes/publishes/prunes nothing. Migration 20261228220000 adds
 // the persistence-boundary fence: child-table triggers share-lock the parent row and refuse
 // any insert/update/delete once completed_at is set (the publish RPC's FOR UPDATE makes
 // publish-vs-child-write mutually exclusive; only the RPC's own prune cascade, flagged by a
@@ -170,7 +170,7 @@ export function bugRecordToRow(record, runId, index) {
 /* Immutable source identity: canonical child-content digest.          */
 /* The serialization below is mirrored field-for-field by              */
 /* engineering_brain_child_content_digest() in migration               */
-/* 20261228210000, so the publish RPC can recompute the digest from    */
+/* 20261228220000, so the publish RPC can recompute the digest from    */
 /* the rows actually stored and refuse publication/prune on any        */
 /* divergence -- exact content, not just counts. Fields are            */
 /* length-prefixed (UTF-8 byte length; -1 for SQL NULL) so no value    */

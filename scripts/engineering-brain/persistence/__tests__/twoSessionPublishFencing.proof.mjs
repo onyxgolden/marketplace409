@@ -5,7 +5,7 @@
 // between a child writer and the publish RPC cannot be proven there. This
 // script runs against a real multi-connection Postgres with migrations
 // 20260830000000 + 20260929000000 + 20260929190000 + 20261228150000 +
-// 20261228210000 applied, using two independent connections:
+// 20261228220000 applied, using two independent connections:
 //
 //   BRAIN_FENCING_PROOF_DATABASE_URL=postgres://... \
 //     node scripts/engineering-brain/persistence/__tests__/twoSessionPublishFencing.proof.mjs

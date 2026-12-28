@@ -8,7 +8,7 @@ import { computeChildContentDigest } from "../../../../scripts/engineering-brain
 // #944 fix-forward: publish fencing. Unlike the #927 migration test (text-matching),
 // this executes the real migration chain in PGlite: base persistence + bug fixes +
 // content tokens + run completion (20261228150000, already applied in production) +
-// publish fencing (20261228210000, file-only). The genuine two-session interleavings
+// publish fencing (20261228220000, file-only). The genuine two-session interleavings
 // (share-lock vs FOR UPDATE) need a real multi-connection Postgres and are proven
 // separately against scratch PG16; here the single-session contract is pinned:
 // identity binding, digest parity JS<->SQL, published immutability, RPC-only
@@ -19,11 +19,11 @@ const MIGRATIONS = [
   "20260929000000_engineering_brain_bug_fixes.sql",
   "20260929190000_engineering_brain_content_tokens.sql",
   "20261228150000_engineering_brain_run_completion.sql",
-  "20261228210000_engineering_brain_publish_fencing.sql",
+  "20261228220000_engineering_brain_publish_fencing.sql",
 ];
 
 const sql210000 = readFileSync(
-  resolve(process.cwd(), "supabase/migrations/20261228210000_engineering_brain_publish_fencing.sql"),
+  resolve(process.cwd(), "supabase/migrations/20261228220000_engineering_brain_publish_fencing.sql"),
   "utf8",
 ).toLowerCase();
 
@@ -122,7 +122,7 @@ async function publish(runId, keep = 2) {
   return rows[0].result;
 }
 
-describe("publish fencing migration 20261228210000 (executed)", () => {
+describe("publish fencing migration 20261228220000 (executed)", () => {
   it("SQL digest recomputation matches the JS canonical digest exactly", async () => {
     const { digest } = await insertRun("run_1");
     const { rows } = await db.query(
