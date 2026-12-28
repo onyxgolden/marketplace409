@@ -39,6 +39,13 @@ export const NEWSLETTER_CLAIM_TTL_MS = 10 * 60 * 1000;
 // a retry after the claim expires re-presents the same idempotency id
 // to resolve it, and at the attempt cap it stays unknown for a human
 // to check with the provider rather than claiming a definite failure.
+// #955 fix-forward: an eligibility refusal on a later pass (recipient
+// unsubscribed / suppressed / changed address after the lost ack)
+// must NOT overwrite unknown as "suppressed -- not emailed": the
+// provider may already have accepted that email. The row stays
+// unknown (the delivery outcome) and records a SEPARATE
+// no_further_attempt_reason/at (why no retry will ever be made), so
+// it is terminal without claiming the email never happened.
 export const DELIVERY_STATUSES = [
   "queued", "delivered", "failed", "suppressed", "unknown",
 ];
@@ -235,11 +242,48 @@ export function deliveryCounts(deliveries) {
   const counts = {
     total: rows.length, queued: 0, delivered: 0, failed: 0,
     suppressed: 0, unknown: 0,
+    // Subset of unknown: unresolved acceptance that will never be
+    // retried (recipient became ineligible after the lost ack, #955).
+    // Counted inside `unknown` too -- never as suppressed.
+    unknownClosed: 0,
   };
   for (const row of rows) {
     if (row.status in counts) counts[row.status] += 1;
+    if (isUnknownNoFurtherAttempt(row)) counts.unknownClosed += 1;
   }
   return counts;
+}
+
+// Unknown AND closed to any further attempt (#955): the provider may
+// have accepted the email, then the recipient unsubscribed / was
+// suppressed / changed address before a retry could resolve it. The
+// delivery outcome stays unknown; only the retry is closed.
+export function isUnknownNoFurtherAttempt(delivery) {
+  return delivery?.status === "unknown"
+    && Boolean(delivery.no_further_attempt_reason);
+}
+
+// Unknown that a later dispatch may still resolve by re-presenting
+// the same provider idempotency id (under the cap, not closed).
+export function isRetryableUnknownDelivery(delivery) {
+  return delivery?.status === "unknown"
+    && (delivery.attempts || 0) < MAX_NEWSLETTER_ATTEMPTS
+    && !delivery.no_further_attempt_reason;
+}
+
+// Truthful log wording for closing an unknown row (#955): never
+// "suppressed -- not emailed", because acceptance is unresolved. The
+// block reason's own "not emailed" claim is stripped from the summary
+// (the verbatim reason is stored separately in
+// no_further_attempt_reason).
+export function unknownNoFurtherAttemptDetail(blockReason) {
+  const summary = String(blockReason || "Recipient is no longer eligible.")
+    .replace(/\s*— not emailed[^.]*\..*$/s, "")
+    .replace(/\.$/, "");
+  return "Outcome unknown — the mail provider may have accepted this "
+    + "email before the recipient became ineligible, so this row stays "
+    + `unknown rather than suppressed. No further attempt will be made (${summary}). `
+    + "Check with the provider before resending.";
 }
 
 // True while another dispatcher holds an unexpired claim. A claim
@@ -254,6 +298,11 @@ export function canRetryDelivery(delivery, now = new Date()) {
   return Boolean(delivery)
     && ["queued", "failed", "unknown"].includes(delivery.status)
     && (delivery.attempts || 0) < MAX_NEWSLETTER_ATTEMPTS
+    // #955: a closed unknown (no-further-attempt reason recorded) is
+    // terminal even under the cap -- the recipient opted out or
+    // changed address after a possible acceptance, so the provider
+    // must never be called again for this row.
+    && !delivery.no_further_attempt_reason
     && !isDeliveryClaimed(delivery, now);
 }
 

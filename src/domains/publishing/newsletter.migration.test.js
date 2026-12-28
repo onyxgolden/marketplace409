@@ -77,6 +77,8 @@ describe("publishing newsletter migration (shipped slice 4)", () => {
       "20261228100000_forge_publishing_newsletter_stale_claim_fix916.sql"));
     await db.exec(migrationSql(
       "20261228230000_forge_publishing_newsletter_claim_lease_fix938.sql"));
+    await db.exec(migrationSql(
+      "20261228243000_forge_publishing_newsletter_unknown_preserved_fix955.sql"));
     await db.exec(`
       insert into publishing_posts
         (owner_id, id, kind, title, slug, body_markdown, status, visibility, published_at) values
@@ -311,6 +313,76 @@ describe("publishing newsletter migration (shipped slice 4)", () => {
     await expect(db.query(
       `update publishing_newsletter_deliveries
          set status = 'unknown' where id = 'd1'`))
+      .rejects.toThrow(/check/);
+  });
+
+  it60("#955: closed unknown keeps its outcome; never claimable, handed off, or relabelled", async () => {
+    // Real handoff: unknown, attempt counted, lease held.
+    await asRole(db, "authenticated",
+      `select * from public.publishing_newsletter_claim_delivery(
+         '${OWNER}', 'd1', 0, 'tok-first')`, OWNER);
+    const handoff = await asRole(db, "authenticated",
+      `select status, attempts
+         from public.publishing_newsletter_handoff_delivery(
+           '${OWNER}', 'd1', 'tok-first')`, OWNER);
+    expect(handoff.rows[0]).toMatchObject({ status: "unknown", attempts: 1 });
+    // Recipient unsubscribes after the lost ack; lease expires; the
+    // dispatcher closes the row: unknown stays, reason recorded,
+    // claim released, handoff history retained.
+    await db.query(
+      `update publishing_newsletter_deliveries
+         set no_further_attempt_reason = 'Unsubscribed — not emailed.',
+             no_further_attempt_at = now(),
+             claim_token = null, claimed_at = null,
+             claim_expires_at = null
+       where id = 'd1'`);
+    const closed = await db.query(
+      `select status, attempts, provider_handoff_at,
+              provider_handoff_token, no_further_attempt_reason
+         from publishing_newsletter_deliveries where id = 'd1'`);
+    expect(closed.rows[0].status).toBe("unknown");
+    expect(closed.rows[0].attempts).toBe(1);
+    expect(closed.rows[0].provider_handoff_at).not.toBeNull();
+    expect(closed.rows[0].provider_handoff_token).toBe("tok-first");
+    // Never claimable again, even under the cap with correct attempts.
+    const claim = await asRole(db, "authenticated",
+      `select * from public.publishing_newsletter_claim_delivery(
+         '${OWNER}', 'd1', 1, 'tok-second')`, OWNER);
+    expect(claim.rows).toHaveLength(0);
+    // Even with a manually planted claim, handoff refuses (zero rows,
+    // no attempt counted) -- the provider can never be called again.
+    await db.query(
+      `update publishing_newsletter_deliveries
+         set claim_token = 'tok-planted', claimed_at = now(),
+             claim_expires_at = now() + interval '10 minutes'
+       where id = 'd1'`);
+    const rehandoff = await asRole(db, "authenticated",
+      `select * from public.publishing_newsletter_handoff_delivery(
+         '${OWNER}', 'd1', 'tok-planted')`, OWNER);
+    expect(rehandoff.rows).toHaveLength(0);
+    const after = await db.query(
+      "select attempts from publishing_newsletter_deliveries where id = 'd1'");
+    expect(after.rows[0].attempts).toBe(1);
+    // The overwrite itself is impossible at the database level.
+    await expect(db.query(
+      `update publishing_newsletter_deliveries
+         set status = 'suppressed' where id = 'd1'`))
+      .rejects.toThrow(/check/);
+    await expect(db.query(
+      `update publishing_newsletter_deliveries
+         set status = 'failed' where id = 'd1'`))
+      .rejects.toThrow(/check/);
+    // Shape: reason without timestamp, and reason on a non-unknown
+    // row, are both rejected.
+    await expect(db.query(
+      `update publishing_newsletter_deliveries
+         set no_further_attempt_reason = 'Unsubscribed.' where id = 'd2'`))
+      .rejects.toThrow(/check/);
+    await expect(db.query(
+      `update publishing_newsletter_deliveries
+         set no_further_attempt_reason = 'Unsubscribed.',
+             no_further_attempt_at = now()
+       where id = 'd2'`))
       .rejects.toThrow(/check/);
   });
 
