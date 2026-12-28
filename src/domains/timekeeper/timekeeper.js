@@ -394,6 +394,9 @@ export function validateRevisionInput(body = {}) {
 // code x cost code. `computed` entries carry st/ot/dt hundredths (from
 // splitWeekHours). Per diem is one PD row per worker for the period,
 // amount in days. Earning-code tax treatment is set in ADP, not FORGE.
+// An entry whose worker is absent from the load THROWS: a partial
+// payroll export must never be labeled successful (#919). Ordering is
+// fully deterministic (date, name, payroll ID, cost code, entry seq).
 export function buildAdpExportRows({ workers, entries, job, periodStart, periodEnd }) {
   const workerById = new Map(workers.map((worker) => [worker.id, worker]));
   const rows = [["Employee ID", "Employee Name", "Work Date", "Earning Code", "Hours", "Cost Code", "Craft"]];
@@ -401,11 +404,24 @@ export function buildAdpExportRows({ workers, entries, job, periodStart, periodE
     a.work_date.localeCompare(b.work_date)
     || (workerById.get(a.worker_id)?.full_name || "").localeCompare(
       workerById.get(b.worker_id)?.full_name || "")
+    || (workerById.get(a.worker_id)?.payroll_employee_id || "").localeCompare(
+      workerById.get(b.worker_id)?.payroll_employee_id || "")
     || String(a.cost_code).localeCompare(String(b.cost_code))
+    || (a.entry_seq ?? 0) - (b.entry_seq ?? 0)
+    || String(a.id).localeCompare(String(b.id))
   ));
   for (const entry of sorted) {
     const worker = workerById.get(entry.worker_id);
-    if (!worker) continue;
+    if (!worker) {
+      throw new Error(
+        `Export stopped: entry ${entry.id} references a worker who is not in the export load. Nothing was exported.`,
+      );
+    }
+    if (!entry.craft_code) {
+      throw new Error(
+        `Export stopped: entry ${entry.id} references a craft that is not in the export load. Nothing was exported.`,
+      );
+    }
     for (const [key, code] of [["st", PAY_CODES.st], ["ot", PAY_CODES.ot], ["dt", PAY_CODES.dt]]) {
       const hundredths = entry[`${key}_hundredths`] ?? 0;
       if (hundredths > 0) {
@@ -416,7 +432,12 @@ export function buildAdpExportRows({ workers, entries, job, periodStart, periodE
       }
     }
   }
-  for (const worker of workers) {
+  const sortedWorkers = [...workers].sort((a, b) => (
+    a.full_name.localeCompare(b.full_name)
+    || a.payroll_employee_id.localeCompare(b.payroll_employee_id)
+    || String(a.id).localeCompare(String(b.id))
+  ));
+  for (const worker of sortedWorkers) {
     const workerEntries = entries.filter((entry) => entry.worker_id === worker.id);
     const days = perDiemDays(workerEntries, worker, job, periodStart, periodEnd);
     if (days > 0) {
@@ -437,7 +458,11 @@ export function buildClientHoursRows({ entries, crafts }) {
   const buckets = new Map();
   for (const entry of entries) {
     const craft = craftById.get(entry.craft_id);
-    if (!craft) continue;
+    if (!craft) {
+      throw new Error(
+        `Export stopped: entry ${entry.id} references a craft that is not in the export load. Nothing was exported.`,
+      );
+    }
     const key = JSON.stringify([entry.cost_code, craft.code]);
     if (!buckets.has(key)) {
       buckets.set(key, {

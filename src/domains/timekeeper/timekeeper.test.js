@@ -225,3 +225,40 @@ describe("demo seed", () => {
       .toEqual([4000, 3200, 1200]);
   });
 });
+
+describe("export completeness (#919)", () => {
+  it("ADP export throws instead of silently omitting a missing worker", () => {
+    const entries = [{
+      id: "e1", worker_id: "ghost", craft_id: "c1", craft_code: "PF",
+      work_date: WEEK, cost_code: "AREA-10", hours: 12,
+      st_hundredths: 800, ot_hundredths: 400, dt_hundredths: 0,
+    }];
+    expect(() => buildAdpExportRows({
+      workers: [], entries, job: JOB_7X12, periodStart: WEEK, periodEnd: "2026-12-27",
+    })).toThrow(/Export stopped.*worker/);
+  });
+
+  it("ADP export throws on a missing craft code", () => {
+    const workers = [{
+      id: "w1", full_name: "Demo Worker 01", payroll_employee_id: "DEMO-1",
+      per_diem_eligible: false,
+    }];
+    const entries = [{
+      id: "e1", worker_id: "w1", craft_id: "ghost", craft_code: "",
+      work_date: WEEK, cost_code: "AREA-10", hours: 12,
+      st_hundredths: 800, ot_hundredths: 400, dt_hundredths: 0,
+    }];
+    expect(() => buildAdpExportRows({
+      workers, entries, job: JOB_7X12, periodStart: WEEK, periodEnd: "2026-12-27",
+    })).toThrow(/Export stopped.*craft/);
+  });
+
+  it("client hours export throws instead of omitting a missing craft", () => {
+    const entries = [{
+      id: "e1", craft_id: "ghost", cost_code: "AREA-10",
+      st_hundredths: 800, ot_hundredths: 400, dt_hundredths: 0,
+    }];
+    expect(() => buildClientHoursRows({ entries, crafts: [] }))
+      .toThrow(/Export stopped.*craft/);
+  });
+});

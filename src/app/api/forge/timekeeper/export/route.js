@@ -1,17 +1,18 @@
-import { createHash } from "node:crypto";
 import { NextResponse } from "next/server";
 import { createAuthenticatedForgeApplication } from "@/lib/supabase/createAuthenticatedForgeApplication";
 import {
   buildAdpExportRows, buildClientHoursRows, isValidDateString, toCsv,
 } from "@/domains/timekeeper/timekeeper";
-import {
-  isMissing, loadRow, loadTable, newId, notAppliedResponse,
-} from "../timekeeperRouteShared";
+import { callTkRpc, newId } from "../timekeeperRouteShared";
 
 // ADP-shaped payroll CSV (REG/OT/DT/PD earning codes) or client T&M
 // hours CSV for a period. Only approved/locked crew sheets export --
-// draft hours never reach payroll. Each export records a batch row with
-// the file hash; re-exporting a period is a new batch.
+// draft hours never reach payroll. The read + batch record is one
+// transactional snapshot RPC with deterministic ordering and verified
+// completeness counts (#919); this route re-verifies every entry's
+// worker/craft reference and the CSV row count against the database
+// count before reporting success, so a partial export can never be
+// labeled successful. Re-exporting a period is a new batch.
 export async function POST(request) {
   try {
     const authenticated = await createAuthenticatedForgeApplication();
@@ -28,70 +29,72 @@ export async function POST(request) {
       return NextResponse.json(
         { error: "Pick a real export period, start on or before end." }, { status: 400 });
     }
-    const job = await loadRow(authenticated.supabaseClient, ownerId, "tk_jobs", jobId);
-    if (job.missing) return notAppliedResponse();
-    if (!job.row) return NextResponse.json({ error: "That job was not found." }, { status: 404 });
 
-    const [crafts, workers, timesheets, entries] = await Promise.all([
-      loadTable(authenticated.supabaseClient, ownerId, "tk_crafts"),
-      loadTable(authenticated.supabaseClient, ownerId, "tk_workers"),
-      loadTable(authenticated.supabaseClient, ownerId, "tk_timesheets"),
-      loadTable(authenticated.supabaseClient, ownerId, "tk_time_entries"),
-    ]);
-    if (!crafts || !workers || !timesheets || !entries) return notAppliedResponse();
+    const exportId = newId("tk_export");
+    const { data, response } = await callTkRpc(
+      authenticated.supabaseClient, "tk_export_snapshot",
+      {
+        p_owner_id: ownerId,
+        p_export: {
+          id: exportId, job_id: jobId, format,
+          period_start: periodStart, period_end: periodEnd,
+          actor_name: typeof body.actorName === "string" && body.actorName.trim()
+            ? body.actorName.trim() : null,
+        },
+      });
+    if (response) return response;
 
-    const exportableSheets = new Set(timesheets
-      .filter((sheet) => sheet.job_id === jobId
-        && (sheet.status === "approved" || sheet.status === "locked")
-        && sheet.work_date >= periodStart && sheet.work_date <= periodEnd)
-      .map((sheet) => sheet.id));
-    const jobCrafts = crafts.filter((craft) => craft.job_id === jobId);
-    const craftCodeById = new Map(jobCrafts.map((craft) => [craft.id, craft.code]));
-    const periodEntries = entries
-      .filter((entry) => exportableSheets.has(entry.timesheet_id))
-      .map((entry) => ({
-        ...entry,
-        hours: Number(entry.hours),
-        craft_code: craftCodeById.get(entry.craft_id) || "",
-      }));
-    if (!periodEntries.length) {
+    const { job, crafts, workers, timesheets, entries, counts } = data;
+    const workerIds = new Set(workers.map((worker) => worker.id));
+    const craftById = new Map(crafts.map((craft) => [craft.id, craft]));
+    const sheetIds = new Set(timesheets.map((sheet) => sheet.id));
+    const complete = entries.length === counts.entries
+      && timesheets.length === counts.sheets
+      && new Set(entries.map((entry) => entry.worker_id)).size === counts.referenced_workers
+      && new Set(entries.map((entry) => entry.craft_id)).size === counts.referenced_crafts
+      && entries.every((entry) => workerIds.has(entry.worker_id)
+        && craftById.has(entry.craft_id) && sheetIds.has(entry.timesheet_id));
+    if (!complete) {
+      console.error("Timekeeper export completeness check failed", {
+        counts, entries: entries.length, timesheets: timesheets.length,
+      });
       return NextResponse.json({
-        error: "No approved or locked crew sheets in that period, so there is nothing to export.",
-      }, { status: 400 });
+        error: "Export stopped: the payroll data read back incomplete, so nothing was exported. Try again.",
+      }, { status: 500 });
     }
-    const jobWorkers = workers.filter((worker) => worker.job_id === jobId);
+
+    const periodEntries = entries.map((entry) => ({
+      ...entry,
+      hours: Number(entry.hours),
+      craft_code: craftById.get(entry.craft_id).code,
+    }));
     const jobForMath = {
-      ...job.row,
-      daily_st_cap: Number(job.row.daily_st_cap),
-      daily_dt_after: Number(job.row.daily_dt_after),
-      weekly_st_cap: Number(job.row.weekly_st_cap),
+      ...job,
+      daily_st_cap: Number(job.daily_st_cap),
+      daily_dt_after: Number(job.daily_dt_after),
+      weekly_st_cap: Number(job.weekly_st_cap),
     };
     const rows = format === "adp_csv"
       ? buildAdpExportRows({
-        workers: jobWorkers, entries: periodEntries, job: jobForMath,
+        workers, entries: periodEntries, job: jobForMath,
         periodStart, periodEnd,
       })
-      : buildClientHoursRows({ entries: periodEntries, crafts: jobCrafts });
-    const csv = toCsv(rows);
-    const batch = {
-      owner_id: ownerId, id: newId("tk_export"), job_id: jobId, format,
-      period_start: periodStart, period_end: periodEnd,
-      row_count: rows.length - 1,
-      file_sha256: createHash("sha256").update(csv).digest("hex"),
-      generated_by: typeof body.actorName === "string" && body.actorName.trim()
-        ? body.actorName.trim() : null,
-      created_at: new Date().toISOString(),
-    };
-    const { error } = await authenticated.supabaseClient.from("tk_exports").insert(batch);
-    if (error) {
-      if (isMissing(error)) return notAppliedResponse();
-      throw error;
+      : buildClientHoursRows({ entries: periodEntries, crafts });
+    if (rows.length - 1 !== data.row_count) {
+      console.error("Timekeeper export row-count mismatch", {
+        csvRows: rows.length - 1, databaseRows: data.row_count,
+      });
+      return NextResponse.json({
+        error: "Export stopped: the export rows did not reconcile with the database count, so nothing was exported. Try again.",
+      }, { status: 500 });
     }
+    const csv = toCsv(rows);
     return NextResponse.json({
-      success: true, exportId: batch.id, format,
+      success: true, exportId: data.export_id, format,
       filename: `timekeeper-${format === "adp_csv" ? "adp" : "client-hours"}-${periodStart}-to-${periodEnd}.csv`,
-      csv, rowCount: batch.row_count,
-      message: `Exported ${batch.row_count} row(s) for ${periodStart} to ${periodEnd}.`,
+      csv, rowCount: data.row_count,
+      completeness: counts,
+      message: `Exported ${data.row_count} row(s) for ${periodStart} to ${periodEnd}.`,
     });
   } catch (error) {
     console.error("Timekeeper export error", error);

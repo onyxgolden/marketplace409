@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { createAuthenticatedForgeApplication } from "@/lib/supabase/createAuthenticatedForgeApplication";
 import { validateJobInput } from "@/domains/timekeeper/timekeeper";
 import {
-  isMissing, loadRow, loadTable, notAppliedResponse,
+  callTkRpc, loadRow, notAppliedResponse,
 } from "../../timekeeperRouteShared";
 
 export async function PATCH(request, { params }) {
@@ -27,15 +27,12 @@ export async function PATCH(request, { params }) {
     };
     const { ok, errors, value } = validateJobInput(merged);
     if (!ok) return NextResponse.json({ error: Object.values(errors)[0], errors }, { status: 400 });
-    const { error } = await authenticated.supabaseClient
-      .from("tk_jobs")
-      .update({ ...value, updated_at: new Date().toISOString() })
-      .eq("owner_id", ownerId)
-      .eq("id", jobId);
-    if (error) {
-      if (isMissing(error)) return notAppliedResponse();
-      throw error;
-    }
+    // The RPC re-checks under the job row lock and refuses rule
+    // changes once approved/locked hours exist (#919).
+    const { response } = await callTkRpc(
+      authenticated.supabaseClient, "tk_update_job",
+      { p_owner_id: ownerId, p_job_id: jobId, p_job: value });
+    if (response) return response;
     return NextResponse.json({ success: true, message: `Saved job ${value.name}.` });
   } catch (error) {
     console.error("Timekeeper job update error", error);
@@ -49,28 +46,16 @@ export async function DELETE(request, { params }) {
     if (authenticated.response) return authenticated.response;
     const { jobId } = await params;
     const ownerId = authenticated.effectiveOwnerId;
-    const found = await loadRow(authenticated.supabaseClient, ownerId, "tk_jobs", jobId);
-    if (found.missing) return notAppliedResponse();
-    if (!found.row) return NextResponse.json({ error: "That job was not found." }, { status: 404 });
-    const [workers, timesheets] = await Promise.all([
-      loadTable(authenticated.supabaseClient, ownerId, "tk_workers"),
-      loadTable(authenticated.supabaseClient, ownerId, "tk_timesheets"),
-    ]);
-    if (!workers || !timesheets) return notAppliedResponse();
-    const workerCount = workers.filter((row) => row.job_id === jobId).length;
-    const sheetCount = timesheets.filter((row) => row.job_id === jobId).length;
-    const { error } = await authenticated.supabaseClient
-      .from("tk_jobs")
-      .delete()
-      .eq("owner_id", ownerId)
-      .eq("id", jobId);
-    if (error) {
-      if (isMissing(error)) return notAppliedResponse();
-      throw error;
-    }
+    // The RPC refuses when approved/locked sheets, revisions or
+    // exports exist (demo job excepted) and deletes children
+    // explicitly -- no cascade can destroy payroll audit (#919).
+    const { data, response } = await callTkRpc(
+      authenticated.supabaseClient, "tk_delete_job",
+      { p_owner_id: ownerId, p_job_id: jobId });
+    if (response) return response;
     return NextResponse.json({
       success: true,
-      message: `Deleted job ${found.row.name} with ${workerCount} worker(s) and ${sheetCount} crew sheet(s).`,
+      message: `Deleted job ${data.name} with ${data.worker_count} worker(s) and ${data.sheet_count} crew sheet(s).`,
     });
   } catch (error) {
     console.error("Timekeeper job delete error", error);

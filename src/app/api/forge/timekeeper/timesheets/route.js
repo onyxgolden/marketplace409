@@ -4,13 +4,13 @@ import {
   hoursToHundredths, isValidDateString,
 } from "@/domains/timekeeper/timekeeper";
 import {
-  UNIQUE_VIOLATION, isMissing, loadRow, loadTable, newId, notAppliedResponse,
-  recomputeWorkerWeek,
+  callTkRpc, loadRow, loadTable, newId, notAppliedResponse,
 } from "../timekeeperRouteShared";
 
 // Validate a bulk crew-sheet entry list against the job's roster/crafts.
-// Returns { error } or { rows } ready to insert (provisional split =
-// all ST; recomputeWorkerWeek then applies daily/weekly/7th-day rules).
+// Returns { error } or { rows } ready for the RPC, which re-validates
+// same-job/hours/day-total in the database and recomputes the
+// ST/OT/DT splits in the same transaction (#919).
 export function validateEntryList(entries, { workers, crafts, workDate }) {
   if (!Array.isArray(entries)) return { error: "Entries must be a list." };
   const workerById = new Map(workers.map((worker) => [worker.id, worker]));
@@ -33,10 +33,9 @@ export function validateEntryList(entries, { workers, crafts, workDate }) {
     if (total > 2400) return { error: `${worker.full_name} totals more than 24 hours that day.` };
     dayTotals.set(worker.id, total);
     rows.push({
+      id: newId("tk_entry"),
       worker_id: worker.id, craft_id: craftId, work_date: workDate,
       cost_code: costCode, hours: hundredths / 100,
-      st_hundredths: hundredths, ot_hundredths: 0, dt_hundredths: 0,
-      source: "manual",
     });
   }
   return { rows };
@@ -61,56 +60,28 @@ export async function POST(request) {
     if (!crewName) return NextResponse.json({ error: "Name the crew (e.g. Crew A)." }, { status: 400 });
 
     const [workers, crafts] = await Promise.all([
-      loadTable(authenticated.supabaseClient, ownerId, "tk_workers"),
-      loadTable(authenticated.supabaseClient, ownerId, "tk_crafts"),
+      loadTable(authenticated.supabaseClient, ownerId, "tk_workers", { job_id: jobId }),
+      loadTable(authenticated.supabaseClient, ownerId, "tk_crafts", { job_id: jobId }),
     ]);
     if (!workers || !crafts) return notAppliedResponse();
     const validated = validateEntryList(body.entries || [], {
-      workers: workers.filter((worker) => worker.job_id === jobId),
-      crafts: crafts.filter((craft) => craft.job_id === jobId),
-      workDate,
+      workers, crafts, workDate,
     });
     if (validated.error) return NextResponse.json({ error: validated.error }, { status: 400 });
 
-    const now = new Date().toISOString();
-    const timesheet = {
-      owner_id: ownerId, id: newId("tk_timesheet"), job_id: jobId,
-      work_date: workDate, crew_name: crewName,
+    const sheet = {
+      id: newId("tk_timesheet"), job_id: jobId, work_date: workDate,
+      crew_name: crewName,
       foreman_name: typeof body.foremanName === "string"
         ? body.foremanName.trim() || null : null,
-      status: "draft", approved_by: null, approved_at: null,
-      locked_by: null, locked_at: null, created_at: now, updated_at: now,
     };
-    const { error: sheetError } = await authenticated.supabaseClient
-      .from("tk_timesheets").insert(timesheet);
-    if (sheetError) {
-      if (sheetError.code === UNIQUE_VIOLATION) {
-        return NextResponse.json({
-          error: `${crewName} already has a crew sheet for ${workDate}. Open that one instead.`,
-        }, { status: 409 });
-      }
-      if (isMissing(sheetError)) return notAppliedResponse();
-      throw sheetError;
-    }
-    if (validated.rows.length) {
-      const rows = validated.rows.map((row) => ({
-        owner_id: ownerId, id: newId("tk_entry"), timesheet_id: timesheet.id,
-        ...row, created_at: now, updated_at: now,
-      }));
-      const { error: entryError } = await authenticated.supabaseClient
-        .from("tk_time_entries").insert(rows);
-      if (entryError) {
-        if (isMissing(entryError)) return notAppliedResponse();
-        throw entryError;
-      }
-      for (const workerId of new Set(rows.map((row) => row.worker_id))) {
-        const recomputed = await recomputeWorkerWeek(
-          authenticated.supabaseClient, ownerId, job.row, workerId, workDate);
-        if (recomputed.missing) return notAppliedResponse();
-      }
-    }
+    const { response } = await callTkRpc(
+      authenticated.supabaseClient, "tk_create_timesheet",
+      { p_owner_id: ownerId, p_sheet: sheet, p_entries: validated.rows },
+      { duplicateMessage: `${crewName} already has a crew sheet for ${workDate}. Open that one instead.` });
+    if (response) return response;
     return NextResponse.json({
-      success: true, timesheetId: timesheet.id,
+      success: true, timesheetId: sheet.id,
       message: `Saved crew sheet ${crewName} for ${workDate} with ${validated.rows.length} entr${validated.rows.length === 1 ? "y" : "ies"}.`,
     });
   } catch (error) {
