@@ -24,6 +24,11 @@
 // saved on the template.
 
 export const MAX_NEWSLETTER_ATTEMPTS = 3;
+// A claimed delivery is owned by one dispatcher until this long after
+// the claim; after that a crashed dispatcher's claim may be reclaimed.
+// The provider idempotency key is the delivery id, so a reclaim after
+// an unknown outcome re-presents the same key, never a fresh send.
+export const NEWSLETTER_CLAIM_TTL_MS = 10 * 60 * 1000;
 export const DELIVERY_STATUSES = ["queued", "delivered", "failed", "suppressed"];
 export const DELIVERY_STATUS_LABELS = {
   queued: "Queued — not sent yet",
@@ -221,8 +226,34 @@ export function deliveryCounts(deliveries) {
   return counts;
 }
 
-export function canRetryDelivery(delivery) {
+// True while another dispatcher holds an unexpired claim. A claim
+// token with no expiry is corrupt -- fail closed and treat it as held.
+export function isDeliveryClaimed(delivery, now = new Date()) {
+  if (!delivery?.claim_token) return false;
+  if (!delivery.claim_expires_at) return true;
+  return new Date(delivery.claim_expires_at).getTime() > now.getTime();
+}
+
+export function canRetryDelivery(delivery, now = new Date()) {
   return Boolean(delivery)
     && ["queued", "failed"].includes(delivery.status)
-    && (delivery.attempts || 0) < MAX_NEWSLETTER_ATTEMPTS;
+    && (delivery.attempts || 0) < MAX_NEWSLETTER_ATTEMPTS
+    && !isDeliveryClaimed(delivery, now);
+}
+
+// The queued delivery is addressed to the email captured at queue
+// time. If the member's address has since changed, that queued email
+// must not go to the old address (and its unsubscribe token must not
+// suppress the member's new identity): refuse as stale and let the
+// operator queue a fresh send to the current address.
+export function staleRecipientRefusal(delivery, member) {
+  if (!member) return null; // memberEmailBlock already covers missing
+  const queued = trimmed(delivery?.email).toLowerCase();
+  const current = trimmed(member.email).toLowerCase();
+  if (queued && current && queued !== current) {
+    return "Email address changed since this send was queued — "
+      + "not emailed at the old address. Queue a new send to reach "
+      + "the current address.";
+  }
+  return null;
 }

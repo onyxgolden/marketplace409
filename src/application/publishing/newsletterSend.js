@@ -16,14 +16,44 @@
 // Unsubscribe tokens: one random token per delivery; the raw token is
 // stored on the owner-scoped delivery row (anon revoked, never
 // returned by the admin API) so dispatch can build the link, and its
-// SHA-256 hash is what the service-role unsubscribe RPC matches.
+// SHA-256 hash is what the service-role unsubscribe RPC matches. The
+// RPC only suppresses when the member's CURRENT email still equals
+// the delivery email, so an old token cannot suppress a member who
+// has since changed address (a different recipient identity).
+//
+// #916 fix-forward (Dec 28 re-review): dispatch never trusts the
+// queue-time snapshot of the world.
+//   * Content: title/slug/excerpt are snapshotted onto the send at
+//     queue time, bound by a SHA-256 snapshot hash; dispatch renders
+//     ONLY the snapshot (never the live post), refuses a missing or
+//     tampered snapshot, and re-runs newsletterPostRefusal on the
+//     live post per recipient -- a post flipped to paid/draft (or
+//     deleted) after queueing stops the send with zero provider
+//     calls for the remaining recipients.
+//   * Recipient: the member row is re-read fresh per recipient
+//     before the claim and again after it, immediately before the
+//     provider call. Unsubscribe/suppression after dispatch starts
+//     still excludes later recipients; an email-address change makes
+//     the queued delivery stale -- suppressed, never sent to the old
+//     address.
+//   * Claim: each delivery is claimed with ONE conditional UPDATE
+//     (status queued/failed + attempts unchanged + no unexpired
+//     claim), so parallel dispatchers cannot both call the provider
+//     or write stale attempts. Outcome writes are conditional on
+//     the claim token. A provider error after acceptance leaves the
+//     outcome unknown: the row is failed under the claim and a retry
+//     re-presents the same provider idempotency id (the delivery
+//     id), so the provider dedupes instead of double-sending. If an
+//     outcome write itself fails, the claim is left to expire rather
+//     than inviting an immediate duplicate retry.
 
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
-  MAX_NEWSLETTER_ATTEMPTS, canRetryDelivery, deliveryCounts,
-  isNewsletterEmailGateEnabled, memberEmailBlock,
-  newsletterDispatchRefusal, newsletterPostRefusal,
+  MAX_NEWSLETTER_ATTEMPTS, NEWSLETTER_CLAIM_TTL_MS, canRetryDelivery,
+  deliveryCounts, isDeliveryClaimed, isNewsletterEmailGateEnabled,
+  memberEmailBlock, newsletterDispatchRefusal, newsletterPostRefusal,
   renderNewsletterEmail, resolveNewsletterTemplate, selectRecipients,
+  staleRecipientRefusal,
 } from "@/domains/publishing/newsletter";
 
 export function hashUnsubscribeToken(token) {
@@ -58,6 +88,50 @@ async function updateRow(client, ownerId, table, id, patch) {
   if (error) throw error;
 }
 
+// One conditional UPDATE ... RETURNING: the WHERE clause is the
+// atomicity boundary (a single statement in Postgres), and the
+// returned rows say whether this caller won. Used for the delivery
+// claim and for every outcome write under that claim.
+async function conditionalUpdate(client, ownerId, table, id, patch, refine) {
+  let query = client.from(table).update(patch)
+    .eq("owner_id", ownerId).eq("id", id);
+  query = refine(query);
+  const { data, error } = await query.select("*");
+  if (error) throw error;
+  return data || [];
+}
+
+async function loadOne(client, ownerId, table, id) {
+  if (!id) return null;
+  const rows = await loadRows(client, ownerId, table, { id });
+  return rows[0] || null;
+}
+
+// Revision binding for the queued content snapshot: dispatch refuses
+// if the stored title/slug/excerpt no longer hash to the value taken
+// at queue time (tampered or pre-snapshot rows are never rendered).
+export function newsletterPostSnapshotHash({ title, slug, excerpt }) {
+  return createHash("sha256")
+    .update(JSON.stringify([title ?? null, slug ?? null, excerpt ?? null]))
+    .digest("hex");
+}
+
+function snapshotRefusal(send) {
+  if (!send.post_snapshot_hash) {
+    return "This send was queued before post content was snapshotted — "
+      + "nothing was sent. Queue a new send so the exact title and "
+      + "excerpt are locked in.";
+  }
+  const actual = newsletterPostSnapshotHash({
+    title: send.post_title, slug: send.post_slug, excerpt: send.post_excerpt,
+  });
+  if (actual !== send.post_snapshot_hash) {
+    return "The queued post snapshot does not match its locked-in "
+      + "revision — nothing was sent. Queue a new send.";
+  }
+  return null;
+}
+
 // Queue one send of `post` to the workspace's members. Eligible
 // (free/comped, subscribed, unsuppressed) members get queued rows;
 // ineligible members get suppressed log rows stating why, so the log
@@ -85,6 +159,10 @@ export async function queueNewsletterSend({
     post_id: post.id,
     post_title: post.title,
     post_slug: post.slug,
+    post_excerpt: post.excerpt ?? null,
+    post_snapshot_hash: newsletterPostSnapshotHash({
+      title: post.title, slug: post.slug, excerpt: post.excerpt ?? null,
+    }),
     template_id: template.templateId,
     subject_template: template.subject,
     body_template: template.body,
@@ -162,17 +240,23 @@ export async function dispatchNewsletterSend({
   client, ownerId, sendId, deliveryId = null, provider = null,
   env = process.env, now = new Date(),
 }) {
-  const sends = await loadRows(client, ownerId, "publishing_newsletter_sends", { id: sendId });
-  const send = sends[0];
+  const send = await loadOne(
+    client, ownerId, "publishing_newsletter_sends", sendId);
   if (!send) {
     const message = "That newsletter send was not found.";
     throw Object.assign(new Error(message), { refusal: message, status: 404 });
   }
-  let deliveries = await loadRows(
-    client, ownerId, "publishing_newsletter_deliveries", { send_id: sendId });
-  if (deliveryId) deliveries = deliveries.filter((row) => row.id === deliveryId);
-  const pending = deliveries.filter(canRetryDelivery);
+  const loadDeliveries = async () => {
+    const rows = await loadRows(
+      client, ownerId, "publishing_newsletter_deliveries", { send_id: sendId });
+    return deliveryId ? rows.filter((row) => row.id === deliveryId) : rows;
+  };
+  let deliveries = await loadDeliveries();
+  const pending = deliveries.filter((row) => canRetryDelivery(row, now));
   const at = now.toISOString();
+  // Second precision: the claim OR-filter value stays unambiguous in
+  // PostgREST filter syntax.
+  const atSeconds = at.replace(/\.\d{3}Z$/, "Z");
 
   if (!isNewsletterEmailGateEnabled(env)) {
     const message = "Email sending is not turned on yet — "
@@ -185,21 +269,31 @@ export async function dispatchNewsletterSend({
       counts: deliveryCounts(deliveries),
     };
   }
-  const addressRefusal = newsletterDispatchRefusal(
-    { physicalAddress: send.physical_address });
-  if (addressRefusal) {
+  const refuseSend = async (message) => {
     await updateRow(client, ownerId, "publishing_newsletter_sends", sendId, {
-      detail: addressRefusal, updated_at: at,
+      // Never downgrade a completed send; a refused dispatch leaves
+      // queued work queued.
+      status: send.status === "completed" ? "completed" : "queued",
+      detail: message, updated_at: at,
     });
     return {
       gateOff: false, refused: true, providerCalls: 0,
-      message: addressRefusal, counts: deliveryCounts(deliveries),
+      message, counts: deliveryCounts(deliveries),
     };
-  }
+  };
+  const addressRefusal = newsletterDispatchRefusal(
+    { physicalAddress: send.physical_address });
+  if (addressRefusal) return refuseSend(addressRefusal);
+  const snapshotProblem = snapshotRefusal(send);
+  if (snapshotProblem) return refuseSend(snapshotProblem);
   if (!pending.length) {
+    const claimed = deliveries.some((row) => isDeliveryClaimed(row, now)
+      && ["queued", "failed"].includes(row.status));
     return {
       gateOff: false, providerCalls: 0,
-      message: "Nothing left to send — every email is delivered, suppressed, or out of retries.",
+      message: claimed
+        ? "That email is already being sent by another dispatch — nothing was sent twice."
+        : "Nothing left to send — every email is delivered, suppressed, or out of retries.",
       counts: deliveryCounts(deliveries),
     };
   }
@@ -210,12 +304,14 @@ export async function dispatchNewsletterSend({
       ? "No active sender email settings for this workspace — set up Rental email settings, then Retry."
       : "The mail provider is not configured — nothing was sent.";
     for (const delivery of pending) {
-      await updateRow(client, ownerId, "publishing_newsletter_deliveries", delivery.id, {
-        status: "failed", detail, updated_at: at,
-      });
-      delivery.status = "failed";
-      delivery.detail = detail;
+      // Conditional: never stomp a delivery another dispatcher claimed.
+      await conditionalUpdate(
+        client, ownerId, "publishing_newsletter_deliveries", delivery.id,
+        { status: "failed", detail, updated_at: at },
+        (query) => query.in("status", ["queued", "failed"])
+          .or(`claim_token.is.null,claim_expires_at.lt.${atSeconds}`));
     }
+    deliveries = await loadDeliveries();
     await updateRow(client, ownerId, "publishing_newsletter_sends", sendId, {
       status: "completed", detail, dispatched_at: at, updated_at: at,
     });
@@ -228,77 +324,179 @@ export async function dispatchNewsletterSend({
   await updateRow(client, ownerId, "publishing_newsletter_sends", sendId, {
     status: "sending", updated_at: at,
   });
-  const members = await loadRows(client, ownerId, "publishing_members");
-  const memberById = new Map(members.map((member) => [member.id, member]));
-  const posts = send.post_id
-    ? await loadRows(client, ownerId, "publishing_posts", { id: send.post_id })
-    : [];
-  const post = posts[0] || { title: send.post_title, slug: send.post_slug, excerpt: null };
   const siteUrl = newsletterSiteUrl(env);
+  // Render ONLY the locked-in snapshot, never the live post.
+  const snapshotPost = {
+    title: send.post_title, slug: send.post_slug, excerpt: send.post_excerpt,
+  };
   let providerCalls = 0;
+  let unknownOutcomes = 0;
 
   for (const delivery of pending) {
-    // Send-time re-check: queued while subscribed is not enough.
-    const member = delivery.member_id ? memberById.get(delivery.member_id) : null;
-    const block = memberEmailBlock(member);
-    if (block) {
-      await updateRow(client, ownerId, "publishing_newsletter_deliveries", delivery.id, {
-        status: "suppressed", detail: block, updated_at: at,
+    // Fresh per-recipient reads BEFORE the claim: the live post must
+    // still be eligible, and the member must still be the same
+    // recipient at the same address. (Re-checked again after the
+    // claim, immediately before the provider call.)
+    const livePost = await loadOne(client, ownerId, "publishing_posts", send.post_id);
+    const postProblem = newsletterPostRefusal(livePost, now);
+    if (postProblem) {
+      const message = `Not sent: ${postProblem} `
+        + "The remaining emails stay queued — fix the post, then dispatch again, "
+        + "or delete this send and queue a new one.";
+      deliveries = await loadDeliveries();
+      await updateRow(client, ownerId, "publishing_newsletter_sends", sendId, {
+        status: "queued", detail: message, dispatched_at: at, updated_at: at,
       });
-      delivery.status = "suppressed";
-      delivery.detail = block;
+      return {
+        gateOff: false, refused: true, providerCalls,
+        message, counts: deliveryCounts(deliveries),
+      };
+    }
+
+    const memberBeforeClaim = await loadOne(
+      client, ownerId, "publishing_members", delivery.member_id);
+    const blockBeforeClaim = memberEmailBlock(memberBeforeClaim)
+      || staleRecipientRefusal(delivery, memberBeforeClaim);
+    if (blockBeforeClaim) {
+      // Suppress atomically without claiming: the conditional UPDATE
+      // only lands while no dispatcher holds the row. If it loses,
+      // the claim holder's own post-claim re-read excludes them.
+      await conditionalUpdate(
+        client, ownerId, "publishing_newsletter_deliveries", delivery.id,
+        { status: "suppressed", detail: blockBeforeClaim, updated_at: at },
+        (query) => query.in("status", ["queued", "failed"])
+          .eq("attempts", delivery.attempts || 0)
+          .or(`claim_token.is.null,claim_expires_at.lt.${atSeconds}`));
       continue;
     }
+
+    // Atomic per-delivery claim: one conditional UPDATE. A parallel
+    // dispatcher either loses here (zero rows) or already moved
+    // attempts/status, which also fails the WHERE clause.
+    const claimToken = randomUUID();
+    const claimedRows = await conditionalUpdate(
+      client, ownerId, "publishing_newsletter_deliveries", delivery.id,
+      {
+        claim_token: claimToken,
+        claimed_at: at,
+        claim_expires_at: new Date(now.getTime() + NEWSLETTER_CLAIM_TTL_MS)
+          .toISOString(),
+        updated_at: at,
+      },
+      (query) => query
+        .in("status", ["queued", "failed"])
+        .eq("attempts", delivery.attempts || 0)
+        .or(`claim_token.is.null,claim_expires_at.lt.${atSeconds}`));
+    if (!claimedRows.length) continue; // another dispatcher owns it
+    const claimed = claimedRows[0];
+    const releaseClaim = {
+      claim_token: null, claimed_at: null, claim_expires_at: null,
+    };
+    const writeOutcome = async (patch) => {
+      const rows = await conditionalUpdate(
+        client, ownerId, "publishing_newsletter_deliveries", delivery.id,
+        { ...patch, ...releaseClaim, updated_at: at },
+        (query) => query.eq("claim_token", claimToken));
+      return rows.length > 0;
+    };
+
+    // Authoritative re-reads under the claim, immediately before any
+    // provider call: unsubscribe/suppression/address change/post
+    // change that landed after dispatch started (or during the
+    // claim) still excludes this recipient.
+    const member = await loadOne(
+      client, ownerId, "publishing_members", claimed.member_id);
+    const block = memberEmailBlock(member)
+      || staleRecipientRefusal(claimed, member);
+    if (block) {
+      await writeOutcome({ status: "suppressed", detail: block });
+      continue;
+    }
+    const livePostNow = await loadOne(
+      client, ownerId, "publishing_posts", send.post_id);
+    const postProblemNow = newsletterPostRefusal(livePostNow, now);
+    if (postProblemNow) {
+      // Release the claim untouched; the send-level refusal below
+      // (next loop turn's pre-claim check would also catch it) stops
+      // the remaining recipients with zero further provider calls.
+      await writeOutcome({ status: claimed.status, detail: claimed.detail });
+      const message = `Not sent: ${postProblemNow} `
+        + "The remaining emails stay queued — fix the post, then dispatch again, "
+        + "or delete this send and queue a new one.";
+      deliveries = await loadDeliveries();
+      await updateRow(client, ownerId, "publishing_newsletter_sends", sendId, {
+        status: "queued", detail: message, dispatched_at: at, updated_at: at,
+      });
+      return {
+        gateOff: false, refused: true, providerCalls,
+        message, counts: deliveryCounts(deliveries),
+      };
+    }
+
     const rendered = renderNewsletterEmail({
       subject: send.subject_template,
       body: send.body_template,
       physicalAddress: send.physical_address,
-      post,
+      post: snapshotPost,
       member,
-      postUrl: `${siteUrl}/blog/${post.slug}`,
-      unsubscribeUrl: `${siteUrl}/api/blog/unsubscribe?token=${delivery.unsubscribe_token}`,
+      postUrl: `${siteUrl}/blog/${snapshotPost.slug}`,
+      unsubscribeUrl: `${siteUrl}/api/blog/unsubscribe?token=${claimed.unsubscribe_token}`,
     });
     providerCalls += 1;
+    let sent = null;
+    let providerError = null;
     try {
-      const sent = await provider.send({
-        id: delivery.id,
+      sent = await provider.send({
+        // Stable idempotency id: a retry after an unknown outcome
+        // (error after acceptance) re-presents the same key.
+        id: claimed.id,
         ownerId,
         senderName: identity.senderName,
         senderEmail: identity.senderEmail,
-        recipient: delivery.email,
+        // Verified above: fresh member email still equals this.
+        recipient: claimed.email,
         subject: rendered.subject,
         bodyText: rendered.bodyText,
       });
-      const patch = {
-        status: "delivered",
-        attempts: (delivery.attempts || 0) + 1,
-        provider_message_id: sent.messageId,
-        detail: null,
-        sent_at: at,
-        updated_at: at,
-      };
-      await updateRow(client, ownerId, "publishing_newsletter_deliveries", delivery.id, patch);
-      Object.assign(delivery, patch);
     } catch (error) {
-      const attempts = (delivery.attempts || 0) + 1;
-      const patch = {
+      providerError = error;
+    }
+    const attempts = (claimed.attempts || 0) + 1;
+    const patch = providerError
+      ? {
         status: "failed",
         attempts,
         detail: attempts >= MAX_NEWSLETTER_ATTEMPTS
-          ? `Mail provider failed ${attempts} times — no more automatic retries. ${error.message}`
-          : `Mail provider failed (attempt ${attempts} of ${MAX_NEWSLETTER_ATTEMPTS}). ${error.message}`,
-        updated_at: at,
+          ? `Mail provider failed ${attempts} times — no more automatic retries. ${providerError.message}`
+          : `Mail provider failed (attempt ${attempts} of ${MAX_NEWSLETTER_ATTEMPTS}). ${providerError.message}`,
+      }
+      : {
+        status: "delivered",
+        attempts,
+        provider_message_id: sent.messageId,
+        detail: null,
+        sent_at: at,
       };
-      await updateRow(client, ownerId, "publishing_newsletter_deliveries", delivery.id, patch);
-      Object.assign(delivery, patch);
+    try {
+      const written = await writeOutcome(patch);
+      if (!written) unknownOutcomes += 1; // claim taken over mid-call
+    } catch {
+      // Outcome unknown and unrecorded: leave the claim to expire
+      // instead of inviting an immediate duplicate retry. The stable
+      // idempotency id protects the eventual reclaim.
+      unknownOutcomes += 1;
     }
   }
 
+  deliveries = await loadDeliveries();
   const counts = deliveryCounts(deliveries);
   const stillQueued = counts.queued;
   const message = `Sent ${counts.delivered} of ${counts.total} `
     + `(${counts.suppressed} suppressed, ${counts.failed} failed`
-    + `${stillQueued ? `, ${stillQueued} still queued` : ""}).`;
+    + `${stillQueued ? `, ${stillQueued} still queued` : ""})`
+    + `${unknownOutcomes
+      ? `. ${unknownOutcomes} outcome${unknownOutcomes === 1 ? " is" : "s are"} unknown and will be retried safely after the claim expires`
+      : ""}.`;
   await updateRow(client, ownerId, "publishing_newsletter_sends", sendId, {
     status: stillQueued ? "queued" : "completed",
     detail: message, dispatched_at: at, updated_at: at,

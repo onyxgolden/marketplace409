@@ -73,6 +73,8 @@ describe("publishing newsletter migration (shipped slice 4)", () => {
     await db.exec(migrationSql("20261226190000_forge_publishing_public_read.sql"));
     await db.exec(migrationSql("20261226200000_forge_publishing_members.sql"));
     await db.exec(migrationSql("20261226210000_forge_publishing_newsletter.sql"));
+    await db.exec(migrationSql(
+      "20261228100000_forge_publishing_newsletter_stale_claim_fix916.sql"));
     await db.exec(`
       insert into publishing_posts
         (owner_id, id, kind, title, slug, body_markdown, status, visibility, published_at) values
@@ -178,6 +180,52 @@ describe("publishing newsletter migration (shipped slice 4)", () => {
        values ('${OWNER}', 'd4', 's1', null, 'x@example.com', 'queued',
                'raw-token-2', 'hash-1')`))
       .rejects.toThrow(/unique/);
+  });
+
+  it60("#916: claim fields are all-or-none; snapshot hash shape enforced", async () => {
+    await expect(db.query(
+      `update publishing_newsletter_deliveries
+         set claim_token = 'tok' where id = 'd1'`))
+      .rejects.toThrow(/check/);
+    await db.query(
+      `update publishing_newsletter_deliveries
+         set claim_token = 'tok', claimed_at = now(),
+             claim_expires_at = now() + interval '10 minutes'
+       where id = 'd1'`);
+    const claimed = await db.query(
+      "select claim_token from publishing_newsletter_deliveries where id = 'd1'");
+    expect(claimed.rows[0].claim_token).toBe("tok");
+    await expect(db.query(
+      `update publishing_newsletter_sends
+         set post_snapshot_hash = 'not-a-hash' where id = 's1'`))
+      .rejects.toThrow(/check/);
+    await db.query(
+      `update publishing_newsletter_sends
+         set post_excerpt = 'Intro',
+             post_snapshot_hash = repeat('a', 64)
+       where id = 's1'`);
+  });
+
+  it60("#916: old unsubscribe token cannot suppress a changed address", async () => {
+    // Member changed email after the delivery (and its token) queued.
+    await db.query(
+      "update publishing_members set email = 'moved@example.com' where id = 'm1'");
+    const result = await asRole(
+      db, "service_role",
+      "select public.publishing_newsletter_unsubscribe('hash-1') as ok");
+    expect(result.rows[0].ok).toBe(true); // same no-oracle answer
+    const member = await db.query(
+      "select unsubscribed_at from publishing_members where id = 'm1'");
+    expect(member.rows[0].unsubscribed_at).toBeNull();
+    // Address restored to the token's identity: the token works again.
+    await db.query(
+      "update publishing_members set email = 'member@example.com' where id = 'm1'");
+    await asRole(
+      db, "service_role",
+      "select public.publishing_newsletter_unsubscribe('hash-1') as ok");
+    const stamped = await db.query(
+      "select unsubscribed_at from publishing_members where id = 'm1'");
+    expect(stamped.rows[0].unsubscribed_at).not.toBeNull();
   });
 
   it60("deleting post/member keeps the log; deleting send cascades", async () => {

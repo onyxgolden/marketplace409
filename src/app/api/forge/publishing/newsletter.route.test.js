@@ -28,14 +28,31 @@ function makeClient(seed = {}, { missingTables = [], missingError = { code: "PGR
     state[table] = rows.map((row) => ({ ...row }));
   }
   function from(table) {
-    const filters = [];
+    const predicates = [];
     let op = "select";
     let payload = null;
-    const matches = (row) => filters.every(([f, v]) => row[f] === v);
+    let returning = false;
+    const matches = (row) => predicates.every((fn) => fn(row));
     const missing = () => (missingTables.includes(table) ? missingError : null);
     const builder = {
-      select() { return builder; },
-      eq(field, value) { filters.push([field, value]); return builder; },
+      select() { if (op === "update") returning = true; return builder; },
+      eq(field, value) { predicates.push((row) => row[field] === value); return builder; },
+      in(field, values) { predicates.push((row) => values.includes(row[field])); return builder; },
+      is(field, value) { predicates.push((row) => (row[field] ?? null) === value); return builder; },
+      or(expr) {
+        const parts = expr.split(",").map((part) => {
+          const [field, operator, ...rest] = part.split(".");
+          const value = rest.join(".").replace(/^"|"$/g, "");
+          return (row) => {
+            if (operator === "is") return (row[field] ?? null) === null;
+            if (operator === "lt") return row[field] != null && String(row[field]) < value;
+            if (operator === "eq") return String(row[field]) === value;
+            throw new Error(`fake or(): unsupported ${part}`);
+          };
+        });
+        predicates.push((row) => parts.some((fn) => fn(row)));
+        return builder;
+      },
       insert(rows) { op = "insert"; payload = Array.isArray(rows) ? rows : [rows]; return builder; },
       update(patch) { op = "update"; payload = patch; return builder; },
       delete() { op = "delete"; return builder; },
@@ -47,8 +64,12 @@ function makeClient(seed = {}, { missingTables = [], missingError = { code: "PGR
           return resolve({ data: null, error: null });
         }
         if (op === "update") {
-          for (const row of state[table].filter(matches)) Object.assign(row, payload);
-          return resolve({ data: null, error: null });
+          const matched = state[table].filter(matches);
+          for (const row of matched) Object.assign(row, payload);
+          return resolve({
+            data: returning ? matched.map((row) => ({ ...row })) : null,
+            error: null,
+          });
         }
         if (op === "delete") {
           state[table] = state[table].filter((row) => !matches(row));
