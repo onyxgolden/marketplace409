@@ -1222,19 +1222,31 @@ const PROTECTED_PRESENTER_FILES: [&str; 5] = [
 fn validate_revocable_asset(rel: &str, consent_artifact_path: &str) -> Result<String, String> {
     let normalized = rel.replace('\\', "/");
     let parts: Vec<&str> = normalized.split('/').collect();
+    // ":" anywhere is a drive/ADS alias on Windows; a trailing dot
+    // or space is stripped by Windows, so "consent.json." names
+    // consent.json there. Refuse both shapes on every platform.
     if normalized.starts_with('/')
         || (parts[0].len() == 2 && parts[0].ends_with(':'))
-        || parts.iter().any(|p| matches!(*p, "" | "." | ".."))
+        || parts.iter().any(|p| {
+            matches!(*p, "" | "." | "..") || p.contains(':') || p.ends_with('.') || p.ends_with(' ')
+        })
     {
         return Err(format!(
             "derived asset {rel} escapes the presenter directory"
         ));
     }
     let joined = parts.join("/");
+    // Case-insensitive (#946 fix-forward): on the Windows target
+    // CONSENT.JSON is the same file as consent.json, so an exact
+    // case-sensitive check would bless deleting the protected
+    // record under its alias.
+    let folded = joined.to_lowercase();
     let consent_artifact = consent_artifact_path.replace('\\', "/");
-    if PROTECTED_PRESENTER_FILES.contains(&joined.as_str())
-        || joined == consent_artifact
-        || (parts.len() == 1 && parts[0].starts_with("revocation-") && parts[0].ends_with(".json"))
+    if PROTECTED_PRESENTER_FILES
+        .iter()
+        .any(|name| name.to_lowercase() == folded)
+        || folded == consent_artifact.to_lowercase()
+        || (parts.len() == 1 && folded.starts_with("revocation-") && folded.ends_with(".json"))
     {
         return Err(format!(
             "derived asset {rel} names a protected presenter record, \
@@ -1242,6 +1254,117 @@ fn validate_revocable_asset(rel: &str, consent_artifact_path: &str) -> Result<St
         ));
     }
     Ok(joined)
+}
+
+/// Prove a planned derived asset is a plain regular file (or absent)
+/// whose deletion deletes the actual derived bytes (#946
+/// fix-forward). Alias shapes fail closed: any symlink/reparse
+/// component — leaf or parent (Windows junction included) — is
+/// refused, because unlinking a leaf link leaves the target bytes
+/// behind while the receipt claims deletion, and a parent alias
+/// can resolve onto a protected record (alias/consent.json) while
+/// passing a containment check. A hardlinked file is refused where
+/// the platform exposes the link count (Unix): the bytes survive
+/// under the other name. The resolved identity is also checked
+/// against every protected record (canonical path, case-insensitive,
+/// plus Unix dev+inode), catching aliases the lexical checks cannot
+/// see. Refusal retains the pending state instead of declaring
+/// absence. Mirrors `_validate_artifact_target` in the Python runner.
+fn validate_revocable_asset_target(
+    presenter_dir: &Path,
+    rel: &str,
+    consent_artifact_path: &str,
+) -> Result<(), String> {
+    let mut cursor = presenter_dir.to_path_buf();
+    for part in rel.split('/') {
+        cursor.push(part);
+        match fs::symlink_metadata(&cursor) {
+            Ok(metadata) => {
+                #[cfg(windows)]
+                let reparse = {
+                    use std::os::windows::fs::MetadataExt;
+                    // FILE_ATTRIBUTE_REPARSE_POINT: symlink, junction,
+                    // and mount-point aliases all carry it.
+                    metadata.file_attributes() & 0x400 != 0
+                };
+                #[cfg(not(windows))]
+                let reparse = false;
+                if metadata.file_type().is_symlink() || reparse {
+                    return Err(format!(
+                        "derived asset {rel} is a symlink/junction alias, \
+                         not a deletable derived file; refusing to claim \
+                         deletion of bytes an alias unlink would leave behind"
+                    ));
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!("cannot inspect derived asset {rel}: {e}"));
+            }
+        }
+    }
+    let target = presenter_dir.join(rel);
+    let metadata = match fs::symlink_metadata(&target) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("cannot inspect derived asset {rel}: {e}")),
+    };
+    if metadata.is_dir() {
+        return Err(format!(
+            "derived asset {rel} is a directory, not a deletable file"
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.nlink() > 1 {
+            return Err(format!(
+                "derived asset {rel} is a hardlink alias (multiple names \
+                 for the same bytes); refusing to claim deletion while \
+                 another name keeps the bytes alive"
+            ));
+        }
+    }
+    let canon_dir = presenter_dir
+        .canonicalize()
+        .map_err(|e| format!("cannot resolve presenter directory: {e}"))?;
+    let canon_target = target
+        .canonicalize()
+        .map_err(|e| format!("cannot resolve derived asset {rel}: {e}"))?;
+    if !canon_target.starts_with(&canon_dir) {
+        return Err(format!(
+            "derived asset {rel} escapes the presenter directory"
+        ));
+    }
+    let consent_artifact = consent_artifact_path.replace('\\', "/");
+    let mut protected_rels: Vec<&str> = PROTECTED_PRESENTER_FILES.to_vec();
+    if validate_revocable_asset(&consent_artifact, "").is_ok() {
+        protected_rels.push(&consent_artifact);
+    }
+    for protected_rel in protected_rels {
+        let protected_path = presenter_dir.join(protected_rel);
+        let Ok(protected_canon) = protected_path.canonicalize() else {
+            continue;
+        };
+        let same_path = canon_target.to_string_lossy().to_lowercase()
+            == protected_canon.to_string_lossy().to_lowercase();
+        #[cfg(unix)]
+        let same_file = {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(&protected_path)
+                .map(|pm| pm.dev() == metadata.dev() && pm.ino() == metadata.ino())
+                .unwrap_or(false)
+        };
+        #[cfg(not(unix))]
+        let same_file = false;
+        if same_path || same_file {
+            return Err(format!(
+                "derived asset {rel} resolves to protected presenter \
+                 record {protected_rel}, not a deletable derived asset"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Scan the presenter dir for scoped conditionals staging files
@@ -1590,6 +1713,14 @@ pub fn execute_revocation(
             Err(e) => return Err(fail(&mut state, e)),
         }
         let mut normalized_plan: Vec<String> = Vec::new();
+        // An unconfirmed planned entry that fails validation AND is
+        // no longer named by the re-derived set is dropped, not
+        // wedged forever (#946): it could never be safely deleted
+        // (alias/protected), and the operator correcting the
+        // enrollment inventory is the explicit un-declaration. A
+        // valid planned entry is always kept, and an invalid entry
+        // the current enrollment still names fails closed.
+        let derived_folded: Vec<String> = derived.iter().map(|d| d.to_lowercase()).collect();
         for rel in state.planned_deleted_assets.iter().chain(derived.iter()) {
             if state.confirmed_deleted_assets.contains(rel) {
                 if !normalized_plan.contains(rel) {
@@ -1597,13 +1728,40 @@ pub fn execute_revocation(
                 }
                 continue;
             }
-            match validate_revocable_asset(rel, &receipt.consent_artifact_path) {
+            let still_declared = derived_folded.contains(&rel.to_lowercase());
+            let validated = validate_revocable_asset(rel, &receipt.consent_artifact_path).and_then(
+                |normalized| {
+                    // Filesystem alias validation for EVERY
+                    // unconfirmed entry before anything is deleted
+                    // (#946): a case/parent/leaf alias anywhere in
+                    // the plan fails the transaction closed with
+                    // the pending state retained, rather than
+                    // deleting the entries ahead of it and then
+                    // discovering the alias.
+                    validate_revocable_asset_target(
+                        &presenter_dir,
+                        &normalized,
+                        &receipt.consent_artifact_path,
+                    )
+                    .map(|()| normalized)
+                },
+            );
+            match validated {
                 Ok(normalized) => {
-                    if !normalized_plan.contains(&normalized) {
+                    // Case-insensitive dedupe: REFERENCE.WAV is the
+                    // same planned asset as reference.wav on Windows.
+                    if !normalized_plan
+                        .iter()
+                        .any(|planned| planned.to_lowercase() == normalized.to_lowercase())
+                    {
                         normalized_plan.push(normalized);
                     }
                 }
-                Err(e) => return Err(fail(&mut state, e)),
+                Err(e) => {
+                    if still_declared {
+                        return Err(fail(&mut state, e));
+                    }
+                }
             }
         }
         if normalized_plan != state.planned_deleted_assets {
@@ -1618,117 +1776,40 @@ pub fn execute_revocation(
     }
 
     // (d) Delete each planned derived asset, verifying absence.
-    let canon_dir = match presenter_dir.canonicalize() {
-        Ok(d) => d,
-        Err(e) => {
-            return Err(fail(
-                &mut state,
-                format!("cannot resolve presenter directory: {e}"),
-            ));
-        }
-    };
+    // Every entry was alias-validated in (c2); re-validate at the
+    // deletion point so a file swapped for an alias after planning
+    // still fails closed instead of unlinking a link and declaring
+    // the target bytes deleted (#946).
     let mut deleted = state.confirmed_deleted_assets.clone();
     for rel in state.planned_deleted_assets.clone() {
         if deleted.contains(&rel) {
             continue;
         }
+        if let Err(e) =
+            validate_revocable_asset_target(&presenter_dir, &rel, &receipt.consent_artifact_path)
+        {
+            return Err(fail(&mut state, e));
+        }
         let target = presenter_dir.join(&rel);
-        match fs::symlink_metadata(&target) {
+        match fs::remove_file(&target) {
+            Ok(()) => {}
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 // Already gone counts as confirmed-absent.
             }
             Err(e) => {
                 return Err(fail(
                     &mut state,
-                    format!("cannot inspect derived asset {rel}: {e}"),
+                    format!("cannot delete derived asset {rel}: {e}"),
                 ));
             }
-            Ok(metadata) => {
-                // Containment is proven on the resolved target
-                // before deletion (#902): a symlink to outside fails
-                // closed — unlinking the link would leave the outside
-                // voice bytes alive while claiming deletion. A
-                // symlink to inside is removed as a LINK only, never
-                // following it into another (possibly protected)
-                // file; that file is deleted via its own inventory
-                // entry when it is a derived asset.
-                let is_symlink = metadata.file_type().is_symlink();
-                let delete_path = match target.canonicalize() {
-                    Ok(canon_target) => {
-                        if !canon_target.starts_with(&canon_dir) {
-                            return Err(fail(
-                                &mut state,
-                                format!("derived asset {rel} escapes the presenter directory"),
-                            ));
-                        }
-                        if is_symlink {
-                            target.clone()
-                        } else {
-                            canon_target
-                        }
-                    }
-                    Err(e) if is_symlink => {
-                        // Dangling link: judge the link target
-                        // lexically against the canonical presenter
-                        // dir. Inside: remove the link. Outside (or
-                        // unjudgeable): fail closed.
-                        let link = match fs::read_link(&target) {
-                            Ok(l) => l,
-                            Err(_) => {
-                        return Err(fail(
-                            &mut state,
-                            format!("cannot resolve derived asset {rel}: {e}"),
-                        ));
-                    }
-                };
-                        let dest = if link.is_absolute() {
-                            link
-                        } else {
-                            canon_dir
-                                .join(Path::new(&rel).parent().unwrap_or(Path::new("")))
-                                .join(link)
-                        };
-                        let mut normalized = std::path::PathBuf::new();
-                        for component in dest.components() {
-                            use std::path::Component;
-                            match component {
-                                Component::ParentDir => {
-                                    normalized.pop();
-                                }
-                                Component::CurDir => {}
-                                other => normalized.push(other.as_os_str()),
-                            }
-                        }
-                        if !normalized.starts_with(&canon_dir) {
-                    return Err(fail(
-                        &mut state,
-                        format!("derived asset {rel} escapes the presenter directory"),
-                    ));
-                }
-                        target.clone()
-                    }
-                    Err(e) => {
-                        return Err(fail(
-                            &mut state,
-                            format!("cannot resolve derived asset {rel}: {e}"),
-                        ));
-                    }
-                };
-                if let Err(e) = fs::remove_file(&delete_path) {
-                    return Err(fail(
-                        &mut state,
-                        format!("cannot delete derived asset {rel}: {e}"),
-                    ));
-                }
-                match fs::symlink_metadata(&target) {
-                    Err(e) if e.kind() == ErrorKind::NotFound => {}
-                    _ => {
-                        return Err(fail(
-                            &mut state,
-                            format!("derived asset {rel} still exists after deletion"),
-                        ));
-                    }
-                }
+        }
+        match fs::symlink_metadata(&target) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            _ => {
+                return Err(fail(
+                    &mut state,
+                    format!("derived asset {rel} still exists after deletion"),
+                ));
             }
         }
         deleted.push(rel);
@@ -2006,6 +2087,18 @@ pub fn execute_revocation(
                 return Err(fail(
                     &mut state,
                     format!("derived asset {name} remains after revocation"),
+                ));
+            }
+        }
+        // The consent record must still exist (#946): an alias
+        // deletion that removed consent.json must never publish a
+        // receipt claiming derived-asset deletion. (enrollment.json
+        // may legitimately be absent — never enrolled.)
+        for name in ["consent.json"] {
+            if !presenter_dir.join(name).is_file() {
+                return Err(fail(
+                    &mut state,
+                    format!("protected presenter record {name} missing after revocation"),
                 ));
             }
         }
@@ -3378,7 +3471,7 @@ mod tests {
         enrollment.revocable_artifacts = vec!["linked-embedding.json".to_string()];
         write_json(&fx.presenter_dir.join("enrollment.json"), &enrollment);
         let err = execute_revocation(&fx.root, "tyler-welch", "Withdrawn.").unwrap_err();
-        assert!(err.contains("escapes"), "error names escape: {err}");
+        assert!(err.contains("alias"), "error names alias: {err}");
         assert_eq!(std::fs::read(&outside).unwrap(), b"outside embedding");
         assert!(fx
             .presenter_dir
@@ -3388,6 +3481,120 @@ mod tests {
         assert!(fx.presenter_dir.join(REVOCATION_PENDING_FILE).is_file());
     }
 
+    fn revocation_alias_fixture(inventory: Vec<String>) -> RevocationFixture {
+        let fx = revocation_fixture();
+        let mut enrollment = valid_enrollment();
+        enrollment.reference_clip_path = "reference.wav".to_string();
+        enrollment.speaker_embedding_path = Some("conditionals.pt".to_string());
+        enrollment.revocable_artifacts = inventory;
+        write_json(&fx.presenter_dir.join("enrollment.json"), &enrollment);
+        fx
+    }
+
+    fn assert_alias_refusal(fx: &RevocationFixture, needle: &str) {
+        let err = execute_revocation(&fx.root, "tyler-welch", "Withdrawn.").unwrap_err();
+        assert!(err.contains(needle), "error names {needle}: {err}");
+        // Fail closed BEFORE any derived-asset deletion, pending
+        // retained: consent record and current assets intact, no
+        // receipt declaring deletion that never happened.
+        assert!(fx.presenter_dir.join("consent.json").is_file());
+        assert!(fx.presenter_dir.join("conditionals.pt").is_file());
+        assert!(fx.presenter_dir.join("reference.wav").is_file());
+        assert!(fx.presenter_dir.join(REVOCATION_PENDING_FILE).is_file());
+    }
+
+    #[test]
+    fn revocation_refuses_case_alias_of_protected() {
+        // Windows case-insensitive alias: CONSENT.JSON names
+        // consent.json there while bypassing an exact case-sensitive
+        // protected check. Refuse conservatively on every platform,
+        // including a case alias of the nested consent artifact.
+        let fx = revocation_alias_fixture(vec!["CONSENT.JSON".to_string()]);
+        assert_alias_refusal(&fx, "protected");
+        let fx = revocation_alias_fixture(vec!["CONSENT/TYLER-WELCH-CONSENT.MP4".to_string()]);
+        assert_alias_refusal(&fx, "protected");
+        let fx = revocation_alias_fixture(vec!["REVOCATION-20261228.JSON".to_string()]);
+        assert_alias_refusal(&fx, "protected");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn revocation_refuses_parent_symlink_alias() {
+        // alias -> presenter root: alias/consent.json resolves to
+        // the protected record; alias/<blob> resolves inside.
+        // Containment alone must not bless either (parent junction
+        // on Windows is the same shape).
+        for declared in ["alias/consent.json", "alias/derived-blob.json"] {
+            let fx = revocation_alias_fixture(vec![declared.to_string()]);
+            std::fs::write(fx.presenter_dir.join("derived-blob.json"), b"derived bytes").unwrap();
+            std::os::unix::fs::symlink(&fx.presenter_dir, fx.presenter_dir.join("alias")).unwrap();
+            assert_alias_refusal(&fx, "alias");
+            assert_eq!(
+                std::fs::read(fx.presenter_dir.join("derived-blob.json")).unwrap(),
+                b"derived bytes"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn revocation_refuses_leaf_symlink_to_contained_blob() {
+        // Leaf symlink to a contained but UNLISTED derived blob:
+        // unlinking the link only would leave the target bytes
+        // behind while the receipt declares them deleted.
+        let fx = revocation_alias_fixture(vec!["linked.json".to_string()]);
+        std::fs::write(fx.presenter_dir.join("derived-blob.json"), b"derived bytes").unwrap();
+        std::os::unix::fs::symlink(
+            fx.presenter_dir.join("derived-blob.json"),
+            fx.presenter_dir.join("linked.json"),
+        )
+        .unwrap();
+        assert_alias_refusal(&fx, "alias");
+        assert_eq!(
+            std::fs::read(fx.presenter_dir.join("derived-blob.json")).unwrap(),
+            b"derived bytes"
+        );
+        assert!(fx
+            .presenter_dir
+            .join("linked.json")
+            .symlink_metadata()
+            .is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn revocation_refuses_hardlink_alias() {
+        // Hardlink alias: deleting the declared name leaves the same
+        // bytes alive under the other name (the consent artifact,
+        // which the transaction does not rewrite, or an unlisted
+        // second name for a derived blob).
+        let fx = revocation_alias_fixture(vec!["legacy.json".to_string()]);
+        std::fs::create_dir_all(fx.presenter_dir.join("consent")).unwrap();
+        std::fs::write(
+            fx.presenter_dir.join("consent").join("tyler-welch-consent.mp4"),
+            b"consent video",
+        )
+        .unwrap();
+        std::fs::hard_link(
+            fx.presenter_dir.join("consent").join("tyler-welch-consent.mp4"),
+            fx.presenter_dir.join("legacy.json"),
+        )
+        .unwrap();
+        assert_alias_refusal(&fx, "alias");
+
+        let fx = revocation_alias_fixture(vec!["legacy.json".to_string()]);
+        std::fs::write(fx.presenter_dir.join("derived-blob.json"), b"derived bytes").unwrap();
+        std::fs::hard_link(
+            fx.presenter_dir.join("derived-blob.json"),
+            fx.presenter_dir.join("legacy.json"),
+        )
+        .unwrap();
+        assert_alias_refusal(&fx, "alias");
+        assert_eq!(
+            std::fs::read(fx.presenter_dir.join("derived-blob.json")).unwrap(),
+            b"derived bytes"
+        );
+    }
 
     // --- presenter lock + revocation/concurrency (P1 fix round 2) ---
 

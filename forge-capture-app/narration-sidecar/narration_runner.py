@@ -607,12 +607,20 @@ def _contained_artifact_rel(value, what: str) -> str:
     if normalized.startswith("/") or (
             len(parts[0]) == 2 and parts[0][1] == ":"):
         raise RuntimeError(f"{what} escapes the presenter directory: {value!r}")
-    if any(part in ("", ".", "..") for part in parts):
+    # ":" anywhere is a drive/ADS alias on Windows; a trailing dot or
+    # space is stripped by Windows, so "consent.json." names
+    # consent.json there. Refuse both shapes on every platform.
+    if any(part in ("", ".", "..") or ":" in part
+           or part != part.rstrip(". ") for part in parts):
         raise RuntimeError(f"{what} escapes the presenter directory: {value!r}")
     rel = "/".join(parts)
-    if rel in _PROTECTED_PRESENTER_FILES or (
-            len(parts) == 1 and parts[0].startswith("revocation-")
-            and parts[0].endswith(".json")):
+    # Case-insensitive: on the Windows target CONSENT.JSON is the
+    # same file as consent.json, so an exact case-sensitive check
+    # would bless deleting the protected record under its alias.
+    folded = rel.casefold()
+    if folded in {name.casefold() for name in _PROTECTED_PRESENTER_FILES} or (
+            len(parts) == 1 and folded.startswith("revocation-")
+            and folded.endswith(".json")):
         raise RuntimeError(
             f"{what} names a protected presenter record, not a derived "
             f"asset: {value!r}")
@@ -621,7 +629,9 @@ def _contained_artifact_rel(value, what: str) -> str:
 
 def _protected_artifacts(consent) -> frozenset:
     """The consent artifact's contained relative path, when it has
-    one — protected from derived-asset deletion like consent.json."""
+    one — protected from derived-asset deletion like consent.json.
+    Callers compare casefolded, so a case alias of it is refused
+    too; the original spelling is kept for identity checks."""
     protected = set()
     if isinstance(consent, dict):
         try:
@@ -633,16 +643,42 @@ def _protected_artifacts(consent) -> frozenset:
     return frozenset(protected)
 
 
-def _validate_artifact_target(presenter_dir: Path, rel: str) -> Path:
-    """Resolve a contained relative asset and prove the file it names
-    (following any symlink at the leaf or a parent) still lives inside
-    the presenter dir. A symlink to outside fails closed: unlinking
-    the link would leave the outside voice bytes alive while claiming
-    deletion. A symlink to inside is deleted as a link only."""
+def _is_link_alias(path: Path) -> bool:
+    """Symlink or Windows junction/reparse alias at this component."""
+    if path.is_symlink():
+        return True
+    is_junction = getattr(os.path, "isjunction", None)
+    return bool(is_junction and is_junction(path))
+
+
+def _validate_artifact_target(presenter_dir: Path, rel: str,
+                              protected: frozenset = frozenset()) -> Path:
+    """Prove a contained relative asset is a plain regular file (or
+    absent) whose deletion deletes the actual derived bytes.
+
+    Alias shapes fail closed (#946 fix-forward): any symlink/junction
+    component — leaf or parent — is refused, because unlinking a
+    leaf link leaves the target bytes behind while claiming
+    deletion, and a parent alias can resolve onto a protected record
+    (alias/consent.json) while passing a containment check. A
+    hardlinked file (nlink > 1) is refused for the same reason: the
+    bytes survive under the other name. The resolved identity is
+    also checked against every protected record (samefile +
+    casefolded canonical path), catching case/parent aliases the
+    lexical checks cannot see. Refusal retains the durable
+    inventory/pending evidence instead of declaring absence."""
     target = presenter_dir.joinpath(*rel.split("/"))
+    cursor = presenter_dir
+    for part in rel.split("/"):
+        cursor = cursor / part
+        if os.path.lexists(cursor) and _is_link_alias(cursor):
+            raise RuntimeError(
+                f"derived asset {rel} is a symlink/junction alias, not "
+                f"a deletable derived file; refusing to claim deletion "
+                f"of bytes an alias unlink would leave behind")
     if not os.path.lexists(target):
         return target
-    if target.is_dir() and not target.is_symlink():
+    if target.is_dir():
         raise RuntimeError(
             f"derived asset {rel} is a directory, not a deletable file")
     resolved = target.resolve()
@@ -651,14 +687,36 @@ def _validate_artifact_target(presenter_dir: Path, rel: str) -> Path:
             presenter_resolved not in resolved.parents:
         raise RuntimeError(
             f"derived asset {rel} resolves outside the presenter directory")
+    if target.stat().st_nlink > 1:
+        raise RuntimeError(
+            f"derived asset {rel} is a hardlink alias (multiple names "
+            f"for the same bytes); refusing to claim deletion while "
+            f"another name keeps the bytes alive")
+    protected_rels = set(_PROTECTED_PRESENTER_FILES) | set(protected)
+    for protected_rel in protected_rels:
+        protected_path = presenter_dir.joinpath(
+            *protected_rel.split("/"))
+        if not os.path.lexists(protected_path):
+            continue
+        same = False
+        try:
+            same = os.path.samefile(target, protected_path)
+        except OSError:
+            same = False
+        if same or str(resolved).casefold() == \
+                str(protected_path.resolve()).casefold():
+            raise RuntimeError(
+                f"derived asset {rel} resolves to protected presenter "
+                f"record {protected_rel}, not a deletable derived asset")
     return target
 
 
-def _delete_revocable_artifact(presenter_dir: Path, rel: str) -> None:
+def _delete_revocable_artifact(presenter_dir: Path, rel: str,
+                               protected: frozenset = frozenset()) -> None:
     """Delete one inventoried derived asset and verify absence. A
     missing file counts as confirmed-absent (a crash between deletion
     and inventory trim must not wedge recovery)."""
-    target = _validate_artifact_target(presenter_dir, rel)
+    target = _validate_artifact_target(presenter_dir, rel, protected)
     try:
         target.unlink(missing_ok=True)
     except OSError as exc:
@@ -688,11 +746,16 @@ def _collect_revocable_inventory(presenter_dir: Path, existing,
     the old record intact instead of orphaning the asset."""
     current = [_contained_artifact_rel(current_reference, "reference_clip_path"),
                store.ENROLLMENT_ARTIFACT_NAME]
+    protected_folded = {name.casefold() for name in protected}
     for rel in current:
-        if rel in protected:
+        if rel.casefold() in protected_folded:
             raise RuntimeError(
                 f"derived asset {rel} is the consent artifact; refusing "
                 f"to enroll over it")
+        # Current assets are inventoried too: an alias here (symlink
+        # conditionals.pt) would orphan its target bytes at replace
+        # time and at revocation, so refuse before any mutation.
+        _validate_artifact_target(presenter_dir, rel, protected)
     candidates = []
     if isinstance(existing, dict):
         prior = existing.get("revocable_artifacts")
@@ -712,24 +775,28 @@ def _collect_revocable_inventory(presenter_dir: Path, existing,
     inventory = list(current)
     for value, what in candidates:
         rel = _contained_artifact_rel(value, what)
-        if rel in protected:
+        if rel.casefold() in protected_folded:
             raise RuntimeError(
                 f"{what} names the consent artifact, not a derived "
                 f"asset: {value!r}")
-        _validate_artifact_target(presenter_dir, rel)
-        if rel not in inventory:
+        _validate_artifact_target(presenter_dir, rel, protected)
+        # Casefold dedupe: REFERENCE.WAV is the current reference on
+        # Windows, not a superseded extra to delete after commit.
+        if rel.casefold() not in {name.casefold() for name in inventory}:
             inventory.append(rel)
     superseded = [rel for rel in inventory if rel not in current]
     if presenter_dir.is_dir():
         for entry in sorted(presenter_dir.iterdir()):
             if entry.name.startswith(store.CONDITIONALS_STAGING_PREFIX):
-                _validate_artifact_target(presenter_dir, entry.name)
+                _validate_artifact_target(presenter_dir, entry.name,
+                                          protected)
                 if entry.name not in superseded:
                     superseded.append(entry.name)
     return inventory, superseded
 
 
-def _cleanup_superseded_artifacts(presenter_dir: Path, superseded) -> None:
+def _cleanup_superseded_artifacts(presenter_dir: Path, superseded,
+                                  protected: frozenset = frozenset()) -> None:
     """Delete superseded derived assets after the inventory commit.
     Any failure raises with the inventory still durable in
     enrollment.json, so a retry (reuse path) or revocation finishes
@@ -737,7 +804,7 @@ def _cleanup_superseded_artifacts(presenter_dir: Path, superseded) -> None:
     failures = []
     for rel in superseded:
         try:
-            _delete_revocable_artifact(presenter_dir, rel)
+            _delete_revocable_artifact(presenter_dir, rel, protected)
         except RuntimeError as exc:
             failures.append(str(exc))
     if failures:
@@ -820,7 +887,8 @@ def enroll_presenter(root: Path, presenter_id: str, weights_dir: Path,
                 inventory, superseded = _collect_revocable_inventory(
                     presenter_dir, existing, reference_rel,
                     _protected_artifacts(_c))
-                _cleanup_superseded_artifacts(presenter_dir, superseded)
+                _cleanup_superseded_artifacts(presenter_dir, superseded,
+                                              _protected_artifacts(_c))
                 existing["revocable_artifacts"] = [
                     rel for rel in inventory if rel not in superseded]
                 existing["last_used_at"] = utc_now()
@@ -917,7 +985,8 @@ def enroll_presenter(root: Path, presenter_id: str, weights_dir: Path,
         # raises with the inventory retained — the reuse path retries
         # cleanup, and revocation deletes from the inventory either
         # way. Only then trim the inventory to the current assets.
-        _cleanup_superseded_artifacts(presenter_dir, superseded)
+        _cleanup_superseded_artifacts(presenter_dir, superseded,
+                                      _protected_artifacts(_c))
         enrollment["revocable_artifacts"] = [
             rel for rel in inventory if rel not in superseded]
         write_json(enrollment_path, enrollment)
