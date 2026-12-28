@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { createAuthenticatedForgeApplication } from "@/lib/supabase/createAuthenticatedForgeApplication";
 import { validateWorkerInput } from "@/domains/timekeeper/timekeeper";
 import {
-  FK_VIOLATION, UNIQUE_VIOLATION, isMissing, loadRow, loadTable, notAppliedResponse,
+  callTkRpc, loadRow, notAppliedResponse,
 } from "../../timekeeperRouteShared";
 
 export async function PATCH(request, { params }) {
@@ -27,20 +27,11 @@ export async function PATCH(request, { params }) {
     if (!ok) return NextResponse.json({ error: Object.values(errors)[0], errors }, { status: 400 });
     const status = body.status === "demobed" || body.status === "active"
       ? body.status : found.row.status;
-    const { error } = await authenticated.supabaseClient
-      .from("tk_workers")
-      .update({ ...value, status, updated_at: new Date().toISOString() })
-      .eq("owner_id", ownerId)
-      .eq("id", workerId);
-    if (error) {
-      if (error.code === UNIQUE_VIOLATION) {
-        return NextResponse.json({
-          error: `Payroll employee ID ${value.payroll_employee_id} is already on this job.`,
-        }, { status: 409 });
-      }
-      if (isMissing(error)) return notAppliedResponse();
-      throw error;
-    }
+    const { response } = await callTkRpc(
+      authenticated.supabaseClient, "tk_update_worker",
+      { p_owner_id: ownerId, p_worker_id: workerId, p_worker: { ...value, status } },
+      { duplicateMessage: `Payroll employee ID ${value.payroll_employee_id} is already on this job.` });
+    if (response) return response;
     return NextResponse.json({ success: true, message: `Saved worker ${value.full_name}.` });
   } catch (error) {
     console.error("Timekeeper worker update error", error);
@@ -53,34 +44,12 @@ export async function DELETE(request, { params }) {
     const authenticated = await createAuthenticatedForgeApplication();
     if (authenticated.response) return authenticated.response;
     const { workerId } = await params;
-    const ownerId = authenticated.effectiveOwnerId;
-    const found = await loadRow(authenticated.supabaseClient, ownerId, "tk_workers", workerId);
-    if (found.missing) return notAppliedResponse();
-    if (!found.row) return NextResponse.json({ error: "That worker was not found." }, { status: 404 });
-    const entries = await loadTable(authenticated.supabaseClient, ownerId, "tk_time_entries");
-    if (!entries) return notAppliedResponse();
-    const entryCount = entries.filter((row) => row.worker_id === workerId).length;
-    if (entryCount) {
-      return NextResponse.json({
-        error: `${found.row.full_name} has ${entryCount} time entr${entryCount === 1 ? "y" : "ies"}, so they cannot be deleted. Mark them demobed instead.`,
-      }, { status: 409 });
-    }
-    const { error } = await authenticated.supabaseClient
-      .from("tk_workers")
-      .delete()
-      .eq("owner_id", ownerId)
-      .eq("id", workerId);
-    if (error) {
-      if (error.code === FK_VIOLATION) {
-        return NextResponse.json(
-          { error: "Time entries still reference this worker, so they cannot be deleted." },
-          { status: 409 });
-      }
-      if (isMissing(error)) return notAppliedResponse();
-      throw error;
-    }
+    const { data, response } = await callTkRpc(
+      authenticated.supabaseClient, "tk_delete_worker",
+      { p_owner_id: authenticated.effectiveOwnerId, p_worker_id: workerId });
+    if (response) return response;
     return NextResponse.json({
-      success: true, message: `Deleted worker ${found.row.full_name}.`,
+      success: true, message: `Deleted worker ${data.full_name}.`,
     });
   } catch (error) {
     console.error("Timekeeper worker delete error", error);

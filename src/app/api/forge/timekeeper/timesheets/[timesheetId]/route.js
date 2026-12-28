@@ -4,13 +4,17 @@ import {
   canEditEntries, validateStatusTransition,
 } from "@/domains/timekeeper/timekeeper";
 import {
-  isMissing, loadRow, loadTable, newId, notAppliedResponse, recomputeWorkerWeek,
+  callTkRpc, loadRow, loadTable, notAppliedResponse,
 } from "../../timekeeperRouteShared";
 import { validateEntryList } from "../route";
 
 // PATCH does one of two things: replace the day's entries (draft only),
 // or move status draft -> approved -> locked (approved may return to
-// draft). A locked day refuses both; corrections are revisions.
+// draft). A locked day refuses both; corrections are revisions. The
+// route checks are for plain-words errors only -- the RPC re-checks
+// status under the workweek + sheet locks in one transaction, so a
+// concurrent lock cannot be raced and a failed replacement rolls
+// back whole (#919).
 export async function PATCH(request, { params }) {
   try {
     const authenticated = await createAuthenticatedForgeApplication();
@@ -22,11 +26,7 @@ export async function PATCH(request, { params }) {
     if (found.missing) return notAppliedResponse();
     if (!found.row) return NextResponse.json({ error: "That crew sheet was not found." }, { status: 404 });
     const sheet = found.row;
-    const job = await loadRow(authenticated.supabaseClient, ownerId, "tk_jobs", sheet.job_id);
-    if (job.missing) return notAppliedResponse();
-    if (!job.row) return NextResponse.json({ error: "That job was not found." }, { status: 404 });
     const body = await request.json().catch(() => ({}));
-    const now = new Date().toISOString();
 
     if (Array.isArray(body.entries)) {
       if (!canEditEntries(sheet.status)) {
@@ -36,49 +36,19 @@ export async function PATCH(request, { params }) {
             : "This crew sheet is approved. Send it back to draft before editing entries.",
         }, { status: 409 });
       }
-      const [workers, crafts, existing] = await Promise.all([
-        loadTable(authenticated.supabaseClient, ownerId, "tk_workers"),
-        loadTable(authenticated.supabaseClient, ownerId, "tk_crafts"),
-        loadTable(authenticated.supabaseClient, ownerId, "tk_time_entries"),
+      const [workers, crafts] = await Promise.all([
+        loadTable(authenticated.supabaseClient, ownerId, "tk_workers", { job_id: sheet.job_id }),
+        loadTable(authenticated.supabaseClient, ownerId, "tk_crafts", { job_id: sheet.job_id }),
       ]);
-      if (!workers || !crafts || !existing) return notAppliedResponse();
+      if (!workers || !crafts) return notAppliedResponse();
       const validated = validateEntryList(body.entries, {
-        workers: workers.filter((worker) => worker.job_id === sheet.job_id),
-        crafts: crafts.filter((craft) => craft.job_id === sheet.job_id),
-        workDate: sheet.work_date,
+        workers, crafts, workDate: sheet.work_date,
       });
       if (validated.error) return NextResponse.json({ error: validated.error }, { status: 400 });
-      const affectedWorkers = new Set([
-        ...existing.filter((row) => row.timesheet_id === timesheetId)
-          .map((row) => row.worker_id),
-        ...validated.rows.map((row) => row.worker_id),
-      ]);
-      const { error: deleteError } = await authenticated.supabaseClient
-        .from("tk_time_entries")
-        .delete()
-        .eq("owner_id", ownerId)
-        .eq("timesheet_id", timesheetId);
-      if (deleteError) {
-        if (isMissing(deleteError)) return notAppliedResponse();
-        throw deleteError;
-      }
-      if (validated.rows.length) {
-        const rows = validated.rows.map((row) => ({
-          owner_id: ownerId, id: newId("tk_entry"), timesheet_id: timesheetId,
-          ...row, created_at: now, updated_at: now,
-        }));
-        const { error: insertError } = await authenticated.supabaseClient
-          .from("tk_time_entries").insert(rows);
-        if (insertError) {
-          if (isMissing(insertError)) return notAppliedResponse();
-          throw insertError;
-        }
-      }
-      for (const workerId of affectedWorkers) {
-        const recomputed = await recomputeWorkerWeek(
-          authenticated.supabaseClient, ownerId, job.row, workerId, sheet.work_date);
-        if (recomputed.missing) return notAppliedResponse();
-      }
+      const { response } = await callTkRpc(
+        authenticated.supabaseClient, "tk_replace_timesheet_entries",
+        { p_owner_id: ownerId, p_timesheet_id: timesheetId, p_entries: validated.rows });
+      if (response) return response;
       return NextResponse.json({
         success: true,
         message: `Saved ${validated.rows.length} entr${validated.rows.length === 1 ? "y" : "ies"} on ${sheet.crew_name} ${sheet.work_date}.`,
@@ -92,30 +62,13 @@ export async function PATCH(request, { params }) {
       }
       const actor = typeof body.actorName === "string" && body.actorName.trim()
         ? body.actorName.trim() : null;
-      const patch = { status: body.status, updated_at: now };
-      if (body.status === "approved") {
-        patch.approved_by = actor;
-        patch.approved_at = now;
-        patch.locked_by = null;
-        patch.locked_at = null;
-      } else if (body.status === "locked") {
-        patch.locked_by = actor;
-        patch.locked_at = now;
-      } else if (body.status === "draft") {
-        patch.approved_by = null;
-        patch.approved_at = null;
-        patch.locked_by = null;
-        patch.locked_at = null;
-      }
-      const { error } = await authenticated.supabaseClient
-        .from("tk_timesheets")
-        .update(patch)
-        .eq("owner_id", ownerId)
-        .eq("id", timesheetId);
-      if (error) {
-        if (isMissing(error)) return notAppliedResponse();
-        throw error;
-      }
+      const { response } = await callTkRpc(
+        authenticated.supabaseClient, "tk_transition_timesheet",
+        {
+          p_owner_id: ownerId, p_timesheet_id: timesheetId,
+          p_status: body.status, p_actor_name: actor,
+        });
+      if (response) return response;
       const verb = body.status === "approved" ? "Approved"
         : body.status === "locked" ? "Locked" : "Sent back to draft:";
       return NextResponse.json({
@@ -138,30 +91,16 @@ export async function DELETE(request, { params }) {
     if (authenticated.response) return authenticated.response;
     const { timesheetId } = await params;
     const ownerId = authenticated.effectiveOwnerId;
-    const found = await loadRow(
-      authenticated.supabaseClient, ownerId, "tk_timesheets", timesheetId);
-    if (found.missing) return notAppliedResponse();
-    if (!found.row) return NextResponse.json({ error: "That crew sheet was not found." }, { status: 404 });
-    if (found.row.status === "locked") {
-      return NextResponse.json({
-        error: "A locked crew sheet cannot be deleted. Record a revision instead.",
-      }, { status: 409 });
-    }
-    const entries = await loadTable(authenticated.supabaseClient, ownerId, "tk_time_entries");
-    if (!entries) return notAppliedResponse();
-    const entryCount = entries.filter((row) => row.timesheet_id === timesheetId).length;
-    const { error } = await authenticated.supabaseClient
-      .from("tk_timesheets")
-      .delete()
-      .eq("owner_id", ownerId)
-      .eq("id", timesheetId);
-    if (error) {
-      if (isMissing(error)) return notAppliedResponse();
-      throw error;
-    }
+    // Draft-only delete + affected-week recompute in one transaction
+    // (#919): deleting earlier draft hours drops the inflated weekly
+    // OT from a later approved sheet; approved/locked refuse.
+    const { data, response } = await callTkRpc(
+      authenticated.supabaseClient, "tk_delete_timesheet",
+      { p_owner_id: ownerId, p_timesheet_id: timesheetId });
+    if (response) return response;
     return NextResponse.json({
       success: true,
-      message: `Deleted ${found.row.crew_name} crew sheet for ${found.row.work_date} with ${entryCount} entr${entryCount === 1 ? "y" : "ies"}.`,
+      message: `Deleted ${data.crew_name} crew sheet for ${data.work_date} with ${data.entry_count} entr${data.entry_count === 1 ? "y" : "ies"}.`,
     });
   } catch (error) {
     console.error("Timekeeper timesheet delete error", error);
