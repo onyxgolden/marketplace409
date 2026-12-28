@@ -168,6 +168,11 @@ function BalanceRow({ account, onSaved, onSelectAccount, isSelected }) {
           <button type="submit" disabled={saving} className={`rounded-full px-3 py-1 text-[10px] font-black disabled:opacity-60 ${goldControlClassName}`}>
             {saving ? "Saving…" : "Save"}
           </button>
+          {account.latestBalance ? (
+            <button type="button" onClick={() => setEditing(false)} className="inline-flex min-h-[44px] items-center rounded-lg px-2 text-xs font-black text-slate-500 hover:underline dark:text-slate-400">
+              Cancel
+            </button>
+          ) : null}
           {error ? <span role="alert" className="w-full text-[10px] font-bold text-rose-700 dark:text-rose-400">{error}</span> : null}
         </form>
       ) : account.latestBalance ? (
@@ -176,7 +181,7 @@ function BalanceRow({ account, onSaved, onSelectAccount, isSelected }) {
             <p className="text-xs font-black tabular-nums text-slate-900 dark:text-slate-100">
               {money.format(displayBalanceCents(account) / 100)}
             </p>
-            <button type="button" onClick={() => setEditing(true)} className="text-[10px] font-black text-sky-700 hover:underline dark:text-sky-400">
+            <button type="button" onClick={() => setEditing(true)} aria-label={`Edit ${account.name}`} className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-lg px-2 text-xs font-black text-sky-700 hover:bg-slate-50 hover:underline dark:text-sky-400 dark:hover:bg-slate-800/40">
               Edit
             </button>
           </div>
@@ -374,12 +379,15 @@ function EditableAssetRow({ asset, onSaved }) {
           <button type="submit" disabled={saving} className={`rounded-full px-3 py-1 text-[10px] font-black disabled:opacity-60 ${goldControlClassName}`}>
             {saving ? "Saving…" : "Save"}
           </button>
+          <button type="button" onClick={() => setEditing(false)} className="inline-flex min-h-[44px] items-center rounded-lg px-2 text-xs font-black text-slate-500 hover:underline dark:text-slate-400">
+            Cancel
+          </button>
           {error ? <span role="alert" className="w-full text-[10px] font-bold text-rose-700 dark:text-rose-400">{error}</span> : null}
         </form>
       ) : (
         <div className="flex items-center gap-2">
           <p className="text-xs font-black tabular-nums text-slate-900 dark:text-slate-100">{money.format(amountCents / 100)}</p>
-          <button type="button" onClick={() => setEditing(true)} className="text-[10px] font-black text-sky-700 hover:underline dark:text-sky-400">
+          <button type="button" onClick={() => setEditing(true)} aria-label={`Edit ${asset.name}`} className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-lg px-2 text-xs font-black text-sky-700 hover:bg-slate-50 hover:underline dark:text-sky-400 dark:hover:bg-slate-800/40">
             Edit
           </button>
         </div>

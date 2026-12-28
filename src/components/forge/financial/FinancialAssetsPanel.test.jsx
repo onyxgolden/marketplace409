@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { act } from "react";
+import { createRoot } from "react-dom/client";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { renderClientMarkup } from "@/test-utils/renderClientMarkup.jsx";
 import { clearSWRCache, fetchWithDedupe } from "../../../hooks/swrCache";
@@ -50,5 +52,30 @@ describe("FinancialAssetsPanel", () => {
     const markup = renderClientMarkup(<FinancialAssetsPanel />);
     expect(markup).toContain("Loading assets…");
     expect(markup).not.toContain("FORGE Assets");
+  });
+
+  it("scrolls the edit form into view when Edit is tapped on a manually added asset", async () => {
+    await fetchWithDedupe("financial:assets", () => Promise.resolve(assetsPayload));
+    const scrollIntoView = vi.fn();
+    window.HTMLElement.prototype.scrollIntoView = scrollIntoView;
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    try {
+      act(() => { root.render(<FinancialAssetsPanel />); });
+      const editButton = container.querySelector('button[aria-label="Edit 2015 Toyota Tacoma"]');
+      expect(editButton).not.toBeNull();
+      act(() => { editButton.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
+      // The form renders at the top of the panel; without scrolling, tapping
+      // Edit far down the asset list changes nothing on screen (Jason, Dec 27).
+      const form = container.querySelector("form");
+      expect(form).not.toBeNull();
+      expect(scrollIntoView).toHaveBeenCalled();
+      expect(scrollIntoView.mock.instances).toContain(form);
+    } finally {
+      act(() => { root.unmount(); });
+      container.remove();
+      delete window.HTMLElement.prototype.scrollIntoView;
+    }
   });
 });
