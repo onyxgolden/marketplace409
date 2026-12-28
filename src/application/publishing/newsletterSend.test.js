@@ -65,7 +65,7 @@ function makeClient(seed = {}, options = {}) {
     };
     return builder;
   }
-  // Faithful fake of the #938 claim RPCs: single-statement semantics,
+  // Faithful fake of the #938 claim RPCs (+ #955 closed-unknown guard): single-statement semantics,
   // lease computed from the DATABASE clock (options.dbNow) at the
   // per-row claim/renew/handoff instant, never dispatch start.
   const rpcCalls = [];
@@ -81,6 +81,7 @@ function makeClient(seed = {}, options = {}) {
       if (["queued", "failed", "unknown"].includes(row.status)
         && (row.attempts || 0) === args.p_expected_attempts
         && (row.attempts || 0) < 3
+        && !row.no_further_attempt_reason
         && (!row.claim_token
           || new Date(row.claim_expires_at).getTime() <= nowMs)) {
         Object.assign(row, {
@@ -100,6 +101,7 @@ function makeClient(seed = {}, options = {}) {
         && new Date(row.claim_expires_at).getTime() > nowMs
         && ["queued", "failed", "unknown"].includes(row.status)
         && (row.attempts || 0) < 3
+        && !row.no_further_attempt_reason
         && row.provider_handoff_token !== args.p_claim_token) {
         Object.assign(row, {
           status: "unknown", attempts: (row.attempts || 0) + 1,

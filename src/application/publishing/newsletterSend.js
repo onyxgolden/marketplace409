@@ -60,14 +60,24 @@
 //     idempotency id (the delivery id), so the provider dedupes
 //     instead of double-sending; at the attempt cap the row stays
 //     unknown for a human to check with the provider.
+// #955 fix-forward (Dec 28 post-merge re-review): an eligibility
+// refusal must never overwrite unknown. If the provider accepted the
+// email but the ack was lost, and the recipient then unsubscribes /
+// is suppressed / changes address, the next pass (pre-claim or
+// post-claim) correctly makes ZERO further provider calls -- but the
+// row stays "unknown" (the delivery outcome), records a separate
+// no_further_attempt_reason/at, and releases only the current (or
+// already-expired) claim. It is never recorded "Suppressed -- not
+// emailed", stays in the unknown totals, and the send's terminal
+// wording says the outcome remains unresolved.
 
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
   MAX_NEWSLETTER_ATTEMPTS, NEWSLETTER_CLAIM_TTL_MS, canRetryDelivery,
   deliveryCounts, isDeliveryClaimed, isNewsletterEmailGateEnabled,
-  memberEmailBlock, newsletterDispatchRefusal, newsletterPostRefusal,
-  renderNewsletterEmail, resolveNewsletterTemplate, selectRecipients,
-  staleRecipientRefusal,
+  isRetryableUnknownDelivery, memberEmailBlock, newsletterDispatchRefusal,
+  newsletterPostRefusal, renderNewsletterEmail, resolveNewsletterTemplate,
+  selectRecipients, staleRecipientRefusal, unknownNoFurtherAttemptDetail,
 } from "@/domains/publishing/newsletter";
 
 export function hashUnsubscribeToken(token) {
@@ -326,12 +336,17 @@ export async function dispatchNewsletterSend({
   if (!pending.length) {
     const claimed = deliveries.some((row) => isDeliveryClaimed(row, clock())
       && ["queued", "failed", "unknown"].includes(row.status));
+    const counts = deliveryCounts(deliveries);
     return {
       gateOff: false, providerCalls: 0,
       message: claimed
         ? "That email is already being sent by another dispatch — nothing was sent twice."
-        : "Nothing left to send — every email is delivered, suppressed, or out of retries.",
-      counts: deliveryCounts(deliveries),
+        : counts.unknown
+          // #955: terminal unknown rows (at the cap, or closed to
+          // further attempts) are unresolved, not clean completion.
+          ? `Nothing left to send — ${counts.unknown} outcome${counts.unknown === 1 ? " remains" : "s remain"} unknown (the provider may have accepted ${counts.unknown === 1 ? "it" : "them"}; check with the provider before resending), and every other email is delivered, suppressed, or out of retries.`
+          : "Nothing left to send — every email is delivered, suppressed, or out of retries.",
+      counts,
     };
   }
 
@@ -354,8 +369,9 @@ export async function dispatchNewsletterSend({
     }
     deliveries = await loadDeliveries();
     await updateRow(client, ownerId, "publishing_newsletter_sends", sendId, {
-      status: deliveries.some((row) => row.status === "unknown"
-        && (row.attempts || 0) < MAX_NEWSLETTER_ATTEMPTS)
+      // A closed unknown (#955) is terminal, not retryable work; only
+      // an unknown that may still be re-presented keeps the send open.
+      status: deliveries.some(isRetryableUnknownDelivery)
         ? "queued" : "completed",
       detail, dispatched_at: at, updated_at: at,
     });
@@ -402,18 +418,45 @@ export async function dispatchNewsletterSend({
     const blockBeforeClaim = memberEmailBlock(memberBeforeClaim)
       || staleRecipientRefusal(delivery, memberBeforeClaim);
     if (blockBeforeClaim) {
-      // Suppress atomically without claiming: the conditional UPDATE
-      // only lands while no dispatcher holds the row. If it loses,
-      // the claim holder's own post-claim re-read excludes them.
-      await conditionalUpdate(
-        client, ownerId, "publishing_newsletter_deliveries", delivery.id,
-        {
-          status: "suppressed", detail: blockBeforeClaim,
-          updated_at: clock().toISOString(),
-        },
-        (query) => query.in("status", ["queued", "failed", "unknown"])
-          .eq("attempts", delivery.attempts || 0)
-          .or(`claim_token.is.null,claim_expires_at.lt.${rowAtSeconds()}`));
+      if (delivery.status === "unknown") {
+        // #955: the provider may already have accepted this email
+        // (lost ack) before the recipient became ineligible. Make no
+        // further provider call, but NEVER overwrite unknown as
+        // "suppressed -- not emailed": keep unknown as the delivery
+        // outcome, record the separate no-further-attempt reason,
+        // and release only an already-expired claim (the WHERE
+        // clause proves no dispatcher currently holds the row; if it
+        // loses, the claim holder's post-claim re-read closes it).
+        const closedAt = clock().toISOString();
+        await conditionalUpdate(
+          client, ownerId, "publishing_newsletter_deliveries", delivery.id,
+          {
+            status: "unknown",
+            detail: unknownNoFurtherAttemptDetail(blockBeforeClaim),
+            no_further_attempt_reason: blockBeforeClaim,
+            no_further_attempt_at: closedAt,
+            claim_token: null, claimed_at: null, claim_expires_at: null,
+            updated_at: closedAt,
+          },
+          (query) => query.eq("status", "unknown")
+            .eq("attempts", delivery.attempts || 0)
+            .is("no_further_attempt_reason", null)
+            .or(`claim_token.is.null,claim_expires_at.lt.${rowAtSeconds()}`));
+      } else {
+        // Suppress atomically without claiming: the conditional
+        // UPDATE only lands while no dispatcher holds the row. If it
+        // loses, the claim holder's own post-claim re-read excludes
+        // them. (Queued/failed only -- unknown is handled above.)
+        await conditionalUpdate(
+          client, ownerId, "publishing_newsletter_deliveries", delivery.id,
+          {
+            status: "suppressed", detail: blockBeforeClaim,
+            updated_at: clock().toISOString(),
+          },
+          (query) => query.in("status", ["queued", "failed"])
+            .eq("attempts", delivery.attempts || 0)
+            .or(`claim_token.is.null,claim_expires_at.lt.${rowAtSeconds()}`));
+      }
       continue;
     }
 
@@ -450,7 +493,20 @@ export async function dispatchNewsletterSend({
     const block = memberEmailBlock(member)
       || staleRecipientRefusal(claimed, member);
     if (block) {
-      await writeOutcome({ status: "suppressed", detail: block });
+      if (claimed.status === "unknown") {
+        // #955: same preservation after the claim -- zero provider
+        // calls, unknown stays the delivery outcome, the separate
+        // no-further-attempt reason is recorded, and writeOutcome
+        // releases only this dispatcher's current claim token.
+        await writeOutcome({
+          status: "unknown",
+          detail: unknownNoFurtherAttemptDetail(block),
+          no_further_attempt_reason: block,
+          no_further_attempt_at: clock().toISOString(),
+        });
+      } else {
+        await writeOutcome({ status: "suppressed", detail: block });
+      }
       continue;
     }
     const livePostNow = await loadOne(
@@ -578,17 +634,22 @@ export async function dispatchNewsletterSend({
   const counts = deliveryCounts(deliveries);
   const stillQueued = counts.queued;
   // Unknown rows are unresolved work, not completion: the send stays
-  // queued while any delivery is unknown under the attempt cap (an
-  // idempotent retry after claim expiry resolves it). Terminal
-  // unknowns at the cap are reported honestly in the message.
-  const retryableUnknown = deliveries.some((row) => row.status === "unknown"
-    && (row.attempts || 0) < MAX_NEWSLETTER_ATTEMPTS);
+  // queued while any delivery is unknown under the attempt cap and
+  // not closed (an idempotent retry after claim expiry resolves it).
+  // Terminal unknowns -- at the cap, or closed to further attempts
+  // because the recipient became ineligible after a possible
+  // acceptance (#955) -- end the dispatch but are reported honestly
+  // in the totals and wording, never as suppressed or clean.
+  const retryableUnknown = deliveries.some(isRetryableUnknownDelivery);
   const message = `Sent ${counts.delivered} of ${counts.total} `
     + `(${counts.suppressed} suppressed, ${counts.failed} failed`
     + `${counts.unknown ? `, ${counts.unknown} unknown` : ""}`
     + `${stillQueued ? `, ${stillQueued} still queued` : ""})`
     + `${unknownOutcomes
       ? `. ${unknownOutcomes} outcome${unknownOutcomes === 1 ? " is" : "s are"} unknown — the provider may have accepted ${unknownOutcomes === 1 ? "it" : "them"}; ${retryableUnknown ? "retried safely with the same idempotency id after the claim expires" : "check with the provider before resending"}`
+      : ""}`
+    + `${counts.unknownClosed
+      ? `. ${counts.unknownClosed} outcome${counts.unknownClosed === 1 ? " remains" : "s remain"} unknown with no further attempt — the provider may have accepted ${counts.unknownClosed === 1 ? "it" : "them"} before the recipient opted out or changed address; check with the provider before resending`
       : ""}.`;
   await updateRow(client, ownerId, "publishing_newsletter_sends", sendId, {
     status: (stillQueued || retryableUnknown) ? "queued" : "completed",

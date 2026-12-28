@@ -2,7 +2,9 @@ import { describe, expect, it } from "vitest";
 import {
   BUILT_IN_NEWSLETTER_TEMPLATE, PHYSICAL_ADDRESS_PLACEHOLDER,
   canRetryDelivery, deliveryCounts, ensureNewsletterFooter,
-  isDeliveryClaimed, staleRecipientRefusal,
+  isDeliveryClaimed, isRetryableUnknownDelivery,
+  isUnknownNoFurtherAttempt, staleRecipientRefusal,
+  unknownNoFurtherAttemptDetail,
   isNewsletterEmailGateEnabled, memberEmailBlock,
   newsletterDispatchRefusal, newsletterPostRefusal,
   renderNewsletterEmail, resolveNewsletterTemplate, selectRecipients,
@@ -143,9 +145,15 @@ describe("delivery counts + retry bound", () => {
       { status: "queued" }, { status: "delivered" },
       { status: "failed" }, { status: "suppressed" }, { status: "queued" },
     ])).toEqual({
-      total: 5, queued: 2, delivered: 1, failed: 1, suppressed: 1, unknown: 0,
+      total: 5, queued: 2, delivered: 1, failed: 1, suppressed: 1,
+      unknown: 0, unknownClosed: 0,
     });
     expect(deliveryCounts([{ status: "unknown" }]).unknown).toBe(1);
+    // #955: a closed unknown counts inside unknown, never suppressed.
+    expect(deliveryCounts([
+      { status: "unknown", no_further_attempt_reason: "Unsubscribed" },
+      { status: "unknown" },
+    ])).toMatchObject({ unknown: 2, unknownClosed: 1, suppressed: 0 });
   });
   it("retry stops at 3 attempts and never retries delivered/suppressed", () => {
     expect(canRetryDelivery({ status: "failed", attempts: 2 })).toBe(true);
@@ -155,6 +163,33 @@ describe("delivery counts + retry bound", () => {
     // the cap once unclaimed; at the cap it stays unknown.
     expect(canRetryDelivery({ status: "unknown", attempts: 1 })).toBe(true);
     expect(canRetryDelivery({ status: "unknown", attempts: 3 })).toBe(false);
+    // #955: a closed unknown is terminal even under the cap.
+    const closed = {
+      status: "unknown", attempts: 1,
+      no_further_attempt_reason: "Unsubscribed — not emailed.",
+      no_further_attempt_at: "2026-12-28T13:00:00Z",
+    };
+    expect(canRetryDelivery(closed)).toBe(false);
+    expect(isUnknownNoFurtherAttempt(closed)).toBe(true);
+    expect(isRetryableUnknownDelivery(closed)).toBe(false);
+    expect(isRetryableUnknownDelivery({ status: "unknown", attempts: 1 }))
+      .toBe(true);
+    expect(isRetryableUnknownDelivery({ status: "unknown", attempts: 3 }))
+      .toBe(false);
+    // Truthful wording: unresolved acceptance, no "not emailed" claim.
+    for (const reason of [
+      "Unsubscribed — not emailed.",
+      "Suppressed: bounced — not emailed.",
+      "Email address changed since this send was queued — not emailed "
+        + "at the old address. Queue a new send to reach the current address.",
+    ]) {
+      const detail = unknownNoFurtherAttemptDetail(reason);
+      expect(detail).toMatch(/Outcome unknown/);
+      expect(detail).toMatch(/No further attempt will be made/);
+      expect(detail).not.toMatch(/not emailed/i);
+    }
+    expect(unknownNoFurtherAttemptDetail("Unsubscribed — not emailed."))
+      .toMatch(/\(Unsubscribed\)/);
     expect(canRetryDelivery({ status: "delivered", attempts: 1 })).toBe(false);
     expect(canRetryDelivery({ status: "suppressed", attempts: 0 })).toBe(false);
   });

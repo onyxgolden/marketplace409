@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { createAuthenticatedForgeApplication } from "@/lib/supabase/createAuthenticatedForgeApplication";
 import {
-  canRetryDelivery, isDeliveryClaimed,
+  canRetryDelivery, isDeliveryClaimed, isUnknownNoFurtherAttempt,
 } from "@/domains/publishing/newsletter";
 import { dispatchNewsletterSend } from "@/application/publishing/newsletterSend";
 import {
@@ -38,9 +38,13 @@ export async function POST(request, { params }) {
             ? "That email was already delivered."
             : delivery.status === "suppressed"
               ? "That member is suppressed or unsubscribed — the email will not be sent."
-              : delivery.status === "unknown"
-                ? "That email's outcome is unknown after 3 attempts — the provider may have accepted it. Check with the provider before resending."
-                : "That email already failed 3 times — no more retries.",
+              : isUnknownNoFurtherAttempt(delivery)
+                // #955: unresolved acceptance, closed to retries --
+                // never claim it was not emailed.
+                ? "That email's outcome is unknown and no further attempt will be made — the provider may have accepted it before the recipient opted out or changed address. Check with the provider before resending."
+                : delivery.status === "unknown"
+                  ? "That email's outcome is unknown after 3 attempts — the provider may have accepted it. Check with the provider before resending."
+                  : "That email already failed 3 times — no more retries.",
       }, { status: 409 });
     }
     const result = await dispatchNewsletterSend({

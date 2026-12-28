@@ -112,7 +112,7 @@ function makeClient(seed = {}, options = {}) {
     };
     return builder;
   }
-  // Faithful fake of the #938 claim RPCs: single-statement semantics,
+  // Faithful fake of the #938 claim RPCs (+ #955 closed-unknown guard): single-statement semantics,
   // lease computed from the DATABASE clock (options.dbNow) at the
   // per-row claim/renew/handoff instant, never dispatch start.
   const rpcCalls = [];
@@ -128,6 +128,7 @@ function makeClient(seed = {}, options = {}) {
       if (["queued", "failed", "unknown"].includes(row.status)
         && (row.attempts || 0) === args.p_expected_attempts
         && (row.attempts || 0) < 3
+        && !row.no_further_attempt_reason
         && (!row.claim_token
           || new Date(row.claim_expires_at).getTime() <= nowMs)) {
         Object.assign(row, {
@@ -147,6 +148,7 @@ function makeClient(seed = {}, options = {}) {
         && new Date(row.claim_expires_at).getTime() > nowMs
         && ["queued", "failed", "unknown"].includes(row.status)
         && (row.attempts || 0) < 3
+        && !row.no_further_attempt_reason
         && row.provider_handoff_token !== args.p_claim_token) {
         Object.assign(row, {
           status: "unknown", attempts: (row.attempts || 0) + 1,
@@ -722,5 +724,198 @@ describe("shipped dispatcher closes the #938 hazard", () => {
     const renewals = client.rpcCalls.filter(
       (call) => call.name === "publishing_newsletter_renew_delivery_claim");
     expect(renewals.length).toBeGreaterThan(0);
+  });
+});
+
+// ---- #955 fix-forward hazard (Dec 28 post-merge re-review) -------------
+//
+// Hazard G: an expired unknown under the cap is retryable; the
+// pre-claim (and post-claim) eligibility refusal overwrote it as
+// "suppressed -- not emailed". If the provider accepted the first
+// email but the ack was lost, and the recipient then unsubscribed or
+// changed address, that relabel drops the unresolved acceptance from
+// the totals and can mark the send complete-clean. The shipped
+// dispatcher must make zero further provider calls while KEEPING
+// unknown as the delivery outcome, recording a separate
+// no-further-attempt reason, releasing only the current/expired
+// claim, and wording the terminal totals honestly.
+
+describe("negative control: #955 unknown-overwritten-as-suppressed hazard", () => {
+  it("hazard G: naive refusal relabels a possible acceptance as not emailed", () => {
+    const accepted = new Map([["d1", "msg-accepted"]]); // ack was lost
+    const row = { id: "d1", status: "unknown", attempts: 1 };
+    // Naive next pass: recipient unsubscribed, so suppress the row.
+    row.status = "suppressed";
+    row.detail = "Unsubscribed — not emailed.";
+    expect(accepted.has(row.id)).toBe(true); // provider DID accept it
+    expect(row.status).toBe("suppressed"); // ...but the log denies it
+  });
+});
+
+describe("shipped dispatcher closes the #955 hazard", () => {
+  const GATE_ON = { FORGE_PUBLISHING_EMAIL_ENABLED: "true" };
+  const SETTINGS = [{
+    owner_id: OWNER, provider: "resend", sender_name: "FORGE",
+    sender_email: "news@example.com", status: "active",
+  }];
+
+  // Provider double: accepts (records the message id) then loses the
+  // acknowledgement, so the first dispatch leaves the row unknown.
+  function acceptingLostAckProvider() {
+    const accepted = new Map();
+    const provider = {
+      accepted,
+      send: vi.fn(async (message) => {
+        if (!accepted.has(message.id)) {
+          accepted.set(message.id, "msg-accepted");
+          throw new Error("connection lost after acceptance");
+        }
+        return { messageId: accepted.get(message.id) };
+      }),
+    };
+    return provider;
+  }
+
+  async function unknownAfterLostAck(options = {}) {
+    const members = [member("a")];
+    const client = makeClient({
+      publishing_posts: [POST], publishing_members: members,
+      rental_email_settings: SETTINGS,
+    }, options);
+    const { send } = await queuedSend(client, members);
+    const provider = acceptingLostAckProvider();
+    const first = await dispatchNewsletterSend({
+      client, ownerId: OWNER, sendId: send.id, provider, env: GATE_ON,
+    });
+    const row = client.state.publishing_newsletter_deliveries[0];
+    expect(first.counts).toMatchObject({ unknown: 1, suppressed: 0 });
+    expect(row).toMatchObject({ status: "unknown", attempts: 1 });
+    expect(row.provider_handoff_at).toBeTruthy();
+    expect(row.provider_handoff_token).toBeTruthy();
+    // Lease expires: the unknown is now retryable under the cap.
+    row.claim_expires_at = new Date(Date.now() - 1000).toISOString();
+    return { client, send, provider, row };
+  }
+
+  it.each([
+    ["unsubscribes", (m) => { m.unsubscribed_at = "2026-12-28T13:00:00Z"; },
+      /Unsubscribed/],
+    ["is suppressed", (m) => {
+      m.suppressed_at = "2026-12-28T13:00:00Z";
+      m.suppression_reason = "complained";
+    }, /Suppressed: complained/],
+    ["changes address", (m) => { m.email = "a-new@example.com"; },
+      /address changed/i],
+  ])("acceptance + lost ack, recipient %s BEFORE claim: zero second calls, unknown retained",
+    async (_label, mutate, reasonPattern) => {
+      const { client, send, provider, row } = await unknownAfterLostAck();
+      mutate(client.state.publishing_members[0]);
+      const handoffAt = row.provider_handoff_at;
+      const handoffToken = row.provider_handoff_token;
+
+      const second = await dispatchNewsletterSend({
+        client, ownerId: OWNER, sendId: send.id, provider, env: GATE_ON,
+      });
+      // Zero second provider calls; the one acceptance stands.
+      expect(provider.send).toHaveBeenCalledTimes(1);
+      expect(provider.accepted.size).toBe(1);
+      expect(second.providerCalls).toBe(0);
+      // Unknown retained as the delivery outcome, separate reason
+      // recorded, expired claim released, handoff history intact.
+      expect(row.status).toBe("unknown");
+      expect(row.attempts).toBe(1);
+      expect(row.no_further_attempt_reason).toMatch(reasonPattern);
+      expect(row.no_further_attempt_at).toBeTruthy();
+      expect(row.detail).toMatch(/Outcome unknown/);
+      expect(row.detail).toMatch(/No further attempt will be made/);
+      expect(row.detail).not.toMatch(/not emailed/i);
+      expect(row.claim_token).toBeNull();
+      expect(row.claimed_at).toBeNull();
+      expect(row.claim_expires_at).toBeNull();
+      expect(row.provider_handoff_at).toBe(handoffAt);
+      expect(row.provider_handoff_token).toBe(handoffToken);
+      // Truthful totals + terminal wording, not complete-clean.
+      expect(second.counts).toMatchObject({
+        total: 1, delivered: 0, suppressed: 0, unknown: 1, unknownClosed: 1,
+      });
+      expect(second.message).toMatch(/1 unknown/);
+      expect(second.message).toMatch(/remains unknown with no further attempt/);
+      const sendRow = client.state.publishing_newsletter_sends[0];
+      expect(sendRow.status).toBe("completed");
+      expect(sendRow.detail).toMatch(/remains unknown with no further attempt/);
+      // Terminal: a further dispatch (and a direct claim) cannot
+      // resurrect it, and its wording stays unresolved.
+      const claim = await client.rpc(
+        "publishing_newsletter_claim_delivery", {
+          p_owner_id: OWNER, p_delivery_id: row.id,
+          p_expected_attempts: 1, p_claim_token: "late-claimant",
+        });
+      expect(claim.data).toHaveLength(0);
+      const third = await dispatchNewsletterSend({
+        client, ownerId: OWNER, sendId: send.id, provider, env: GATE_ON,
+      });
+      expect(provider.send).toHaveBeenCalledTimes(1);
+      expect(third.providerCalls).toBe(0);
+      expect(third.message).toMatch(/remains unknown/);
+      expect(third.counts).toMatchObject({ unknown: 1, unknownClosed: 1 });
+      expect(row.status).toBe("unknown");
+    });
+
+  it.each([
+    ["unsubscribes", (m) => { m.unsubscribed_at = "2026-12-28T13:00:00Z"; },
+      /Unsubscribed/],
+    ["changes address", (m) => { m.email = "a-new@example.com"; },
+      /address changed/i],
+  ])("acceptance + lost ack, recipient %s AFTER claim: zero second calls, unknown retained, only current claim released",
+    async (_label, mutate, reasonPattern) => {
+      let mutateOnClaim = false;
+      const { client, send, provider, row } = await unknownAfterLostAck({
+        afterRpc: (name, _args, state) => {
+          if (mutateOnClaim
+            && name === "publishing_newsletter_claim_delivery") {
+            // Eligibility flips between the pre-claim read (eligible)
+            // and the post-claim re-read (refused).
+            mutate(state.publishing_members[0]);
+          }
+        },
+      });
+      mutateOnClaim = true;
+      const handoffToken = row.provider_handoff_token;
+
+      const second = await dispatchNewsletterSend({
+        client, ownerId: OWNER, sendId: send.id, provider, env: GATE_ON,
+      });
+      expect(provider.send).toHaveBeenCalledTimes(1);
+      expect(provider.accepted.size).toBe(1);
+      expect(second.providerCalls).toBe(0);
+      expect(row.status).toBe("unknown");
+      expect(row.attempts).toBe(1); // refusal counted no attempt
+      expect(row.no_further_attempt_reason).toMatch(reasonPattern);
+      expect(row.no_further_attempt_at).toBeTruthy();
+      expect(row.detail).toMatch(/Outcome unknown/);
+      expect(row.detail).not.toMatch(/not emailed/i);
+      // Only this dispatcher's current claim was released.
+      expect(row.claim_token).toBeNull();
+      expect(row.claimed_at).toBeNull();
+      expect(row.claim_expires_at).toBeNull();
+      expect(row.provider_handoff_token).toBe(handoffToken);
+      expect(second.counts).toMatchObject({
+        total: 1, suppressed: 0, unknown: 1, unknownClosed: 1,
+      });
+      expect(second.message).toMatch(/remains unknown with no further attempt/);
+      const sendRow = client.state.publishing_newsletter_sends[0];
+      expect(sendRow.detail).toMatch(/remains unknown with no further attempt/);
+    });
+
+  it("still-eligible unknown retry is unaffected: idempotent re-present resolves it", async () => {
+    const { client, send, provider, row } = await unknownAfterLostAck();
+    const retry = await dispatchNewsletterSend({
+      client, ownerId: OWNER, sendId: send.id, provider, env: GATE_ON,
+    });
+    expect(provider.send).toHaveBeenCalledTimes(2);
+    expect(provider.accepted.size).toBe(1);
+    expect(retry.counts).toMatchObject({ delivered: 1, unknown: 0 });
+    expect(row).toMatchObject({ status: "delivered", attempts: 2 });
+    expect(row.no_further_attempt_reason).toBeFalsy();
   });
 });
