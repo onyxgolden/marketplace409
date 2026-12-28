@@ -21,7 +21,7 @@ const OWNER = "11111111-1111-4111-8111-111111111111";
 const OTHER = "22222222-2222-4222-8222-222222222222";
 const SLICE1 = "20261227010000_forge_timekeeper_slice1.sql";
 const FIX919 = "20261228120000_forge_timekeeper_payroll_integrity.sql";
-const FIX940 = "20261228210000_forge_timekeeper_stale_split_export_fix940.sql";
+const FIX940 = "20261228212000_forge_timekeeper_stale_split_export_fix940.sql";
 
 const PREREQ_SQL = `
   create role anon nologin;
