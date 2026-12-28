@@ -89,11 +89,11 @@ describe(
           );
 
         expect(markup).toContain(
-          "FORGE Workspace",
+          "FORGE",
         );
 
         expect(markup).toContain(
-          "Choose an application",
+          "Forge applications",
         );
 
         expect(markup).toContain(

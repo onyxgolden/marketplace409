@@ -2,7 +2,6 @@ import { WorkspaceRegistry } from "./WorkspaceRegistry.js";
 
 import {
   FinancialWorkspaceModule,
-  ForgeOperatingSystemWorkspaceModule,
   HealthWorkspaceModule,
   PropertyPortfolioWorkspaceModule,
   TransactionReviewWorkspaceModule,
@@ -27,9 +26,10 @@ export function createWorkspaceRegistry() {
     PropertyPortfolioWorkspaceModule,
   );
 
-  registry.register(
-    ForgeOperatingSystemWorkspaceModule,
-  );
+  // FORGE OS intentionally not registered: its tile had no href, so the
+  // chooser showed a blank dead-end card (Jason, Dec 27 2026). Runtime
+  // diagnostics live in the Read Model Diagnostic Layer below the chooser
+  // and in Dev (/forge/developer, programmer-gated).
 
   return registry;
 }

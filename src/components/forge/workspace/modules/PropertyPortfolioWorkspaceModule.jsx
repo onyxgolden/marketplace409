@@ -9,7 +9,7 @@ function renderPropertyPortfolioWorkspaceTile({
     <ForgeWorkspaceTile
       eyebrow="Property Application"
       title="Property Portfolio"
-      detail="Owner-scoped portfolio value and property operations represented by current holdings."
+      detail="The holdings themselves: each property, its value, condition, and operations."
       href="/forge/property"
       actionLabel="Open property application"
       status="Owner scoped"

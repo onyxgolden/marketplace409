@@ -36,7 +36,7 @@ function renderFinancialWorkspaceTile({
     <ForgeWorkspaceTile
       eyebrow="Financial Application"
       title="Financial Position"
-      detail="Executive financial intelligence, portfolio position, risk, and recommended actions."
+      detail="Money position: accounts, net worth, cash flow, and risk. Property values count here; the holdings themselves live in Property Portfolio."
       href="/forge/financial"
       actionLabel="Open financial workspace"
       status={presentation.health.label}
