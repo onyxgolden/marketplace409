@@ -33,11 +33,17 @@ function mockDb(chains = [], rpcResults = []) {
 }
 
 function chain(result = { data: null, error: null }) {
+  // Paginated reads (#908) prove completeness against the exact count; a
+  // queued array result is the whole set unless a count is given explicitly.
+  const withCount = Array.isArray(result.data) && result.count === undefined
+    ? { ...result, count: result.data.length }
+    : result;
   const node = {
     select: vi.fn(() => node), eq: vi.fn(() => node), order: vi.fn(() => node),
     in: vi.fn(() => node), delete: vi.fn(() => node), upsert: vi.fn(() => node),
-    single: vi.fn(async () => result), maybeSingle: vi.fn(async () => result),
-    then: (resolve) => resolve(result),
+    range: vi.fn(() => node),
+    single: vi.fn(async () => withCount), maybeSingle: vi.fn(async () => withCount),
+    then: (resolve) => resolve(withCount),
   };
   return node;
 }
@@ -106,11 +112,11 @@ describe("getProjectCostReadThrough", () => {
     // pkg_mep: $1,000.00 current estimate + one $500.00 approved change order -> 150000.
     const db = mockDb(
       [
-        chain({ data: assignmentsRows, error: null }), // listProjectAssignments
+        chain({ data: assignmentsRows, error: null }), // listProjectAssignments (discovery)
+        chain({ data: assignmentsRows, error: null }), // allocation domain: all links for these packages (#896/#908)
         chain({ data: titleRows, error: null }), // package titles
         chain({ data: { id: "pkg_struct", status: "in_progress" }, error: null }), // requirePackage(pkg_struct)
         chain({ data: { id: "pkg_mep", status: "in_progress" }, error: null }), // requirePackage(pkg_mep)
-        chain({ data: assignmentsRows, error: null }), // allocation domain: all links for these packages (#896)
       ],
       [
         { data: estimateSnapshot({ currentCents: 250001, approvedChangeOrderCents: null }), error: null },
@@ -158,9 +164,9 @@ describe("getProjectCostReadThrough", () => {
     const db = mockDb(
       [
         chain({ data: [{ id: "a1", block_id: "blk_1", work_package_id: "pkg_struct", created_at: "t0", updated_at: "t0" }], error: null }),
+        chain({ data: [{ id: "a1", block_id: "blk_1", work_package_id: "pkg_struct", created_at: "t0", updated_at: "t0" }], error: null }), // allocation domain (#896/#908)
         chain({ data: [{ id: "pkg_struct", title: "Structural Package" }], error: null }),
         chain({ data: { id: "pkg_struct", status: "draft" }, error: null }),
-        chain({ data: [{ id: "a1", block_id: "blk_1", work_package_id: "pkg_struct", created_at: "t0", updated_at: "t0" }], error: null }), // allocation domain (#896)
       ],
       [{ data: estimateSnapshot({ currentCents: null, approvedChangeOrderCents: null }), error: null }],
     );
@@ -239,22 +245,44 @@ describe("cross-project package allocation (#896 fix-forward)", () => {
   // getProjectCostReadThrough calls below see exactly what production queries
   // would return for each project. Package total comes from the REAL
   // getChangeOrderSummary over the rpc snapshot ($100.01 control estimate).
-  function filteringDb({ assignments, packages, snapshotCents }) {
+  // It also models the capped PostgREST response behind #908: no response ever
+  // carries more than SERVER_ROW_CAP rows, range() windows are honored, and
+  // count:"exact" reports the full filtered total before windowing/capping.
+  const SERVER_ROW_CAP = 1000;
+  function filteringDb({ assignments, packages, snapshotCents, ignoreRange = false, onAssignmentsQuery = null }) {
     const tables = {
       schedule_work_package_assignments: assignments,
       forge_work_packages: packages,
     };
+    let assignmentsQueries = 0;
     return {
       from(table) {
-        let rows = [...(tables[table] ?? [])];
+        let rows = (tables[table] ?? []).map((row) => ({ ...row }));
+        let wantCount = false;
+        let window = null;
         const node = {
-          select: () => node,
-          order: () => node,
+          select: (_cols, opts) => { wantCount = opts?.count === "exact"; return node; },
+          order: (col, opts) => {
+            const dir = opts?.ascending === false ? -1 : 1;
+            rows = [...rows].sort((a, b) => (a[col] < b[col] ? -1 : a[col] > b[col] ? 1 : 0) * dir);
+            return node;
+          },
+          range: (from, to) => { if (!ignoreRange) window = [from, to]; return node; },
           eq: (col, val) => { rows = rows.filter((r) => r[col] === val); return node; },
           in: (col, vals) => { rows = rows.filter((r) => vals.includes(r[col])); return node; },
           maybeSingle: async () => ({ data: rows[0] ?? null, error: null }),
           single: async () => ({ data: rows[0] ?? null, error: null }),
-          then: (resolve) => resolve({ data: rows, error: null }),
+          then: (resolve) => {
+            const total = rows.length;
+            let page = window ? rows.slice(window[0], window[1] + 1) : rows;
+            page = page.slice(0, SERVER_ROW_CAP);
+            const result = { data: page, error: null, ...(wantCount ? { count: total } : {}) };
+            if (table === "schedule_work_package_assignments") {
+              assignmentsQueries += 1;
+              onAssignmentsQuery?.(assignmentsQueries);
+            }
+            return resolve(result);
+          },
         };
         return node;
       },
@@ -313,5 +341,75 @@ describe("cross-project package allocation (#896 fix-forward)", () => {
     expect(project.result.monthlyCurve).toEqual([]);
     expect(project.result.unphasedCents).toBe(10001);
     expect(project.result.incomplete).toBe(false);
+  });
+
+  // #908: the allocation denominator must be complete past the PostgREST row
+  // cap. 1,001 owner links share one package (1 in this project, 1,000 in
+  // other schedules) plus cross-owner links to the same package that must
+  // never enter the split. $1,001.00 / 1,001 links = exactly 100 cents each;
+  // a silently capped 1,000-row denominator would hand this project 101.
+  it("paginates past the 1,000-row cap: 1,001 cross-project links split exactly, cross-owner excluded", async () => {
+    const assignments = [
+      { id: "a_0000", owner_id: OWNER, block_id: "blk_a0000", work_package_id: "pkg_shared", created_at: "t0", updated_at: "t0" },
+      ...Array.from({ length: 1000 }, (_, i) => ({
+        id: `a_${String(i + 1).padStart(4, "0")}`, owner_id: OWNER,
+        block_id: `blk_b${String(i).padStart(4, "0")}`, work_package_id: "pkg_shared",
+        created_at: "t0", updated_at: "t0",
+      })),
+      ...Array.from({ length: 5 }, (_, i) => ({
+        id: `a_x${i}`, owner_id: "owner_2", block_id: `blk_x${i}`,
+        work_package_id: "pkg_shared", created_at: "t0", updated_at: "t0",
+      })),
+    ];
+    const db = filteringDb({ assignments, packages: SHARED_PACKAGES, snapshotCents: 100100 });
+    const project = await getProjectCostReadThrough(db, {
+      ownerId: OWNER, blocks: projectBlocks("blk_a0000"), wbsNodes: [],
+    });
+    expect(project.result.projectTotalCents).toBe(100);
+    const allocation = project.result.packageAllocations.find((row) => row.workPackageId === "pkg_shared");
+    expect(allocation.linkedBlockCount).toBe(1001);
+    expect(allocation.thisProjectCents).toBe(100);
+    expect(allocation.outsideProjectCents).toBe(100000);
+    expect(project.result.incomplete).toBe(false);
+  });
+
+  // #908 explicit incomplete failure: if the server cannot prove the read is
+  // complete (here range() is ignored, so page 2 repeats page 1 while the
+  // exact count says 1,001), the service must throw, never compute a total
+  // from a truncated denominator.
+  it("throws an explicit incomplete-read error instead of overallocating when pages cannot prove completeness", async () => {
+    const assignments = Array.from({ length: 1001 }, (_, i) => ({
+      id: `a_${String(i).padStart(4, "0")}`, owner_id: OWNER,
+      block_id: i === 0 ? "blk_a0000" : `blk_b${String(i).padStart(4, "0")}`,
+      work_package_id: "pkg_shared", created_at: "t0", updated_at: "t0",
+    }));
+    const db = filteringDb({
+      assignments, packages: SHARED_PACKAGES, snapshotCents: 100100, ignoreRange: true,
+    });
+    await expect(getProjectCostReadThrough(db, {
+      ownerId: OWNER, blocks: projectBlocks("blk_a0000"), wbsNodes: [],
+    })).rejects.toMatchObject({ code: "COST_READTHROUGH_INCOMPLETE" });
+  });
+
+  // #908 concurrent mismatch: the project link is reassigned to another
+  // package between the discovery read and the owner-wide allocation read.
+  // Numerator and denominator no longer describe the same observation, so
+  // the service must fail explicitly rather than split mismatched reads.
+  it("throws an explicit incomplete-read error when a link changes between the two reads", async () => {
+    const assignments = [
+      { id: "a_a", owner_id: OWNER, block_id: "blk_a1", work_package_id: "pkg_shared", created_at: "t0", updated_at: "t0" },
+      { id: "a_b", owner_id: OWNER, block_id: "blk_b1", work_package_id: "pkg_shared", created_at: "t0", updated_at: "t0" },
+    ];
+    const db = filteringDb({
+      assignments, packages: SHARED_PACKAGES, snapshotCents: 10001,
+      onAssignmentsQuery: (n) => {
+        // Query 1 is the project discovery read; mutate before the
+        // owner-wide allocation read observes the table.
+        if (n === 1) assignments[0].work_package_id = "pkg_other";
+      },
+    });
+    await expect(getProjectCostReadThrough(db, {
+      ownerId: OWNER, blocks: projectBlocks("blk_a1"), wbsNodes: [],
+    })).rejects.toMatchObject({ code: "COST_READTHROUGH_INCOMPLETE" });
   });
 });
