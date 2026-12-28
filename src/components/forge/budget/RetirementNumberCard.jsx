@@ -8,6 +8,7 @@ import deriveRetirementMilestones from "@/domains/retirement/deriveRetirementMil
 import shillerAnnual from "@/domains/retirement/shillerAnnual.json";
 import { ALLOCATION_PROFILES, allocationProfileById } from "@/domains/retirement/allocationProfiles";
 import RetirementTimelineChart from "@/components/forge/budget/RetirementTimelineChart";
+import IrmaaPlannerSection from "@/components/forge/budget/IrmaaPlannerSection";
 
 const STORAGE_KEY = "forge:retirement-card:v1";
 
@@ -762,6 +763,9 @@ export default function RetirementNumberCard({ budgetMonthlyExpenses }) {
           </div>
         ) : null}
       </div>
+
+      {/* Medicare / IRMAA timing (Slice D) */}
+      <IrmaaPlannerSection />
 
       {/* Sequencing checklist */}
       <div className="mt-5">
