@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { isMissingTableError } from "@/lib/supabase/isMissingTableError";
 
 // Shared plumbing for FORGE Notifications routes (slice 1): not-applied
 // handling and subscriber lookup. Owner-scoped by RLS
@@ -18,8 +19,15 @@ export function notAppliedResponse() {
   );
 }
 
+// Migration not applied yet -> plain-words 503, never a 500. PostgREST
+// reports missing table/column through its schema cache (PGRST205/
+// PGRST204), not the Postgres 42P01/42703 codes -- checking only the
+// Postgres codes reproduced the Dec 25 CRM/Cost 500 here (#899
+// fix-forward; same shape as Timekeeper/Publishing). Both families
+// count; real failures (permission, constraint, auth) still 500.
 export function isMissing(error) {
-  return error && (error.code === MISSING_TABLE || error.code === MISSING_COLUMN);
+  return isMissingTableError(error)
+    || (Boolean(error) && (error.code === MISSING_COLUMN || error.code === "PGRST204"));
 }
 
 // Slice 2 email gate: sending stays off until Jason flips this after

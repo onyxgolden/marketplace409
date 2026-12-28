@@ -76,12 +76,21 @@ function slice2MigrationSql() {
   );
 }
 
+function atomicMigrationSql() {
+  return readFileSync(
+    join(HERE, "..", "..", "..", "supabase", "migrations",
+      "20261228110000_forge_notifications_atomic_delivery.sql"),
+    "utf8",
+  );
+}
+
 let db;
 beforeEach(async () => {
   db = new PGlite();
   await db.exec(PREREQ_SQL);
   await db.exec(migrationSql());
   await db.exec(slice2MigrationSql());
+  await db.exec(atomicMigrationSql());
 }, 60000);
 afterEach(async () => {
   await db.close();
@@ -326,5 +335,170 @@ describe("notifications inbox migration", () => {
     } finally {
       await db.exec("reset role;");
     }
+  });
+});
+
+describe("atomic payment_failed delivery plan (#899 fix-forward)", () => {
+  async function asService(sql) {
+    await db.exec("set role service_role;");
+    try {
+      return await db.query(sql);
+    } finally {
+      await db.exec("reset role;");
+    }
+  }
+  const queueSql = (owner, subscriberId, dedupeKey) =>
+    `select queue_payment_failed_notification(
+       '${owner}', '${subscriberId}', '${dedupeKey}',
+       'Payment failed: $1600.00', 'A $1600.00 payment failed.',
+       '/forge/rental', '2026-12-28T16:00:00Z'::timestamptz) as result`;
+  const seedOwnerSubscriber = async () => {
+    await asUser(OWNER_A, insertSubscriber(OWNER_A, "sub_a", "Jason", "owner"));
+  };
+
+  it60("one call creates notification + in_app/email deliveries atomically", async () => {
+    await seedOwnerSubscriber();
+    const { rows } = await asService(
+      queueSql(OWNER_A, "sub_a", "payment_failed:evt_1:sub_a"));
+    const result = rows[0].result;
+    expect(result.created).toBe(true);
+    expect(result.repaired).toBe(false);
+    expect(result.deliveries.map((row) => [row.channel, row.status]))
+      .toEqual([["in_app", "delivered"], ["email", "queued"]]);
+    const counts = await asUser(OWNER_A,
+      `select (select count(*)::int from notifications) as n,
+              (select count(*)::int from notification_deliveries) as d`);
+    expect(counts.rows).toEqual([{ n: 1, d: 2 }]);
+  });
+
+  it60("replay of a complete plan creates nothing and reports not-created", async () => {
+    await seedOwnerSubscriber();
+    await asService(queueSql(OWNER_A, "sub_a", "payment_failed:evt_1:sub_a"));
+    const { rows } = await asService(
+      queueSql(OWNER_A, "sub_a", "payment_failed:evt_1:sub_a"));
+    expect(rows[0].result.created).toBe(false);
+    expect(rows[0].result.repaired).toBe(false);
+    expect(rows[0].result.deliveries).toHaveLength(2);
+    const counts = await asUser(OWNER_A,
+      `select (select count(*)::int from notifications) as n,
+              (select count(*)::int from notification_deliveries) as d`);
+    expect(counts.rows).toEqual([{ n: 1, d: 2 }]);
+  });
+
+  it60("legacy partial plan (notification, no deliveries) is repaired by exact event+subscriber", async () => {
+    await seedOwnerSubscriber();
+    // The pre-fix failure shape: dedupe row landed, deliveries never did.
+    await asUser(OWNER_A,
+      `insert into notifications (owner_id, id, subscriber_id, category, title, dedupe_key)
+       values ('${OWNER_A}', 'n_legacy', 'sub_a', 'payment_failed',
+               'Payment failed: $1600.00', 'payment_failed:evt_old:sub_a')`);
+    const { rows } = await asService(
+      queueSql(OWNER_A, "sub_a", "payment_failed:evt_old:sub_a"));
+    expect(rows[0].result).toMatchObject({
+      notification_id: "n_legacy", created: false, repaired: true,
+    });
+    expect(rows[0].result.deliveries.map((row) => [row.channel, row.status]))
+      .toEqual([["in_app", "delivered"], ["email", "queued"]]);
+  });
+
+  it60("preference opt-out suppresses email inside the same transaction; inbox still lands", async () => {
+    await seedOwnerSubscriber();
+    await asUser(OWNER_A,
+      insertPreference(OWNER_A, "pref_a", "sub_a", "payment_failed", "email", "false"));
+    const { rows } = await asService(
+      queueSql(OWNER_A, "sub_a", "payment_failed:evt_2:sub_a"));
+    const email = rows[0].result.deliveries.find((row) => row.channel === "email");
+    expect(email.status).toBe("suppressed");
+    expect(email.detail).toContain("Nothing was sent");
+    const inApp = rows[0].result.deliveries.find((row) => row.channel === "in_app");
+    expect(inApp.status).toBe("delivered");
+  });
+
+  it60("refuses non-owner, cross-owner, and dedupe-key/subscriber mismatch; writes nothing", async () => {
+    await seedOwnerSubscriber();
+    await asUser(OWNER_A, insertSubscriber(OWNER_A, "sub_t", "Sam", "tenant"));
+    await asUser(OWNER_B, insertSubscriber(OWNER_B, "sub_b", "Other", "owner"));
+    // Tenant-kind subscriber is not an owner recipient.
+    await expect(asService(
+      queueSql(OWNER_A, "sub_t", "payment_failed:evt_3:sub_t"))).rejects.toThrow();
+    // Another owner's subscriber id under this owner.
+    await expect(asService(
+      queueSql(OWNER_A, "sub_b", "payment_failed:evt_3:sub_b"))).rejects.toThrow();
+    // Dedupe key already bound to sub_a cannot be repaired as sub_b's.
+    await asService(queueSql(OWNER_A, "sub_a", "payment_failed:evt_4:sub_a"));
+    await asUser(OWNER_A, insertSubscriber(OWNER_A, "sub_c", "Brandy", "owner"));
+    await expect(asService(
+      queueSql(OWNER_A, "sub_c", "payment_failed:evt_4:sub_a"))).rejects.toThrow();
+    const counts = await asUser(OWNER_A,
+      `select (select count(*)::int from notifications) as n,
+              (select count(*)::int from notification_deliveries) as d`);
+    expect(counts.rows).toEqual([{ n: 1, d: 2 }]);
+  });
+
+  it60("unique channel index: a second delivery row for one channel is refused", async () => {
+    await seedOwnerSubscriber();
+    await asService(queueSql(OWNER_A, "sub_a", "payment_failed:evt_5:sub_a"));
+    const { rows } = await asUser(OWNER_A, "select id from notifications");
+    await expect(asUser(OWNER_A,
+      insertDelivery(OWNER_A, "d_dup", rows[0].id, "email", "queued")))
+      .rejects.toThrow();
+  });
+
+  it60("incomplete scan finds missing-plan and stale queued email, skips complete/fresh", async () => {
+    await seedOwnerSubscriber();
+    // Legacy partial: no deliveries at all.
+    await asUser(OWNER_A,
+      `insert into notifications (owner_id, id, subscriber_id, category, title, dedupe_key, created_at)
+       values ('${OWNER_A}', 'n_partial', 'sub_a', 'payment_failed', 'Payment failed',
+               'payment_failed:evt_partial:sub_a', '2026-12-28T10:00:00Z')`);
+    // Complete plan with stale queued-unattempted email.
+    await asService(queueSql(OWNER_A, "sub_a", "payment_failed:evt_stale:sub_a"));
+    await db.query(
+      `update notification_deliveries set created_at = '2026-12-28T10:00:00Z'
+       where channel = 'email'`);
+    // Complete plan, email already delivered: not incomplete.
+    await asService(queueSql(OWNER_A, "sub_a", "payment_failed:evt_done:sub_a"));
+    await db.query(
+      `update notification_deliveries
+       set status = 'delivered', attempts = 1, created_at = '2026-12-28T10:00:00Z'
+       where notification_id = (
+         select id from notifications
+         where dedupe_key = 'payment_failed:evt_done:sub_a')
+         and channel = 'email'`);
+    // Manual notification (no dedupe key) is never swept.
+    await asUser(OWNER_A, insertNotification(OWNER_A, "n_manual", "sub_a", "payment_failed"));
+
+    const { rows } = await asService(
+      `select list_incomplete_payment_failed_notifications(
+         100, '2026-12-28T15:45:00Z'::timestamptz) as result`);
+    const incomplete = rows[0].result;
+    expect(incomplete.map((row) => row.dedupe_key).sort()).toEqual([
+      "payment_failed:evt_partial:sub_a",
+      "payment_failed:evt_stale:sub_a",
+    ]);
+    const partial = incomplete.find(
+      (row) => row.dedupe_key === "payment_failed:evt_partial:sub_a");
+    expect(partial.missing_channels).toEqual(["in_app", "email"]);
+    const stale = incomplete.find(
+      (row) => row.dedupe_key === "payment_failed:evt_stale:sub_a");
+    expect(stale.missing_channels).toEqual([]);
+    expect(stale.email_queued_unattempted).toBe(true);
+  });
+
+  it60("execute is service_role only: authenticated and anon are refused", async () => {
+    await seedOwnerSubscriber();
+    await expect(asUser(OWNER_A,
+      queueSql(OWNER_A, "sub_a", "payment_failed:evt_6:sub_a"))).rejects.toThrow();
+    await db.exec("set role anon;");
+    try {
+      await expect(db.query(
+        "select list_incomplete_payment_failed_notifications(10, now())"))
+        .rejects.toThrow();
+    } finally {
+      await db.exec("reset role;");
+    }
+    const counts = await asUser(OWNER_A,
+      "select count(*)::int as n from notifications");
+    expect(counts.rows[0].n).toBe(0);
   });
 });

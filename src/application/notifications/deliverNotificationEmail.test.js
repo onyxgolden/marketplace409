@@ -1,6 +1,9 @@
 // Slice 2 email dispatch + payment_failed trigger, against an
-// in-memory table double that honors eq filters and the dedupe unique
-// index. Provider is a double -- no test sends to a real person.
+// in-memory table double that honors eq filters and the atomic
+// queue RPC contract (20261228110000: create-or-repair by exact
+// owner + dedupe_key, preferences planned in the same call; the SQL
+// itself is proven in notifications.migration.test.js). Provider is
+// a double -- no test sends to a real person.
 import { describe, expect, it, vi } from "vitest";
 import {
   attemptEmailDelivery,
@@ -61,7 +64,59 @@ function makeDb(seed = {}) {
     };
     return node;
   }
-  return { db: { from }, state };
+  async function rpc(name, params) {
+    if (name !== "queue_payment_failed_notification") {
+      return { data: null, error: { code: "PGRST202" } };
+    }
+    const sub = state.notification_subscribers.find((row) =>
+      row.owner_id === params.p_owner_id && row.id === params.p_subscriber_id
+      && row.kind === "owner");
+    if (!sub) return { data: null, error: { code: "P0001" } };
+    let notification = state.notifications.find((row) =>
+      row.owner_id === params.p_owner_id && row.dedupe_key === params.p_dedupe_key);
+    const created = !notification;
+    if (created) {
+      notification = {
+        owner_id: params.p_owner_id, id: `notification_${params.p_dedupe_key}`,
+        subscriber_id: params.p_subscriber_id, category: "payment_failed",
+        title: params.p_title, body: params.p_body, link_path: params.p_link_path,
+        dedupe_key: params.p_dedupe_key, read_at: null,
+        created_at: params.p_now, updated_at: params.p_now,
+      };
+      state.notifications.push(notification);
+    }
+    let inserted = 0;
+    for (const channel of ["in_app", "email"]) {
+      if (state.notification_deliveries.some((row) =>
+        row.notification_id === notification.id && row.channel === channel)) continue;
+      const pref = state.notification_preferences.find((row) =>
+        row.subscriber_id === params.p_subscriber_id
+        && row.category === "payment_failed" && row.channel === channel);
+      const suppressed = pref && pref.enabled === false;
+      state.notification_deliveries.push({
+        owner_id: params.p_owner_id,
+        id: `notification_delivery_${notification.id}_${channel}`,
+        notification_id: notification.id, channel,
+        status: suppressed ? "suppressed" : channel === "in_app" ? "delivered" : "queued",
+        detail: suppressed ? "Suppressed by preferences." : "Planned.",
+        attempts: 0, provider_message_id: null,
+        attempted_at: channel === "in_app" && !suppressed ? params.p_now : null,
+        created_at: params.p_now,
+      });
+      inserted += 1;
+    }
+    return {
+      data: {
+        notification_id: notification.id, created,
+        repaired: !created && inserted > 0,
+        deliveries: state.notification_deliveries
+          .filter((row) => row.notification_id === notification.id)
+          .map((row) => ({ ...row })),
+      },
+      error: null,
+    };
+  }
+  return { db: { from, rpc }, state };
 }
 
 const notification = {
@@ -218,7 +273,7 @@ describe("queuePaymentFailedNotification trigger", () => {
       failureCode: "card_declined", provider: { send }, env,
       nowIso: "2026-12-25T16:00:00Z",
     });
-    expect(result).toEqual({ queued: 1, duplicates: 0 });
+    expect(result).toEqual({ queued: 1, duplicates: 0, repaired: 0, failures: 0 });
     expect(state.notifications).toHaveLength(1);
     expect(state.notifications[0]).toMatchObject({
       category: "payment_failed",
@@ -239,8 +294,8 @@ describe("queuePaymentFailedNotification trigger", () => {
     };
     const first = await queuePaymentFailedNotification(db, args);
     const second = await queuePaymentFailedNotification(db, args);
-    expect(first).toEqual({ queued: 1, duplicates: 0 });
-    expect(second).toEqual({ queued: 0, duplicates: 1 });
+    expect(first).toEqual({ queued: 1, duplicates: 0, repaired: 0, failures: 0 });
+    expect(second).toEqual({ queued: 0, duplicates: 1, repaired: 0, failures: 0 });
     expect(state.notifications).toHaveLength(1);
     expect(send).toHaveBeenCalledTimes(1);
   });

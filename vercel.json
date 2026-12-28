@@ -47,6 +47,10 @@
     {
       "path": "/api/forge/platform/trials/expire",
       "schedule": "30 12 * * *"
+    },
+    {
+      "path": "/api/forge/notifications/cron/repair-payment-failed",
+      "schedule": "0 17 * * *"
     }
   ]
 }
