@@ -211,14 +211,17 @@ export function deriveExcerpt(markdown, maxLength = 200) {
   return `${text.slice(0, maxLength).replace(/\s+\S*$/, "")}…`;
 }
 
-export function withPostAssignments(posts, postTags, postAuthors) {
+// Snapshot posts already carry tag_ids/author_ids from the same SQL
+// statement as the row + version (#953 fix-forward). The only field
+// added in JS is the derived reading time, computed from the
+// snapshot's own body -- never re-join assignments from separately
+// fetched link rows here; that assembly is what let a fresh version
+// bless stale assignment ids.
+export function withReadingTime(posts) {
   return posts.map((post) => ({
     ...post,
-    tag_ids: postTags.filter((link) => link.post_id === post.id).map((link) => link.tag_id),
-    author_ids: postAuthors
-      .filter((link) => link.post_id === post.id)
-      .sort((a, b) => (a.sort_order || 0) - (b.sort_order || 0))
-      .map((link) => link.author_id),
+    tag_ids: post.tag_ids || [],
+    author_ids: post.author_ids || [],
     reading_time_minutes: readingTimeMinutes(post.body_markdown || ""),
   }));
 }
