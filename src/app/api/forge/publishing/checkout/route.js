@@ -1,8 +1,13 @@
 import { NextResponse } from "next/server";
 import { createAuthenticatedForgeApplication } from "@/lib/supabase/createAuthenticatedForgeApplication";
-import { isPaidGateEnabled } from "@/domains/publishing/paidTiers";
+import {
+  checkoutExpiryTooSoon, classifyCheckoutSessionSettlement,
+  isPaidGateEnabled, mapStripeSubscriptionStatus,
+} from "@/domains/publishing/paidTiers";
 import { isMissing, notAppliedResponse } from "../publishingRouteShared";
-import { publishingSiteUrl, publishingStripeClient } from "../paidRouteShared";
+import {
+  publishingServiceClient, publishingSiteUrl, publishingStripeClient,
+} from "../paidRouteShared";
 
 // FORGE Publishing slice 5 -- create a Stripe Checkout link for one
 // member + tier. Owner-authenticated (Jason creates the link and
@@ -86,22 +91,158 @@ export async function POST(request) {
         { status: 400 });
     }
 
-    // ONE-SUBSCRIPTION GUARD (#917 P1): reserve/reuse the member's
-    // single durable checkout intent BEFORE any Stripe call. Lost
-    // responses and parallel POSTs reuse the same intent and the
-    // same Stripe idempotency key; already-subscribed members are
-    // refused here and at the persistence boundary.
-    const { data: reserve, error: reserveError } = await authenticated
-      .supabaseClient.rpc("publishing_reserve_checkout_intent", {
-        p_owner_id: ownerId,
-        p_member_id: member.id,
-        p_tier_id: tier.id,
-        p_interval: interval,
-      });
-    if (reserveError) {
-      if (isMissing(reserveError) || ["PGRST202", "42883"].includes(reserveError.code)) return notAppliedResponse();
-      throw reserveError;
+    // ONE-SUBSCRIPTION GUARD (#917 P1 + #920): reserve/reuse the
+    // member's single durable checkout intent BEFORE any Stripe
+    // create. Lost responses and parallel POSTs reuse the same
+    // intent and idempotency key; already-subscribed members are
+    // refused here and at the persistence boundary. An intent whose
+    // local expiry passed is NOT released on the timestamp alone
+    // (#920: session A may have completed just before expiry with
+    // the webhook delayed) -- reserve parks it settlement_unknown
+    // and only an authoritative Stripe read below can release it.
+    const reserveIntent = async () => {
+      const { data, error } = await authenticated.supabaseClient.rpc(
+        "publishing_reserve_checkout_intent", {
+          p_owner_id: ownerId,
+          p_member_id: member.id,
+          p_tier_id: tier.id,
+          p_interval: interval,
+        });
+      if (error) {
+        if (isMissing(error) || ["PGRST202", "42883"].includes(error.code)) {
+          return { response: notAppliedResponse() };
+        }
+        throw error;
+      }
+      return { reserve: data };
+    };
+    const settlementUnknownResponse = () => NextResponse.json(
+      {
+        error: `${member.email} has a previous checkout whose payment `
+          + "state is not settled yet — no second checkout link was "
+          + "created. Try again once Stripe confirms the first one.",
+        settlementUnknown: true,
+      },
+      { status: 409 });
+    const settlementPaidResponse = () => NextResponse.json(
+      {
+        error: `${member.email} already paid through the previous `
+          + "checkout — no second checkout link was created.",
+        settlementPaid: true,
+        alreadySubscribed: true,
+      },
+      { status: 409 });
+
+    let { reserve, response: reserveResponse } = await reserveIntent();
+    if (reserveResponse) return reserveResponse;
+
+    if (reserve?.outcome === "settlement_unknown") {
+      if (reserve.reconciliation_outcome === "paid") {
+        return settlementPaidResponse();
+      }
+      if (!reserve.intent_id || !reserve.stripe_session_id) {
+        // No recorded session to reconcile against: ambiguous.
+        // Minting B here is exactly the duplicate window.
+        return settlementUnknownResponse();
+      }
+      const stripe = publishingStripeClient();
+      let priorSession = null;
+      try {
+        priorSession = await stripe.checkout.sessions.retrieve(
+          reserve.stripe_session_id);
+      } catch {
+        return settlementUnknownResponse();
+      }
+      const priorIntentId = priorSession?.metadata?.forge_intent_id;
+      if (!priorSession || priorSession.id !== reserve.stripe_session_id
+        || (priorIntentId && priorIntentId !== reserve.intent_id)) {
+        return settlementUnknownResponse();
+      }
+      const settlement = classifyCheckoutSessionSettlement(priorSession);
+      if (settlement === "open") {
+        // A is still payable: hand back A itself (same tier/interval
+        // only), never mint B beside it.
+        if (priorSession.url
+          && reserve.tier_id === tier.id
+          && reserve.billing_interval === interval) {
+          return NextResponse.json({
+            success: true,
+            reused: true,
+            checkoutUrl: priorSession.url,
+            message: `Existing checkout link reused for ${member.email} `
+              + `(${tier.name}, ${interval}) — no second link was created.`,
+          });
+        }
+        return settlementUnknownResponse();
+      }
+      if (settlement !== "paid" && settlement !== "expired_unpaid") {
+        return settlementUnknownResponse();
+      }
+      // Authoritative outcome: record it through the service-role
+      // reconcile RPC (owner-authenticated callers cannot forge a
+      // release through PostgREST). Paid also projects the
+      // subscription so reserve stays blocked on the projection,
+      // not just on the parked intent.
+      let subscriptionPayload = null;
+      if (settlement === "paid") {
+        let subscription = priorSession.subscription;
+        if (typeof subscription === "string" && subscription) {
+          try {
+            subscription = await stripe.subscriptions.retrieve(subscription);
+          } catch {
+            subscription = null;
+          }
+        }
+        if (subscription?.id) {
+          const periodEnd = subscription.current_period_end
+            || subscription.items?.data?.[0]?.current_period_end;
+          subscriptionPayload = {
+            stripeSubscriptionId: subscription.id,
+            stripeCustomerId: typeof subscription.customer === "string"
+              ? subscription.customer : subscription.customer?.id || null,
+            status: mapStripeSubscriptionStatus(subscription.status),
+            currentPeriodEnd: Number.isFinite(periodEnd)
+              ? new Date(periodEnd * 1000).toISOString() : null,
+            cancelAtPeriodEnd: Boolean(subscription.cancel_at_period_end),
+            canceledAt: Number.isFinite(subscription.canceled_at)
+              ? new Date(subscription.canceled_at * 1000).toISOString()
+              : null,
+          };
+        }
+      }
+      const service = publishingServiceClient();
+      if (!service) return settlementUnknownResponse();
+      const { data: reconciled, error: reconcileError } = await service.rpc(
+        "publishing_reconcile_checkout_intent", {
+          p_owner_id: ownerId,
+          p_intent_id: reserve.intent_id,
+          p_session_id: reserve.stripe_session_id,
+          p_outcome: settlement,
+          p_subscription: subscriptionPayload,
+        });
+      if (reconcileError) {
+        if (isMissing(reconcileError)
+          || ["PGRST202", "42883"].includes(reconcileError.code)) {
+          return notAppliedResponse();
+        }
+        return settlementUnknownResponse();
+      }
+      if (settlement === "paid") {
+        return reconciled?.outcome === "settlement_paid"
+          ? settlementPaidResponse()
+          : settlementUnknownResponse();
+      }
+      if (reconciled?.outcome !== "released") {
+        return settlementUnknownResponse();
+      }
+      // Slot authoritatively released: reserve fresh exactly once.
+      ({ reserve, response: reserveResponse } = await reserveIntent());
+      if (reserveResponse) return reserveResponse;
+      if (reserve?.outcome === "settlement_unknown") {
+        return settlementUnknownResponse();
+      }
     }
+
     if (reserve?.outcome === "already_subscribed") {
       return NextResponse.json(
         {
@@ -137,6 +278,20 @@ export async function POST(request) {
           + `(${tier.name}, ${interval}) — no second link was created.`,
       });
     }
+    // No recorded URL: minting needs the reservation expiry to stay
+    // at/above Stripe's expires_at minimum. A late retry below it
+    // is ambiguous (#920) -- refuse, do not mint at a made-up expiry
+    // and do not hand out a link the intent never recorded.
+    if (checkoutExpiryTooSoon(reserve.expires_at)) {
+      return NextResponse.json(
+        {
+          error: `${member.email} has a checkout link too close to `
+            + "expiry to safely recreate — no new checkout link was "
+            + "created. Try again after it settles.",
+          ambiguousCheckout: true,
+        },
+        { status: 409 });
+    }
 
     const stripe = publishingStripeClient();
     const metadata = {
@@ -146,16 +301,15 @@ export async function POST(request) {
       forge_intent_id: reserve.intent_id,
     };
     const siteUrl = publishingSiteUrl();
-    const expiresAt = reserve.expires_at
-      ? Math.floor(new Date(reserve.expires_at).getTime() / 1000)
-      : null;
+    const expiresAt = Math.floor(
+      new Date(reserve.expires_at).getTime() / 1000);
     const session = await stripe.checkout.sessions.create({
       mode: "subscription",
       line_items: [{ price: priceId, quantity: 1 }],
       customer_email: member.email,
       metadata,
       subscription_data: { metadata },
-      ...(expiresAt ? { expires_at: expiresAt } : {}),
+      expires_at: expiresAt,
       success_url: `${siteUrl}/blog?checkout=success`,
       cancel_url: `${siteUrl}/blog?checkout=canceled`,
     }, { idempotencyKey: reserve.idempotency_key });
@@ -175,11 +329,26 @@ export async function POST(request) {
       if (isMissing(recordError) || ["PGRST202", "42883"].includes(recordError.code)) return notAppliedResponse();
       throw recordError;
     }
-    const checkoutUrl = recorded?.checkout_url || session.url;
+    // #920: intent_closed/unknown_intent come back WITHOUT a SQL
+    // error. Only recorded/reuse carrying the recorded URL may
+    // report success -- never fall back to the unrecorded
+    // session.url, which would hand out a link outside the durable
+    // one-intent guard.
+    if (!["recorded", "reuse"].includes(recorded?.outcome)
+      || !recorded.checkout_url) {
+      return NextResponse.json(
+        {
+          error: `${member.email}'s checkout could not be recorded `
+            + "against the reserved link — no checkout link was "
+            + "handed out. Try again once it settles.",
+          ambiguousCheckout: true,
+        },
+        { status: 409 });
+    }
     return NextResponse.json({
       success: true,
-      reused: reserve.outcome === "reuse",
-      checkoutUrl,
+      reused: reserve.outcome === "reuse" || recorded.outcome === "reuse",
+      checkoutUrl: recorded.checkout_url,
       message: `Checkout link created for ${member.email} `
         + `(${tier.name}, ${interval}). They are charged only if they `
         + "complete checkout.",

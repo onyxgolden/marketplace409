@@ -80,6 +80,7 @@ describe("publishing paid tiers (shipped slice 5 migration)", () => {
     await db.exec(migrationSql("20261226210000_forge_publishing_newsletter.sql"));
     await db.exec(migrationSql("20261226220000_forge_publishing_paid_tiers.sql"));
     await db.exec(migrationSql("20261227020000_forge_publishing_paid_fix917.sql"));
+    await db.exec(migrationSql("20261228130000_forge_publishing_paid_fix920.sql"));
     await db.exec(`
       insert into auth.users (id, email, email_confirmed_at) values
         ('${FREE_UID}', 'free@example.com', now()),
@@ -346,11 +347,36 @@ describe("publishing paid tiers (shipped slice 5 migration)", () => {
     expect((await reserve("m-pastdue")).outcome).toBe("already_subscribed");
     expect((await reserve("m-cancelin")).outcome).toBe("already_subscribed");
     expect((await reserve("m-comped")).outcome).toBe("comped");
-    // Expired intent frees the slot for a fresh reservation.
+    // #920: local expiry does NOT free the slot. The intent parks
+    // settlement_unknown (same intent, session A named for provider
+    // reconciliation) and no fresh reservation mints beside it.
     await db.query(
       `update publishing_checkout_intents
           set expires_at = now() - interval '1 minute'
         where id = '${first.intent_id}'`);
+    const parked = await reserve("m-free", "tier-1", "yearly");
+    expect(parked.outcome).toBe("settlement_unknown");
+    expect(parked.intent_id).toBe(first.intent_id);
+    expect(parked.stripe_session_id).toBe("cs_917");
+    const parkedRows = await db.query(
+      `select status from publishing_checkout_intents
+        where owner_id = '${OWNER}' and member_id = 'm-free'`);
+    expect(parkedRows.rows).toEqual([{ status: "settlement_unknown" }]);
+    // Only authoritative expired+unpaid reconciliation releases it,
+    // and only service_role may record that outcome.
+    await expect(asRole(db, "authenticated",
+      `select public.publishing_reconcile_checkout_intent(
+         '${OWNER}', '${first.intent_id}', 'cs_917', 'expired_unpaid', null)`,
+      OWNER)).rejects.toThrow();
+    await expect(asRole(db, "anon",
+      `select public.publishing_reconcile_checkout_intent(
+         '${OWNER}', '${first.intent_id}', 'cs_917', 'expired_unpaid', null)`))
+      .rejects.toThrow();
+    const { rows: released } = await asRole(db, "service_role",
+      `select public.publishing_reconcile_checkout_intent(
+         '${OWNER}', '${first.intent_id}', 'cs_917', 'expired_unpaid', null)
+         as result`);
+    expect(released[0].result.outcome).toBe("released");
     const fresh = await reserve("m-free", "tier-1", "yearly");
     expect(fresh.outcome).toBe("reserved");
     expect(fresh.intent_id).not.toBe(first.intent_id);
@@ -367,5 +393,247 @@ describe("publishing paid tiers (shipped slice 5 migration)", () => {
          '${OWNER}', 'm-free', 'tier-1', 'monthly')`)).rejects.toThrow();
     await expect(asRole(db, "anon",
       "select * from publishing_checkout_intents")).rejects.toThrow();
+  });
+
+  // Fix-forward #920 P1: delayed completion across expiry. Session
+  // A completes just before expiry, webhook delayed; expiry+1 must
+  // NOT mint B. The signed completion then closes A and reserve
+  // stays already_subscribed -- one intent, one subscription.
+  it60("delayed completion across expiry never mints B (#920)", async () => {
+    const reserve = async (memberId = "m-free") => {
+      const { rows } = await asRole(db, "authenticated",
+        `select public.publishing_reserve_checkout_intent(
+           '${OWNER}', '${memberId}', 'tier-1', 'monthly') as result`,
+        OWNER);
+      return rows[0].result;
+    };
+    const first = await reserve();
+    expect(first.outcome).toBe("reserved");
+    const { rows: rec } = await asRole(db, "authenticated",
+      `select public.publishing_record_checkout_session(
+         '${OWNER}', '${first.intent_id}', 'cs_A',
+         'https://checkout.stripe.com/c/pay/cs_A') as result`, OWNER);
+    expect(rec[0].result.outcome).toBe("recorded");
+    // A completes at Stripe just before expiry; webhook delayed.
+    // Local expiry passes with no projected subscription.
+    await db.query(
+      `update publishing_checkout_intents
+          set expires_at = now() - interval '1 second'
+        where id = '${first.intent_id}'`);
+    const afterExpiry = await reserve();
+    expect(afterExpiry.outcome).toBe("settlement_unknown");
+    expect(afterExpiry.intent_id).toBe(first.intent_id);
+    expect(afterExpiry.stripe_session_id).toBe("cs_A");
+    // Repeated POSTs stay parked; still exactly one intent row.
+    expect((await reserve()).outcome).toBe("settlement_unknown");
+    const count = await db.query(
+      `select count(*)::int as n from publishing_checkout_intents
+        where owner_id = '${OWNER}' and member_id = 'm-free'`);
+    expect(count.rows[0].n).toBe(1);
+    // The delayed signed completion finally lands: closes A,
+    // projects the subscription, reserve refuses a second link.
+    const projection = JSON.stringify({
+      ownerId: OWNER, memberId: "m-free", tierId: "tier-1",
+      intentId: first.intent_id, stripeSessionId: "cs_A",
+      stripeCustomerId: "cus_A", stripeSubscriptionId: "sub_A",
+      status: "active", currentPeriodEnd: null,
+      provisionalUntil: new Date(Date.now() + 86400000).toISOString(),
+      cancelAtPeriodEnd: false, canceledAt: null,
+      memberStatus: "paid",
+      eventCreated: Math.floor(Date.now() / 1000),
+    }).replace(/'/g, "''");
+    const { rows: applied } = await asRole(db, "service_role",
+      `select public.publishing_apply_stripe_event(
+         'evt_920_delayed', 'checkout.session.completed',
+         '{}'::jsonb, '${projection}'::jsonb) as result`);
+    expect(applied[0].result).toEqual({ duplicate: false, applied: true });
+    const intent = await db.query(
+      `select status from publishing_checkout_intents
+        where id = '${first.intent_id}'`);
+    expect(intent.rows[0].status).toBe("completed");
+    expect((await reserve()).outcome).toBe("already_subscribed");
+  });
+
+  it60("paid reconciliation projects + blocks; mismatch/partial stay parked", async () => {
+    const reserve = async () => {
+      const { rows } = await asRole(db, "authenticated",
+        `select public.publishing_reserve_checkout_intent(
+           '${OWNER}', 'm-free', 'tier-1', 'monthly') as result`, OWNER);
+      return rows[0].result;
+    };
+    const reconcile = async (intentId, sessionId, outcome, subscription) => {
+      const sub = subscription
+        ? `'${JSON.stringify(subscription).replace(/'/g, "''")}'::jsonb`
+        : "null";
+      const { rows } = await asRole(db, "service_role",
+        `select public.publishing_reconcile_checkout_intent(
+           '${OWNER}', '${intentId}', '${sessionId}', '${outcome}', ${sub})
+           as result`);
+      return rows[0].result;
+    };
+    const first = await reserve();
+    await asRole(db, "authenticated",
+      `select public.publishing_record_checkout_session(
+         '${OWNER}', '${first.intent_id}', 'cs_A',
+         'https://checkout.stripe.com/c/pay/cs_A')`, OWNER);
+    await db.query(
+      `update publishing_checkout_intents
+          set expires_at = now() - interval '1 second'
+        where id = '${first.intent_id}'`);
+    expect((await reserve()).outcome).toBe("settlement_unknown");
+    // Wrong session can neither release nor settle.
+    expect((await reconcile(first.intent_id, "cs_OTHER", "expired_unpaid", null))
+      .outcome).toBe("session_mismatch");
+    expect((await reserve()).outcome).toBe("settlement_unknown");
+    // Paid without a subscription payload: parked, marked paid.
+    const partial = await reconcile(first.intent_id, "cs_A", "paid", null);
+    expect(partial).toMatchObject({ outcome: "settlement_paid", projected: false });
+    const stillParked = await reserve();
+    expect(stillParked.outcome).toBe("settlement_unknown");
+    expect(stillParked.reconciliation_outcome).toBe("paid");
+    // Paid with the provider subscription: projected, intent
+    // completed, member paid, reserve blocked on the projection.
+    const settled = await reconcile(first.intent_id, "cs_A", "paid", {
+      stripeSubscriptionId: "sub_A", stripeCustomerId: "cus_A",
+      status: "active",
+      currentPeriodEnd: new Date(Date.now() + 30 * 86400000).toISOString(),
+      cancelAtPeriodEnd: false, canceledAt: null,
+    });
+    expect(settled).toMatchObject({ outcome: "settlement_paid", projected: true });
+    const rows = await db.query(
+      `select m.status as member_status, s.status as sub_status,
+              s.stripe_subscription_id, i.status as intent_status
+         from publishing_members m
+         join publishing_subscriptions s
+           on s.owner_id = m.owner_id and s.member_id = m.id
+         join publishing_checkout_intents i on i.id = '${first.intent_id}'
+        where m.id = 'm-free'`);
+    expect(rows.rows[0]).toEqual({
+      member_status: "paid", sub_status: "active",
+      stripe_subscription_id: "sub_A", intent_status: "completed",
+    });
+    expect((await reserve()).outcome).toBe("already_subscribed");
+  });
+
+  it60("signed expired webhook releases settlement_unknown; record stores session", async () => {
+    const reserve = async () => {
+      const { rows } = await asRole(db, "authenticated",
+        `select public.publishing_reserve_checkout_intent(
+           '${OWNER}', 'm-free', 'tier-1', 'monthly') as result`, OWNER);
+      return rows[0].result;
+    };
+    const first = await reserve();
+    // Session created at Stripe but the record lands after local
+    // expiry parked the intent: record stores the session for
+    // reconciliation yet still reports intent_closed (no success).
+    await db.query(
+      `update publishing_checkout_intents
+          set expires_at = now() - interval '1 second'
+        where id = '${first.intent_id}'`);
+    expect((await reserve()).stripe_session_id).toBeNull();
+    const { rows: rec } = await asRole(db, "authenticated",
+      `select public.publishing_record_checkout_session(
+         '${OWNER}', '${first.intent_id}', 'cs_A',
+         'https://checkout.stripe.com/c/pay/cs_A') as result`, OWNER);
+    expect(rec[0].result).toEqual({
+      outcome: "intent_closed", status: "settlement_unknown",
+    });
+    expect((await reserve()).stripe_session_id).toBe("cs_A");
+    // Signed checkout.session.expired is authoritative: releases.
+    const projection = JSON.stringify({
+      ownerId: OWNER, memberId: "m-free", tierId: "tier-1",
+      intentId: first.intent_id, stripeSessionId: "cs_A",
+      intentOnly: true, intentStatus: "expired", memberStatus: null,
+    }).replace(/'/g, "''");
+    const { rows: applied } = await asRole(db, "service_role",
+      `select public.publishing_apply_stripe_event(
+         'evt_920_expired', 'checkout.session.expired',
+         '{}'::jsonb, '${projection}'::jsonb) as result`);
+    expect(applied[0].result).toEqual({ duplicate: false, applied: true });
+    const fresh = await reserve();
+    expect(fresh.outcome).toBe("reserved");
+    expect(fresh.intent_id).not.toBe(first.intent_id);
+  });
+
+  it60("backfill parks latest pre-#920 locally-expired intent on re-run", async () => {
+    // m-cancelout: canceled past period end, no live subscription.
+    await db.query(
+      `insert into publishing_checkout_intents
+         (owner_id, id, member_id, tier_id, billing_interval, status,
+          idempotency_key, stripe_session_id, expires_at)
+       values
+         ('${OWNER}', 'intent-old-1', 'm-cancelout', 'tier-1', 'monthly',
+          'expired', 'key-old-1', 'cs_old1', now() - interval '2 days'),
+         ('${OWNER}', 'intent-old-2', 'm-cancelout', 'tier-1', 'monthly',
+          'expired', 'key-old-2', 'cs_old2', now() - interval '1 day')`);
+    await db.exec(
+      migrationSql("20261228130000_forge_publishing_paid_fix920.sql"));
+    const { rows } = await db.query(
+      `select id, status from publishing_checkout_intents
+        where member_id = 'm-cancelout' order by id`);
+    expect(rows).toEqual([
+      { id: "intent-old-1", status: "expired" },
+      { id: "intent-old-2", status: "settlement_unknown" },
+    ]);
+    // Re-running again parks nothing further (one slot occupied).
+    await db.exec(
+      migrationSql("20261228130000_forge_publishing_paid_fix920.sql"));
+    const again = await db.query(
+      `select count(*)::int as n from publishing_checkout_intents
+        where member_id = 'm-cancelout'
+          and status = 'settlement_unknown'`);
+    expect(again.rows[0].n).toBe(1);
+  });
+
+});
+
+// NEGATIVE CONTROL (#920 hazard, pre-fix SQL): with only the #917
+// migration applied, local expiry frees the slot and reserve mints
+// intent B beside a session A that may already have paid. This is
+// the exact duplicate-payment window; the shipped #920 tests above
+// prove the same sequence now parks settlement_unknown instead.
+describe("publishing paid #920 hazard (pre-fix #917 SQL only)", () => {
+  it60("local expiry mints B while A settlement is unknown", async () => {
+    const db = new PGlite();
+    try {
+      await db.exec(PREREQ_SQL);
+      await db.exec(migrationSql("20261224230000_forge_crm_contacts_companies.sql"));
+      await db.exec(migrationSql("20261226180000_forge_publishing_slice1.sql"));
+      await db.exec(migrationSql("20261226190000_forge_publishing_public_read.sql"));
+      await db.exec(migrationSql("20261226200000_forge_publishing_members.sql"));
+      await db.exec(migrationSql("20261226210000_forge_publishing_newsletter.sql"));
+      await db.exec(migrationSql("20261226220000_forge_publishing_paid_tiers.sql"));
+      await db.exec(migrationSql("20261227020000_forge_publishing_paid_fix917.sql"));
+      await db.exec(`
+        insert into publishing_tiers (owner_id, id, name, monthly_cents)
+          values ('${OWNER}', 'tier-1', 'Supporter', 1000);
+        insert into publishing_members (owner_id, id, email, name, status)
+          values ('${OWNER}', 'm-free', 'free@example.com', 'Free', 'free');
+      `);
+      const reserve = async () => {
+        const { rows } = await asRole(db, "authenticated",
+          `select public.publishing_reserve_checkout_intent(
+             '${OWNER}', 'm-free', 'tier-1', 'monthly') as result`, OWNER);
+        return rows[0].result;
+      };
+      const first = await reserve();
+      expect(first.outcome).toBe("reserved");
+      await asRole(db, "authenticated",
+        `select public.publishing_record_checkout_session(
+           '${OWNER}', '${first.intent_id}', 'cs_A',
+           'https://checkout.stripe.com/c/pay/cs_A')`, OWNER);
+      // A paid just before expiry, webhook delayed, no projection.
+      await db.query(
+        `update publishing_checkout_intents
+            set expires_at = now() - interval '1 second'
+          where id = '${first.intent_id}'`);
+      const second = await reserve();
+      // HAZARD: B minted under a different key beside paid A.
+      expect(second.outcome).toBe("reserved");
+      expect(second.intent_id).not.toBe(first.intent_id);
+      expect(second.idempotency_key).not.toBe(first.idempotency_key);
+    } finally {
+      await db.close();
+    }
   });
 });

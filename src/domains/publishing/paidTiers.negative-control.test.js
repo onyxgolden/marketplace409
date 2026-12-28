@@ -184,3 +184,52 @@ describe("fix-forward #917: stale distinct events never re-grant", () => {
       new Date(FEB15 * 1000 + 25 * 60 * 60 * 1000))).toBe(false);
   });
 });
+
+// --- Fix-forward #920 hazards ---------------------------------------------
+// Hazard F: reserve treats local expires_at <= now as proof session A
+//   never paid. A completed just before expiry, webhook delayed;
+//   expiry+1 frees the slot and mints B -- two subscriptions charge.
+// Hazard G: record returns intent_closed/unknown_intent (no SQL
+//   error) and the route falls back to session.url success, handing
+//   out a link the durable intent never recorded.
+describe("fix-forward #920: local expiry never releases a paid slot", () => {
+  function naiveReserveAfterLocalExpiry(intent, now) {
+    // Pre-#920 SQL shape: expired open intent -> 'expired', insert B.
+    if (intent.expires_at <= now) {
+      return { outcome: "reserved", intent_id: "intent-B",
+        idempotency_key: "key-B" };
+    }
+    return { outcome: "reuse", intent_id: intent.id };
+  }
+
+  it("F: naive local-expiry release mints B while A already paid", () => {
+    const intentA = {
+      id: "intent-A", status: "created", stripe_session_id: "cs_A",
+      expires_at: "2026-12-28T12:00:00Z",
+      // Provider truth the local row cannot see yet (webhook delayed):
+      providerSession: { status: "complete", payment_status: "paid" },
+    };
+    const naive = naiveReserveAfterLocalExpiry(
+      intentA, "2026-12-28T12:00:01Z");
+    expect(naive.outcome).toBe("reserved"); // B minted: duplicate window
+    expect(naive.intent_id).not.toBe(intentA.id);
+  });
+
+  it("F shipped: only authoritative expired+unpaid releases; paid blocks", async () => {
+    const { classifyCheckoutSessionSettlement } = await import("./paidTiers");
+    expect(classifyCheckoutSessionSettlement(
+      { status: "complete", payment_status: "paid" })).toBe("paid");
+    expect(classifyCheckoutSessionSettlement(
+      { status: "expired", payment_status: "unpaid" }))
+      .toBe("expired_unpaid");
+    // No provider read / junk read = unknown, never a release.
+    expect(classifyCheckoutSessionSettlement(null)).toBe("unknown");
+  });
+
+  it("G: naive session.url fallback reports success on intent_closed", () => {
+    const recorded = { outcome: "intent_closed", status: "completed" };
+    const session = { url: "https://checkout.stripe.com/c/pay/cs_B" };
+    const naiveCheckoutUrl = recorded.checkout_url || session.url;
+    expect(naiveCheckoutUrl).toBe(session.url); // unrecorded link handed out
+  });
+});

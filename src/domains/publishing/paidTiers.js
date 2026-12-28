@@ -34,6 +34,19 @@
 //     durable intent (publishing_reserve_checkout_intent); retries
 //     and parallel POSTs reuse it and its Stripe idempotency key,
 //     an already-subscribed member gets no second payable link.
+//
+// Fix-forward #920 (ChatGPT post-merge NEEDS CHANGES Dec 28):
+//   * Local expires_at passing is NOT proof the prior session did
+//     not pay -- it may have completed just before expiry with the
+//     webhook delayed. Reserve parks such an intent in the durable
+//     settlement_unknown state (still occupying the one slot); only
+//     an authoritative Stripe read of that session releases it
+//     (expired+unpaid) or settles it paid. Anything else blocks a
+//     second payable link.
+//   * A record outcome other than recorded/reuse-with-URL refuses;
+//     the route never falls back to the unrecorded session.url.
+//   * A retry whose remaining window is below Stripe's expires_at
+//     minimum is ambiguous and mints nothing.
 
 export const SUBSCRIPTION_STATUSES = [
   "active", "past_due", "canceled", "expired", "incomplete",
@@ -48,6 +61,41 @@ export const SUBSCRIPTION_STATUS_LABELS = {
 
 export function isPaidGateEnabled(env = process.env) {
   return env?.FORGE_PUBLISHING_PAID_ENABLED === "true";
+}
+
+// ---- Checkout settlement (#920) ------------------------------------------
+// Classify an authoritative Stripe Checkout Session read (retrieve,
+// never a local timestamp) for a settlement_unknown intent:
+//   paid           -> money moved / no payment required; block any
+//                     second link and settle the intent paid.
+//   expired_unpaid -> the ONLY outcome that releases the slot.
+//   open           -> session A is still payable; reuse A, mint none.
+//   unknown        -> complete-but-unpaid (async payment pending),
+//                     junk, or no read at all; block, mint none.
+export function classifyCheckoutSessionSettlement(session) {
+  if (!session || typeof session !== "object") return "unknown";
+  if (session.payment_status === "paid"
+    || session.payment_status === "no_payment_required") {
+    return "paid";
+  }
+  if (session.status === "expired"
+    && session.payment_status === "unpaid") {
+    return "expired_unpaid";
+  }
+  if (session.status === "open") return "open";
+  return "unknown";
+}
+
+// Stripe requires checkout expires_at at least 30 minutes in the
+// future at creation. A reserved/reused intent with no recorded URL
+// and less than that (plus a minute of transit) left cannot mint a
+// session at the reservation expiry -- ambiguous, never a new link
+// at a made-up expiry. Missing/invalid expiry is ambiguous too.
+export const CHECKOUT_MIN_REMAINING_MS = 31 * 60 * 1000;
+export function checkoutExpiryTooSoon(expiresAt, now = new Date()) {
+  const expiryMs = expiresAt ? new Date(expiresAt).getTime() : NaN;
+  if (!Number.isFinite(expiryMs)) return true;
+  return expiryMs - now.getTime() < CHECKOUT_MIN_REMAINING_MS;
 }
 
 function trimmed(value) {
