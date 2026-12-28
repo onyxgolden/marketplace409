@@ -117,6 +117,26 @@ describe("WorkspaceHubGrid", () => {
     expect(marketplaceStar.getAttribute("aria-pressed")).toBe("false");
   });
 
+  it("shows the server's plain-words refusal and keeps the previous favorite when saving is refused", async () => {
+    const refusal = "That favorite can't be saved yet -- the database update for the newer workspaces hasn't been applied. Your current favorite is unchanged.";
+    const fetchMock = vi.fn().mockResolvedValue({ ok: false, status: 409, json: async () => ({ error: refusal, code: "favorite_workspace_not_yet_supported" }) });
+    vi.stubGlobal("fetch", fetchMock);
+    mounted = mount(<WorkspaceHubGrid workspaces={WORKSPACES} stats={STATS} initialFavoriteWorkspaceId="forge" />);
+
+    const marketplaceStar = [...mounted.container.querySelectorAll("button")].find((b) => b.closest("a").textContent.includes("Marketplace"));
+    await act(async () => {
+      marketplaceStar.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+      await flush();
+    });
+
+    const alert = mounted.container.querySelector('[role="alert"]');
+    expect(alert).not.toBeNull();
+    expect(alert.textContent).toContain("can't be saved yet");
+    const forgeStar = [...mounted.container.querySelectorAll("button")].find((b) => b.closest("a").textContent.includes("Forge"));
+    expect(forgeStar.getAttribute("aria-pressed")).toBe("true");
+    expect(marketplaceStar.getAttribute("aria-pressed")).toBe("false");
+  });
+
   it("clicking a star does not navigate the enclosing link", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, json: async () => ({}) }));
     mounted = mount(<WorkspaceHubGrid workspaces={WORKSPACES} stats={STATS} initialFavoriteWorkspaceId={null} />);

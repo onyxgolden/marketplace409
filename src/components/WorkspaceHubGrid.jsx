@@ -53,10 +53,12 @@ function Tile({ workspace, stat, isFavorite, saving, onToggleFavorite }) {
 export default function WorkspaceHubGrid({ workspaces, stats, initialFavoriteWorkspaceId }) {
   const [favoriteWorkspaceId, setFavoriteWorkspaceId] = useState(initialFavoriteWorkspaceId);
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState(null);
 
   async function toggleFavorite(workspaceId, wasFavorite) {
     const nextFavoriteWorkspaceId = wasFavorite ? null : workspaceId;
     setSaving(true);
+    setSaveError(null);
     const previous = favoriteWorkspaceId;
     setFavoriteWorkspaceId(nextFavoriteWorkspaceId);
     try {
@@ -65,16 +67,29 @@ export default function WorkspaceHubGrid({ workspaces, stats, initialFavoriteWor
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ favoriteWorkspaceId: nextFavoriteWorkspaceId }),
       });
-      if (!response.ok) setFavoriteWorkspaceId(previous);
+      if (!response.ok) {
+        // Show the server's plain-words reason (e.g. the favorite database
+        // update has not been applied yet) instead of silently un-starring.
+        const body = await response.json().catch(() => null);
+        setFavoriteWorkspaceId(previous);
+        setSaveError(body?.error || "Couldn't save your favorite -- please try again.");
+      }
     } catch {
       setFavoriteWorkspaceId(previous);
+      setSaveError("Couldn't save your favorite -- please try again.");
     } finally {
       setSaving(false);
     }
   }
 
   return (
-    <div className="grid w-full max-w-4xl gap-5 sm:grid-cols-2">
+    <div className="w-full max-w-4xl">
+      {saveError ? (
+        <p role="alert" className="mb-4 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-sm font-semibold text-amber-900 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-200">
+          {saveError}
+        </p>
+      ) : null}
+      <div className="grid w-full gap-5 sm:grid-cols-2">
       {workspaces.map((workspace) => (
         <Tile
           key={workspace.id}
@@ -84,7 +99,8 @@ export default function WorkspaceHubGrid({ workspaces, stats, initialFavoriteWor
           saving={saving}
           onToggleFavorite={toggleFavorite}
         />
-      ))}
+        ))}
+      </div>
     </div>
   );
 }
