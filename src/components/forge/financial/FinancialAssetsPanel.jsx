@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Building2, Car, Coins, Gem, Pencil, Plus, Tractor, Trash2, Truck } from "lucide-react";
 import { goldControlClassName } from "@/components/forge/forgeMetallicTheme";
 import { useStaleWhileRevalidate } from "@/hooks/useStaleWhileRevalidate";
@@ -38,6 +38,13 @@ export default function FinancialAssetsPanel() {
   const assets = data?.assets ?? null;
   const properties = data?.properties ?? [];
   const [showForm, setShowForm] = useState(false);
+  const formRef = useRef(null);
+  // The form renders at the top of the panel, far above the asset rows on a
+  // phone: tapping Edit down the list opened it off-screen and read as a dead
+  // button (Jason, Dec 27). Bring it into view whenever it opens.
+  useEffect(() => {
+    if (showForm) formRef.current?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+  }, [showForm]);
   const [editingAssetId, setEditingAssetId] = useState(null);
   const [form, setForm] = useState(emptyForm);
   const [error, setError] = useState("");
@@ -128,7 +135,7 @@ export default function FinancialAssetsPanel() {
         </div>
       </div>
 
-      {showForm && <form onSubmit={submit} className="grid grid-cols-1 gap-4 rounded-3xl border border-slate-200 bg-white p-6 shadow-sm dark:border-slate-700 dark:bg-slate-900 md:grid-cols-2">
+      {showForm && <form ref={formRef} onSubmit={submit} className="grid grid-cols-1 gap-4 rounded-3xl border border-slate-200 bg-white p-6 shadow-sm dark:border-slate-700 dark:bg-slate-900 md:grid-cols-2">
         <h3 className="md:col-span-2 text-xl font-black text-slate-950 dark:text-white">{editingAssetId ? "Update asset and record a new valuation" : "Add a physical or digital asset"}</h3>
         <label className="text-sm font-bold">Name<input required value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} className="mt-1 w-full rounded-xl border px-3 py-2 dark:bg-slate-800" /></label>
         <label className="text-sm font-bold">Class<select value={form.assetClass} onChange={(e) => setForm({ ...form, assetClass: e.target.value })} className="mt-1 w-full rounded-xl border px-3 py-2 dark:bg-slate-800">{Object.entries(CLASS_PRESENTATION).map(([value, item]) => <option key={value} value={value}>{item.label}</option>)}</select></label>

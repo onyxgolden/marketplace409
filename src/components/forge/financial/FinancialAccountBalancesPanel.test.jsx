@@ -957,4 +957,33 @@ describe("FinancialAccountBalancesPanel -- position-aware dedup", () => {
     expect(bankingGroup.textContent).toContain("Stale · Synced from Stripe");
     expect(bankingGroup.textContent).toContain("Last known / manual");
   });
+
+  it("gives a manually added asset's Edit a phone-sized tap target and a way back out", async () => {
+    stubFetch({
+      assets: {
+        success: true,
+        assets: [{
+          id: "asset-1", name: "2015 Toyota Tacoma", assetClass: "vehicle", ownershipScope: "personal",
+          latestValuation: { amountCents: 1800000, effectiveDate: "2026-08-01" },
+        }],
+      },
+    });
+    mounted = mount(<FinancialAccountBalancesPanel />);
+    await flush();
+    expandGroup(mounted.container, "assets");
+
+    const row = mounted.container.querySelector('[data-account-balance-row="asset-1"]');
+    const editButton = Array.from(row.querySelectorAll("button")).find((button) => button.textContent === "Edit");
+    // 10px text with no padding is a ~12px-tall target on a phone -- taps land
+    // on the amount beside it and Edit reads as dead (Jason, Dec 27).
+    expect(editButton.className).toContain("min-h-[44px]");
+    expect(editButton.getAttribute("aria-label")).toBe("Edit 2015 Toyota Tacoma");
+
+    act(() => { editButton.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
+    expect(row.querySelector("form")).not.toBeNull();
+    const cancelButton = Array.from(row.querySelectorAll("button")).find((button) => button.textContent === "Cancel");
+    expect(cancelButton).toBeTruthy();
+    act(() => { cancelButton.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
+    expect(row.querySelector("form")).toBeNull();
+  });
 });
