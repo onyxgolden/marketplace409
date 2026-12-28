@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   applyStripeEvent, centsToDollarsInput, checkoutExpiryTooSoon,
   classifyCheckoutSessionSettlement, dollarsToCents, formatTierPrice,
+  isStripeCheckoutUrl, providerMetadataBound,
   isPaidGateEnabled, memberHasPaidAccess, memberStatusForSubscription,
   projectStripeEvent, tierDeleteDecision, validateTierInput,
 } from "./paidTiers";
@@ -329,5 +330,48 @@ describe("checkoutExpiryTooSoon (#920 provider minimum)", () => {
     expect(checkoutExpiryTooSoon("2026-12-28T12:10:00Z", now)).toBe(true);
     expect(checkoutExpiryTooSoon("2026-12-28T12:30:00Z", now)).toBe(true);
     expect(checkoutExpiryTooSoon("2026-12-29T12:00:00Z", now)).toBe(false);
+  });
+});
+
+// Fix-forward #936: positive exact metadata binding + URL provenance.
+describe("providerMetadataBound / isStripeCheckoutUrl (#936)", () => {
+  const expected = {
+    ownerId: "owner-1", memberId: "m1", tierId: "tier-1",
+    intentId: "intent-A",
+  };
+  const bound = {
+    forge_owner_id: "owner-1", forge_member_id: "m1",
+    forge_tier_id: "tier-1", forge_intent_id: "intent-A",
+  };
+  it("exact four-field match binds; anything missing/wrong does not", () => {
+    expect(providerMetadataBound(bound, expected)).toBe(true);
+    expect(providerMetadataBound({}, expected)).toBe(false);
+    expect(providerMetadataBound(null, expected)).toBe(false);
+    expect(providerMetadataBound(undefined, expected)).toBe(false);
+    // Legacy intent-only metadata is unbound, never a release.
+    expect(providerMetadataBound(
+      { forge_intent_id: "intent-A" }, expected)).toBe(false);
+    for (const field of Object.keys(bound)) {
+      expect(providerMetadataBound(
+        { ...bound, [field]: "other" }, expected)).toBe(false);
+      const missing = { ...bound };
+      delete missing[field];
+      expect(providerMetadataBound(missing, expected)).toBe(false);
+      expect(providerMetadataBound(
+        { ...bound, [field]: "  " }, expected)).toBe(false);
+    }
+  });
+  it("only Stripe-hosted checkout URLs have provenance", () => {
+    expect(isStripeCheckoutUrl(
+      "https://checkout.stripe.com/c/pay/cs_A#fidkdWxOYHwn")).toBe(true);
+    expect(isStripeCheckoutUrl(
+      "http://checkout.stripe.com/c/pay/cs_A")).toBe(false);
+    expect(isStripeCheckoutUrl(
+      "https://checkout.stripe.com.evil.example.com/c/pay/cs_A")).toBe(false);
+    expect(isStripeCheckoutUrl(
+      "https://evil.example.com/c/pay/cs_A")).toBe(false);
+    expect(isStripeCheckoutUrl("https://checkout.stripe.com/")).toBe(false);
+    expect(isStripeCheckoutUrl(null)).toBe(false);
+    expect(isStripeCheckoutUrl("not a url")).toBe(false);
   });
 });

@@ -233,3 +233,57 @@ describe("fix-forward #920: local expiry never releases a paid slot", () => {
     expect(naiveCheckoutUrl).toBe(session.url); // unrecorded link handed out
   });
 });
+
+// --- Fix-forward #936 hazards ---------------------------------------------
+// Hazard H: record path open to authenticated callers + reconcile
+//   accepting missing metadata. Lost record for real session A; a
+//   workspace caller plants unrelated expired session X, reconcile
+//   releases the slot, B mints beside a possibly-paid A.
+// Hazard I: reconciliation upsert with no ordering fence overwrites
+//   a newer signed cancellation with a stale active snapshot.
+describe("fix-forward #936: unbound sessions and stale snapshots", () => {
+  it("H: naive missing-metadata acceptance releases on unrelated X", () => {
+    // Pre-#936 route check: reject only if intent metadata present
+    // and mismatched.
+    const naiveBound = (session, intentId) => {
+      const prior = session?.metadata?.forge_intent_id;
+      return !(prior && prior !== intentId);
+    };
+    const unrelatedExpired = {
+      id: "cs_X", status: "expired", payment_status: "unpaid",
+      metadata: {},
+    };
+    expect(naiveBound(unrelatedExpired, "intent-A")).toBe(true); // hazard
+  });
+
+  it("H shipped: missing/partial metadata is unbound", async () => {
+    const { providerMetadataBound } = await import("./paidTiers");
+    const expected = {
+      ownerId: "owner-1", memberId: "m1", tierId: "tier-1",
+      intentId: "intent-A",
+    };
+    expect(providerMetadataBound({}, expected)).toBe(false);
+    expect(providerMetadataBound(
+      { forge_intent_id: "intent-A" }, expected)).toBe(false);
+    expect(providerMetadataBound({
+      forge_owner_id: "owner-1", forge_member_id: "m1",
+      forge_tier_id: "tier-1", forge_intent_id: "intent-A",
+    }, expected)).toBe(true);
+  });
+
+  it("I: naive reconcile upsert overwrites newer signed cancellation", () => {
+    // Signed projection after webhook: canceled, last_event newer.
+    const signed = {
+      stripe_subscription_id: "sub_A", status: "canceled",
+      canceled_at: "2026-12-28T13:00:00Z", last_event_created: 2000,
+    };
+    // Snapshot retrieved before that webhook: still active.
+    const staleSnapshot = { status: "active", canceled_at: null };
+    const naive = {
+      ...signed, status: staleSnapshot.status,
+      canceled_at: staleSnapshot.canceled_at,
+    };
+    expect(naive.status).toBe("active"); // hazard: access re-granted
+    expect(naive.last_event_created).toBe(2000); // stamp preserved, state stale
+  });
+});

@@ -47,6 +47,20 @@
 //     the route never falls back to the unrecorded session.url.
 //   * A retry whose remaining window is below Stripe's expires_at
 //     minimum is ambiguous and mints nothing.
+//
+// Fix-forward #936 (ChatGPT post-merge NEEDS CHANGES Dec 28):
+//   * Recording a provider session is service-role only and
+//     identity-bound: an authenticated caller must not plant an
+//     unrelated session id/URL onto an intent (lost-record case).
+//   * Reconciliation requires POSITIVE exact metadata binding
+//     (owner+member+tier+intent) on the retrieved session --
+//     missing metadata is unbound/legacy and stays unknown, never
+//     released. A genuine read of an unrelated session proves
+//     nothing about this intent.
+//   * Checkout URLs handed out must be Stripe-hosted provenance.
+//   * The reconciliation subscription upsert is fenced against
+//     newer signed projections (snapshot timestamp + exact
+//     subscription identity) in SQL.
 
 export const SUBSCRIPTION_STATUSES = [
   "active", "past_due", "canceled", "expired", "incomplete",
@@ -100,6 +114,38 @@ export function checkoutExpiryTooSoon(expiresAt, now = new Date()) {
 
 function trimmed(value) {
   return typeof value === "string" ? value.trim() : "";
+}
+
+// Positive exact metadata binding (#936): the provider object must
+// carry ALL FOUR forge ids, exactly equal to the intent being
+// recorded/reconciled. Missing, blank, or mismatched any field =
+// unbound (legacy sessions included) -- callers must stay
+// settlement_unknown, never release or hand out a URL on it.
+export function providerMetadataBound(metadata, expected) {
+  if (!metadata || typeof metadata !== "object" || !expected) return false;
+  const pairs = [
+    [metadata.forge_owner_id, expected.ownerId],
+    [metadata.forge_member_id, expected.memberId],
+    [metadata.forge_tier_id, expected.tierId],
+    [metadata.forge_intent_id, expected.intentId],
+  ];
+  return pairs.every(([actual, want]) =>
+    trimmed(actual) !== "" && trimmed(want) !== ""
+    && trimmed(actual) === trimmed(want));
+}
+
+// URL provenance (#936): only a Stripe-hosted checkout URL may be
+// recorded or handed out -- never a caller-supplied lookalike.
+export function isStripeCheckoutUrl(value) {
+  if (typeof value !== "string") return false;
+  try {
+    const url = new URL(value.trim());
+    return url.protocol === "https:"
+      && url.hostname === "checkout.stripe.com"
+      && url.pathname.startsWith("/c/pay/");
+  } catch {
+    return false;
+  }
 }
 
 // Dollars typed by a person ("10", "10.50", "$10.5") -> integer cents,
