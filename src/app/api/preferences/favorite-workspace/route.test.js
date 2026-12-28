@@ -94,7 +94,7 @@ describe("PATCH /api/preferences/favorite-workspace", () => {
   );
 
   it("refuses in plain words (409, not 500) when the widening migration is not applied yet", async () => {
-    // What PostgREST returns when the pre-20261228130000 CHECK rejects a
+    // What PostgREST returns when the pre-20261228170000 CHECK rejects a
     // newer registry id such as cost/crm/notifications.
     const checkViolation = {
       data: null,

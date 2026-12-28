@@ -6,7 +6,7 @@ import { WORKSPACES } from "@/lib/workspaces";
 // day it ships (the old hardcoded list silently rejected newer tiles).
 // "health" is a dashboard tile, not a workspace, so it stays explicit.
 // NOTE: the database CHECK must allow the same set -- a registry addition
-// needs a widening migration (see 20261228130000_widen_favorite_workspace_check.sql).
+// needs a widening migration (see 20261228170000_widen_favorite_workspace_check.sql).
 // Until that migration is applied the database rejects newer ids; PATCH
 // below turns that check-violation into a plain-words refusal, not a 500.
 const VALID_WORKSPACE_IDS = new Set([...WORKSPACES.map((workspace) => workspace.id), "health"]);

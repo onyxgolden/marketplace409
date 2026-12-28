@@ -6,7 +6,7 @@ import { WORKSPACES } from "@/lib/workspaces";
 
 const sql = readFileSync(resolve(process.cwd(), "supabase/migrations/20260902000100_add_user_workspace_preferences.sql"), "utf8").toLowerCase().replace(/\s+/g, " ");
 const favoriteSql = readFileSync(resolve(process.cwd(), "supabase/migrations/20261108220000_add_work_packages_favorite_workspace.sql"), "utf8").toLowerCase().replace(/\s+/g, " ");
-const widenSqlRaw = readFileSync(resolve(process.cwd(), "supabase/migrations/20261228130000_widen_favorite_workspace_check.sql"), "utf8");
+const widenSqlRaw = readFileSync(resolve(process.cwd(), "supabase/migrations/20261228170000_widen_favorite_workspace_check.sql"), "utf8");
 const baseSqlRaw = readFileSync(resolve(process.cwd(), "supabase/migrations/20260902000100_add_user_workspace_preferences.sql"), "utf8");
 const workPackagesSqlRaw = readFileSync(resolve(process.cwd(), "supabase/migrations/20261108220000_add_work_packages_favorite_workspace.sql"), "utf8");
 
@@ -40,7 +40,7 @@ describe("user workspace preferences favorite expansion (work-packages tile)", (
   });
 });
 
-describe("favorite widening migration (20261228130000, #921/#924 fix-forward)", () => {
+describe("favorite widening migration (20261228170000, #921/#924 fix-forward)", () => {
   it("allows exactly the registered favorites -- registry and CHECK cannot drift apart", () => {
     const checkList = widenSqlRaw.match(/check \(favorite_workspace_id in \(([^)]*)\)\)/i)?.[1] ?? "";
     const allowed = [...checkList.matchAll(/'([^']+)'/g)].map((match) => match[1]);
