@@ -11,7 +11,10 @@ import {
 } from "../../costRouteShared";
 
 // PATCH edits a budget line; the DB trigger appends the revision history
-// row (old/new values, actor from updated_by, reason from revision_reason).
+// row (old/new values, actor from trusted auth.uid() -- 20261228140000,
+// never the caller-writable updated_by column -- reason from
+// revision_reason). Revisions are trigger-only inserts; there is no
+// direct-write path into the history.
 // A PATCH with no reason clears revision_reason so a stale reason never
 // attaches to this change. DELETE removes the line and, by cascade, its
 // revision history.
