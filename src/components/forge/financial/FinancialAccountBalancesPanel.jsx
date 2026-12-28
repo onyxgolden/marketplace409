@@ -85,6 +85,25 @@ function BalanceRow({ account, onSaved, onSelectAccount, isSelected }) {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
 
+  // Cancel must discard, not just hide: local dollars/date/error left in state
+  // reappear on the next Edit and can be saved as a valuation by accident
+  // (#929 fix-forward). Reset from the current prop on cancel AND on reopen
+  // (the prop may have refreshed while the form was closed).
+  function resetFromProp() {
+    setDollars(account.latestBalance ? String(displayBalanceCents(account) / 100) : "");
+    setAsOf(account.latestBalance?.asOf?.slice(0, 10) || new Date().toISOString().slice(0, 10));
+    setError("");
+  }
+  function beginEdit() {
+    resetFromProp();
+    setEditing(true);
+  }
+  function cancelEdit() {
+    if (saving) return;
+    resetFromProp();
+    setEditing(false);
+  }
+
   const save = useCallback(async (event) => {
     event.preventDefault();
     setSaving(true);
@@ -151,7 +170,7 @@ function BalanceRow({ account, onSaved, onSelectAccount, isSelected }) {
           <label className="text-[10px] font-bold text-slate-600 dark:text-slate-400">
             <span className="sr-only">Balance</span>
             <input
-              type="number" step="0.01" required value={dollars}
+              type="number" step="0.01" required disabled={saving} value={dollars}
               onChange={(event) => setDollars(event.target.value)}
               placeholder="0.00"
               className="w-20 rounded-lg border border-slate-300 px-1.5 py-1 text-xs font-bold text-slate-900 dark:border-slate-600 dark:bg-slate-800 dark:text-white"
@@ -160,7 +179,7 @@ function BalanceRow({ account, onSaved, onSelectAccount, isSelected }) {
           <label className="text-[10px] font-bold text-slate-600 dark:text-slate-400">
             <span className="sr-only">As of</span>
             <input
-              type="date" required value={asOf}
+              type="date" required disabled={saving} value={asOf}
               onChange={(event) => setAsOf(event.target.value)}
               className="w-[7.5rem] rounded-lg border border-slate-300 px-1.5 py-1 text-xs font-bold text-slate-900 dark:border-slate-600 dark:bg-slate-800 dark:text-white"
             />
@@ -169,7 +188,7 @@ function BalanceRow({ account, onSaved, onSelectAccount, isSelected }) {
             {saving ? "Saving…" : "Save"}
           </button>
           {account.latestBalance ? (
-            <button type="button" onClick={() => setEditing(false)} className="inline-flex min-h-[44px] items-center rounded-lg px-2 text-xs font-black text-slate-500 hover:underline dark:text-slate-400">
+            <button type="button" onClick={cancelEdit} disabled={saving} className="inline-flex min-h-[44px] items-center rounded-lg px-2 text-xs font-black text-slate-500 hover:underline disabled:opacity-60 dark:text-slate-400">
               Cancel
             </button>
           ) : null}
@@ -181,7 +200,7 @@ function BalanceRow({ account, onSaved, onSelectAccount, isSelected }) {
             <p className="text-xs font-black tabular-nums text-slate-900 dark:text-slate-100">
               {money.format(displayBalanceCents(account) / 100)}
             </p>
-            <button type="button" onClick={() => setEditing(true)} aria-label={`Edit ${account.name}`} className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-lg px-2 text-xs font-black text-sky-700 hover:bg-slate-50 hover:underline dark:text-sky-400 dark:hover:bg-slate-800/40">
+            <button type="button" onClick={beginEdit} aria-label={`Edit ${account.name}`} className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-lg px-2 text-xs font-black text-sky-700 hover:bg-slate-50 hover:underline dark:text-sky-400 dark:hover:bg-slate-800/40">
               Edit
             </button>
           </div>
@@ -323,6 +342,24 @@ function EditableAssetRow({ asset, onSaved }) {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
 
+  // Same cancel-discard contract as BalanceRow (#929 fix-forward): reset
+  // dollars/date/error from the current prop on cancel and on reopen, and
+  // never let Cancel dismiss the form while a save is still pending.
+  function resetFromProp() {
+    setDollars(String(amountCents / 100));
+    setValueDate(asset.latestValuation?.effectiveDate?.slice(0, 10) || new Date().toISOString().slice(0, 10));
+    setError("");
+  }
+  function beginEdit() {
+    resetFromProp();
+    setEditing(true);
+  }
+  function cancelEdit() {
+    if (saving) return;
+    resetFromProp();
+    setEditing(false);
+  }
+
   async function save(event) {
     event.preventDefault();
     setSaving(true);
@@ -362,7 +399,7 @@ function EditableAssetRow({ asset, onSaved }) {
           <label className="text-[10px] font-bold text-slate-600 dark:text-slate-400">
             <span className="sr-only">Value</span>
             <input
-              type="number" step="0.01" required value={dollars}
+              type="number" step="0.01" required disabled={saving} value={dollars}
               onChange={(event) => setDollars(event.target.value)}
               placeholder="0.00"
               className="w-20 rounded-lg border border-slate-300 px-1.5 py-1 text-xs font-bold text-slate-900 dark:border-slate-600 dark:bg-slate-800 dark:text-white"
@@ -371,7 +408,7 @@ function EditableAssetRow({ asset, onSaved }) {
           <label className="text-[10px] font-bold text-slate-600 dark:text-slate-400">
             <span className="sr-only">As of</span>
             <input
-              type="date" required value={valueDate}
+              type="date" required disabled={saving} value={valueDate}
               onChange={(event) => setValueDate(event.target.value)}
               className="w-[7.5rem] rounded-lg border border-slate-300 px-1.5 py-1 text-xs font-bold text-slate-900 dark:border-slate-600 dark:bg-slate-800 dark:text-white"
             />
@@ -379,7 +416,7 @@ function EditableAssetRow({ asset, onSaved }) {
           <button type="submit" disabled={saving} className={`rounded-full px-3 py-1 text-[10px] font-black disabled:opacity-60 ${goldControlClassName}`}>
             {saving ? "Saving…" : "Save"}
           </button>
-          <button type="button" onClick={() => setEditing(false)} className="inline-flex min-h-[44px] items-center rounded-lg px-2 text-xs font-black text-slate-500 hover:underline dark:text-slate-400">
+          <button type="button" onClick={cancelEdit} disabled={saving} className="inline-flex min-h-[44px] items-center rounded-lg px-2 text-xs font-black text-slate-500 hover:underline disabled:opacity-60 dark:text-slate-400">
             Cancel
           </button>
           {error ? <span role="alert" className="w-full text-[10px] font-bold text-rose-700 dark:text-rose-400">{error}</span> : null}
@@ -387,7 +424,7 @@ function EditableAssetRow({ asset, onSaved }) {
       ) : (
         <div className="flex items-center gap-2">
           <p className="text-xs font-black tabular-nums text-slate-900 dark:text-slate-100">{money.format(amountCents / 100)}</p>
-          <button type="button" onClick={() => setEditing(true)} aria-label={`Edit ${asset.name}`} className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-lg px-2 text-xs font-black text-sky-700 hover:bg-slate-50 hover:underline dark:text-sky-400 dark:hover:bg-slate-800/40">
+          <button type="button" onClick={beginEdit} aria-label={`Edit ${asset.name}`} className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-lg px-2 text-xs font-black text-sky-700 hover:bg-slate-50 hover:underline dark:text-sky-400 dark:hover:bg-slate-800/40">
             Edit
           </button>
         </div>
