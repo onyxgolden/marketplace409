@@ -89,6 +89,7 @@ describe("publishing paid tiers (shipped slice 5 migration)", () => {
     await db.exec(migrationSql("20261227020000_forge_publishing_paid_fix917.sql"));
     await db.exec(migrationSql("20261228130000_forge_publishing_paid_fix920.sql"));
     await db.exec(migrationSql("20261228210000_forge_publishing_paid_fix936.sql"));
+    await db.exec(migrationSql("20261228240000_forge_publishing_legacy_checkout_provenance_fix956.sql"));
     await db.exec(`
       insert into auth.users (id, email, email_confirmed_at) values
         ('${FREE_UID}', 'free@example.com', now()),
@@ -852,6 +853,141 @@ describe("publishing paid tiers (shipped slice 5 migration)", () => {
     });
   });
 
+  // Fix-forward #956: pre-migration stored hosted links have no
+  // verified provenance. Reserve withholds the URL and flags the
+  // unknown association; only the service-role metadata-bound
+  // record path stamps provenance, after which reuse is positive.
+  it60("legacy stored link withheld until bound record stamps provenance (#956)", async () => {
+    const reserve = async () => {
+      const { rows } = await asRole(db, "authenticated",
+        `select public.publishing_reserve_checkout_intent(
+           '${OWNER}', 'm-free', 'tier-1', 'monthly') as result`, OWNER);
+      return rows[0].result;
+    };
+    const record = async (sessionId, intentId = "intent-legacy") => {
+      const { rows } = await asRole(db, "service_role",
+        `select public.publishing_record_checkout_session(
+           '${OWNER}', '${intentId}', 'm-free', 'tier-1', '${sessionId}',
+           'https://checkout.stripe.com/c/pay/${sessionId}',
+           ${boundMeta(intentId)}) as result`);
+      return rows[0].result;
+    };
+    // Pre-migration row: hosted URL + session, provenance NULL.
+    await db.query(`
+      insert into publishing_checkout_intents
+        (owner_id, id, member_id, tier_id, billing_interval, status,
+         idempotency_key, stripe_session_id, checkout_url, expires_at)
+      values ('${OWNER}', 'intent-legacy', 'm-free', 'tier-1', 'monthly',
+              'created', 'key-legacy', 'cs_legacy',
+              'https://checkout.stripe.com/c/pay/cs_legacy',
+              now() + interval '12 hours')`);
+    const legacy = await reserve();
+    expect(legacy.outcome).toBe("reuse");
+    expect(legacy.checkout_url).toBeNull();
+    expect(legacy.stripe_session_id).toBe("cs_legacy");
+    expect(legacy.session_verified).toBe(false);
+    expect(legacy.stored_checkout_unverified).toBe(true);
+    // Authenticated callers cannot stamp provenance.
+    await expect(asRole(db, "authenticated",
+      `select public.publishing_record_checkout_session(
+         '${OWNER}', 'intent-legacy', 'm-free', 'tier-1', 'cs_legacy',
+         'https://checkout.stripe.com/c/pay/cs_legacy',
+         ${boundMeta("intent-legacy")})`, OWNER)).rejects.toThrow();
+    // Reuse-on-record: a different bound session does not hand out
+    // the unverified older association, and does not overwrite it.
+    const quarantined = await record("cs_second");
+    expect(quarantined).toEqual({
+      outcome: "unverified_association", checkout_url: null,
+      stripe_session_id: "cs_legacy", session_verified: false,
+    });
+    const rowAfter = await db.query(
+      `select stripe_session_id, session_provenance
+         from publishing_checkout_intents where id = 'intent-legacy'`);
+    expect(rowAfter.rows[0]).toEqual({
+      stripe_session_id: "cs_legacy", session_provenance: null,
+    });
+    // Genuinely bound positive control: recording the exact legacy
+    // session with bound metadata (the route's provider reverify)
+    // stamps provenance; reserve now emits the URL as verified.
+    const stamped = await record("cs_legacy");
+    expect(stamped).toMatchObject({
+      outcome: "recorded", session_verified: true,
+      checkout_url: "https://checkout.stripe.com/c/pay/cs_legacy",
+    });
+    const verified = await reserve();
+    expect(verified.checkout_url)
+      .toBe("https://checkout.stripe.com/c/pay/cs_legacy");
+    expect(verified.session_verified).toBe(true);
+    expect(verified.stored_checkout_unverified).toBe(false);
+    // Verified reuse-on-record still returns the verified link.
+    expect(await record("cs_second")).toEqual({
+      outcome: "reuse",
+      checkout_url: "https://checkout.stripe.com/c/pay/cs_legacy",
+      stripe_session_id: "cs_legacy", session_verified: true,
+    });
+  });
+
+  it60("url-only legacy + parked legacy associations stay quarantined (#956)", async () => {
+    const reserve = async () => {
+      const { rows } = await asRole(db, "authenticated",
+        `select public.publishing_reserve_checkout_intent(
+           '${OWNER}', 'm-free', 'tier-1', 'monthly') as result`, OWNER);
+      return rows[0].result;
+    };
+    // URL without a session id: withheld and flagged, so the route
+    // quarantines instead of minting a replacement.
+    await db.query(`
+      insert into publishing_checkout_intents
+        (owner_id, id, member_id, tier_id, billing_interval, status,
+         idempotency_key, stripe_session_id, checkout_url, expires_at)
+      values ('${OWNER}', 'intent-url-only', 'm-free', 'tier-1', 'monthly',
+              'created', 'key-url-only', null,
+              'https://checkout.stripe.com/c/pay/cs_ghost',
+              now() + interval '12 hours')`);
+    const urlOnly = await reserve();
+    expect(urlOnly.checkout_url).toBeNull();
+    expect(urlOnly.stripe_session_id).toBeNull();
+    expect(urlOnly.stored_checkout_unverified).toBe(true);
+    // Parked legacy row: settlement_unknown withholds the URL; a
+    // different bound session never overwrites it; the exact bound
+    // session stamps provenance but still reports intent_closed.
+    await db.query(`
+      update publishing_checkout_intents
+         set status = 'settlement_unknown',
+             stripe_session_id = 'cs_parked',
+             checkout_url = 'https://checkout.stripe.com/c/pay/cs_parked'
+       where id = 'intent-url-only'`);
+    const parked = await reserve();
+    expect(parked.outcome).toBe("settlement_unknown");
+    expect(parked.checkout_url).toBeNull();
+    expect(parked.stored_checkout_unverified).toBe(true);
+    const recordParked = async (sessionId) => {
+      const { rows } = await asRole(db, "service_role",
+        `select public.publishing_record_checkout_session(
+           '${OWNER}', 'intent-url-only', 'm-free', 'tier-1',
+           '${sessionId}',
+           'https://checkout.stripe.com/c/pay/${sessionId}',
+           ${boundMeta("intent-url-only")}) as result`);
+      return rows[0].result;
+    };
+    expect((await recordParked("cs_other")).outcome).toBe("intent_closed");
+    let row = await db.query(
+      `select stripe_session_id, session_provenance
+         from publishing_checkout_intents where id = 'intent-url-only'`);
+    expect(row.rows[0]).toEqual({
+      stripe_session_id: "cs_parked", session_provenance: null,
+    });
+    expect((await recordParked("cs_parked")).outcome).toBe("intent_closed");
+    row = await db.query(
+      `select stripe_session_id, session_provenance,
+              session_verified_at is not null as stamped
+         from publishing_checkout_intents where id = 'intent-url-only'`);
+    expect(row.rows[0]).toEqual({
+      stripe_session_id: "cs_parked",
+      session_provenance: "verified", stamped: true,
+    });
+  });
+
 });
 
 // NEGATIVE CONTROL (#920 hazard, pre-fix SQL): with only the #917
@@ -960,6 +1096,67 @@ describe("publishing paid #936 hazard (pre-fix #920 SQL only)", () => {
       const second = await reserve();
       expect(second.outcome).toBe("reserved");
       expect(second.intent_id).not.toBe(first.intent_id);
+    } finally {
+      await db.close();
+    }
+  });
+});
+
+// NEGATIVE CONTROL + transition (#956 hazard, pre-fix SQL): a row
+// recorded through the OLD authenticated RPC (#920 SQL) keeps its
+// hosted URL emitted by reserve even after #936 drops that RPC --
+// indistinguishable from verified. Applying #956 on that same
+// installed row withholds the URL and flags it unverified.
+describe("publishing paid #956 hazard (pre-fix SQL, then transition)", () => {
+  it60("legacy authenticated-recorded link emitted pre-fix, withheld after", async () => {
+    const db = new PGlite();
+    try {
+      await db.exec(PREREQ_SQL);
+      await db.exec(migrationSql("20261224230000_forge_crm_contacts_companies.sql"));
+      await db.exec(migrationSql("20261226180000_forge_publishing_slice1.sql"));
+      await db.exec(migrationSql("20261226190000_forge_publishing_public_read.sql"));
+      await db.exec(migrationSql("20261226200000_forge_publishing_members.sql"));
+      await db.exec(migrationSql("20261226210000_forge_publishing_newsletter.sql"));
+      await db.exec(migrationSql("20261226220000_forge_publishing_paid_tiers.sql"));
+      await db.exec(migrationSql("20261227020000_forge_publishing_paid_fix917.sql"));
+      await db.exec(migrationSql("20261228130000_forge_publishing_paid_fix920.sql"));
+      await db.exec(`
+        insert into publishing_tiers (owner_id, id, name, monthly_cents)
+          values ('${OWNER}', 'tier-1', 'Supporter', 1000);
+        insert into publishing_members (owner_id, id, email, name, status)
+          values ('${OWNER}', 'm-free', 'free@example.com', 'Free', 'free');
+      `);
+      const reserve = async () => {
+        const { rows } = await asRole(db, "authenticated",
+          `select public.publishing_reserve_checkout_intent(
+             '${OWNER}', 'm-free', 'tier-1', 'monthly') as result`, OWNER);
+        return rows[0].result;
+      };
+      const first = await reserve();
+      expect(first.outcome).toBe("reserved");
+      // Legacy write: authenticated caller plants an unrelated
+      // Stripe-hosted link (no metadata binding existed).
+      await asRole(db, "authenticated",
+        `select public.publishing_record_checkout_session(
+           '${OWNER}', '${first.intent_id}', 'cs_planted',
+           'https://checkout.stripe.com/c/pay/cs_planted')`, OWNER);
+      // #936 drops the old RPC but does not distinguish the row:
+      // HAZARD -- reserve still emits the planted hosted URL.
+      await db.exec(migrationSql("20261228210000_forge_publishing_paid_fix936.sql"));
+      const hazard = await reserve();
+      expect(hazard.outcome).toBe("reuse");
+      expect(hazard.checkout_url)
+        .toBe("https://checkout.stripe.com/c/pay/cs_planted");
+      expect(hazard.session_verified).toBeUndefined();
+      // #956 on the same installed row: URL withheld, flagged
+      // unverified, session id retained for provider reverify.
+      await db.exec(migrationSql("20261228240000_forge_publishing_legacy_checkout_provenance_fix956.sql"));
+      const fixed = await reserve();
+      expect(fixed.outcome).toBe("reuse");
+      expect(fixed.checkout_url).toBeNull();
+      expect(fixed.stripe_session_id).toBe("cs_planted");
+      expect(fixed.session_verified).toBe(false);
+      expect(fixed.stored_checkout_unverified).toBe(true);
     } finally {
       await db.close();
     }

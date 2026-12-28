@@ -141,10 +141,16 @@ function makeClient(seed = {}, { missingTables = [] } = {}) {
           if (intent.intent_id === args.p_intent_id) {
             intent.checkout_url = args.p_checkout_url;
             intent.stripe_session_id = args.p_session_id;
+            // #956: only this service-role, metadata-bound record
+            // path stamps verified provenance.
+            intent.session_verified = true;
           }
         }
         return {
-          data: { outcome: "recorded", checkout_url: args.p_checkout_url },
+          data: {
+            outcome: "recorded", checkout_url: args.p_checkout_url,
+            stripe_session_id: args.p_session_id, session_verified: true,
+          },
           error: null,
         };
       }
@@ -641,6 +647,7 @@ describe("checkout settlement_unknown (#920 duplicate-payment window)", () => {
       outcome: "reuse",
       checkout_url: "https://checkout.stripe.com/c/pay/cs_first",
       stripe_session_id: "cs_first",
+      session_verified: true,
     };
     client.rpc.mockImplementation(async (name, args) => {
       if (name === "publishing_record_checkout_session") {
@@ -819,5 +826,211 @@ describe("checkout settlement_unknown (#920 duplicate-payment window)", () => {
     expect(stripeState.constructed).toBe(0);
     expect(stripeState.checkoutCreate).not.toHaveBeenCalled();
     expect(stripeState.checkoutRetrieve).not.toHaveBeenCalled();
+  });
+});
+
+// Fix-forward #956 (ChatGPT NEEDS CHANGES Dec 28): a pre-migration
+// row recorded through the old authenticated RPC carries a
+// Stripe-hosted URL with NO verified provenance. Hosted-ness alone
+// must never hand it out: reuse requires verified provenance or a
+// provider reverify of the exact session id + metadata + payable
+// (open) state; unknown associations quarantine, never mint.
+describe("checkout legacy stored link provenance (#956)", () => {
+  const future = () => new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+  const legacyReuse = (over = {}) => ({
+    outcome: "reuse", intent_id: "intent-legacy",
+    idempotency_key: "key-legacy",
+    checkout_url: "https://checkout.stripe.com/c/pay/cs_legacy",
+    stripe_session_id: "cs_legacy",
+    tier_id: "tier-1", billing_interval: "monthly",
+    expires_at: future(), ...over,
+  });
+  function legacyClient(reserveData, recordData = null) {
+    const client = makeClient({
+      publishing_tiers: [TIER], publishing_members: [MEMBER],
+    });
+    client.rpc.mockImplementation(async (name, args) => {
+      client.rpcCalls.push([name, args]);
+      if (name === "publishing_reserve_checkout_intent") {
+        return { data: reserveData, error: null };
+      }
+      if (name === "publishing_record_checkout_session") {
+        return {
+          data: recordData || {
+            outcome: "recorded", checkout_url: args.p_checkout_url,
+            stripe_session_id: args.p_session_id, session_verified: true,
+          },
+          error: null,
+        };
+      }
+      return { data: { duplicate: false, applied: true }, error: null };
+    });
+    auth(client);
+    const service = {
+      rpcCalls: [],
+      rpc: vi.fn(async (name, args) => {
+        service.rpcCalls.push([name, args]);
+        return {
+          data: recordData || {
+            outcome: "recorded", checkout_url: args.p_checkout_url,
+            stripe_session_id: args.p_session_id, session_verified: true,
+          },
+          error: null,
+        };
+      }),
+    };
+    createClient.mockReturnValue(service);
+    return { client, service };
+  }
+
+  it("pre-migration hosted link, unbound/unpayable at provider: quarantined, no mint", async () => {
+    process.env.FORGE_PUBLISHING_PAID_ENABLED = "true";
+    const cases = [
+      // Different session's metadata, missing metadata, wrong member.
+      { id: "cs_legacy", status: "open", payment_status: "unpaid",
+        url: "https://checkout.stripe.com/c/pay/cs_legacy",
+        metadata: META("intent-OTHER") },
+      { id: "cs_legacy", status: "open", payment_status: "unpaid",
+        url: "https://checkout.stripe.com/c/pay/cs_legacy" },
+      { id: "cs_legacy", status: "open", payment_status: "unpaid",
+        url: "https://checkout.stripe.com/c/pay/cs_legacy",
+        metadata: META("intent-legacy", { forge_member_id: "m-other" }) },
+      // Bound but no longer payable.
+      { id: "cs_legacy", status: "complete", payment_status: "paid",
+        url: "https://checkout.stripe.com/c/pay/cs_legacy",
+        metadata: META("intent-legacy") },
+      { id: "cs_legacy", status: "expired", payment_status: "unpaid",
+        url: "https://checkout.stripe.com/c/pay/cs_legacy",
+        metadata: META("intent-legacy") },
+      // Provider read returns a different session id than stored.
+      { id: "cs_DIFFERENT", status: "open", payment_status: "unpaid",
+        url: "https://checkout.stripe.com/c/pay/cs_DIFFERENT",
+        metadata: META("intent-legacy") },
+    ];
+    for (const session of cases) {
+      legacyClient(legacyReuse());
+      stripeState.checkoutRetrieve.mockResolvedValue(session);
+      const response = await postCheckout(
+        req({ tierId: "tier-1", memberId: "m1" }));
+      const body = await response.json();
+      expect(response.status).toBe(409);
+      expect(body.checkoutUrl).toBeUndefined();
+      expect(JSON.stringify(body)).not.toContain("cs_legacy");
+      stripeState.checkoutRetrieve.mockReset();
+    }
+    // Provider read failure and url-without-session-id quarantine too.
+    legacyClient(legacyReuse());
+    stripeState.checkoutRetrieve.mockRejectedValue(new Error("stripe down"));
+    expect((await postCheckout(req({ tierId: "tier-1", memberId: "m1" })))
+      .status).toBe(409);
+    legacyClient(legacyReuse({ stripe_session_id: null }));
+    const noId = await postCheckout(req({ tierId: "tier-1", memberId: "m1" }));
+    expect(noId.status).toBe(409);
+    expect((await noId.json()).checkoutUrl).toBeUndefined();
+    // Post-migration reserve shape: stored URL withheld in SQL,
+    // unverified association flagged -- still quarantine, no mint.
+    legacyClient(legacyReuse({
+      checkout_url: null, stripe_session_id: null,
+      stored_checkout_unverified: true,
+    }));
+    const flagged = await postCheckout(
+      req({ tierId: "tier-1", memberId: "m1" }));
+    expect(flagged.status).toBe(409);
+    expect((await flagged.json()).checkoutUrl).toBeUndefined();
+    expect(stripeState.checkoutCreate).not.toHaveBeenCalled();
+  });
+
+  it("genuinely bound legacy session: provider reverify + stamp, provider URL handed out", async () => {
+    process.env.FORGE_PUBLISHING_PAID_ENABLED = "true";
+    const { service } = legacyClient(legacyReuse());
+    stripeState.checkoutRetrieve.mockResolvedValue({
+      id: "cs_legacy", status: "open", payment_status: "unpaid",
+      url: "https://checkout.stripe.com/c/pay/cs_legacy#provider",
+      metadata: META("intent-legacy"),
+    });
+    const response = await postCheckout(
+      req({ tierId: "tier-1", memberId: "m1" }));
+    const body = await response.json();
+    expect(response.status).toBe(200);
+    expect(body.reused).toBe(true);
+    expect(body.checkoutUrl)
+      .toBe("https://checkout.stripe.com/c/pay/cs_legacy#provider");
+    expect(stripeState.checkoutRetrieve).toHaveBeenCalledWith("cs_legacy");
+    expect(stripeState.checkoutCreate).not.toHaveBeenCalled();
+    // Reverify stamps provenance through the service record path.
+    expect(service.rpcCalls).toHaveLength(1);
+    expect(service.rpcCalls[0][0]).toBe("publishing_record_checkout_session");
+    expect(service.rpcCalls[0][1]).toMatchObject({
+      p_intent_id: "intent-legacy", p_session_id: "cs_legacy",
+      p_session_metadata: META("intent-legacy"),
+    });
+  });
+
+  it("verified-provenance stored link: handed out, no provider read, no mint", async () => {
+    process.env.FORGE_PUBLISHING_PAID_ENABLED = "true";
+    legacyClient(legacyReuse({ session_verified: true }));
+    const response = await postCheckout(
+      req({ tierId: "tier-1", memberId: "m1" }));
+    const body = await response.json();
+    expect(response.status).toBe(200);
+    expect(body.reused).toBe(true);
+    expect(body.checkoutUrl)
+      .toBe("https://checkout.stripe.com/c/pay/cs_legacy");
+    expect(stripeState.checkoutRetrieve).not.toHaveBeenCalled();
+    expect(stripeState.checkoutCreate).not.toHaveBeenCalled();
+  });
+
+  it("reuse-on-record unverified older association: quarantined unless provider-bound", async () => {
+    process.env.FORGE_PUBLISHING_PAID_ENABLED = "true";
+    const reserveFresh = {
+      outcome: "reserved", intent_id: "intent-legacy",
+      idempotency_key: "key-legacy", checkout_url: null,
+      stripe_session_id: null, expires_at: future(),
+    };
+    const reuseRecord = {
+      outcome: "reuse",
+      checkout_url: "https://checkout.stripe.com/c/pay/cs_first",
+      stripe_session_id: "cs_first",
+      // no session_verified: pre-migration association
+    };
+    stripeState.checkoutCreate.mockResolvedValue({
+      id: "cs_second", url: "https://checkout.stripe.com/c/pay/cs_second",
+      metadata: META("intent-legacy"),
+    });
+    // Unbound at provider: neither stored nor minted URL handed out.
+    legacyClient(reserveFresh, reuseRecord);
+    stripeState.checkoutRetrieve.mockResolvedValue({
+      id: "cs_first", status: "open", payment_status: "unpaid",
+      url: "https://checkout.stripe.com/c/pay/cs_first",
+      metadata: META("intent-OTHER"),
+    });
+    const bad = await postCheckout(req({ tierId: "tier-1", memberId: "m1" }));
+    const badBody = await bad.json();
+    expect(bad.status).toBe(409);
+    expect(badBody.checkoutUrl).toBeUndefined();
+    expect(JSON.stringify(badBody)).not.toContain("cs_first");
+    expect(JSON.stringify(badBody)).not.toContain("cs_second");
+    // Genuinely bound + open at provider: provider URL handed out.
+    legacyClient(reserveFresh, reuseRecord);
+    stripeState.checkoutRetrieve.mockResolvedValue({
+      id: "cs_first", status: "open", payment_status: "unpaid",
+      url: "https://checkout.stripe.com/c/pay/cs_first#provider",
+      metadata: META("intent-legacy"),
+    });
+    const good = await postCheckout(req({ tierId: "tier-1", memberId: "m1" }));
+    expect(good.status).toBe(200);
+    expect((await good.json()).checkoutUrl)
+      .toBe("https://checkout.stripe.com/c/pay/cs_first#provider");
+    // Post-migration SQL shape: outcome unverified_association,
+    // stored URL withheld -- bound+open still hands provider URL.
+    legacyClient(reserveFresh, {
+      outcome: "unverified_association", checkout_url: null,
+      stripe_session_id: "cs_first", session_verified: false,
+    });
+    const stamped = await postCheckout(
+      req({ tierId: "tier-1", memberId: "m1" }));
+    expect(stamped.status).toBe(200);
+    expect((await stamped.json()).checkoutUrl)
+      .toBe("https://checkout.stripe.com/c/pay/cs_first#provider");
   });
 });
