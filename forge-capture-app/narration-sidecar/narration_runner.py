@@ -692,23 +692,86 @@ def _validate_artifact_target(presenter_dir: Path, rel: str,
             f"derived asset {rel} is a hardlink alias (multiple names "
             f"for the same bytes); refusing to claim deletion while "
             f"another name keeps the bytes alive")
+    if target.stat().st_nlink == 0:
+        raise RuntimeError(
+            f"derived asset {rel} has an unprovable link count; "
+            f"refusing to claim deletion of bytes that may survive "
+            f"under another name")
     protected_rels = set(_PROTECTED_PRESENTER_FILES) | set(protected)
     for protected_rel in protected_rels:
         protected_path = presenter_dir.joinpath(
             *protected_rel.split("/"))
         if not os.path.lexists(protected_path):
             continue
-        same = False
         try:
             same = os.path.samefile(target, protected_path)
-        except OSError:
-            same = False
+        except OSError as exc:
+            # Identity uncertainty against a protected record fails
+            # closed (#959 fix-forward): assuming distinct could
+            # delete the protected bytes under an alias.
+            raise RuntimeError(
+                f"cannot prove derived asset {rel} is distinct from "
+                f"protected presenter record {protected_rel}: {exc}"
+            ) from exc
         if same or str(resolved).casefold() == \
                 str(protected_path.resolve()).casefold():
             raise RuntimeError(
                 f"derived asset {rel} resolves to protected presenter "
                 f"record {protected_rel}, not a deletable derived asset")
     return target
+
+
+def _artifact_identity(path: Path):
+    """Verified filesystem identity of an inventoried asset.
+
+    Returns ``None`` for proven absence, a ``(st_dev, st_ino)``
+    tuple for a present file with a proven identity, or ``False``
+    for a present file whose identity cannot be proven (no inode /
+    file index). Two names with the same proven identity are the
+    same bytes (a case alias on a case-insensitive volume); two
+    names that merely casefold alike are NOT thereby the same file
+    — on a case-sensitive filesystem ``legacy/extra.bin`` and
+    ``legacy/EXTRA.bin`` are distinct objects (#959 fix-forward).
+    A stat failure other than absence raises: identity/absence
+    uncertainty must fail closed, never collapse evidence."""
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise RuntimeError(
+            f"cannot prove file identity for {path}: {exc}") from exc
+    if not st.st_ino:
+        return False
+    return (st.st_dev, st.st_ino)
+
+
+def _inventory_already_covers(entries, rel: str, identity) -> bool:
+    """Is ``rel`` already covered by inventory ``entries`` (a list
+    of ``(name, identity)`` pairs)? Only an exact same name or a
+    VERIFIED same filesystem identity collapses (#959 fix-forward).
+    A case-variant name with a proven distinct identity — or a
+    proven-absent name beside a present case variant — is a
+    distinct entry whose evidence is retained. A case-variant pair
+    where both files are present but either identity is unprovable
+    raises: collapsing could drop the only durable record of
+    distinct derived bytes, and treating it as superseded could
+    delete the current asset under its alias."""
+    for name, existing_identity in entries:
+        if name == rel:
+            return True
+        if identity is not None and identity is not False and \
+                existing_identity == identity:
+            return True
+        if rel.casefold() == name.casefold() and \
+                identity is not None and existing_identity is not None and \
+                (identity is False or existing_identity is False):
+            raise RuntimeError(
+                f"cannot prove whether derived asset {rel} is the same "
+                f"file as inventoried {name} (filesystem identity "
+                f"unprovable); refusing to collapse or supersede "
+                f"either entry and lose track of derived bytes")
+    return False
 
 
 def _delete_revocable_artifact(presenter_dir: Path, rel: str,
@@ -743,7 +806,9 @@ def _collect_revocable_inventory(presenter_dir: Path, existing,
     holder — live staging is created and replaced under the lock).
     Every candidate is containment/protected validated here, before
     any mutation, so an escaping declaration fails the migration with
-    the old record intact instead of orphaning the asset."""
+    the old record intact instead of orphaning the asset. Dedupe is
+    by exact name or verified filesystem identity only, never by
+    casefold alone (#959 fix-forward)."""
     current = [_contained_artifact_rel(current_reference, "reference_clip_path"),
                store.ENROLLMENT_ARTIFACT_NAME]
     protected_folded = {name.casefold() for name in protected}
@@ -772,7 +837,24 @@ def _collect_revocable_inventory(presenter_dir: Path, existing,
     if os.path.lexists(presenter_dir / store.LEGACY_ENROLLMENT_ARTIFACT_NAME):
         candidates.append((store.LEGACY_ENROLLMENT_ARTIFACT_NAME,
                            "legacy enrollment artifact"))
-    inventory = list(current)
+    # Identity dedupe (#959 fix-forward): only an exact name or a
+    # verified same filesystem identity collapses. REFERENCE.WAV
+    # collapses into the current reference.wav only when both names
+    # are proven to be the same file (case-insensitive volume), so
+    # it is never superseded/deleted under its alias; a distinct
+    # REFERENCE.WAV file, and distinct case-variant legacy files
+    # (legacy/extra.bin vs legacy/EXTRA.bin), keep distinct
+    # inventory entries so re-enrollment cannot lose the only
+    # durable record of their bytes. Uncertain identity for a
+    # present case-variant pair raises before any mutation, with
+    # the prior record (and its inventory evidence) intact.
+    entries = []
+    for rel in current:
+        identity = _artifact_identity(
+            presenter_dir.joinpath(*rel.split("/")))
+        if not _inventory_already_covers(entries, rel, identity):
+            entries.append((rel, identity))
+    current_entries = list(entries)
     for value, what in candidates:
         rel = _contained_artifact_rel(value, what)
         if rel.casefold() in protected_folded:
@@ -780,11 +862,18 @@ def _collect_revocable_inventory(presenter_dir: Path, existing,
                 f"{what} names the consent artifact, not a derived "
                 f"asset: {value!r}")
         _validate_artifact_target(presenter_dir, rel, protected)
-        # Casefold dedupe: REFERENCE.WAV is the current reference on
-        # Windows, not a superseded extra to delete after commit.
-        if rel.casefold() not in {name.casefold() for name in inventory}:
-            inventory.append(rel)
-    superseded = [rel for rel in inventory if rel not in current]
+        identity = _artifact_identity(
+            presenter_dir.joinpath(*rel.split("/")))
+        if not _inventory_already_covers(entries, rel, identity):
+            entries.append((rel, identity))
+    inventory = [rel for rel, _identity in entries]
+    # Superseded is everything inventoried that is not a current
+    # asset by exact name or verified identity. (A same-identity
+    # alias of a current asset was already collapsed above, so it
+    # can never land here and be deleted after commit.)
+    superseded = [
+        rel for rel, identity in entries
+        if not _inventory_already_covers(current_entries, rel, identity)]
     if presenter_dir.is_dir():
         for entry in sorted(presenter_dir.iterdir()):
             if entry.name.startswith(store.CONDITIONALS_STAGING_PREFIX):

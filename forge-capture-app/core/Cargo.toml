@@ -39,6 +39,12 @@ features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    # GetFileInformationByHandle: native file identity + link count
+    # for the revocation hardlink/alias proof (narration.rs).
+    # CreateFileW itself is gated behind Win32_Security in the
+    # windows crate.
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
     "Win32_Storage_Xps",
     "Win32_System_Com",
     "Win32_System_DataExchange",
