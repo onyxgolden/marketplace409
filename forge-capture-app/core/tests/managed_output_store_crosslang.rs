@@ -722,3 +722,71 @@ fn killed_loader_staging_is_revoked_by_rust() {
     assert!(!pdir.join("reference.wav").exists());
     assert!(pdir.join("consent.json").is_file());
 }
+
+#[test]
+fn rust_revocation_refuses_alias_inventory_then_revokes_regular_nested() {
+    // #946 fix-forward, cross-language: Python-built presenter whose
+    // enrollment inventory names a Windows case alias of the consent
+    // record (and, on Unix, a leaf symlink to an unlisted contained
+    // blob). Rust revocation must fail closed with the pending state
+    // retained and nothing deleted; once the inventory names a
+    // regular nested asset plus killed-loader staging instead, the
+    // same transaction revokes cleanly.
+    let parent = temp_dir("946-alias");
+    let root = parent.join("narration");
+    std::fs::create_dir_all(&root).unwrap();
+    build_fixtures(&root, &["tyler-welch"]);
+    let pdir = root.join("presenters").join("tyler-welch");
+    std::fs::write(pdir.join("conditionals.pt"), b"fake conditionals").unwrap();
+    std::fs::write(pdir.join("derived-blob.json"), b"derived bytes").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(pdir.join("derived-blob.json"), pdir.join("linked.json")).unwrap();
+    // Mutate the Python-built enrollment's inventory only, keeping
+    // every other field exactly as the Python side wrote it.
+    let write_enrollment = |inventory: serde_json::Value| {
+        let mut enrollment: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(pdir.join("enrollment.json")).unwrap())
+                .unwrap();
+        enrollment["revocable_artifacts"] = inventory;
+        std::fs::write(
+            pdir.join("enrollment.json"),
+            serde_json::to_string_pretty(&enrollment).unwrap(),
+        )
+        .unwrap();
+    };
+    write_enrollment(serde_json::json!(["CONSENT.JSON", "linked.json"]));
+
+    let err = narration::execute_revocation(&root, "tyler-welch", "Withdrawn.").unwrap_err();
+    assert!(err.contains("protected"), "error names protection: {err}");
+    assert!(pdir.join("consent.json").is_file());
+    assert!(pdir.join("conditionals.pt").is_file());
+    assert!(pdir.join("reference.wav").is_file());
+    assert_eq!(
+        std::fs::read(pdir.join("derived-blob.json")).unwrap(),
+        b"derived bytes"
+    );
+    assert!(pdir.join("revocation-pending.json").is_file());
+
+    // Regular nested asset + killed-loader staging: preserved
+    // control — revocation deletes both and completes.
+    std::fs::create_dir_all(pdir.join("legacy")).unwrap();
+    std::fs::write(pdir.join("legacy").join("embedding.json"), b"legacy").unwrap();
+    std::fs::write(pdir.join(".conditionals-load-999-killed.pt"), b"staged").unwrap();
+    write_enrollment(serde_json::json!(["legacy/embedding.json"]));
+    let receipt = narration::execute_revocation(&root, "tyler-welch", "Withdrawn.")
+        .expect("revocation of regular assets must succeed");
+    for gone in [
+        "reference.wav",
+        "conditionals.pt",
+        "legacy/embedding.json",
+        ".conditionals-load-999-killed.pt",
+    ] {
+        assert!(
+            receipt.deleted_assets.contains(&gone.to_string()),
+            "receipt names {gone}: {:?}",
+            receipt.deleted_assets
+        );
+        assert!(!pdir.join(gone).exists(), "{gone} deleted");
+    }
+    assert!(pdir.join("consent.json").is_file());
+}

@@ -1678,6 +1678,96 @@ def test_enroll_presenter_refuses_escaping_or_protected_legacy(
         assert (pdir / "consent.json").is_file()
 
 
+def _alias_fixture(tmp_path, monkeypatch, declared, setup=None):
+    root = tmp_path
+    pdir = _enroll_fixture_presenter(root)
+    (pdir / "conditionals.pt").write_bytes(b"stale-conditionals")
+    if setup is not None:
+        setup(pdir)
+    legacy_record = {
+        "version": 1, "presenter_id": "tyler-welch", "status": "active",
+        "model_id": "openvoice-v2",
+        "speaker_embedding_path": declared}
+    (pdir / "enrollment.json").write_text(json.dumps(legacy_record))
+    saved = {}
+    _fake_enroll_stack(monkeypatch, saved)
+    with pytest.raises(RuntimeError):
+        runner.enroll_presenter(root, "tyler-welch", tmp_path / "weights")
+    # Fail closed BEFORE mutation: old record, consent record and
+    # artifact, and current conditionals all intact.
+    assert json.loads((pdir / "enrollment.json").read_text()) == legacy_record
+    assert (pdir / "consent.json").is_file()
+    assert (pdir / "consent-artifact.mp4").read_bytes() == b"fake video bytes"
+    assert (pdir / "conditionals.pt").read_bytes() == b"stale-conditionals"
+    return pdir
+
+
+def test_enroll_presenter_refuses_case_alias_of_protected(tmp_path, monkeypatch):
+    # Windows case-insensitive alias: CONSENT.JSON names consent.json
+    # there while bypassing an exact case-sensitive protected check.
+    # Refuse conservatively on every platform.
+    _alias_fixture(tmp_path / "a", monkeypatch, "CONSENT.JSON")
+    _alias_fixture(tmp_path / "b", monkeypatch, "Consent-Artifact.MP4")
+    _alias_fixture(tmp_path / "c", monkeypatch, "REVOCATION-20261228.JSON")
+
+
+def test_enroll_presenter_refuses_parent_symlink_alias(tmp_path, monkeypatch):
+    # alias -> presenter root, so alias/consent.json resolves to the
+    # protected record and alias/<blob> resolves inside: containment
+    # alone must not bless either.
+    def setup(pdir):
+        (pdir / "derived-blob.json").write_bytes(b"derived bytes")
+        try:
+            (pdir / "alias").symlink_to(pdir, target_is_directory=True)
+        except OSError:
+            pytest.skip("symlink creation not permitted in this environment")
+    pdir = _alias_fixture(tmp_path / "a", monkeypatch,
+                          "alias/consent.json", setup)
+    assert (pdir / "derived-blob.json").read_bytes() == b"derived bytes"
+    pdir = _alias_fixture(tmp_path / "b", monkeypatch,
+                          "alias/derived-blob.json", setup)
+    assert (pdir / "derived-blob.json").read_bytes() == b"derived bytes"
+
+
+def test_enroll_presenter_refuses_leaf_symlink_to_contained_blob(
+        tmp_path, monkeypatch):
+    # Leaf symlink to a contained but UNLISTED derived blob: unlinking
+    # the link only would leave the target bytes behind while the
+    # inventory trim declares them gone.
+    def setup(pdir):
+        (pdir / "derived-blob.json").write_bytes(b"derived bytes")
+        try:
+            (pdir / "linked.json").symlink_to(pdir / "derived-blob.json")
+        except OSError:
+            pytest.skip("symlink creation not permitted in this environment")
+    pdir = _alias_fixture(tmp_path, monkeypatch, "linked.json", setup)
+    assert (pdir / "derived-blob.json").read_bytes() == b"derived bytes"
+    assert os.path.lexists(pdir / "linked.json")
+
+
+def test_enroll_presenter_refuses_hardlink_alias(tmp_path, monkeypatch):
+    # Hardlink alias: deleting the declared name leaves the same
+    # bytes alive under the other name (here the consent record
+    # itself, and an unlisted second name for a derived blob).
+    def setup_consent(pdir):
+        try:
+            os.link(pdir / "consent.json", pdir / "legacy.json")
+        except OSError:
+            pytest.skip("hardlink creation not permitted in this environment")
+    _alias_fixture(tmp_path / "a", monkeypatch, "legacy.json", setup_consent)
+
+    def setup_blob(pdir):
+        (pdir / "derived-blob.json").write_bytes(b"derived bytes")
+        try:
+            os.link(pdir / "derived-blob.json", pdir / "legacy.json")
+        except OSError:
+            pytest.skip("hardlink creation not permitted in this environment")
+    pdir = _alias_fixture(tmp_path / "b", monkeypatch, "legacy.json",
+                          setup_blob)
+    assert (pdir / "derived-blob.json").read_bytes() == b"derived bytes"
+    assert (pdir / "legacy.json").read_bytes() == b"derived bytes"
+
+
 def test_enroll_presenter_reuse_heals_orphaned_legacy(tmp_path, monkeypatch):
     # Pre-fix migration already replaced the record: contract
     # enrollment + orphaned speaker_embedding.json. The reuse path
@@ -1713,7 +1803,7 @@ def test_enroll_presenter_cleanup_failure_retains_inventory(
     _fake_enroll_stack(monkeypatch, saved)
     real_delete = runner._delete_revocable_artifact
 
-    def failing_delete(presenter_dir, rel):
+    def failing_delete(presenter_dir, rel, protected=frozenset()):
         if rel == "speaker_embedding.json":
             raise RuntimeError("cannot delete derived asset "
                                "speaker_embedding.json: locked")
