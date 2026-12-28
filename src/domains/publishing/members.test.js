@@ -65,11 +65,20 @@ describe("signup gate + input", () => {
   it("honeypot detection and email normalization", () => {
     const bot = validateSignupInput({ email: "bot@example.com", website: "http://spam" });
     expect(bot.honeypot).toBe(true);
-    const human = validateSignupInput({ email: " Human@Example.com ", name: "Human" });
-    expect(human).toMatchObject({
-      ok: true, honeypot: false, value: { email: "human@example.com", name: "Human" },
+    const human = validateSignupInput({
+      email: " Human@Example.com ", name: "Human", consent: true,
     });
-    expect(validateSignupInput({ email: "nope" }).ok).toBe(false);
+    expect(human).toMatchObject({
+      ok: true, honeypot: false,
+      value: { email: "human@example.com", name: "Human", consent: true },
+    });
+    expect(validateSignupInput({ email: "nope", consent: true }).ok).toBe(false);
+    // #914: consent is explicit -- missing/false/string all refuse.
+    for (const consent of [undefined, false, "true", 1]) {
+      const refused = validateSignupInput({ email: "a@b.co", consent });
+      expect(refused.ok).toBe(false);
+      expect(refused.errors.consent).toMatch(/agree to member email/);
+    }
   });
 });
 

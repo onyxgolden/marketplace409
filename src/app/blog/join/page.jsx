@@ -21,6 +21,9 @@ export default function BlogJoinPage() {
       <p style={{ color: "#555", marginTop: 0 }}>
         Free members can read members-only posts. Sign up with the email
         you use for your FORGE account, then sign in to read them.
+        Joining does not verify your inbox and sends no email — reading
+        members-only posts requires a signed-in account whose confirmed
+        email matches the address you join with.
       </p>
       <JoinForm />
     </BlogShell>

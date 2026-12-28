@@ -3,29 +3,33 @@ import {
   filterPublicPosts, isPublicGateEnabled,
 } from "@/domains/publishing/publicPublishing";
 
-// Server loader for the public /blog surface (slice 2).
+// Server loader for the public /blog surface (slice 2, gate/pin
+// fix-forward #911 Dec 28).
 //
-// Fail-closed at every step: gate OFF, no pinned owner, missing Supabase
-// env, RPC error (incl. migration not applied yet) all return null and
-// the routes 404 -- zero behavior change until Jason flips
-// FORGE_PUBLISHING_PUBLIC_ENABLED=true AND sets
-// FORGE_PUBLISHING_OWNER_ID to the publication workspace AND applies
-// migrations 20261226180000 + 20261226190000.
+// Fail-closed at every step: gate OFF, no pinned owner, missing
+// Supabase env or service key, RPC error (incl. migration not
+// applied yet) all return null and the routes 404 -- zero behavior
+// change until Jason flips FORGE_PUBLISHING_PUBLIC_ENABLED=true AND
+// sets FORGE_PUBLISHING_OWNER_ID to the publication workspace AND
+// applies the publishing migrations through
+// 20261228070000_forge_publishing_bundle_gate_fix.sql.
 //
-// Reads run as anon (publishable key, no session) through the
-// publishing_public_bundle RPC -- base tables stay anon-revoked -- and
-// the result is re-filtered in JS (filterPublicPosts) so the SQL rule
-// and the JS rule must both pass before anything renders.
+// The bundle RPC is service_role-only (#911): anon/authenticated
+// have no EXECUTE, so a direct PostgREST call with the publishable
+// key cannot bypass the env gate or read another publication. This
+// loader is the sole caller; it checks gate + pin first, then calls
+// with the service key, and re-filters in JS (filterPublicPosts) so
+// the SQL rule and the JS rule must both pass before anything
+// renders. The service key never leaves the server.
 
 export function publicBlogConfig(env = process.env) {
   if (!isPublicGateEnabled(env)) return null;
   const ownerId = typeof env.FORGE_PUBLISHING_OWNER_ID === "string"
     ? env.FORGE_PUBLISHING_OWNER_ID.trim() : "";
   const url = env.NEXT_PUBLIC_SUPABASE_URL;
-  const key = env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY
-    || env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
-  if (!ownerId || !url || !key) return null;
-  return { ownerId, url, key };
+  const serviceKey = env.SUPABASE_SERVICE_ROLE_KEY;
+  if (!ownerId || !url || !serviceKey) return null;
+  return { ownerId, url, serviceKey };
 }
 
 export async function loadPublicBlog(env = process.env, clientFactory = null) {
@@ -34,7 +38,7 @@ export async function loadPublicBlog(env = process.env, clientFactory = null) {
   try {
     const supabase = clientFactory
       ? clientFactory(config)
-      : createClient(config.url, config.key, {
+      : createClient(config.url, config.serviceKey, {
         auth: { persistSession: false, autoRefreshToken: false },
       });
     const { data, error } = await supabase

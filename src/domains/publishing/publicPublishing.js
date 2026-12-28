@@ -1,7 +1,10 @@
 // FORGE Publishing slice 2 -- public rendering domain (pure, no I/O).
 //
-// The anon read path is defense-in-depth: the database RPC
-// (publishing_public_bundle) returns published + public + due posts only,
+// The public read path is defense-in-depth: the service_role-only
+// database RPC (publishing_public_bundle, #911 -- anon/authenticated
+// cannot call it directly, so the env gate + owner pin in the server
+// loader cannot be bypassed through PostgREST) returns published +
+// public + due posts only,
 // and every consumer re-checks with isPubliclyVisible/filterPublicPosts
 // here, so a draft, a scheduled post, a future-dated "published" post, or
 // a members/paid post cannot render even if a query regresses. The public

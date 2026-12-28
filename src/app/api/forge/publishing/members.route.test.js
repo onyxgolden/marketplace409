@@ -268,7 +268,10 @@ describe("pre-migration degradation (both error families)", () => {
 });
 
 describe("signup/join gate", () => {
-  const joinReq = (body) => ({ json: async () => body });
+  const joinReq = (body, ip = "203.0.113.7") => ({
+    json: async () => body,
+    headers: { get: (name) => (name === "x-real-ip" ? ip : null) },
+  });
   function gateOn() {
     process.env.FORGE_PUBLISHING_SIGNUP_ENABLED = "true";
     process.env.FORGE_PUBLISHING_OWNER_ID = OWNER;
@@ -288,21 +291,53 @@ describe("signup/join gate", () => {
     expect(createClient).not.toHaveBeenCalled();
   });
 
-  it("gate ON: honeypot pretends success, bad email 400, signup RPC called once", async () => {
+  it("gate ON: honeypot pretends success, bad email/no consent 400, signup RPC called once", async () => {
     gateOn();
-    const rpc = vi.fn(async () => ({ data: { created: true }, error: null }));
+    const rpc = vi.fn(async () => ({
+      data: { created: true, rate_limited: false }, error: null,
+    }));
     createClient.mockReturnValue({ rpc });
     let response = await join(joinReq({ email: "bot@example.com", website: "spam" }));
     expect(response.status).toBe(200);
     expect(rpc).not.toHaveBeenCalled();
-    response = await join(joinReq({ email: "nope" }));
+    response = await join(joinReq({ email: "nope", consent: true }));
     expect(response.status).toBe(400);
-    response = await join(joinReq({ email: "New@Example.com", name: "New" }));
+    // #914: no explicit consent = no signup, no RPC call.
+    response = await join(joinReq({ email: "new@example.com", name: "New" }));
+    expect(response.status).toBe(400);
+    expect((await response.json()).error).toMatch(/agree to member email/);
+    expect(rpc).not.toHaveBeenCalled();
+    response = await join(joinReq({
+      email: "New@Example.com", name: "New", consent: true,
+    }));
     expect(response.status).toBe(200);
-    expect((await response.json()).message).toMatch(/you're on the list/);
-    expect(rpc).toHaveBeenCalledWith("publishing_member_signup", {
+    const message = (await response.json()).message;
+    expect(message).toMatch(/you're on the list/);
+    // Verification clarity: joining verifies nothing, sends no email.
+    expect(message).toMatch(/does not verify your inbox/);
+    expect(message).toMatch(/no email has been sent/);
+    expect(rpc).toHaveBeenCalledTimes(1);
+    const [fn, args] = rpc.mock.calls[0];
+    expect(fn).toBe("publishing_member_signup");
+    expect(args).toMatchObject({
       p_owner_id: OWNER, p_email: "new@example.com", p_name: "New",
     });
+    // Rate-limit key is a sha256 hash, never the raw address.
+    expect(args.p_ip_hash).toMatch(/^[0-9a-f]{64}$/);
+    expect(args.p_ip_hash).not.toContain("203.0.113.7");
+  });
+
+  it("rate-limited signup answers plain 429 with Retry-After", async () => {
+    gateOn();
+    createClient.mockReturnValue({
+      rpc: vi.fn(async () => ({
+        data: { created: false, rate_limited: true }, error: null,
+      })),
+    });
+    const response = await join(joinReq({ email: "a@b.co", consent: true }));
+    expect(response.status).toBe(429);
+    expect(response.headers.get("Retry-After")).toBe("3600");
+    expect((await response.json()).error).toMatch(/Too many signup attempts/);
   });
 
   it("migration not applied -> plain 503, not 500", async () => {
@@ -310,7 +345,7 @@ describe("signup/join gate", () => {
     createClient.mockReturnValue({
       rpc: vi.fn(async () => ({ data: null, error: { code: "PGRST202" } })),
     });
-    const response = await join(joinReq({ email: "a@b.co" }));
+    const response = await join(joinReq({ email: "a@b.co", consent: true }));
     expect(response.status).toBe(503);
     expect((await response.json()).error).toMatch(/not available yet/);
   });
