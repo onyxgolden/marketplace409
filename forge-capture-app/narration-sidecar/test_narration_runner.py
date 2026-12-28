@@ -1145,8 +1145,14 @@ def test_load_target_conditionals_consumes_exactly_the_verified_bytes(
     assert conds == {"conds": expected}
     # A private copy, not the presenter-dir file itself: a later swap
     # of conditionals.pt cannot change bytes already handed to load,
-    # and the copy is cleaned up after loading.
+    # and the copy is cleaned up after loading. #902 fix-forward: the
+    # copy is scoped staging inside the presenter dir (revocation's
+    # staging scan is the locator if the loader is killed), never
+    # OS temp.
     assert consumed["path"] != pdir / "conditionals.pt"
+    assert consumed["path"].parent == pdir
+    assert consumed["path"].name.startswith(
+        store.CONDITIONALS_LOAD_STAGING_PREFIX)
     assert not consumed["path"].exists()
 
 

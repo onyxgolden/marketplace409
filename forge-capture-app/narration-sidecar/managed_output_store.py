@@ -75,6 +75,26 @@ INTENT_VERSION = 1
 ENROLLMENT_MODEL_ID = "chatterbox"
 ENROLLMENT_ARTIFACT_NAME = "conditionals.pt"
 
+# --- revocable derived-artifact inventory (#902 fix-forward) --------------
+# Mirrored in the Rust store (LEGACY_ENROLLMENT_ARTIFACT_NAME /
+# CONDITIONALS_STAGING_PREFIX / CONDITIONALS_LOAD_STAGING_PREFIX).
+# enrollment.json carries `revocable_artifacts`: every contained
+# presenter-dir relative path holding derived voice conditioning or the
+# reference clip, so migration off a legacy enrollment can never orphan
+# the old embedding behind the new record. The conventional legacy
+# OpenVoice embedding name is revocable even when undeclared (an
+# enrollment migrated by pre-fix code already lost the declaration).
+# Conditionals are only ever staged INSIDE the presenter dir under
+# these prefixes — enrollment save staging (created and replaced under
+# the presenter lock) and the loader's private verified-bytes copy
+# (created under the lock, loaded after it) — never in OS temp, where
+# abrupt process death would abandon voice bytes with no locator.
+# Revocation scans the presenter dir for both prefixes, so a killed
+# enroll/loader leaves a recoverable, revocable file, not an orphan.
+LEGACY_ENROLLMENT_ARTIFACT_NAME = "speaker_embedding.json"
+CONDITIONALS_STAGING_PREFIX = ".conditionals-staging-"
+CONDITIONALS_LOAD_STAGING_PREFIX = ".conditionals-load-"
+
 REGISTRY_LOCK_TIMEOUT_SECONDS = 30.0
 REGISTRY_LOCK_POLL_SECONDS = 0.05
 

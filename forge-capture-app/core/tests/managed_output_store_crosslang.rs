@@ -558,3 +558,167 @@ fn rust_accept_after_python_publish() {
         1
     );
 }
+
+#[test]
+fn legacy_reenroll_then_rust_revocation_leaves_no_derived_conditioning() {
+    // #902 fix-forward, cross-language: a legacy OpenVoice enrollment
+    // is re-enrolled by the real Python runner (fake model stack,
+    // synthetic bytes only), then revoked by the real Rust
+    // transaction. The legacy embedding must be deleted by the
+    // migration itself, and revocation must leave no derived
+    // conditioning or reference clip behind.
+    let parent = temp_dir("902-legacy");
+    let root = parent.join("narration");
+    std::fs::create_dir_all(&root).unwrap();
+    build_fixtures(&root, &["tyler-welch"]);
+    let pdir = root.join("presenters").join("tyler-welch");
+    std::fs::write(pdir.join("speaker_embedding.json"), b"{\"se\": [0.1]}").unwrap();
+    std::fs::write(
+        pdir.join("enrollment.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "version": 1, "presenter_id": "tyler-welch", "status": "active",
+            "model_id": "openvoice-v2",
+            "speaker_embedding_path": "speaker_embedding.json",
+            "reference_clip_path": "reference.wav",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let driver = parent.join("reenroll_legacy.py");
+    std::fs::write(
+        &driver,
+        format!(
+            "import sys, types\nsys.path.insert(0, {:?})\nfrom pathlib import Path\n\
+             import narration_runner as runner\n\
+             class FakeConds:\n\
+             \tdef save(self, path):\n\
+             \t\tPath(path).write_bytes(b're-derived-conditionals')\n\
+             class FakeModel:\n\
+             \tdef prepare_conditionals(self, wav, exaggeration=0.5):\n\
+             \t\tself.conds = FakeConds()\n\
+             class FakeTTS:\n\
+             \t@classmethod\n\
+             \tdef from_local(cls, ckpt_dir, device):\n\
+             \t\treturn FakeModel()\n\
+             fake_torch = types.ModuleType('torch')\n\
+             fake_torch.cuda = types.SimpleNamespace(is_available=lambda: False)\n\
+             sys.modules['torch'] = fake_torch\n\
+             fake_tts = types.ModuleType('chatterbox.tts')\n\
+             fake_tts.ChatterboxTTS = FakeTTS\n\
+             fake_pkg = types.ModuleType('chatterbox')\n\
+             fake_pkg.tts = fake_tts\n\
+             sys.modules['chatterbox'] = fake_pkg\n\
+             sys.modules['chatterbox.tts'] = fake_tts\n\
+             runner.validate_weights_receipt = lambda *a: runner.WEIGHTS_SHA256_PINNED\n\
+             runner.weights_sha256 = lambda *a: runner.WEIGHTS_SHA256_PINNED\n\
+             root = Path({:?})\n\
+             enrollment = runner.enroll_presenter(root, 'tyler-welch', root / 'weights')\n\
+             print(enrollment['revocable_artifacts'])\n",
+            sidecar_dir().to_string_lossy(),
+            root.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    let out = Command::new(python3()).arg(&driver).output().unwrap();
+    assert!(
+        out.status.success(),
+        "re-enroll driver failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Migration deleted the legacy embedding; it is not orphaned
+    // behind the new Chatterbox record.
+    assert!(!pdir.join("speaker_embedding.json").exists());
+    assert_eq!(
+        std::fs::read(pdir.join("conditionals.pt")).unwrap(),
+        b"re-derived-conditionals"
+    );
+
+    let receipt = narration::execute_revocation(&root, "tyler-welch", "Withdrawn.")
+        .expect("revocation must succeed");
+    for gone in ["reference.wav", "conditionals.pt", "speaker_embedding.json"] {
+        assert!(
+            receipt.deleted_assets.contains(&gone.to_string()),
+            "receipt names {gone}: {:?}",
+            receipt.deleted_assets
+        );
+        assert!(!pdir.join(gone).exists(), "{gone} deleted");
+    }
+    assert!(pdir.join("consent.json").is_file());
+    let staging_left: Vec<String> = std::fs::read_dir(&pdir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".conditionals-"))
+        .collect();
+    assert!(
+        staging_left.is_empty(),
+        "no staging remains: {staging_left:?}"
+    );
+}
+
+#[test]
+fn killed_loader_staging_is_revoked_by_rust() {
+    // #902 fix-forward, cross-language: the real Python loader is
+    // killed (os._exit, no finally) inside Conditionals.load. Its
+    // verified-bytes copy must be scoped staging inside the
+    // presenter dir — recoverable by the Rust revocation scan — not
+    // an OS-temp orphan. Revocation then deletes it with every other
+    // derived asset.
+    let parent = temp_dir("902-killed-loader");
+    let root = parent.join("narration");
+    std::fs::create_dir_all(&root).unwrap();
+    build_fixtures(&root, &["tyler-welch"]);
+    let pdir = root.join("presenters").join("tyler-welch");
+    let marker = parent.join("staging-path.txt");
+
+    let driver = parent.join("killed_loader.py");
+    std::fs::write(
+        &driver,
+        format!(
+            "import os, sys, types\nsys.path.insert(0, {:?})\nfrom pathlib import Path\n\
+             import managed_output_store as store\n\
+             import narration_runner as runner\n\
+             class FakeConditionals:\n\
+             \t@staticmethod\n\
+             \tdef load(path, map_location=None):\n\
+             \t\tPath({:?}).write_text(str(path))\n\
+             \t\tos._exit(9)\n\
+             fake_tts = types.ModuleType('chatterbox.tts')\n\
+             fake_tts.Conditionals = FakeConditionals\n\
+             fake_pkg = types.ModuleType('chatterbox')\n\
+             fake_pkg.tts = fake_tts\n\
+             sys.modules['chatterbox'] = fake_pkg\n\
+             sys.modules['chatterbox.tts'] = fake_tts\n\
+             root = Path({:?})\n\
+             auth = store.capture_authorization(root, 'tyler-welch')\n\
+             runner.load_target_conditionals(root, 'tyler-welch', 'cpu', auth)\n",
+            sidecar_dir().to_string_lossy(),
+            marker.to_string_lossy(),
+            root.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    let out = Command::new(python3()).arg(&driver).output().unwrap();
+    assert_eq!(out.status.code(), Some(9), "loader died abruptly");
+    let staging = PathBuf::from(std::fs::read_to_string(&marker).unwrap());
+    assert_eq!(staging.parent(), Some(pdir.as_path()), "scoped staging");
+    assert!(
+        staging
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with(store::CONDITIONALS_LOAD_STAGING_PREFIX),
+        "staging prefix is the revocation locator"
+    );
+    assert!(staging.is_file(), "killed loader left the staging copy");
+
+    let receipt = narration::execute_revocation(&root, "tyler-welch", "Withdrawn.")
+        .expect("revocation must succeed");
+    let staging_name = staging.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(receipt.deleted_assets.contains(&staging_name));
+    assert!(!staging.exists(), "staging deleted by revocation");
+    assert!(!pdir.join("conditionals.pt").exists());
+    assert!(!pdir.join("reference.wav").exists());
+    assert!(pdir.join("consent.json").is_file());
+}

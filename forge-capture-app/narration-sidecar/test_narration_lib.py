@@ -107,8 +107,15 @@ def test_enroll_presenter_saves_conditionals_via_from_local(tmp_path, monkeypatc
         enrollment["speaker_embedding_sha256"]
     assert saved["prepare_call"] == (str(pdir / "reference.wav"),
                                      runner.CHATTERBOX_EXAGGERATION)
-    assert saved["path"] == pdir / "conditionals.pt"
-    assert (pdir / "conditionals.pt").is_file()
+    # #902 fix-forward: conditionals are saved to scoped staging
+    # inside the presenter dir and atomically replaced into place —
+    # never written torn under the final name, never OS temp.
+    assert saved["path"].parent == pdir
+    assert saved["path"].name.startswith(store.CONDITIONALS_STAGING_PREFIX)
+    assert not saved["path"].exists()
+    assert (pdir / "conditionals.pt").read_bytes() == b"fake-conditionals"
+    assert enrollment["revocable_artifacts"] == [
+        "reference.wav", "conditionals.pt"]
 
 
 def test_prepend_ffmpeg_to_path(monkeypatch):
@@ -1604,6 +1611,127 @@ def test_enroll_presenter_reenrolls_legacy_enrollment(tmp_path, monkeypatch):
     snap = store.capture_authorization(root, "tyler-welch")
     assert snap["speaker_embedding_sha256"] == \
         enrollment["speaker_embedding_sha256"]
+    # #902 fix-forward: the legacy embedding is deleted during
+    # migration, not orphaned behind the new record, and the
+    # revocable inventory names exactly the current assets.
+    assert not (pdir / "speaker_embedding.json").exists()
+    assert enrollment["revocable_artifacts"] == [
+        "reference.wav", "conditionals.pt"]
+    assert not [p for p in pdir.iterdir()
+                if p.name.startswith(store.CONDITIONALS_STAGING_PREFIX)]
+
+
+def test_enroll_presenter_migration_deletes_nested_legacy_and_staging(
+        tmp_path, monkeypatch):
+    # A legacy declared contained asset at a nested path, plus stale
+    # enrollment staging from a killed process: both are inventoried
+    # and deleted by the migration commit.
+    root = tmp_path
+    pdir = _enroll_fixture_presenter(root)
+    (pdir / "legacy").mkdir()
+    (pdir / "legacy" / "embedding.json").write_bytes(b'{"se": [0.2]}')
+    (pdir / ".conditionals-staging-111-killed.pt").write_bytes(b"stale")
+    (pdir / "enrollment.json").write_text(json.dumps({
+        "version": 1, "presenter_id": "tyler-welch", "status": "active",
+        "model_id": "openvoice-v2",
+        "speaker_embedding_path": "legacy/embedding.json",
+        "reference_clip_path": "reference.wav"}))
+    saved = {}
+    _fake_enroll_stack(monkeypatch, saved)
+
+    enrollment = runner.enroll_presenter(root, "tyler-welch",
+                                         tmp_path / "weights")
+    assert not (pdir / "legacy" / "embedding.json").exists()
+    assert not (pdir / ".conditionals-staging-111-killed.pt").exists()
+    assert enrollment["revocable_artifacts"] == [
+        "reference.wav", "conditionals.pt"]
+
+
+def test_enroll_presenter_refuses_escaping_or_protected_legacy(
+        tmp_path, monkeypatch):
+    # Migration must fail closed — old record and assets intact —
+    # rather than overwrite enrollment.json and orphan (or delete)
+    # an asset outside the presenter dir / the consent artifact.
+    for declared in ("../outside-embedding.json", "consent-artifact.mp4",
+                     "consent.json"):
+        root = tmp_path / declared.replace("/", "_").replace(".", "_")
+        pdir = _enroll_fixture_presenter(root)
+        outside = root / "presenters" / "outside-embedding.json"
+        outside.write_bytes(b"outside")
+        (pdir / "conditionals.pt").write_bytes(b"stale-conditionals")
+        legacy_record = {
+            "version": 1, "presenter_id": "tyler-welch", "status": "active",
+            "model_id": "openvoice-v2",
+            "speaker_embedding_path": declared}
+        (pdir / "enrollment.json").write_text(json.dumps(legacy_record))
+        saved = {}
+        _fake_enroll_stack(monkeypatch, saved)
+
+        with pytest.raises(RuntimeError):
+            runner.enroll_presenter(root, "tyler-welch", tmp_path / "weights")
+        assert json.loads((pdir / "enrollment.json").read_text()) == \
+            legacy_record
+        assert (pdir / "conditionals.pt").read_bytes() == \
+            b"stale-conditionals"
+        assert outside.read_bytes() == b"outside"
+        assert (pdir / "consent-artifact.mp4").is_file()
+        assert (pdir / "consent.json").is_file()
+
+
+def test_enroll_presenter_reuse_heals_orphaned_legacy(tmp_path, monkeypatch):
+    # Pre-fix migration already replaced the record: contract
+    # enrollment + orphaned speaker_embedding.json. The reuse path
+    # deletes the orphan instead of leaving it for revocation to miss.
+    root = tmp_path
+    pdir = _enroll_fixture_presenter(root)
+    saved = {}
+    _fake_enroll_stack(monkeypatch, saved)
+    runner.enroll_presenter(root, "tyler-welch", tmp_path / "weights")
+    (pdir / "speaker_embedding.json").write_bytes(b'{"se": [0.3]}')
+    saved.clear()
+
+    again = runner.enroll_presenter(root, "tyler-welch", tmp_path / "weights")
+    assert "prepare_call" not in saved, "contract enrollment must be reused"
+    assert not (pdir / "speaker_embedding.json").exists()
+    assert again["revocable_artifacts"] == [
+        "reference.wav", "conditionals.pt"]
+
+
+def test_enroll_presenter_cleanup_failure_retains_inventory(
+        tmp_path, monkeypatch):
+    # Deletion failure after the inventory commit: enrollment raises,
+    # the durable inventory still names the legacy asset, and the
+    # next enroll (reuse path) retries and completes the cleanup.
+    root = tmp_path
+    pdir = _enroll_fixture_presenter(root)
+    (pdir / "speaker_embedding.json").write_bytes(b'{"se": [0.4]}')
+    (pdir / "enrollment.json").write_text(json.dumps({
+        "version": 1, "presenter_id": "tyler-welch", "status": "active",
+        "model_id": "openvoice-v2",
+        "speaker_embedding_path": "speaker_embedding.json"}))
+    saved = {}
+    _fake_enroll_stack(monkeypatch, saved)
+    real_delete = runner._delete_revocable_artifact
+
+    def failing_delete(presenter_dir, rel):
+        if rel == "speaker_embedding.json":
+            raise RuntimeError("cannot delete derived asset "
+                               "speaker_embedding.json: locked")
+        return real_delete(presenter_dir, rel)
+
+    monkeypatch.setattr(runner, "_delete_revocable_artifact", failing_delete)
+    with pytest.raises(RuntimeError, match="cleanup incomplete"):
+        runner.enroll_presenter(root, "tyler-welch", tmp_path / "weights")
+    on_disk = json.loads((pdir / "enrollment.json").read_text())
+    assert on_disk["speaker_embedding_path"] == "conditionals.pt"
+    assert "speaker_embedding.json" in on_disk["revocable_artifacts"]
+    assert (pdir / "speaker_embedding.json").exists()
+
+    monkeypatch.setattr(runner, "_delete_revocable_artifact", real_delete)
+    again = runner.enroll_presenter(root, "tyler-welch", tmp_path / "weights")
+    assert not (pdir / "speaker_embedding.json").exists()
+    assert again["revocable_artifacts"] == [
+        "reference.wav", "conditionals.pt"]
 
 
 def test_enroll_presenter_reuses_only_contract_enrollment(
