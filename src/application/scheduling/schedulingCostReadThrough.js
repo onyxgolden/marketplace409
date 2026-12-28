@@ -21,7 +21,7 @@ const ASSIGNMENTS_TABLE = "schedule_work_package_assignments";
 // (first-page exact count only; a between-pages insert silently
 // shrank the denominator). Discovery + allocation + titles now come
 // from ONE owner-scoped snapshot RPC
-// (schedule_cost_readthrough_snapshot, migration 20261228210000 --
+// (schedule_cost_readthrough_snapshot, migration 20261228213000 --
 // one SQL statement, one database snapshot), validated internally
 // before any figure is computed, and fail closed (notApplied) until
 // that migration is applied -- never a paginated fallback. The one

@@ -15,7 +15,7 @@ import { PGlite } from "@electric-sql/pglite";
 const assignmentsSql = readFileSync(
   new URL("../20261222120000_schedule_work_package_assignments.sql", import.meta.url), "utf8");
 const snapshotSql = readFileSync(
-  new URL("../20261228210000_schedule_cost_readthrough_snapshot.sql", import.meta.url), "utf8");
+  new URL("../20261228213000_schedule_cost_readthrough_snapshot.sql", import.meta.url), "utf8");
 
 const SETUP_SQL = `
   create role authenticated;
