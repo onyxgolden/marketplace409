@@ -693,7 +693,12 @@ export default function TimekeeperScreen() {
             {(data.exports || []).filter((row) => row.job_id === job.id).map((row) => (
               <div key={row.id} style={{ color: "#475569", marginTop: 8 }}>
                 {row.format} · {row.period_start} to {row.period_end} ·{" "}
-                {row.row_count} rows · sha256 {String(row.file_sha256 || "").slice(0, 12)}…
+                {row.row_count} rows ·{" "}
+                {row.status === "pending"
+                  ? `pending verification (not a completed export) · snapshot sha256 ${String(row.snapshot_sha256 || "").slice(0, 12)}…`
+                  : row.status === "legacy"
+                    ? `legacy export · sha256 ${String(row.file_sha256 || "").slice(0, 12)}…`
+                    : `finalized · file sha256 ${String(row.file_sha256 || "").slice(0, 12)}…`}
               </div>
             ))}
           </div>
