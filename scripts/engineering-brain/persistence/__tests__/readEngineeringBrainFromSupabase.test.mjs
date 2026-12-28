@@ -1,11 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { fetchLatestRun, fetchRecordsForRun, fetchAllRecordsForRun, fetchExcludedForRun, fetchBugFixesForRun, countRecordsForRun, countExcludedForRun, countBugFixesForRun } from "../readEngineeringBrainFromSupabase.mjs";
+import { fetchLatestRun, fetchLatestRunStatus, fetchRecordsForRun, fetchAllRecordsForRun, fetchExcludedForRun, fetchBugFixesForRun, countRecordsForRun, countExcludedForRun, countBugFixesForRun } from "../readEngineeringBrainFromSupabase.mjs";
 
 function fakeQuery(result) {
   const calls = [];
   const builder = {
     select: (...args) => { calls.push(["select", args]); return builder; },
     eq: (...args) => { calls.push(["eq", args]); return builder; },
+    not: (...args) => { calls.push(["not", args]); return builder; },
     order: (...args) => { calls.push(["order", args]); return builder; },
     limit: (...args) => { calls.push(["limit", args]); return builder; },
     range: (...args) => { calls.push(["range", args]); return builder; },
@@ -39,17 +40,71 @@ function fakePaginatedClient(pages) {
 }
 
 describe("fetchLatestRun", () => {
-  it("orders by generated_at descending and takes one", async () => {
-    const table = fakeQuery({ data: { id: "run_1", generated_at: "2026-01-02T00:00:00.000Z" }, error: null });
+  it("filters to verified complete runs only, in retention ranking order, and takes one", async () => {
+    const table = fakeQuery({ data: { id: "run_1", generated_at: "2026-01-02T00:00:00.000Z", completed_at: "2026-01-02T00:05:00.000Z" }, error: null });
     const run = await fetchLatestRun(fakeClient(table));
     expect(run.id).toBe("run_1");
+    // #944 fencing: a partial/legacy latest run must never be served as published.
+    expect(table.__calls).toContainEqual(["not", ["completed_at", "is", null]]);
     expect(table.__calls).toContainEqual(["order", ["generated_at", { ascending: false }]]);
+    expect(table.__calls).toContainEqual(["order", ["created_at", { ascending: false }]]);
+    expect(table.__calls).toContainEqual(["order", ["id", { ascending: false }]]);
     expect(table.__calls).toContainEqual(["limit", [1]]);
   });
 
   it("propagates a query error", async () => {
     const table = fakeQuery({ data: null, error: { message: "db unreachable" } });
     await expect(fetchLatestRun(fakeClient(table))).rejects.toThrow(/db unreachable/);
+  });
+});
+
+describe("fetchLatestRunStatus", () => {
+  // Distinguishes the complete-only query (has the completed_at filter) from the
+  // latest-any query, returning each its own row.
+  function statusClient({ complete, latestAny }) {
+    return {
+      from: () => {
+        let completeOnly = false;
+        const builder = {
+          select: () => builder,
+          not: () => { completeOnly = true; return builder; },
+          order: () => builder,
+          limit: () => builder,
+          maybeSingle: () => Promise.resolve({ data: completeOnly ? complete : latestAny, error: null }),
+        };
+        return builder;
+      },
+    };
+  }
+  const completeRun = { id: "run_complete", generated_at: "2026-01-02T00:00:00.000Z", completed_at: "2026-01-02T00:05:00.000Z", expected_record_count: 3 };
+
+  it("serves the complete run and labels a newer in-progress run separately", async () => {
+    const inProgress = { id: "run_partial", generated_at: "2026-01-03T00:00:00.000Z", completed_at: null, expected_record_count: 3, expected_excluded_count: 1, expected_bug_fix_count: 2 };
+    const status = await fetchLatestRunStatus(statusClient({ complete: completeRun, latestAny: inProgress }));
+    expect(status.run.id).toBe("run_complete");
+    expect(status.status).toBe("complete");
+    expect(status.newerUnverifiedRun.id).toBe("run_partial");
+    expect(status.newerUnverifiedStatus).toBe("in-progress");
+  });
+
+  it("negative control: with no complete run, a legacy latest is labelled legacy-unverified, never served", async () => {
+    const legacy = { id: "run_legacy", generated_at: "2026-01-03T00:00:00.000Z", completed_at: null, expected_record_count: null, expected_excluded_count: null, expected_bug_fix_count: null };
+    const status = await fetchLatestRunStatus(statusClient({ complete: null, latestAny: legacy }));
+    expect(status.run).toBeNull();
+    expect(status.status).toBe("legacy-unverified");
+    expect(status.newerUnverifiedRun.id).toBe("run_legacy");
+  });
+
+  it("negative control: with no complete run, an in-progress latest is labelled in-progress, never served", async () => {
+    const partial = { id: "run_partial", generated_at: "2026-01-03T00:00:00.000Z", completed_at: null, expected_record_count: 3, expected_excluded_count: 1, expected_bug_fix_count: 2 };
+    const status = await fetchLatestRunStatus(statusClient({ complete: null, latestAny: partial }));
+    expect(status.run).toBeNull();
+    expect(status.status).toBe("in-progress");
+  });
+
+  it("reports none when no runs exist at all", async () => {
+    const status = await fetchLatestRunStatus(statusClient({ complete: null, latestAny: null }));
+    expect(status).toEqual({ run: null, status: "none", newerUnverifiedRun: null, newerUnverifiedStatus: null });
   });
 });
 

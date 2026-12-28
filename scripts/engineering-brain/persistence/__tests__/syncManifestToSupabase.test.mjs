@@ -10,6 +10,9 @@ import {
   bugRecordToRow,
   publishAndPruneBrainRun,
   syncManifestToSupabase,
+  computeChildContentDigest,
+  computeBugCatalogDigest,
+  pgJsonbText,
 } from "../syncManifestToSupabase.mjs";
 
 // In-memory stand-in for the Supabase client that implements the real semantics the sync relies
@@ -19,10 +22,16 @@ import {
 //   keys (run_id, id), surfacing Postgres 23505 unique violations;
 // - upsert on conflict (run_id, id), update().eq().is().select(), delete().eq().in();
 // - on-delete-cascade from engineering_brain_runs to its child tables;
-// - the engineering_brain_publish_and_prune RPC exactly as migration 20261228150000 defines
-//   it: keep_count < 2 refused, expected counts required, child counts verified before
-//   completed_at is stamped, only complete runs ranked/counted/deleted, published run
-//   protected, and publication+prune serialized (a mutex stands in for the advisory lock).
+// - the engineering_brain_publish_and_prune RPC as migrations 20261228150000 + 20261228220000
+//   define it: keep_count < 2 refused, expected counts + source identity required for new
+//   publication, child counts AND recomputed content digest verified before completed_at is
+//   stamped, every other complete run re-verified before any prune, only complete runs
+//   ranked/counted/deleted, published run protected, publication+prune serialized (a mutex
+//   stands in for the advisory lock);
+// - the 20261228220000 publish fence: child insert/upsert/delete against a published run is
+//   refused with BRAIN_PUBLISHED_IMMUTABLE, and run identity cannot be rebound once claimed.
+//   (The SQL triggers/locks themselves are proven against real Postgres separately; this fake
+//   models their observable contract for the JS interleavings.)
 // `failures` maps "<table>:<op>" (or "rpc:engineering_brain_publish_and_prune") to an error
 // message to inject; it is exposed as __failures so a test can fail one attempt and then retry
 // the exact same sync. `hooks.beforeRpc` / `hooks.beforeInsert` let a test interleave a second
@@ -48,6 +57,18 @@ function fakeSupabaseClient(seed = {}, { failures = {}, hooks = {} } = {}) {
 
   function uniqueViolation(tableName, detail) {
     return { data: null, error: { code: "23505", message: `duplicate key value violates unique constraint "${tableName}_pkey" (${detail})` } };
+  }
+
+  function publishedFenceError(tableName, rowsInput) {
+    if (!BRAIN_CHILD_TABLES.includes(tableName)) return null;
+    const batch = Array.isArray(rowsInput) ? rowsInput : [rowsInput];
+    for (const row of batch) {
+      const parent = tables.engineering_brain_runs.find((r) => r.id === row.run_id);
+      if (parent?.completed_at) {
+        return { data: null, error: { message: `BRAIN_PUBLISHED_IMMUTABLE: run ${row.run_id} is published complete; its ${tableName} rows can no longer be inserted, updated, or deleted` } };
+      }
+    }
+    return null;
   }
 
   function insertRows(tableName, insertRowsInput) {
@@ -90,6 +111,35 @@ function fakeSupabaseClient(seed = {}, { failures = {}, hooks = {} } = {}) {
     if (counts.records !== run.expected_record_count || counts.excluded !== run.expected_excluded_count || counts.bugFixes !== run.expected_bug_fix_count) {
       return { data: null, error: { message: `BRAIN_INCOMPLETE_RUN: run ${p_run_id} child counts records ${counts.records}/${run.expected_record_count}, excluded ${counts.excluded}/${run.expected_excluded_count}, bug_fixes ${counts.bugFixes}/${run.expected_bug_fix_count} do not match expected; refusing to publish or prune` } };
     }
+    if (!run.completed_at && !run.child_content_digest) {
+      return { data: null, error: { message: `BRAIN_IDENTITY_MISSING: run ${p_run_id} has no child content digest; refusing to publish or prune unbound content` } };
+    }
+    const digestOf = (candidate) => computeChildContentDigest({
+      commitSha: candidate.commit_sha,
+      indexContentHash: candidate.index_content_hash,
+      bugCatalogHead: candidate.bug_catalog_head ?? null,
+      recordRows: tables.engineering_brain_records.filter((r) => r.run_id === candidate.id),
+      excludedRows: tables.engineering_brain_excluded.filter((r) => r.run_id === candidate.id),
+      bugRows: tables.engineering_brain_bug_fixes.filter((r) => r.run_id === candidate.id),
+    });
+    if (run.child_content_digest && digestOf(run) !== run.child_content_digest) {
+      return { data: null, error: { message: `BRAIN_CONTENT_DIGEST_MISMATCH: run ${p_run_id} stored child content does not match its claimed identity digest; refusing to publish or prune` } };
+    }
+    for (const other of tables.engineering_brain_runs) {
+      if (!other.completed_at || other.id === p_run_id) continue;
+      const otherCounts = {
+        records: tables.engineering_brain_records.filter((r) => r.run_id === other.id).length,
+        excluded: tables.engineering_brain_excluded.filter((r) => r.run_id === other.id).length,
+        bugFixes: tables.engineering_brain_bug_fixes.filter((r) => r.run_id === other.id).length,
+      };
+      if (other.expected_record_count == null || other.expected_excluded_count == null || other.expected_bug_fix_count == null
+        || otherCounts.records !== other.expected_record_count
+        || otherCounts.excluded !== other.expected_excluded_count
+        || otherCounts.bugFixes !== other.expected_bug_fix_count
+        || (other.child_content_digest && digestOf(other) !== other.child_content_digest)) {
+        return { data: null, error: { message: `BRAIN_COMPLETE_RUN_INVALID: complete run ${other.id} fails count/digest re-verification; refusing to publish or prune until an operator repairs it` } };
+      }
+    }
     if (!run.completed_at) run.completed_at = new Date().toISOString();
     const completeNewestFirst = tables.engineering_brain_runs
       .filter((r) => r.completed_at)
@@ -122,11 +172,22 @@ function fakeSupabaseClient(seed = {}, { failures = {}, hooks = {} } = {}) {
     const orders = [];
     let rangeBounds = null;
     let updateValues = null;
-    const applyFilters = (input) => input.filter((row) => filters.every(([col, val]) => (val === null ? row[col] == null : row[col] === val)));
+    let orFilter = null;
+  const applyFilters = (input) => input.filter((row) =>
+    filters.every(([col, val]) => (val === null ? row[col] == null : row[col] === val))
+    && (!orFilter || orFilter(row)));
     const builder = {
       select: (...args) => { calls.push([tableName, "select", args]); return builder; },
       eq: (col, val) => { filters.push([col, val]); return builder; },
       is: (col, val) => { filters.push([col, val]); return builder; },
+      or: (expression) => {
+        // Only the identity-claim shape the sync uses:
+        // "child_content_digest.is.null,child_content_digest.eq.<hex>"
+        const match = /^child_content_digest\.is\.null,child_content_digest\.eq\.([0-9a-f]{32})$/.exec(expression);
+        if (!match) throw new Error(`fake client: unsupported or() expression ${expression}`);
+        orFilter = (row) => row.child_content_digest == null || row.child_content_digest === match[1];
+        return builder;
+      },
       order: (col, { ascending = true } = {}) => { orders.push([col, ascending]); return builder; },
       range: (fromIdx, toIdx) => { rangeBounds = [fromIdx, toIdx]; return builder; },
       maybeSingle: () => {
@@ -140,12 +201,16 @@ function fakeSupabaseClient(seed = {}, { failures = {}, hooks = {} } = {}) {
         if (hooks.beforeInsert) await hooks.beforeInsert(tableName, insertRowsInput);
         const injected = failure(tableName, "insert");
         if (injected) return injected;
+        const fenced = publishedFenceError(tableName, insertRowsInput);
+        if (fenced) return fenced;
         return insertRows(tableName, insertRowsInput);
       },
       upsert: (upsertRows, options) => {
         calls.push([tableName, "upsert", upsertRows, options]);
         const injected = failure(tableName, "upsert") || failure(tableName, "insert");
         if (injected) return Promise.resolve(injected);
+        const fenced = publishedFenceError(tableName, upsertRows);
+        if (fenced) return Promise.resolve(fenced);
         for (const row of Array.isArray(upsertRows) ? upsertRows : [upsertRows]) {
           const existingIdx = tables[tableName].findIndex((r) => r.run_id === row.run_id && r.id === row.id);
           if (existingIdx >= 0) tables[tableName][existingIdx] = { ...tables[tableName][existingIdx], ...row };
@@ -172,6 +237,13 @@ function fakeSupabaseClient(seed = {}, { failures = {}, hooks = {} } = {}) {
         calls.push([tableName, "delete.in", col, values]);
         const injected = failure(tableName, "delete");
         if (injected) return Promise.resolve(injected);
+        if (BRAIN_CHILD_TABLES.includes(tableName)) {
+          const runFilter = filters.find(([c]) => c === "run_id");
+          const parent = runFilter && tables.engineering_brain_runs.find((r) => r.id === runFilter[1]);
+          if (parent?.completed_at) {
+            return Promise.resolve({ data: null, error: { message: `BRAIN_PUBLISHED_IMMUTABLE: run ${parent.id} is published complete; its ${tableName} rows can no longer be inserted, updated, or deleted` } });
+          }
+        }
         const deletedIds = new Set(values);
         const before = tables[tableName];
         tables[tableName] = before.filter((row) => !(deletedIds.has(row[col]) && filters.every(([c, v]) => row[c] === v)));
@@ -188,6 +260,15 @@ function fakeSupabaseClient(seed = {}, { failures = {}, hooks = {} } = {}) {
           const injected = failure(tableName, "update");
           if (injected) return Promise.resolve(injected).then(resolve, reject);
           const matched = applyFilters(tables[tableName]);
+          if (tableName === "engineering_brain_runs") {
+            for (const row of matched) {
+              const identityChange = ["child_content_digest", "bug_catalog_digest", "bug_catalog_head"]
+                .some((col) => col in updateValues && row[col] != null && updateValues[col] !== row[col]);
+              if (identityChange) {
+                return Promise.resolve({ data: null, error: { message: `BRAIN_IDENTITY_MISMATCH: run ${row.id} is already claimed by different child content; refusing to rebind its identity` } }).then(resolve, reject);
+              }
+            }
+          }
           for (const row of matched) Object.assign(row, updateValues);
           return Promise.resolve({ data: matched.map((row) => ({ id: row.id })), error: null }).then(resolve, reject);
         }
@@ -246,6 +327,9 @@ function seedRun(id, generatedAt, extra = {}) {
     expected_record_count: legacy ? null : 1,
     expected_excluded_count: legacy ? null : 0,
     expected_bug_fix_count: legacy ? null : 0,
+    child_content_digest: null,
+    bug_catalog_digest: null,
+    bug_catalog_head: null,
     ...rest,
   };
 }
@@ -261,19 +345,30 @@ describe("createSupabaseServiceClient", () => {
 });
 
 describe("row mapping (pure functions)", () => {
-  it("manifestToRunRow maps every required column, stamps expected counts, and starts unpublished", () => {
+  it("manifestToRunRow maps every required column, stamps expected counts + source identity, and starts unpublished", () => {
     const manifest = { commit_sha: "sha1", extractor_version: 2, schema_version: "1.0", index_content_hash: "hash1", generated_at: "2026-01-01T00:00:00.000Z", counts: { indexed_total: 5 } };
-    expect(manifestToRunRow(manifest, "run_1", { recordCount: 5, excludedCount: 2, bugFixCount: 3 })).toEqual({
+    const identity = { childContentDigest: "a".repeat(32), bugCatalogDigest: "b".repeat(32), bugCatalogHead: "headsha" };
+    expect(manifestToRunRow(manifest, "run_1", { recordCount: 5, excludedCount: 2, bugFixCount: 3 }, identity)).toEqual({
       id: "run_1", commit_sha: "sha1", extractor_version: 2, schema_version: "1.0",
       index_content_hash: "hash1", generated_at: "2026-01-01T00:00:00.000Z", counts: { indexed_total: 5 },
       completed_at: null, expected_record_count: 5, expected_excluded_count: 2, expected_bug_fix_count: 3,
+      child_content_digest: "a".repeat(32), bug_catalog_digest: "b".repeat(32), bug_catalog_head: "headsha",
     });
   });
 
   it("negative control: manifestToRunRow refuses missing or invalid expected counts", () => {
     const manifest = { commit_sha: "sha1", extractor_version: 2, schema_version: "1.0", index_content_hash: "hash1", generated_at: "2026-01-01T00:00:00.000Z", counts: {} };
+    const identity = { childContentDigest: "a".repeat(32), bugCatalogDigest: "b".repeat(32), bugCatalogHead: null };
     for (const bad of [undefined, null, {}, { recordCount: -1, excludedCount: 0, bugFixCount: 0 }, { recordCount: 1.5, excludedCount: 0, bugFixCount: 0 }]) {
-      expect(() => manifestToRunRow(manifest, "run_1", bad)).toThrow(/expected child counts/);
+      expect(() => manifestToRunRow(manifest, "run_1", bad, identity)).toThrow(/expected child counts/);
+    }
+  });
+
+  it("negative control: manifestToRunRow refuses missing or malformed source identity", () => {
+    const manifest = { commit_sha: "sha1", extractor_version: 2, schema_version: "1.0", index_content_hash: "hash1", generated_at: "2026-01-01T00:00:00.000Z", counts: {} };
+    const counts = { recordCount: 5, excludedCount: 2, bugFixCount: 3 };
+    for (const bad of [undefined, null, {}, { childContentDigest: "nope", bugCatalogDigest: "b".repeat(32) }, { childContentDigest: "a".repeat(32) }]) {
+      expect(() => manifestToRunRow(manifest, "run_1", counts, bad)).toThrow(/source identity/);
     }
   });
 
@@ -798,5 +893,284 @@ describe("syncManifestToSupabase", () => {
     expect(client.__tables.engineering_brain_excluded.filter((r) => r.run_id === first.runId)).toHaveLength(1);
     // Newest 2 complete retained: the synced run + run_b.
     expect(client.__tables.engineering_brain_runs.map((r) => r.id).sort()).toEqual([first.runId, "run_b"].sort());
+  });
+});
+
+describe("publish fencing (#944 fix-forward)", () => {
+  function sampleManifest(recordCount = 3, generatedAt = "2026-01-04T00:00:00.000Z", extra = {}) {
+    return {
+      commit_sha: "sha1",
+      extractor_version: 2,
+      schema_version: "1.0",
+      index_content_hash: "hash1",
+      generated_at: generatedAt,
+      counts: { indexed_total: recordCount, excluded_total: 1 },
+      records: Array.from({ length: recordCount }, (_, i) => ({
+        source_path: `src/lib/file${i}.js`, source_type: "application_source_file", symbol_or_section: null,
+        commit_sha: "sha1", content_hash: `h${i}`, authority_level: "current", version: null, details: null,
+      })),
+      excluded: [{ source_path: "package-lock.json", reason: "lockfile" }],
+      ...extra,
+    };
+  }
+  const bug = (sha) => ({ sha, date: "2026-09-26T10:00:00+00:00", subject: `fix: ${sha}`, pr: null, class: "fix", files: ["src/a.js"] });
+
+  it("digest binds bug catalog content, checkout head, and record details -- not just counts", () => {
+    const base = {
+      commitSha: "sha1", indexContentHash: "hash1", bugCatalogHead: "head1",
+      recordRows: [{ id: "record_0", source_path: "a.js", source_type: "t", symbol_or_section: null, commit_sha: "sha1", content_hash: "h", authority_level: "current", version: null, content_tokens: ["x"], details: { b: 1, a: "y" } }],
+      excludedRows: [],
+      bugRows: [{ id: "bugfix_0", sha: "aaa", date: "2026-09-26T10:00:00+00:00", subject: "fix: x", pr: 1, class: "fix", files: [] }],
+    };
+    const digest = computeChildContentDigest(base);
+    // Equal count, different bug content -> different identity (the silent-rewrite case).
+    expect(computeChildContentDigest({ ...base, bugRows: [{ ...base.bugRows[0], subject: "fix: other" }] })).not.toBe(digest);
+    // Same rows, catalog mined from a moved checkout -> different identity.
+    expect(computeChildContentDigest({ ...base, bugCatalogHead: "head2" })).not.toBe(digest);
+    // Record details are bound too.
+    expect(computeChildContentDigest({ ...base, recordRows: [{ ...base.recordRows[0], details: { b: 2, a: "y" } }] })).not.toBe(digest);
+    // Bug catalog digest likewise binds head.
+    expect(computeBugCatalogDigest({ bugRows: base.bugRows, bugCatalogHead: "head1" }))
+      .not.toBe(computeBugCatalogDigest({ bugRows: base.bugRows, bugCatalogHead: "head2" }));
+    // Postgres jsonb canonical text: keys by (length, bytewise), ", " / ": " spacing.
+    expect(pgJsonbText({ bb: 1, a: [true, null, "x"] })).toBe('{"a": [true, null, "x"], "bb": 1}');
+  });
+
+  it("#944 interleaving: paused fresh writer (3 bugs) vs adopter with divergent catalog (2 bugs) -- adopter refused, nothing mutated or pruned", async () => {
+    let releaseBugInsert;
+    let bugInsertReached;
+    const gate = new Promise((resolve) => { releaseBugInsert = resolve; });
+    const seen = new Promise((resolve) => { bugInsertReached = resolve; });
+    let gated = false;
+    const client = fakeSupabaseClient(
+      {
+        engineering_brain_runs: [
+          seedRun("run_a", "2026-01-01T00:00:00.000Z"),
+          seedRun("run_b", "2026-01-02T00:00:00.000Z"),
+        ],
+        engineering_brain_records: [seedRecord("run_a"), seedRecord("run_b")],
+      },
+      {
+        hooks: {
+          beforeInsert: async (tableName) => {
+            // Writer A pauses after its parent + records landed, before its bug insert.
+            if (tableName === "engineering_brain_bug_fixes" && !gated) {
+              gated = true;
+              bugInsertReached();
+              await gate;
+            }
+          },
+        },
+      },
+    );
+    const manifest = sampleManifest(2, "2026-01-03T00:00:00.000Z");
+    const syncA = syncManifestToSupabase({
+      supabaseClient: client, manifest,
+      bugCatalogRecords: [bug("a1"), bug("a2"), bug("a3")], bugCatalogHead: "headA",
+    });
+    await seen;
+    const parentA = client.__tables.engineering_brain_runs.find((r) => r.commit_sha === "sha1");
+    expect(parentA.completed_at).toBeNull();
+    expect(parentA.expected_bug_fix_count).toBe(3);
+    expect(parentA.bug_catalog_head).toBe("headA");
+
+    // Writer B: same manifest, catalog from a moved checkout (2 bugs). Pre-fix it adopted
+    // A's run, restamped expected=2, published and pruned; A then mutated the published run.
+    await expect(syncManifestToSupabase({
+      supabaseClient: client, manifest,
+      bugCatalogRecords: [bug("a1"), bug("a2")], bugCatalogHead: "headB",
+    })).rejects.toThrow(/BRAIN_IDENTITY_MISMATCH/);
+    // B wrote/published/pruned nothing: A's claim intact, older complete snapshots intact.
+    const afterB = client.__tables.engineering_brain_runs.find((r) => r.id === parentA.id);
+    expect(afterB.completed_at).toBeNull();
+    expect(afterB.expected_bug_fix_count).toBe(3);
+    expect(client.__tables.engineering_brain_runs.map((r) => r.id).sort())
+      .toEqual(["run_a", "run_b", parentA.id].sort());
+    expect(client.__tables.engineering_brain_bug_fixes).toHaveLength(0);
+
+    releaseBugInsert();
+    const resultA = await syncA;
+    expect(resultA.runId).toBe(parentA.id);
+    expect(resultA.prunedRunIds).toEqual(["run_a"]);
+    expect(client.__tables.engineering_brain_bug_fixes.filter((r) => r.run_id === parentA.id)).toHaveLength(3);
+    expect(client.__tables.engineering_brain_runs.find((r) => r.id === parentA.id).completed_at).toBeTruthy();
+    expect(client.__tables.engineering_brain_runs.map((r) => r.id).sort()).toEqual(["run_b", parentA.id].sort());
+  });
+
+  it("publish then late child mutation: same-identity adopter publishes, paused writer's late writes are fenced, third sync prunes only the oldest valid run", async () => {
+    let releaseBugInsert;
+    let bugInsertReached;
+    const gate = new Promise((resolve) => { releaseBugInsert = resolve; });
+    const seen = new Promise((resolve) => { bugInsertReached = resolve; });
+    let gated = false;
+    const client = fakeSupabaseClient(
+      {
+        engineering_brain_runs: [
+          seedRun("run_a", "2026-01-01T00:00:00.000Z"),
+          seedRun("run_b", "2026-01-02T00:00:00.000Z"),
+        ],
+        engineering_brain_records: [seedRecord("run_a"), seedRecord("run_b")],
+      },
+      {
+        hooks: {
+          beforeInsert: async (tableName) => {
+            if (tableName === "engineering_brain_bug_fixes" && !gated) {
+              gated = true;
+              bugInsertReached();
+              await gate;
+            }
+          },
+        },
+      },
+    );
+    const manifest = sampleManifest(2, "2026-01-03T00:00:00.000Z");
+    const catalog = [bug("a1"), bug("a2")];
+    const syncA = syncManifestToSupabase({ supabaseClient: client, manifest, bugCatalogRecords: catalog, bugCatalogHead: "headA" });
+    await seen;
+
+    // Same manifest + same catalog + same head: adopter repairs and publishes.
+    const resultB = await syncManifestToSupabase({ supabaseClient: client, manifest, bugCatalogRecords: catalog, bugCatalogHead: "headA" });
+    expect(resultB.repaired).toBe(true);
+    expect(resultB.prunedRunIds).toEqual(["run_a"]);
+    const publishedBugs = client.__tables.engineering_brain_bug_fixes
+      .filter((r) => r.run_id === resultB.runId).map((r) => ({ ...r }));
+    expect(publishedBugs).toHaveLength(2);
+
+    // A resumes: its late bug insert hits the fence; A reports the concurrent publish
+    // instead of mutating the published snapshot or failing the sync.
+    releaseBugInsert();
+    const resultA = await syncA;
+    expect(resultA.skipped).toBe(true);
+    expect(resultA.runId).toBe(resultB.runId);
+    expect(client.__tables.engineering_brain_bug_fixes.filter((r) => r.run_id === resultB.runId)).toEqual(publishedBugs);
+
+    // Direct late mutations of the published run are refused at the boundary.
+    const lateInsert = await client.from("engineering_brain_bug_fixes")
+      .insert([{ run_id: resultB.runId, id: "bugfix_9", sha: "late", date: null, subject: "fix: late", pr: null, class: "fix", files: [] }]);
+    expect(lateInsert.error.message).toMatch(/BRAIN_PUBLISHED_IMMUTABLE/);
+    const lateUpsert = await client.from("engineering_brain_bug_fixes")
+      .upsert([{ run_id: resultB.runId, id: "bugfix_0", sha: "rewritten", date: null, subject: "fix: rewritten", pr: null, class: "fix", files: [] }], { onConflict: "run_id,id" });
+    expect(lateUpsert.error.message).toMatch(/BRAIN_PUBLISHED_IMMUTABLE/);
+    expect(client.__tables.engineering_brain_bug_fixes.filter((r) => r.run_id === resultB.runId)).toEqual(publishedBugs);
+
+    // Third, distinct sync publishes and prunes: valid recovery snapshots retained
+    // (newest 2 complete = third run + the fenced published run; run_b pruned).
+    const resultC = await syncManifestToSupabase({
+      supabaseClient: client,
+      manifest: sampleManifest(2, "2026-01-04T00:00:00.000Z", { commit_sha: "shaC", index_content_hash: "hashC" }),
+      bugCatalogRecords: catalog, bugCatalogHead: "headA",
+    });
+    expect(resultC.prunedRunIds).toEqual(["run_b"]);
+    expect(client.__tables.engineering_brain_runs.map((r) => r.id).sort())
+      .toEqual([resultB.runId, resultC.runId].sort());
+    expect(client.__tables.engineering_brain_bug_fixes.filter((r) => r.run_id === resultB.runId)).toEqual(publishedBugs);
+  });
+
+  it("negative control: equal-count divergent content cannot adopt a claimed run", async () => {
+    const client = fakeSupabaseClient({
+      engineering_brain_runs: [
+        seedRun("run_a", "2026-01-01T00:00:00.000Z"),
+        seedRun("run_b", "2026-01-02T00:00:00.000Z"),
+      ],
+      engineering_brain_records: [seedRecord("run_a"), seedRecord("run_b")],
+    });
+    const manifest = sampleManifest(2, "2026-01-03T00:00:00.000Z");
+    // First attempt fails at publish, leaving a claimed unpublished run.
+    client.__failures["rpc:engineering_brain_publish_and_prune"] = "connection reset";
+    await expect(syncManifestToSupabase({
+      supabaseClient: client, manifest, bugCatalogRecords: [bug("a1"), bug("a2")], bugCatalogHead: "headA",
+    })).rejects.toThrow(/connection reset/);
+    delete client.__failures["rpc:engineering_brain_publish_and_prune"];
+    // Same bug count, different bug content, same head: still a different identity.
+    await expect(syncManifestToSupabase({
+      supabaseClient: client, manifest, bugCatalogRecords: [bug("a1"), bug("zz")], bugCatalogHead: "headA",
+    })).rejects.toThrow(/BRAIN_IDENTITY_MISMATCH/);
+    expect(client.__tables.engineering_brain_runs).toHaveLength(3);
+    // Exact retry with the claimed identity repairs and publishes.
+    const result = await syncManifestToSupabase({
+      supabaseClient: client, manifest, bugCatalogRecords: [bug("a1"), bug("a2")], bugCatalogHead: "headA",
+    });
+    expect(result.repaired).toBe(true);
+    expect(result.prunedRunIds).toEqual(["run_a"]);
+  });
+
+  it("negative control: divergent writer cannot skip-prune on behalf of a published run", async () => {
+    const client = fakeSupabaseClient({
+      engineering_brain_runs: [
+        seedRun("run_a", "2026-01-01T00:00:00.000Z"),
+        seedRun("run_b", "2026-01-02T00:00:00.000Z"),
+        seedRun("run_c", "2026-01-03T00:00:00.000Z"),
+      ],
+      engineering_brain_records: [seedRecord("run_a"), seedRecord("run_b"), seedRecord("run_c")],
+    });
+    const manifest = sampleManifest(2, "2026-01-04T00:00:00.000Z");
+    const published = await syncManifestToSupabase({
+      supabaseClient: client, manifest, bugCatalogRecords: [bug("a1")], bugCatalogHead: "headA",
+    });
+    expect(published.prunedRunIds).toEqual(["run_a", "run_b"]);
+    await expect(syncManifestToSupabase({
+      supabaseClient: client, manifest, bugCatalogRecords: [bug("a1"), bug("a2")], bugCatalogHead: "headB",
+    })).rejects.toThrow(/BRAIN_IDENTITY_MISMATCH/);
+    // Nothing pruned or mutated by the divergent writer.
+    expect(client.__tables.engineering_brain_runs.map((r) => r.id).sort())
+      .toEqual(["run_c", published.runId].sort());
+    expect(client.__tables.engineering_brain_bug_fixes.filter((r) => r.run_id === published.runId)).toHaveLength(1);
+  });
+
+  it("negative control: publish refuses same-count altered content (digest mismatch) and deletes nothing", async () => {
+    const manifest = sampleManifest(2, "2026-01-03T00:00:00.000Z");
+    const recordRows = manifest.records.map((record, i) => ({
+      run_id: "run_partial", id: `record_${i}`, source_path: record.source_path, source_type: record.source_type,
+      symbol_or_section: null, commit_sha: "sha1", content_hash: record.content_hash,
+      content_tokens: null, authority_level: "current", version: null, details: null,
+    }));
+    const excludedRows = [{ run_id: "run_partial", id: "excluded_0", source_path: "package-lock.json", reason: "lockfile" }];
+    const digest = computeChildContentDigest({
+      commitSha: "sha1", indexContentHash: "hash1", bugCatalogHead: "headA",
+      recordRows, excludedRows, bugRows: [],
+    });
+    const client = fakeSupabaseClient({
+      engineering_brain_runs: [
+        seedRun("run_a", "2026-01-01T00:00:00.000Z"),
+        seedRun("run_b", "2026-01-02T00:00:00.000Z"),
+        seedRun("run_partial", "2026-01-03T00:00:00.000Z", {
+          commit_sha: "sha1", index_content_hash: "hash1", complete: false,
+          expected_record_count: 2, expected_excluded_count: 1, expected_bug_fix_count: 0,
+          child_content_digest: digest, bug_catalog_head: "headA",
+        }),
+      ],
+      engineering_brain_records: [
+        seedRecord("run_a"), seedRecord("run_b"),
+        // Same count, silently altered content.
+        { ...recordRows[0], source_path: "src/TAMPERED.js" }, recordRows[1],
+      ],
+      engineering_brain_excluded: excludedRows,
+    });
+    await expect(publishAndPruneBrainRun(client, { runId: "run_partial" }))
+      .rejects.toThrow(/BRAIN_CONTENT_DIGEST_MISMATCH/);
+    expect(client.__tables.engineering_brain_runs).toHaveLength(3);
+    expect(client.__tables.engineering_brain_runs.find((r) => r.id === "run_partial").completed_at).toBeNull();
+  });
+
+  it("negative control: an invalid complete marker blocks the prune instead of displacing a good snapshot", async () => {
+    const client = fakeSupabaseClient({
+      engineering_brain_runs: [
+        seedRun("run_good_old", "2026-01-01T00:00:00.000Z"),
+        seedRun("run_good_new", "2026-01-02T00:00:00.000Z"),
+        // Marked complete but its children do not match its expected counts (the
+        // pre-fencing mutation residue): it must not count toward keep or cause a prune.
+        seedRun("run_invalid", "2026-01-03T00:00:00.000Z", { expected_record_count: 5 }),
+      ],
+      engineering_brain_records: [seedRecord("run_good_old"), seedRecord("run_good_new"), seedRecord("run_invalid")],
+    });
+    await expect(syncManifestToSupabase({
+      supabaseClient: client,
+      manifest: sampleManifest(2, "2026-01-04T00:00:00.000Z", { commit_sha: "shaD", index_content_hash: "hashD" }),
+      bugCatalogRecords: [], bugCatalogHead: "headA",
+    })).rejects.toThrow(/BRAIN_COMPLETE_RUN_INVALID/);
+    // Both good snapshots retained; nothing deleted.
+    expect(client.__tables.engineering_brain_runs.map((r) => r.id)).toContain("run_good_old");
+    expect(client.__tables.engineering_brain_runs.map((r) => r.id)).toContain("run_good_new");
+    expect(client.__tables.engineering_brain_records.some((r) => r.run_id === "run_good_old")).toBe(true);
   });
 });

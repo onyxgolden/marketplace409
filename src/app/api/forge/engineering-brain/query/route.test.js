@@ -15,6 +15,7 @@ function fakeQuery(result) {
   const builder = {
     select: () => builder,
     eq: () => builder,
+    not: () => builder,
     order: () => builder,
     limit: () => builder,
     range: () => builder,
@@ -30,6 +31,7 @@ const runRow = {
   extractor_version: 2,
   index_content_hash: "hash1",
   generated_at: "2026-01-01T00:00:00.000Z",
+  completed_at: "2026-01-01T00:05:00.000Z",
 };
 
 const recordRows = [

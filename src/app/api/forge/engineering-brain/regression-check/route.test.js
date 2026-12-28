@@ -11,6 +11,7 @@ function fakeQuery(result) {
   const builder = {
     select: () => builder,
     eq: () => builder,
+    not: () => builder,
     order: () => builder,
     limit: () => builder,
     range: () => builder,
@@ -20,7 +21,7 @@ function fakeQuery(result) {
   return builder;
 }
 
-const runRow = { id: "run_1", commit_sha: "sha1", generated_at: new Date().toISOString() };
+const runRow = { id: "run_1", commit_sha: "sha1", generated_at: new Date().toISOString(), completed_at: new Date().toISOString() };
 const bugRows = [
   { sha: "aaa111", date: "2026-10-01", subject: "Fix login", pr: 1, class: "auth", files: ["src/auth.js"] },
 ];

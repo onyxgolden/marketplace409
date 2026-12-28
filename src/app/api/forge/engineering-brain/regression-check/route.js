@@ -4,7 +4,7 @@ import { createClient } from "@/lib/supabase/server";
 import { ProgrammerAuthorizationApplication } from "@/application/developer/ProgrammerAuthorizationApplication";
 
 import {
-  fetchLatestRun,
+  fetchLatestRunStatus,
   fetchBugFixesForRun,
 } from "../../../../../../scripts/engineering-brain/persistence/readEngineeringBrainFromSupabase.mjs";
 import { matchRegressions } from "../../../../../../scripts/engineering-brain/health/matchRegressions.mjs";
@@ -37,9 +37,15 @@ export async function POST(request) {
   }
   const revision = typeof body.revision === "string" ? body.revision.slice(0, 80) : null;
 
-  const latestRun = await fetchLatestRun(supabase);
+  const runStatus = await fetchLatestRunStatus(supabase);
+  const latestRun = runStatus.run;
   if (!latestRun) {
-    return NextResponse.json({ error: "No indexed run found yet. Run the sync workflow first." }, { status: 404 });
+    return NextResponse.json({
+      error: runStatus.status === "none"
+        ? "No indexed run found yet. Run the sync workflow first."
+        : `No verified complete indexed run yet (newest run is ${runStatus.status}). Run the sync workflow to publish one.`,
+      runStatus: runStatus.status,
+    }, { status: 404 });
   }
 
   let bugCatalog = [];
@@ -58,5 +64,5 @@ export async function POST(request) {
   }
 
   const exposures = matchRegressions({ changedPaths: paths, bugCatalog, revision });
-  return NextResponse.json({ success: true, exposures, advisory: true });
+  return NextResponse.json({ success: true, exposures, advisory: true, runStatus: "complete", newerUnverifiedStatus: runStatus.newerUnverifiedStatus });
 }
