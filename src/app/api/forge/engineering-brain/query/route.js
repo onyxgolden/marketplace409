@@ -3,7 +3,7 @@ import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { ProgrammerAuthorizationApplication } from "@/application/developer/ProgrammerAuthorizationApplication";
 
-import { fetchLatestRunStatus, fetchAllRecordsForRun, fetchBugFixesForRun } from "../../../../../../scripts/engineering-brain/persistence/readEngineeringBrainFromSupabase.mjs";
+import { fetchVerifiedRunSnapshot, BrainSnapshotDegradedError } from "../../../../../../scripts/engineering-brain/persistence/readEngineeringBrainFromSupabase.mjs";
 import { runQuery } from "../../../../../../scripts/engineering-brain/query/runQuery.mjs";
 import { searchBugCatalog } from "../../../../../../scripts/engineering-brain/query/searchBugCatalog.mjs";
 
@@ -35,25 +35,40 @@ export async function GET(request) {
   const maxResultsParam = Number(searchParams.get("maxResults"));
   const maxResults = Number.isFinite(maxResultsParam) && maxResultsParam > 0 ? Math.min(maxResultsParam, 100) : 30;
 
-  // Serve only the last verified complete run (#944 fencing): a partial or legacy
-  // latest run is labelled as such, never silently presented as the published index.
-  const runStatus = await fetchLatestRunStatus(supabase);
-  const latestRun = runStatus.run;
-  if (!latestRun) {
-    return NextResponse.json({
-      error: runStatus.status === "none"
-        ? "No indexed run found yet. Run the sync workflow first."
-        : `No verified complete indexed run yet (newest run is ${runStatus.status}). Run the sync workflow to publish one.`,
-      runStatus: runStatus.status,
-    }, { status: 404 });
-  }
-
-  let records;
+  // Serve only a verified fenced snapshot (#960 read-back): positive digest evidence,
+  // never a bare completed_at marker (pre-fence marks are legacy-unverified, an
+  // unapplied fencing migration is schema-not-ready), and the records are re-verified
+  // against the selected generation after reading so a retention prune landing
+  // mid-read restarts or refuses degraded instead of answering from a partial index.
+  // The bug catalog is enrichment-only here: if it cannot verify, the answer still
+  // goes out with bugCatalogStatus "degraded", never silently empty-as-complete.
+  let snapshot;
   try {
-    records = await fetchAllRecordsForRun(supabase, latestRun.id, { columns: RECORD_COLUMNS });
-  } catch {
+    snapshot = await fetchVerifiedRunSnapshot(supabase, {
+      recordColumns: RECORD_COLUMNS,
+      includeRecords: true,
+      includeBugFixes: true,
+      optionalBugFixes: true,
+    });
+  } catch (error) {
+    if (error instanceof BrainSnapshotDegradedError) {
+      return NextResponse.json({
+        error: "The indexed run changed during read-back; retry shortly.",
+        runStatus: "degraded",
+      }, { status: 503 });
+    }
     return NextResponse.json({ error: "Unable to load the index." }, { status: 500 });
   }
+  const latestRun = snapshot.run;
+  if (!latestRun) {
+    return NextResponse.json({
+      error: snapshot.status === "none"
+        ? "No indexed run found yet. Run the sync workflow first."
+        : `No verified complete indexed run yet (newest run is ${snapshot.status}). Run the sync workflow to publish one.`,
+      runStatus: snapshot.status,
+    }, { status: 404 });
+  }
+  const records = snapshot.records;
 
   const manifest = {
     schema_version: "1.0",
@@ -64,24 +79,17 @@ export async function GET(request) {
 
   const result = runQuery({ manifest, queryText, filters, maxResults, resolveExcerpts: false });
 
-  // Related past fixes from the per-run bug catalog. Best-effort enrichment:
-  // if the catalog table is missing (migration not yet applied) or unreadable,
-  // the code-index answer still goes out rather than failing the whole query.
-  let relatedFixes = [];
-  try {
-    const bugRows = await fetchBugFixesForRun(supabase, latestRun.id);
-    const bugRecords = bugRows.map((row) => ({
-      sha: row.sha,
-      date: row.date,
-      subject: row.subject,
-      pr: row.pr,
-      class: row.class,
-      files: row.files || [],
-    }));
-    relatedFixes = searchBugCatalog({ records: bugRecords, queryText, maxResults: 5 });
-  } catch {
-    relatedFixes = [];
-  }
+  const bugRecords = (snapshot.bugFixes ?? []).map((row) => ({
+    sha: row.sha,
+    date: row.date,
+    subject: row.subject,
+    pr: row.pr,
+    class: row.class,
+    files: row.files || [],
+  }));
+  const relatedFixes = snapshot.bugCatalogStatus === "complete"
+    ? searchBugCatalog({ records: bugRecords, queryText, maxResults: 5 })
+    : [];
 
   return NextResponse.json({
     success: true,
@@ -91,9 +99,10 @@ export async function GET(request) {
       extractorVersion: latestRun.extractor_version,
       status: "complete",
       completedAt: latestRun.completed_at ?? null,
-      newerUnverifiedStatus: runStatus.newerUnverifiedStatus,
+      newerUnverifiedStatus: snapshot.newerUnverifiedStatus,
     },
     ...result,
     related_fixes: relatedFixes,
+    bugCatalogStatus: snapshot.bugCatalogStatus,
   });
 }

@@ -4,9 +4,8 @@ import { createClient } from "@/lib/supabase/server";
 import { ProgrammerAuthorizationApplication } from "@/application/developer/ProgrammerAuthorizationApplication";
 
 import {
-  fetchLatestRunStatus,
-  countBugFixesForRun,
-  fetchBugFixesForRun,
+  fetchVerifiedRunSnapshot,
+  BrainSnapshotDegradedError,
 } from "../../../../../../scripts/engineering-brain/persistence/readEngineeringBrainFromSupabase.mjs";
 import { getRegistry } from "../../../../../../scripts/engineering-brain/runtimeCoverageRegistry.mjs";
 import {
@@ -49,29 +48,24 @@ export async function GET(request) {
   let latestRun = null;
   let runStatus = "unavailable";
   let newerUnverifiedStatus = null;
-  try {
-    // Only a verified complete run counts as the index; a legacy/in-progress newest
-    // run is labelled in the response, never presented as published (#944 fencing).
-    const status = await fetchLatestRunStatus(supabase);
-    latestRun = status.run;
-    runStatus = status.status;
-    newerUnverifiedStatus = status.newerUnverifiedStatus;
-  } catch {
-    latestRun = null; // fail closed: aggregateHealth marks index "unavailable"
-  }
-
   let bugFixCount = null;
   let bugFixes = [];
   let bugFixRowsOk = false;
-  if (latestRun) {
-    try {
-      bugFixCount = await countBugFixesForRun(supabase, latestRun.id);
-    } catch {
-      bugFixCount = null;
-    }
-    try {
-      const rows = await fetchBugFixesForRun(supabase, latestRun.id);
-      bugFixes = rows.map((row) => ({
+  try {
+    // Only a verified fenced snapshot counts as the index (#960 read-back): a
+    // pre-fence completion marker is legacy-unverified, an unapplied fencing
+    // migration is schema-not-ready, and the catalog rows are re-verified against
+    // the selected generation after reading -- a retention prune mid-read restarts
+    // bounded or reports degraded, never a complete-looking truncated catalog.
+    const snapshot = await fetchVerifiedRunSnapshot(supabase, {
+      includeRecords: false,
+      includeBugFixes: true,
+    });
+    latestRun = snapshot.run;
+    runStatus = snapshot.status;
+    newerUnverifiedStatus = snapshot.newerUnverifiedStatus;
+    if (latestRun) {
+      bugFixes = snapshot.bugFixes.map((row) => ({
         sha: row.sha,
         date: row.date,
         subject: row.subject,
@@ -79,14 +73,16 @@ export async function GET(request) {
         class: row.class,
         files: row.files || [],
       }));
+      bugFixCount = bugFixes.length;
       bugFixRowsOk = true;
-    } catch {
-      // Row fetch failed: rows are unknown, never "zero defects".
-      // aggregateHealth marks the bug section unavailable; assembleFindings
-      // emits an evidence-unavailable finding.
-      bugFixes = [];
-      bugFixRowsOk = false;
     }
+  } catch (error) {
+    // Fail closed: aggregateHealth marks the index "unavailable". A snapshot that
+    // could not verify is labelled degraded, distinct from a plain read failure.
+    latestRun = null;
+    runStatus = error instanceof BrainSnapshotDegradedError ? "degraded" : "unavailable";
+    bugFixes = [];
+    bugFixRowsOk = false;
   }
 
   const watchdogEvidence = {
