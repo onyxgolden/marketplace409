@@ -84,6 +84,14 @@ function atomicMigrationSql() {
   );
 }
 
+function outboxMigrationSql() {
+  return readFileSync(
+    join(HERE, "..", "..", "..", "supabase", "migrations",
+      "20261228211000_forge_notifications_payment_failed_outbox.sql"),
+    "utf8",
+  );
+}
+
 let db;
 beforeEach(async () => {
   db = new PGlite();
@@ -91,6 +99,7 @@ beforeEach(async () => {
   await db.exec(migrationSql());
   await db.exec(slice2MigrationSql());
   await db.exec(atomicMigrationSql());
+  await db.exec(outboxMigrationSql());
 }, 60000);
 afterEach(async () => {
   await db.close();
@@ -500,5 +509,240 @@ describe("atomic payment_failed delivery plan (#899 fix-forward)", () => {
     const counts = await asUser(OWNER_A,
       "select count(*)::int as n from notifications");
     expect(counts.rows[0].n).toBe(0);
+  });
+});
+
+describe("payment_failed outbox + delivery claim (#939 fix-forward)", () => {
+  async function asService(sql) {
+    await db.exec("set role service_role;");
+    try {
+      return await db.query(sql);
+    } finally {
+      await db.exec("reset role;");
+    }
+  }
+  const intentSql = (owner, eventId) =>
+    `select record_payment_failed_notification_intent(
+       '${owner}', '${eventId}', 160000, 'card_declined',
+       'Payment failed: $1600.00',
+       'A $1600.00 payment failed (reason: card_declined). Open Rental to check the charge and follow up.',
+       '/forge/rental') as result`;
+  const seedOwnerSubscriber = async () => {
+    await asUser(OWNER_A, insertSubscriber(OWNER_A, "sub_a", "Jason", "owner"));
+  };
+  const queueSql = (owner, subscriberId, dedupeKey) =>
+    `select queue_payment_failed_notification(
+       '${owner}', '${subscriberId}', '${dedupeKey}',
+       'Payment failed: $1600.00', 'A $1600.00 payment failed.',
+       '/forge/rental', '2026-12-28T16:00:00Z'::timestamptz) as result`;
+
+  it60("intent is exact-event idempotent, pending until completed once, never resurrected", async () => {
+    const first = await asService(intentSql(OWNER_A, "evt_1"));
+    expect(first.rows[0].result).toMatchObject({ created: true, status: "pending" });
+    const replay = await asService(intentSql(OWNER_A, "evt_1"));
+    expect(replay.rows[0].result).toMatchObject({ created: false, status: "pending" });
+    // Same event under another owner is a different intent.
+    await asService(intentSql(OWNER_B, "evt_1"));
+
+    const pending = await asService(
+      "select list_pending_payment_failed_notification_outbox(100) as result");
+    expect(pending.rows[0].result.map((row) => row.owner_id).sort())
+      .toEqual([OWNER_A, OWNER_B].sort());
+    expect(pending.rows[0].result[0]).toMatchObject({
+      provider_event_id: "evt_1", amount_cents: 160000,
+      failure_code: "card_declined", title: "Payment failed: $1600.00",
+    });
+
+    const completed = await asService(
+      `select complete_payment_failed_notification_outbox('${OWNER_A}', 'evt_1') as result`);
+    expect(completed.rows[0].result).toEqual({ completed: true });
+    const again = await asService(
+      `select complete_payment_failed_notification_outbox('${OWNER_A}', 'evt_1') as result`);
+    expect(again.rows[0].result).toEqual({ completed: false });
+    // A settled-event redelivery re-recording the intent does not
+    // resurrect a completed row to pending.
+    const resurrect = await asService(intentSql(OWNER_A, "evt_1"));
+    expect(resurrect.rows[0].result).toMatchObject({ created: false, status: "completed" });
+    const stillPending = await asService(
+      "select list_pending_payment_failed_notification_outbox(100) as result");
+    expect(stillPending.rows[0].result.map((row) => row.owner_id)).toEqual([OWNER_B]);
+  });
+
+  it60("outbox table and functions are service_role only", async () => {
+    await asService(intentSql(OWNER_A, "evt_1"));
+    await expect(asUser(OWNER_A, intentSql(OWNER_A, "evt_2"))).rejects.toThrow();
+    await expect(asUser(OWNER_A,
+      "select list_pending_payment_failed_notification_outbox(10)")).rejects.toThrow();
+    await expect(asUser(OWNER_A,
+      `select complete_payment_failed_notification_outbox('${OWNER_A}', 'evt_1')`))
+      .rejects.toThrow();
+    await expect(asUser(OWNER_A,
+      "select * from payment_failed_notification_outbox")).rejects.toThrow();
+    await db.exec("set role anon;");
+    try {
+      await expect(db.query(
+        "select reconcile_settled_payment_failed_events(10, now(), false)"))
+        .rejects.toThrow();
+      await expect(db.query(
+        "select * from payment_failed_notification_outbox")).rejects.toThrow();
+    } finally {
+      await db.exec("reset role;");
+    }
+  });
+
+  it60("reconcile inserts an intent for a settled failed event once; excludes reservation/old/ignored", async () => {
+    await db.exec(`
+      create table payment_webhook_events (
+        id text primary key, provider text not null, provider_mode text,
+        provider_event_id text not null, event_type text not null,
+        object_id text, status text not null, processed_at timestamptz
+      );
+      create table rental_payments (
+        owner_id text not null, id text not null, provider text not null,
+        provider_mode text, provider_payment_id text,
+        amount_cents bigint not null, failure_code text, status text not null
+      );
+      insert into payment_webhook_events values
+        ('e1', 'stripe', 'live', 'evt_settled', 'payment_intent.payment_failed', 'pi_1', 'processed', '2026-12-28T15:00:00Z'),
+        ('e2', 'stripe', 'live', 'evt_reservation', 'payment_intent.payment_failed', 'pi_2', 'processed', '2026-12-28T15:00:00Z'),
+        ('e3', 'stripe', 'live', 'evt_old', 'payment_intent.payment_failed', 'pi_3', 'processed', '2026-12-01T15:00:00Z'),
+        ('e4', 'stripe', 'live', 'evt_ignored', 'payment_intent.payment_failed', 'pi_4', 'ignored', '2026-12-28T15:00:00Z'),
+        ('e5', 'stripe', 'test', 'evt_wrong_mode', 'payment_intent.payment_failed', 'pi_1', 'processed', '2026-12-28T15:00:00Z');
+      insert into rental_payments values
+        ('${OWNER_A}', 'rental_payment_1', 'stripe', 'live', 'pi_1', 160000, 'card_declined', 'failed'),
+        ('${OWNER_A}', 'reservation_payment_1', 'stripe', 'live', 'pi_2', 50000, 'card_declined', 'failed'),
+        ('${OWNER_A}', 'rental_payment_3', 'stripe', 'live', 'pi_3', 70000, null, 'failed'),
+        ('${OWNER_A}', 'rental_payment_4', 'stripe', 'live', 'pi_4', 80000, null, 'failed');
+    `);
+    const dry = await asService(
+      `select reconcile_settled_payment_failed_events(
+         100, '2026-12-21T16:00:00Z'::timestamptz, true) as result`);
+    expect(dry.rows[0].result).toEqual({ reconciled: 0, would_reconcile: 1 });
+    const pendingAfterDry = await asService(
+      "select list_pending_payment_failed_notification_outbox(100) as result");
+    expect(pendingAfterDry.rows[0].result).toEqual([]);
+
+    const done = await asService(
+      `select reconcile_settled_payment_failed_events(
+         100, '2026-12-21T16:00:00Z'::timestamptz, false) as result`);
+    expect(done.rows[0].result).toEqual({ reconciled: 1, would_reconcile: 1 });
+    const pending = await asService(
+      "select list_pending_payment_failed_notification_outbox(100) as result");
+    expect(pending.rows[0].result).toHaveLength(1);
+    expect(pending.rows[0].result[0]).toMatchObject({
+      owner_id: OWNER_A,
+      provider_event_id: "evt_settled",
+      amount_cents: 160000,
+      failure_code: "card_declined",
+      title: "Payment failed: $1600.00",
+      body: "A $1600.00 payment failed (reason: card_declined). Open Rental to check the charge and follow up.",
+      link_path: "/forge/rental",
+      status: "pending",
+    });
+
+    // Idempotent: a second reconcile finds the intent already there.
+    const again = await asService(
+      `select reconcile_settled_payment_failed_events(
+         100, '2026-12-21T16:00:00Z'::timestamptz, false) as result`);
+    expect(again.rows[0].result).toEqual({ reconciled: 0, would_reconcile: 0 });
+  });
+
+  it60("delivery claim: one holder, held refusal, expiry reclaim, settled/capped reasons", async () => {
+    await seedOwnerSubscriber();
+    const queued = await asService(queueSql(OWNER_A, "sub_a", "payment_failed:evt_1:sub_a"));
+    const email = queued.rows[0].result.deliveries.find((row) => row.channel === "email");
+    const claimSql = (token) =>
+      `select claim_notification_email_delivery(
+         '${OWNER_A}', '${email.id}', '${token}', 600) as result`;
+
+    const won = await asService(claimSql("token-1"));
+    expect(won.rows[0].result.claimed).toBe(true);
+    expect(won.rows[0].result.delivery.claim_token).toBe("token-1");
+    // Expiry is in the future from the claim instant (DB clock).
+    expect(new Date(won.rows[0].result.delivery.claim_expires_at).getTime())
+      .toBeGreaterThan(Date.now());
+
+    const held = await asService(claimSql("token-2"));
+    expect(held.rows[0].result).toMatchObject({ claimed: false, reason: "claim_held" });
+
+    // Expired claim (crashed holder) is reclaimable.
+    await db.query(
+      `update notification_deliveries
+       set claim_expires_at = now() - interval '1 minute' where id = '${email.id}'`);
+    const reclaimed = await asService(claimSql("token-2"));
+    expect(reclaimed.rows[0].result.claimed).toBe(true);
+    expect(reclaimed.rows[0].result.delivery.claim_token).toBe("token-2");
+
+    // Settled and capped rows refuse with honest reasons.
+    await db.query(
+      `update notification_deliveries
+       set status = 'delivered', claim_token = null, claim_expires_at = null
+       where id = '${email.id}'`);
+    expect((await asService(claimSql("token-3"))).rows[0].result)
+      .toMatchObject({ claimed: false, reason: "already_delivered" });
+    await db.query(
+      `update notification_deliveries set status = 'failed', attempts = 3
+       where id = '${email.id}'`);
+    expect((await asService(claimSql("token-3"))).rows[0].result)
+      .toMatchObject({ claimed: false, reason: "capped" });
+    expect((await asService(
+      `select claim_notification_email_delivery(
+         '${OWNER_A}', 'nope', 'token-3', 600) as result`)).rows[0].result)
+      .toMatchObject({ claimed: false, reason: "not_found" });
+  });
+
+  it60("claim: owner/co-owner may claim own workspace, stranger and anon refused; half-claim refused", async () => {
+    await seedOwnerSubscriber();
+    const queued = await asService(queueSql(OWNER_A, "sub_a", "payment_failed:evt_1:sub_a"));
+    const email = queued.rows[0].result.deliveries.find((row) => row.channel === "email");
+    const claimSql = (owner, token) =>
+      `select claim_notification_email_delivery(
+         '${owner}', '${email.id}', '${token}', 600) as result`;
+
+    await expect(asUser(OWNER_B, claimSql(OWNER_A, "evil"))).rejects.toThrow();
+    const own = await asUser(OWNER_A, claimSql(OWNER_A, "owner-token"));
+    expect(own.rows[0].result.claimed).toBe(true);
+    await db.query(
+      `update notification_deliveries
+       set claim_token = null, claim_expires_at = null where id = '${email.id}'`);
+    const coOwner = await asUser(CO_OWNER, claimSql(OWNER_A, "co-token"));
+    expect(coOwner.rows[0].result.claimed).toBe(true);
+
+    await db.exec("set role anon;");
+    try {
+      await expect(db.query(claimSql(OWNER_A, "anon-token"))).rejects.toThrow();
+    } finally {
+      await db.exec("reset role;");
+    }
+
+    // Token without expiry (or the reverse) is refused by the check.
+    await expect(db.query(
+      `update notification_deliveries
+       set claim_token = 'half', claim_expires_at = null where id = '${email.id}'`))
+      .rejects.toThrow();
+  });
+
+  it60("incomplete scan skips a queued email under a live claim, includes it after expiry", async () => {
+    await seedOwnerSubscriber();
+    const queued = await asService(queueSql(OWNER_A, "sub_a", "payment_failed:evt_1:sub_a"));
+    const email = queued.rows[0].result.deliveries.find((row) => row.channel === "email");
+    await db.query(
+      `update notification_deliveries
+       set created_at = '2026-12-28T10:00:00Z',
+           claim_token = 'live-token',
+           claim_expires_at = now() + interval '10 minutes'
+       where id = '${email.id}'`);
+    const scanSql =
+      `select list_incomplete_payment_failed_notifications(
+         100, '2026-12-28T15:45:00Z'::timestamptz) as result`;
+    expect((await asService(scanSql)).rows[0].result).toEqual([]);
+
+    await db.query(
+      `update notification_deliveries
+       set claim_expires_at = now() - interval '1 minute' where id = '${email.id}'`);
+    const after = await asService(scanSql);
+    expect(after.rows[0].result.map((row) => row.dedupe_key))
+      .toEqual(["payment_failed:evt_1:sub_a"]);
+    expect(after.rows[0].result[0].email_queued_unattempted).toBe(true);
   });
 });

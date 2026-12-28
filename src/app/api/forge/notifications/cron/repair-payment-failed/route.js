@@ -7,9 +7,12 @@ import { repairIncompletePaymentFailedNotifications } from "@/application/notifi
 export const runtime = "nodejs";
 
 // Durable recovery sweep for payment_failed notification plans
-// (#899 fix-forward): repairs legacy partial plans (notification
-// with missing delivery rows) and dispatches queued-but-never-
-// attempted email rows, independent of the settled Stripe event.
+// (#899/#939 fix-forwards): reconciles settled payment_failed
+// events with no outbox intent, converges pending exact-event
+// intents (queue RPC rolled back / subscriber lookup failed / no
+// subscriber recorded yet), repairs legacy partial plans, and
+// dispatches queued-but-never-attempted email rows -- independent
+// of the settled Stripe event.
 // Daily via vercel.json; Vercel Cron sends
 // `Authorization: Bearer $CRON_SECRET` automatically when CRON_SECRET
 // is set in the project env.
