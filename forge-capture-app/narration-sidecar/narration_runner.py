@@ -43,8 +43,8 @@ import os
 import shutil
 import subprocess
 import sys
-import tempfile
 import threading
+import uuid
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -184,7 +184,26 @@ def write_json(path: Path, data) -> None:
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2, ensure_ascii=False)
         f.write("\n")
+        f.flush()
+        try:
+            os.fsync(f.fileno())
+        except OSError:
+            pass
     os.replace(tmp, path)
+    _fsync_dir(path.parent)
+
+
+def _fsync_dir(path: Path) -> None:
+    """Best-effort directory fsync (no-op where unsupported, e.g.
+    Windows — atomic replace + NTFS journaling carry durability)."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
 
 
 def append_audit(root: Path, event: dict) -> None:
@@ -561,6 +580,173 @@ class ResourceMonitor:
 
 # --- Enrollment (lazy heavy imports) ----------------------------------------
 
+# Presenter-dir records that are never derived voice assets, however a
+# (possibly crafted or legacy) enrollment declares them: the consent
+# receipt/artifact and the revocation transaction's own state survive
+# migration and revocation. Mirrored by the Rust revocation plan check.
+_PROTECTED_PRESENTER_FILES = frozenset({
+    "consent.json",
+    "enrollment.json",
+    "enrollment.json.tmp",
+    "revocation-pending.json",
+    ".narration-lock",
+})
+
+
+def _contained_artifact_rel(value, what: str) -> str:
+    """Normalize a declared derived-asset path to a contained
+    presenter-dir relative path, or raise. Absolute paths, drive
+    prefixes, ``..``/empty components, and protected record names are
+    refused — migration must never delete (or lose track of) a file
+    outside the presenter dir, and must never treat the consent or
+    revocation records as derived assets."""
+    if not isinstance(value, str) or not value.strip():
+        raise RuntimeError(f"{what} is not a contained relative path: {value!r}")
+    normalized = value.replace("\\", "/")
+    parts = normalized.split("/")
+    if normalized.startswith("/") or (
+            len(parts[0]) == 2 and parts[0][1] == ":"):
+        raise RuntimeError(f"{what} escapes the presenter directory: {value!r}")
+    if any(part in ("", ".", "..") for part in parts):
+        raise RuntimeError(f"{what} escapes the presenter directory: {value!r}")
+    rel = "/".join(parts)
+    if rel in _PROTECTED_PRESENTER_FILES or (
+            len(parts) == 1 and parts[0].startswith("revocation-")
+            and parts[0].endswith(".json")):
+        raise RuntimeError(
+            f"{what} names a protected presenter record, not a derived "
+            f"asset: {value!r}")
+    return rel
+
+
+def _protected_artifacts(consent) -> frozenset:
+    """The consent artifact's contained relative path, when it has
+    one — protected from derived-asset deletion like consent.json."""
+    protected = set()
+    if isinstance(consent, dict):
+        try:
+            protected.add(_contained_artifact_rel(
+                consent.get("consent_artifact_path"),
+                "consent_artifact_path"))
+        except RuntimeError:
+            pass  # absolute/outside artifact: not in the presenter dir
+    return frozenset(protected)
+
+
+def _validate_artifact_target(presenter_dir: Path, rel: str) -> Path:
+    """Resolve a contained relative asset and prove the file it names
+    (following any symlink at the leaf or a parent) still lives inside
+    the presenter dir. A symlink to outside fails closed: unlinking
+    the link would leave the outside voice bytes alive while claiming
+    deletion. A symlink to inside is deleted as a link only."""
+    target = presenter_dir.joinpath(*rel.split("/"))
+    if not os.path.lexists(target):
+        return target
+    if target.is_dir() and not target.is_symlink():
+        raise RuntimeError(
+            f"derived asset {rel} is a directory, not a deletable file")
+    resolved = target.resolve()
+    presenter_resolved = presenter_dir.resolve()
+    if resolved != presenter_resolved and \
+            presenter_resolved not in resolved.parents:
+        raise RuntimeError(
+            f"derived asset {rel} resolves outside the presenter directory")
+    return target
+
+
+def _delete_revocable_artifact(presenter_dir: Path, rel: str) -> None:
+    """Delete one inventoried derived asset and verify absence. A
+    missing file counts as confirmed-absent (a crash between deletion
+    and inventory trim must not wedge recovery)."""
+    target = _validate_artifact_target(presenter_dir, rel)
+    try:
+        target.unlink(missing_ok=True)
+    except OSError as exc:
+        raise RuntimeError(
+            f"cannot delete derived asset {rel}: {exc}") from exc
+    if os.path.lexists(target):
+        raise RuntimeError(f"derived asset {rel} still exists after deletion")
+
+
+def _collect_revocable_inventory(presenter_dir: Path, existing,
+                                 current_reference: str,
+                                 protected: frozenset):
+    """Build the revocable-artifact inventory for an enrollment commit.
+
+    Returns ``(inventory, superseded)``: ``inventory`` is the durable
+    ``revocable_artifacts`` list to write into enrollment.json BEFORE
+    anything is deleted (current reference clip + conditionals.pt,
+    then every legacy/superseded asset), and ``superseded`` is the
+    subset to delete once that commit is durable. Sources: the prior
+    record's own inventory, its declared speaker-embedding and
+    reference-clip paths, the conventional legacy embedding name when
+    present (pre-fix migration orphan), and stale enrollment staging
+    files (any staging seen under the presenter lock is from a dead
+    holder — live staging is created and replaced under the lock).
+    Every candidate is containment/protected validated here, before
+    any mutation, so an escaping declaration fails the migration with
+    the old record intact instead of orphaning the asset."""
+    current = [_contained_artifact_rel(current_reference, "reference_clip_path"),
+               store.ENROLLMENT_ARTIFACT_NAME]
+    for rel in current:
+        if rel in protected:
+            raise RuntimeError(
+                f"derived asset {rel} is the consent artifact; refusing "
+                f"to enroll over it")
+    candidates = []
+    if isinstance(existing, dict):
+        prior = existing.get("revocable_artifacts")
+        if prior is not None:
+            if not isinstance(prior, list):
+                raise RuntimeError(
+                    "enrollment revocable_artifacts is not a list; "
+                    "refusing to migrate and lose track of derived assets")
+            candidates.extend(
+                (entry, "revocable_artifacts entry") for entry in prior)
+        for field in ("speaker_embedding_path", "reference_clip_path"):
+            if existing.get(field) is not None:
+                candidates.append((existing[field], field))
+    if os.path.lexists(presenter_dir / store.LEGACY_ENROLLMENT_ARTIFACT_NAME):
+        candidates.append((store.LEGACY_ENROLLMENT_ARTIFACT_NAME,
+                           "legacy enrollment artifact"))
+    inventory = list(current)
+    for value, what in candidates:
+        rel = _contained_artifact_rel(value, what)
+        if rel in protected:
+            raise RuntimeError(
+                f"{what} names the consent artifact, not a derived "
+                f"asset: {value!r}")
+        _validate_artifact_target(presenter_dir, rel)
+        if rel not in inventory:
+            inventory.append(rel)
+    superseded = [rel for rel in inventory if rel not in current]
+    if presenter_dir.is_dir():
+        for entry in sorted(presenter_dir.iterdir()):
+            if entry.name.startswith(store.CONDITIONALS_STAGING_PREFIX):
+                _validate_artifact_target(presenter_dir, entry.name)
+                if entry.name not in superseded:
+                    superseded.append(entry.name)
+    return inventory, superseded
+
+
+def _cleanup_superseded_artifacts(presenter_dir: Path, superseded) -> None:
+    """Delete superseded derived assets after the inventory commit.
+    Any failure raises with the inventory still durable in
+    enrollment.json, so a retry (reuse path) or revocation finishes
+    the deletion — the asset is never silently orphaned."""
+    failures = []
+    for rel in superseded:
+        try:
+            _delete_revocable_artifact(presenter_dir, rel)
+        except RuntimeError as exc:
+            failures.append(str(exc))
+    if failures:
+        raise RuntimeError(
+            "legacy derived-asset cleanup incomplete (inventory retained "
+            "in enrollment.json for retry/revocation): "
+            + "; ".join(failures))
+
+
 def enroll_presenter(root: Path, presenter_id: str, weights_dir: Path,
                      receipt_path: str | None = None) -> dict:
     """Zero-shot enrollment for a presenter. Returns the VoiceEnrollment dict.
@@ -617,6 +803,26 @@ def enroll_presenter(root: Path, presenter_id: str, weights_dir: Path,
                 if not consent_ok:
                     raise RuntimeError(
                         f"consent preflight failed for enrollment: {reason}")
+                # Re-read under the lock: the inventory must reflect
+                # the record as committed, not the pre-lock snapshot.
+                existing = load_json(enrollment_path)
+                if existing.get("status") != "active":
+                    raise RuntimeError(
+                        "enrollment is no longer active; re-enroll under "
+                        "a current consent receipt")
+                # Heal any superseded derived assets the inventory
+                # still names — including a legacy embedding orphaned
+                # by a pre-fix migration (#902) — before reuse. The
+                # current reference clip is whatever this record
+                # declares; only extras are superseded.
+                reference_rel = existing.get("reference_clip_path") \
+                    or "reference.wav"
+                inventory, superseded = _collect_revocable_inventory(
+                    presenter_dir, existing, reference_rel,
+                    _protected_artifacts(_c))
+                _cleanup_superseded_artifacts(presenter_dir, superseded)
+                existing["revocable_artifacts"] = [
+                    rel for rel in inventory if rel not in superseded]
                 existing["last_used_at"] = utc_now()
                 write_json(enrollment_path, existing)
             return existing
@@ -661,14 +867,59 @@ def enroll_presenter(root: Path, presenter_id: str, weights_dir: Path,
         if not consent_ok:
             raise RuntimeError(
                 f"consent preflight failed for enrollment: {reason}")
-        model.conds.save(presenter_dir / "conditionals.pt")
-        # Record the artifact identity in the enrollment itself: the
-        # digest of the exact bytes just saved, under the same lock.
-        # capture_authorization refuses any enrollment whose recorded
-        # digest is missing or no longer matches the file, so a
-        # swapped conditionals.pt can never be attested as enrolled.
-        enrollment["speaker_embedding_sha256"] = sha256_file(
-            presenter_dir / "conditionals.pt")
+        # Legacy migration inventory (#902 fix-forward), built from
+        # the record as committed NOW (re-read under the lock — it
+        # may have changed during model work) and validated before
+        # any mutation: an escaping/protected legacy declaration
+        # fails here with the old enrollment intact, so revocation
+        # still names the asset instead of the migration orphaning it.
+        prior = load_json(enrollment_path) \
+            if enrollment_path.is_file() else None
+        inventory, superseded = _collect_revocable_inventory(
+            presenter_dir, prior, "reference.wav",
+            _protected_artifacts(_c))
+        # Save the new conditionals to scoped staging inside the
+        # presenter dir, then atomically replace conditionals.pt: a
+        # crash mid-save leaves either the old artifact or a staging
+        # file revocation scans for — never a torn conditionals.pt
+        # under the final name, and never OS-temp voice bytes.
+        staging = presenter_dir / (
+            f"{store.CONDITIONALS_STAGING_PREFIX}{os.getpid()}-"
+            f"{uuid.uuid4().hex}.pt")
+        try:
+            model.conds.save(staging)
+            with open(staging, "r+b") as f:
+                try:
+                    os.fsync(f.fileno())
+                except OSError:
+                    pass
+            # Record the artifact identity in the enrollment itself:
+            # the digest of the exact bytes just saved, under the
+            # same lock. capture_authorization refuses any enrollment
+            # whose recorded digest is missing or no longer matches
+            # the file, so a swapped conditionals.pt can never be
+            # attested as enrolled.
+            enrollment["speaker_embedding_sha256"] = sha256_file(staging)
+            os.replace(staging, presenter_dir / "conditionals.pt")
+            _fsync_dir(presenter_dir)
+        except BaseException:
+            staging.unlink(missing_ok=True)
+            raise
+        # Commit point: the new enrollment, carrying the FULL
+        # revocable inventory (current + legacy/superseded), is
+        # durable BEFORE any legacy asset is deleted. A crash after
+        # this write leaves revocation able to name every derived
+        # asset; a crash before it leaves the old record naming them.
+        enrollment["revocable_artifacts"] = inventory
+        write_json(enrollment_path, enrollment)
+        # Migration cleanup: delete the superseded legacy embedding
+        # (and any other inventoried extras / stale staging). Failure
+        # raises with the inventory retained — the reuse path retries
+        # cleanup, and revocation deletes from the inventory either
+        # way. Only then trim the inventory to the current assets.
+        _cleanup_superseded_artifacts(presenter_dir, superseded)
+        enrollment["revocable_artifacts"] = [
+            rel for rel in inventory if rel not in superseded]
         write_json(enrollment_path, enrollment)
     append_audit(root, {"event": "enrolled", "presenter_id": presenter_id,
                         "job_id": None})
@@ -690,7 +941,12 @@ def load_target_conditionals(root: Path, presenter_id: str, device: str,
     or deleted artifact between binding and load, or a missing
     snapshot refuses here — the model never consumes bytes the
     receipt did not attest, whatever happens to the presenter dir
-    after the copy is made."""
+    after the copy is made.
+
+    The private copy is scoped staging INSIDE the presenter dir
+    (#902 fix-forward), created under the lock — never OS temp. A
+    loader killed mid-load abandons a file revocation's staging scan
+    names and deletes; ordinary completion/exception unlinks it."""
     from chatterbox.tts import Conditionals
 
     if not isinstance(authorization, dict) or \
@@ -708,15 +964,25 @@ def load_target_conditionals(root: Path, presenter_id: str, device: str,
                 "enrollment_artifact_digest_mismatch: conditionals.pt "
                 "changed between authorization binding and load — "
                 "refusing to synthesize")
-    tmp = tempfile.NamedTemporaryFile(
-        prefix="forge-conditionals-", suffix=".pt", delete=False)
+        # Create the scoped staging copy while still under the lock:
+        # revocation (which needs the lock) therefore either runs
+        # before this file exists — and verify_authorization above
+        # would have refused — or after, when its staging scan finds
+        # and deletes the file even if this process dies in load.
+        staging = presenter_dir / (
+            f"{store.CONDITIONALS_LOAD_STAGING_PREFIX}{os.getpid()}-"
+            f"{uuid.uuid4().hex}.pt")
+        with open(staging, "xb") as f:
+            f.write(data)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
     try:
-        tmp.write(data)
-        tmp.close()
-        return Conditionals.load(Path(tmp.name), map_location=device)
+        return Conditionals.load(staging, map_location=device)
     finally:
-        tmp.close()
-        Path(tmp.name).unlink(missing_ok=True)
+        staging.unlink(missing_ok=True)
 
 
 # --- Result helpers ---------------------------------------------------------

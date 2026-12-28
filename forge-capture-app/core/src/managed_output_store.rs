@@ -76,6 +76,25 @@ pub const INTENT_VERSION: u64 = 1;
 /// enforces the same gate there.
 pub const ENROLLMENT_MODEL_ID: &str = "chatterbox";
 pub const ENROLLMENT_ARTIFACT_NAME: &str = "conditionals.pt";
+
+/// Revocable derived-artifact inventory (#902 fix-forward), mirrored
+/// in the Python store (`LEGACY_ENROLLMENT_ARTIFACT_NAME` /
+/// `CONDITIONALS_STAGING_PREFIX` / `CONDITIONALS_LOAD_STAGING_PREFIX`).
+/// `enrollment.json` carries `revocable_artifacts`: every contained
+/// presenter-dir relative path holding derived voice conditioning or
+/// the reference clip, so migration off a legacy enrollment can never
+/// orphan the old embedding behind the new record. The conventional
+/// legacy OpenVoice embedding name is revocable even when undeclared
+/// (an enrollment migrated by pre-fix code already lost the
+/// declaration). Conditionals are only ever staged INSIDE the
+/// presenter dir under these prefixes — enrollment save staging and
+/// the loader's private verified-bytes copy — never in OS temp, where
+/// abrupt process death would abandon voice bytes with no locator.
+/// Revocation scans the presenter dir for both prefixes, so a killed
+/// enroll/loader leaves a recoverable, revocable file, not an orphan.
+pub const LEGACY_ENROLLMENT_ARTIFACT_NAME: &str = "speaker_embedding.json";
+pub const CONDITIONALS_STAGING_PREFIX: &str = ".conditionals-staging-";
+pub const CONDITIONALS_LOAD_STAGING_PREFIX: &str = ".conditionals-load-";
 pub const REGISTRY_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 const REGISTRY_LOCK_POLL: Duration = Duration::from_millis(50);
 

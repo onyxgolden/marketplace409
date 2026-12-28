@@ -163,6 +163,16 @@ pub struct VoiceEnrollment {
     /// rewrite never strips the recorded identity.
     #[serde(default)]
     pub speaker_embedding_sha256: Option<String>,
+    /// Revocable derived-artifact inventory (#902 fix-forward): every
+    /// contained presenter-dir relative path holding derived voice
+    /// conditioning or the reference clip, written by enrollment
+    /// BEFORE any legacy asset is deleted during migration, so
+    /// revocation can name the old embedding even after the record
+    /// was replaced. `#[serde(default)]` so pre-fix records parse;
+    /// the conventional legacy name and staging scan cover those.
+    /// Round-trips through Rust rewrites (revocation) like the digest.
+    #[serde(default)]
+    pub revocable_artifacts: Vec<String>,
     pub reference_clip_path: String,
     /// ISO-8601 UTC, `YYYY-MM-DDTHH:MM:SSZ`.
     pub created_at: String,
@@ -681,7 +691,9 @@ pub fn revocation_plan(
 ) -> RevocationReceipt {
     let mut deleted_assets = vec![enrollment.reference_clip_path.clone()];
     if let Some(embedding) = &enrollment.speaker_embedding_path {
+        if !deleted_assets.contains(embedding) {
         deleted_assets.push(embedding.clone());
+    }
     }
     // #872 fix-forward: conditionals.pt is THE enrollment artifact
     // inference consumes, whatever a stale/mismatched record declares.
@@ -690,6 +702,22 @@ pub fn revocation_plan(
     let conditionals = crate::managed_output_store::ENROLLMENT_ARTIFACT_NAME.to_string();
     if !deleted_assets.contains(&conditionals) {
         deleted_assets.push(conditionals);
+    }
+    // #902 fix-forward: the revocable-artifact inventory enrollment
+    // committed before deleting any legacy asset during migration —
+    // the old embedding stays named here even though the current
+    // record declares conditionals.pt. Then the conventional legacy
+    // OpenVoice name, always (deduped): an enrollment migrated by
+    // pre-fix code already lost its declaration, and a missing file
+    // counts as confirmed-absent like conditionals.pt above.
+    for asset in &enrollment.revocable_artifacts {
+        if !deleted_assets.contains(asset) {
+            deleted_assets.push(asset.clone());
+        }
+    }
+    let legacy = crate::managed_output_store::LEGACY_ENROLLMENT_ARTIFACT_NAME.to_string();
+    if !deleted_assets.contains(&legacy) {
+        deleted_assets.push(legacy);
     }
     let blocked_jobs = queued_job_ids.to_vec();
     let unpublished_outputs: Vec<String> = managed_outputs
@@ -1172,6 +1200,81 @@ fn failed_job_result(
     }
 }
 
+/// Presenter-dir records that are never derived voice assets, however
+/// a (possibly crafted or legacy) enrollment declares them. Mirrors
+/// `_PROTECTED_PRESENTER_FILES` in the Python runner.
+const PROTECTED_PRESENTER_FILES: [&str; 5] = [
+    "consent.json",
+    "enrollment.json",
+    "enrollment.json.tmp",
+    REVOCATION_PENDING_FILE,
+    NARRATION_LOCK_FILE,
+];
+
+/// Validate one planned derived-asset path (#902 fix-forward):
+/// contained relative path only — no absolute/drive/`..` components
+/// (either separator) — and never a protected presenter record or the
+/// consent artifact itself. Returns the normalized `/`-joined path.
+/// An invalid entry fails the revocation closed with the pending
+/// state retained: deleting outside the presenter dir, or deleting
+/// the consent record while claiming derived-asset deletion, are both
+/// worse than a resumable failure.
+fn validate_revocable_asset(rel: &str, consent_artifact_path: &str) -> Result<String, String> {
+    let normalized = rel.replace('\\', "/");
+    let parts: Vec<&str> = normalized.split('/').collect();
+    if normalized.starts_with('/')
+        || (parts[0].len() == 2 && parts[0].ends_with(':'))
+        || parts.iter().any(|p| matches!(*p, "" | "." | ".."))
+    {
+        return Err(format!(
+            "derived asset {rel} escapes the presenter directory"
+        ));
+    }
+    let joined = parts.join("/");
+    let consent_artifact = consent_artifact_path.replace('\\', "/");
+    if PROTECTED_PRESENTER_FILES.contains(&joined.as_str())
+        || joined == consent_artifact
+        || (parts.len() == 1 && parts[0].starts_with("revocation-") && parts[0].ends_with(".json"))
+    {
+        return Err(format!(
+            "derived asset {rel} names a protected presenter record, \
+             not a deletable derived asset"
+        ));
+    }
+    Ok(joined)
+}
+
+/// Scan the presenter dir for scoped conditionals staging files
+/// (#902 fix-forward): enrollment save staging and loader private
+/// copies live here under known prefixes, so a process killed
+/// mid-enroll/mid-load leaves a revocable file this scan names —
+/// never an OS-temp orphan. Top level only; staging is never nested.
+fn scan_conditionals_staging(presenter_dir: &Path) -> Result<Vec<String>, String> {
+    let mut found = Vec::new();
+    let entries = match fs::read_dir(presenter_dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(found),
+        Err(e) => {
+            return Err(format!(
+                "cannot scan presenter directory for conditionals staging: {e}"
+            ))
+        }
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| {
+            format!("cannot scan presenter directory for conditionals staging: {e}")
+        })?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with(crate::managed_output_store::CONDITIONALS_STAGING_PREFIX)
+            || name.starts_with(crate::managed_output_store::CONDITIONALS_LOAD_STAGING_PREFIX)
+        {
+            found.push(name);
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
 /// Execute a consent revocation as a fail-closed, restartable
 /// transaction (scope brief: "Revocation is a transaction, not a note").
 ///
@@ -1406,6 +1509,7 @@ pub fn execute_revocation(
             preprocessing_version: String::new(),
             speaker_embedding_path: None,
             speaker_embedding_sha256: None,
+            revocable_artifacts: Vec::new(),
             reference_clip_path: "reference.wav".to_string(),
             created_at: receipt.granted_at.clone(),
             last_used_at: None,
@@ -1455,6 +1559,64 @@ pub fn execute_revocation(
         ));
     }
 
+    // (c2) Derived-asset plan augmentation + validation (#902
+    // fix-forward), on EVERY run — fresh or resume. A resume whose
+    // plan was built before this fix (or before a loader/enroll was
+    // killed leaving scoped staging) must not publish a receipt
+    // while derived conditioning remains unnamed: re-derive the
+    // asset set from the current enrollment inventory, the
+    // conventional legacy/conditionals names, and the presenter-dir
+    // staging scan, union it into the plan, and validate every
+    // unconfirmed entry is a contained, unprotected relative path
+    // before anything is deleted.
+    {
+        let enrollment_now = match read_enrollment_opt(&presenter_dir) {
+            Ok(e) => e,
+            Err(e) => return Err(fail(&mut state, e)),
+        };
+        let mut derived: Vec<String> = match &enrollment_now {
+            Some(enr) => {
+                revocation_plan(presenter_id, enr, &[], &[], &revoked_at, &reason_owned)
+                    .deleted_assets
+            }
+            None => vec![
+                "reference.wav".to_string(),
+                crate::managed_output_store::ENROLLMENT_ARTIFACT_NAME.to_string(),
+                crate::managed_output_store::LEGACY_ENROLLMENT_ARTIFACT_NAME.to_string(),
+            ],
+        };
+        match scan_conditionals_staging(&presenter_dir) {
+            Ok(staging) => derived.extend(staging),
+            Err(e) => return Err(fail(&mut state, e)),
+        }
+        let mut normalized_plan: Vec<String> = Vec::new();
+        for rel in state.planned_deleted_assets.iter().chain(derived.iter()) {
+            if state.confirmed_deleted_assets.contains(rel) {
+                if !normalized_plan.contains(rel) {
+                    normalized_plan.push(rel.clone());
+                }
+                continue;
+            }
+            match validate_revocable_asset(rel, &receipt.consent_artifact_path) {
+                Ok(normalized) => {
+                    if !normalized_plan.contains(&normalized) {
+                        normalized_plan.push(normalized);
+                    }
+                }
+                Err(e) => return Err(fail(&mut state, e)),
+            }
+        }
+        if normalized_plan != state.planned_deleted_assets {
+            state.planned_deleted_assets = normalized_plan;
+            if let Err(e) = write_json_two_phase(&pending_path, &state) {
+                return Err(fail(
+                    &mut state,
+                    format!("cannot save revocation pending state: {e}"),
+                ));
+            }
+        }
+    }
+
     // (d) Delete each planned derived asset, verifying absence.
     let canon_dir = match presenter_dir.canonicalize() {
         Ok(d) => d,
@@ -1481,9 +1643,70 @@ pub fn execute_revocation(
                     format!("cannot inspect derived asset {rel}: {e}"),
                 ));
             }
-            Ok(_) => {
-                let canon_target = match target.canonicalize() {
-                    Ok(t) => t,
+            Ok(metadata) => {
+                // Containment is proven on the resolved target
+                // before deletion (#902): a symlink to outside fails
+                // closed — unlinking the link would leave the outside
+                // voice bytes alive while claiming deletion. A
+                // symlink to inside is removed as a LINK only, never
+                // following it into another (possibly protected)
+                // file; that file is deleted via its own inventory
+                // entry when it is a derived asset.
+                let is_symlink = metadata.file_type().is_symlink();
+                let delete_path = match target.canonicalize() {
+                    Ok(canon_target) => {
+                        if !canon_target.starts_with(&canon_dir) {
+                            return Err(fail(
+                                &mut state,
+                                format!("derived asset {rel} escapes the presenter directory"),
+                            ));
+                        }
+                        if is_symlink {
+                            target.clone()
+                        } else {
+                            canon_target
+                        }
+                    }
+                    Err(e) if is_symlink => {
+                        // Dangling link: judge the link target
+                        // lexically against the canonical presenter
+                        // dir. Inside: remove the link. Outside (or
+                        // unjudgeable): fail closed.
+                        let link = match fs::read_link(&target) {
+                            Ok(l) => l,
+                            Err(_) => {
+                        return Err(fail(
+                            &mut state,
+                            format!("cannot resolve derived asset {rel}: {e}"),
+                        ));
+                    }
+                };
+                        let dest = if link.is_absolute() {
+                            link
+                        } else {
+                            canon_dir
+                                .join(Path::new(&rel).parent().unwrap_or(Path::new("")))
+                                .join(link)
+                        };
+                        let mut normalized = std::path::PathBuf::new();
+                        for component in dest.components() {
+                            use std::path::Component;
+                            match component {
+                                Component::ParentDir => {
+                                    normalized.pop();
+                                }
+                                Component::CurDir => {}
+                                other => normalized.push(other.as_os_str()),
+                            }
+                        }
+                        if !normalized.starts_with(&canon_dir) {
+                    return Err(fail(
+                        &mut state,
+                        format!("derived asset {rel} escapes the presenter directory"),
+                    ));
+                }
+                        target.clone()
+                    }
                     Err(e) => {
                         return Err(fail(
                             &mut state,
@@ -1491,13 +1714,7 @@ pub fn execute_revocation(
                         ));
                     }
                 };
-                if !canon_target.starts_with(&canon_dir) {
-                    return Err(fail(
-                        &mut state,
-                        format!("derived asset {rel} escapes the presenter directory"),
-                    ));
-                }
-                if let Err(e) = fs::remove_file(&canon_target) {
+                if let Err(e) = fs::remove_file(&delete_path) {
                     return Err(fail(
                         &mut state,
                         format!("cannot delete derived asset {rel}: {e}"),
@@ -1762,6 +1979,36 @@ pub fn execute_revocation(
                 ),
             ));
         }
+        // No derived conditioning may remain in the presenter dir
+        // (#902): scoped staging from a killed enroll/loader, the
+        // conventional legacy embedding, and conditionals.pt itself
+        // were all planned and confirmed deleted above — anything
+        // still present means a writer outside the protocol, and the
+        // receipt must not claim completeness.
+        let staging_left = match scan_conditionals_staging(&presenter_dir) {
+            Ok(s) => s,
+            Err(e) => return Err(fail(&mut state, e)),
+        };
+        if !staging_left.is_empty() {
+            return Err(fail(
+                &mut state,
+                format!(
+                    "conditionals staging remains after revocation: {}",
+                    staging_left.join(", ")
+                ),
+            ));
+        }
+        for name in [
+            crate::managed_output_store::ENROLLMENT_ARTIFACT_NAME,
+            crate::managed_output_store::LEGACY_ENROLLMENT_ARTIFACT_NAME,
+        ] {
+            if fs::symlink_metadata(presenter_dir.join(name)).is_ok() {
+                return Err(fail(
+                    &mut state,
+                    format!("derived asset {name} remains after revocation"),
+                ));
+            }
+        }
     }
 
     // (h) Publish the final receipt from CONFIRMED effects only, then
@@ -1979,6 +2226,7 @@ mod tests {
             preprocessing_version: "v1".to_string(),
             speaker_embedding_path: Some("enrollment/tyler-welch/embedding.pt".to_string()),
             speaker_embedding_sha256: Some(hex_64('d')),
+            revocable_artifacts: Vec::new(),
             reference_clip_path: "enrollment/tyler-welch/reference.wav".to_string(),
             created_at: "2026-11-11T11:00:00Z".to_string(),
             last_used_at: None,
@@ -2475,13 +2723,16 @@ mod tests {
         assert_eq!(receipt.revoked_at, "2026-11-12T12:00:00Z");
         assert_eq!(receipt.reason, "Presenter withdrew consent.");
         // Only the derived assets: reference clip + declared
-        // embedding + conditionals.pt (always, #872 fix-forward).
+        // embedding + conditionals.pt (always, #872 fix-forward) +
+        // the conventional legacy embedding name (always, #902 —
+        // a pre-fix migration may have orphaned it undeclared).
         assert_eq!(
             receipt.deleted_assets,
             vec![
                 "enrollment/tyler-welch/reference.wav".to_string(),
                 "enrollment/tyler-welch/embedding.pt".to_string(),
                 "conditionals.pt".to_string(),
+                "speaker_embedding.json".to_string(),
             ]
         );
         // Never the consent artifact, source capture, or audit log.
@@ -2501,7 +2752,7 @@ mod tests {
         assert_eq!(receipt.audit_events.len(), 1);
         assert_eq!(receipt.audit_events[0].event, "consent_revoked");
         assert_eq!(receipt.audit_events[0].at, "2026-11-12T12:00:00Z");
-        assert!(receipt.audit_events[0].detail.contains('3')); // 3 deleted, 2 blocked
+        assert!(receipt.audit_events[0].detail.contains('4')); // 4 deleted, 2 blocked
         assert!(receipt.audit_events[0].detail.contains('1')); // 1 unpublished
     }
 
@@ -2522,6 +2773,7 @@ mod tests {
             vec![
                 "enrollment/tyler-welch/reference.wav".to_string(),
                 "conditionals.pt".to_string(),
+                "speaker_embedding.json".to_string(),
             ]
         );
         assert!(receipt.blocked_jobs.is_empty());
@@ -2995,14 +3247,147 @@ mod tests {
         let receipt =
             execute_revocation(&fx.root, "tyler-welch", "Withdrawn.").unwrap();
         assert_eq!(read_consent(&fx.presenter_dir).status, "revoked");
-        // The conventional reference.wav + conditionals.pt paths are
-        // still deleted.
+        // The conventional reference.wav + conditionals.pt +
+        // speaker_embedding.json paths are still deleted (#902: no
+        // enrollment record must not orphan derived conditioning).
         assert_eq!(
             receipt.deleted_assets,
-            vec!["reference.wav".to_string(), "conditionals.pt".to_string()]
+            vec![
+                "reference.wav".to_string(),
+                "conditionals.pt".to_string(),
+                "speaker_embedding.json".to_string(),
+            ]
         );
+        assert!(!fx.presenter_dir.join("speaker_embedding.json").exists());
         assert!(!fx.presenter_dir.join("reference.wav").exists());
     }
+
+    // --- #902 fix-forward: legacy migration / staging revocation ---
+
+    #[test]
+    fn revocation_deletes_migrated_inventory_orphan_legacy_and_staging() {
+        // Post-migration record: declares conditionals.pt, inventory
+        // still names a nested legacy embedding whose deletion was
+        // interrupted, the conventional legacy file is present, and
+        // killed enroll/loader staging files sit in the presenter
+        // dir. Revocation must delete every derived byte.
+        let fx = revocation_fixture();
+        let mut enrollment = valid_enrollment();
+        enrollment.reference_clip_path = "reference.wav".to_string();
+        enrollment.speaker_embedding_path = Some("conditionals.pt".to_string());
+        enrollment.revocable_artifacts = vec![
+            "reference.wav".to_string(),
+            "conditionals.pt".to_string(),
+            "legacy/embedding.json".to_string(),
+            "speaker_embedding.json".to_string(),
+        ];
+        write_json(&fx.presenter_dir.join("enrollment.json"), &enrollment);
+        std::fs::create_dir_all(fx.presenter_dir.join("legacy")).unwrap();
+        std::fs::write(
+            fx.presenter_dir.join("legacy").join("embedding.json"),
+            b"legacy embedding",
+        )
+        .unwrap();
+        for staging in [
+            ".conditionals-staging-123-deadbeef.pt",
+            ".conditionals-load-456-cafef00d.pt",
+        ] {
+            std::fs::write(fx.presenter_dir.join(staging), b"staged conditionals").unwrap();
+        }
+        let receipt = execute_revocation(&fx.root, "tyler-welch", "Withdrawn.").unwrap();
+        for gone in [
+            "reference.wav",
+            "conditionals.pt",
+            "speaker_embedding.json",
+            "legacy/embedding.json",
+            ".conditionals-staging-123-deadbeef.pt",
+            ".conditionals-load-456-cafef00d.pt",
+        ] {
+            assert!(
+                receipt.deleted_assets.contains(&gone.to_string()),
+                "receipt names {gone}: {:?}",
+                receipt.deleted_assets
+            );
+            assert!(!fx.presenter_dir.join(gone).exists(), "{gone} deleted");
+        }
+        // Consent + enrollment records survive, marked revoked, and
+        // the inventory round-trips through the Rust rewrite.
+        assert_eq!(read_consent(&fx.presenter_dir).status, "revoked");
+        let enrollment: VoiceEnrollment = read_json(&fx.presenter_dir.join("enrollment.json"));
+        assert_eq!(enrollment.status, "revoked");
+        assert!(enrollment
+            .revocable_artifacts
+            .contains(&"legacy/embedding.json".to_string()));
+    }
+
+    #[test]
+    fn revocation_refuses_protected_inventory_entry() {
+        // A crafted inventory naming consent.json must fail closed
+        // before any deletion — never delete the consent record
+        // while claiming derived-asset deletion.
+        let fx = revocation_fixture();
+        let mut enrollment = valid_enrollment();
+        enrollment.reference_clip_path = "reference.wav".to_string();
+        enrollment.speaker_embedding_path = Some("conditionals.pt".to_string());
+        enrollment.revocable_artifacts = vec!["consent.json".to_string()];
+        write_json(&fx.presenter_dir.join("enrollment.json"), &enrollment);
+        let err = execute_revocation(&fx.root, "tyler-welch", "Withdrawn.").unwrap_err();
+        assert!(err.contains("protected"), "error names protection: {err}");
+        assert!(fx.presenter_dir.join("consent.json").is_file());
+        assert!(fx.presenter_dir.join("conditionals.pt").is_file());
+        assert!(fx.presenter_dir.join(REVOCATION_PENDING_FILE).is_file());
+    }
+
+    #[test]
+    fn revocation_resume_augments_plan_with_new_staging() {
+        // Plan built, deletion fault, THEN a killed loader's staging
+        // appears before the resume: the resumed transaction must
+        // name and delete it, not publish over it.
+        let fx = revocation_fixture();
+        std::fs::remove_file(fx.presenter_dir.join("reference.wav")).unwrap();
+        std::fs::create_dir(fx.presenter_dir.join("reference.wav")).unwrap();
+        execute_revocation(&fx.root, "tyler-welch", "Withdrawn.").unwrap_err();
+        let staging = ".conditionals-load-789-killed.pt";
+        std::fs::write(fx.presenter_dir.join(staging), b"killed loader copy").unwrap();
+        std::fs::remove_dir(fx.presenter_dir.join("reference.wav")).unwrap();
+        std::fs::write(
+            fx.presenter_dir.join("reference.wav"),
+            b"fake reference audio",
+        )
+        .unwrap();
+        let receipt = execute_revocation(&fx.root, "tyler-welch", "Withdrawn.").unwrap();
+        assert!(receipt.deleted_assets.contains(&staging.to_string()));
+        assert!(!fx.presenter_dir.join(staging).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn revocation_refuses_symlink_escaping_presenter_dir() {
+        // An inventoried asset that is a symlink to outside must fail
+        // closed with the outside bytes and the link both intact —
+        // unlinking the link would claim a deletion that never
+        // happened to the voice bytes.
+        let fx = revocation_fixture();
+        let outside = fx.root.join("outside-embedding.json");
+        std::fs::write(&outside, b"outside embedding").unwrap();
+        std::os::unix::fs::symlink(&outside, fx.presenter_dir.join("linked-embedding.json"))
+            .unwrap();
+        let mut enrollment = valid_enrollment();
+        enrollment.reference_clip_path = "reference.wav".to_string();
+        enrollment.speaker_embedding_path = Some("conditionals.pt".to_string());
+        enrollment.revocable_artifacts = vec!["linked-embedding.json".to_string()];
+        write_json(&fx.presenter_dir.join("enrollment.json"), &enrollment);
+        let err = execute_revocation(&fx.root, "tyler-welch", "Withdrawn.").unwrap_err();
+        assert!(err.contains("escapes"), "error names escape: {err}");
+        assert_eq!(std::fs::read(&outside).unwrap(), b"outside embedding");
+        assert!(fx
+            .presenter_dir
+            .join("linked-embedding.json")
+            .symlink_metadata()
+            .is_ok());
+        assert!(fx.presenter_dir.join(REVOCATION_PENDING_FILE).is_file());
+    }
+
 
     // --- presenter lock + revocation/concurrency (P1 fix round 2) ---
 
