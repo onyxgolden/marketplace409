@@ -35,16 +35,21 @@ import {
   validateProjectTitle,
 } from "./pptx-project-core.js";
 import {
+  AUDIO_PROVENANCE,
   NARRATION_SOURCE,
   STEP_KIND,
   applyGeneratedDraft,
+  audioProvenance,
+  audioProvenanceLabel,
   buildInitialSteps,
+  canRestorePreviousAudio,
   canRevertStep,
   findStep,
   hasUnsavedEditsSinceGeneration,
   isAudioStale,
   markGenerationFailed,
   requestRegenerate,
+  restorePreviousAudio,
   revertStepToOriginal,
   setInitialSteps,
   setStepText,
@@ -753,6 +758,27 @@ export function mountPptxCreateVideo(deps = {}) {
           : "Play";
         playBtn.addEventListener("click", () => onPlayPauseStep(step, playBtn));
         actions.appendChild(playBtn);
+        // Dec 20 staged-audio guard: provenance beside Play, so a take
+        // staged outside the app (or one whose source was never
+        // recorded) is visibly different from in-app synthesis BEFORE
+        // anyone clicks Regenerate audio over it.
+        const provenanceTag = document.createElement("span");
+        provenanceTag.className = "pptx-source-tag";
+        provenanceTag.textContent = audioProvenanceLabel(step.audio);
+        actions.appendChild(provenanceTag);
+      }
+      // Dec 20 guard: one-click restore of the take a confirmed
+      // regenerate displaced. Disabled while a synthesis is in flight
+      // (the core refuses then too — its completion would land on top
+      // of the restored take).
+      if (canRestorePreviousAudio(step)) {
+        const restoreBtn = document.createElement("button");
+        restoreBtn.type = "button";
+        restoreBtn.className = "ghost-btn small";
+        restoreBtn.textContent = `Restore previous take (${audioProvenanceLabel(step.previousAudio).toLowerCase()})`;
+        restoreBtn.disabled = inFlight;
+        restoreBtn.addEventListener("click", () => onRestorePreviousAudio(step.id));
+        actions.appendChild(restoreBtn);
       }
 
       const statusP = document.createElement("p");
@@ -760,9 +786,9 @@ export function mountPptxCreateVideo(deps = {}) {
       if (inFlight) {
         statusP.textContent = "Synthesizing…";
       } else if (step.audio) {
-        statusP.textContent = `Audio ready — ${step.audio.durationSec}s, voice ${step.audio.presenterId}${
-          isAudioStale(step) ? " (stale — the text or voice changed since this take)" : ""
-        }`;
+        statusP.textContent = `Audio ready — ${audioProvenanceLabel(step.audio).toLowerCase()}, ${step.audio.durationSec}s${
+          step.audio.presenterId ? `, voice ${step.audio.presenterId}` : ""
+        }${isAudioStale(step) ? " (stale — the text or voice changed since this take)" : ""}`;
       }
 
       const errorP = document.createElement("p");
@@ -933,9 +959,45 @@ export function mountPptxCreateVideo(deps = {}) {
     }
     const step = findStep(manifest, stepId);
     if (step.synthesisRequestToken) return; // already in flight
-    synthesisHandler.synthesize(stepId, voice).catch((e) => {
+    // Dec 20 staged-audio overwrite guard: regenerating over an
+    // existing take requires explicit confirmation naming the
+    // consequence — strongest for a take staged outside the app (or
+    // one whose source was never recorded), which in-app synthesis
+    // would otherwise silently replace. Cancelling is a true no-op:
+    // nothing is dispatched and the take is untouched. The core
+    // (`requestSynthesis`) refuses an unconfirmed overwrite too, so
+    // this dialog is the user-facing half, not the only enforcement.
+    let confirmOverwrite = false;
+    if (step.audio) {
+      const provenance = audioProvenance(step.audio);
+      const source =
+        provenance === AUDIO_PROVENANCE.EXTERNALLY_STAGED
+          ? "Its current take was externally staged (made outside this app). Regenerating replaces that staged take with in-app synthesis."
+          : provenance === AUDIO_PROVENANCE.UNKNOWN
+            ? "Its current take's source is not recorded — it may have been staged outside this app. Regenerating may replace an externally staged take with in-app synthesis."
+            : "Regenerating replaces its current synthesized take with a new one.";
+      const ok = window.confirm(
+        `“${step.title}” already has narration audio. ${source}\n\nThe current take is kept as the previous take and can be restored in one click. Continue?`,
+      );
+      if (!ok) return;
+      confirmOverwrite = true;
+    }
+    synthesisHandler.synthesize(stepId, voice, { confirmOverwrite }).catch((e) => {
       setNarrationStatus(describePptxFailure(e));
     });
+  }
+
+  /** One-click restore of the displaced previous take (Dec 20 guard).
+   * The core swaps audio/previousAudio, so restoring is itself
+   * reversible; playback stops first because the take it may be
+   * playing is about to stop being the step's current one. */
+  async function onRestorePreviousAudio(stepId) {
+    const step = findStep(manifest, stepId);
+    if (step.synthesisRequestToken) return; // core refuses in flight too
+    playback.stop();
+    manifest = restorePreviousAudio(manifest, stepId);
+    renderNarrationSteps();
+    await saveManifest("Restored the previous take.");
   }
 
   function onCancelSynthesisStep(stepId) {

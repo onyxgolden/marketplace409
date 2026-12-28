@@ -187,7 +187,7 @@ function describeInvokeError(error) {
  *   token is cleared in the project it belongs to and never clobbers
  *   the project now open. When the owning project is still live the
  *   settlement goes through `onManifest` as usual.
- * @returns {{ synthesize(stepId, presenterId): Promise<void>,
+ * @returns {{ synthesize(stepId, presenterId, options?): Promise<void>,
  *   cancel(stepId): boolean, dispose(): void,
  *   ready: Promise<void> }} — `ready` resolves when the
  *   started-event listener is established and rejects when
@@ -479,8 +479,14 @@ export function createPptxSynthesisHandler(options) {
    * longer stops it; its outcome still settles through the
    * token-conditional helpers.
    */
-  async function synthesize(stepId, presenterId) {
-    const dispatched = requestSynthesis(getManifest(), stepId, presenterId);
+  async function synthesize(stepId, presenterId, options = {}) {
+    // Dec 20 staged-audio guard: `options.confirmOverwrite` is threaded
+    // to `requestSynthesis`, which refuses (throwing before any token
+    // is minted, any manifest published, or any backend invoke) when
+    // the step already has a take and confirmation was not given. The
+    // refusal surfaces as this promise's rejection — a dispatch-time
+    // validation failure, same class as unknown step / missing voice.
+    const dispatched = requestSynthesis(getManifest(), stepId, presenterId, options);
     const requestToken = dispatched.requestToken;
     // The owning manifest — the one this request was minted in. The
     // panel's live manifest may move on (another project) while this
