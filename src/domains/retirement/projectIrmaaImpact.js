@@ -3,8 +3,12 @@
 // Facts modeled, no advice: Medicare premiums in year Y are set by MAGI
 // (AGI + tax-exempt interest) from year Y-2. So income at age 63 sets the
 // first Medicare premiums at 65; income at 62 sets premiums for a year
-// before Medicare starts and never lands. The surcharge is charged per
-// person on Medicare that premium year — a couple both enrolled pays twice.
+// before that person's Medicare starts. Each spouse has their own clock:
+// an older spouse can be enrolled before the primary turns 63, so the
+// same income can land on the spouse's premiums. The surcharge is charged
+// per person on Medicare that premium year — a couple both enrolled pays
+// twice. Same-year events share one MAGI total and one annual surcharge;
+// the per-event rows repeat that shared year total, they do not stack.
 //
 // Tier table is DATA, labeled by premium year and overridable by the caller
 // (thresholds/premiums are republished annually). Defaults are the CMS 2026

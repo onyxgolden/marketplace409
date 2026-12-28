@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useMemo, useState } from "react";
+import { useMemo } from "react";
 import Link from "next/link";
 import computeRetirementTarget, { SPENDING_SMILE_DECLINE_PCT } from "@/domains/retirement/computeRetirementTarget";
 import backtestRetirement from "@/domains/retirement/backtestRetirement";
@@ -12,7 +12,8 @@ import IrmaaPlannerSection from "@/components/forge/budget/IrmaaPlannerSection";
 import RothConversionSection from "@/components/forge/budget/RothConversionSection";
 import ExpenseAuditSection from "@/components/forge/budget/ExpenseAuditSection";
 
-const STORAGE_KEY = "forge:retirement-card:v1";
+import { useIdentityBoundPersistedState } from "@/hooks/useIdentityBoundPersistedState";
+import { RETIREMENT_CARD_KEY } from "@/lib/retirement/retirementStorage.js";
 
 const wholeDollars = new Intl.NumberFormat("en-US", {
   style: "currency",
@@ -52,19 +53,13 @@ const DEFAULTS = {
   checklist: { emergency: false, debt: false, fund: false },
 };
 
-function loadPersisted() {
-  try {
-    const raw = typeof window === "undefined" ? null : window.localStorage.getItem(STORAGE_KEY);
-    if (!raw) return { ...DEFAULTS };
-    const parsed = JSON.parse(raw);
-    return {
-      ...DEFAULTS,
-      ...parsed,
-      checklist: { ...DEFAULTS.checklist, ...(parsed.checklist ?? {}) },
-    };
-  } catch {
-    return { ...DEFAULTS };
-  }
+function sanitizePersisted(parsed) {
+  if (!parsed || typeof parsed !== "object") return { ...DEFAULTS };
+  return {
+    ...DEFAULTS,
+    ...parsed,
+    checklist: { ...DEFAULTS.checklist, ...(parsed.checklist ?? {}) },
+  };
 }
 
 function NumberField({ label, value, onChange, hint, badge, min, step, inputMode }) {
@@ -130,17 +125,10 @@ function SurvivalFigure({ label, survivalPct, note }) {
 }
 
 export default function RetirementNumberCard({ budgetMonthlyExpenses }) {
-  const [persisted, setPersisted] = useState(loadPersisted);
-  const update = (patch) => setPersisted((previous) => ({ ...previous, ...patch }));
-
-  // Persist every input + the checklist on every change (local only, no backend).
-  useEffect(() => {
-    try {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(persisted));
-    } catch {
-      // localStorage unavailable — the card still works, it just won't remember.
-    }
-  }, [persisted]);
+  // Persist every input + the checklist on every change (local only, no
+  // backend), bound to the signed-in identity: never loaded before auth,
+  // dropped on account switch, wiped on sign-out.
+  const [persisted, update] = useIdentityBoundPersistedState(RETIREMENT_CARD_KEY, sanitizePersisted);
 
   const budgetAuto = Number.isFinite(budgetMonthlyExpenses) && budgetMonthlyExpenses > 0 ? budgetMonthlyExpenses : null;
   const expensesTyped = parseNumber(persisted.expensesText);

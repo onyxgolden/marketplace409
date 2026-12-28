@@ -10,12 +10,15 @@ import { markSWRHydrated, resetSWRHydration } from "@/hooks/swrHydration";
 
 // The bridge subscribes to auth state on mount; stub the client so no real
 // auth session event fires and wipes the identity under test.
+const { authState } = vi.hoisted(() => ({ authState: { callback: null } }));
+
 vi.mock("@/lib/supabase/client", () => ({
   createClient: () => ({
     auth: {
-      onAuthStateChange: () => ({
-        data: { subscription: { unsubscribe: vi.fn() } },
-      }),
+      onAuthStateChange: (callback) => {
+        authState.callback = callback;
+        return { data: { subscription: { unsubscribe: vi.fn() } } };
+      },
       getUser: () => Promise.resolve({ data: { user: null } }),
     },
   }),
@@ -39,6 +42,7 @@ function seedDisk(userId, key, data) {
 }
 
 beforeEach(() => {
+  authState.callback = null;
   clearSWRCache();
   resetSWRHydration();
   window.localStorage.clear();
@@ -118,6 +122,48 @@ describe("SWRIdentityBridge (PR #417 re-review finding 1; hydration boundary #41
       );
     });
     expect(container.textContent).toContain("disk-data");
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+  });
+
+  it("identity switch / session end wipes retirement inputs; first sign-in does not (#930/#931)", async () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<SWRIdentityBridge initialUserId={null} />);
+    });
+    expect(authState.callback).toBeTypeOf("function");
+
+    // First sign-in (null -> user-a): user-a's own stored inputs survive.
+    window.localStorage.setItem("forge:retirement-irmaa:v1:user:user-a", "{}");
+    await act(async () => {
+      authState.callback("SIGNED_IN", { user: { id: "user-a" } });
+    });
+    expect(getCacheIdentity()).toBe("user-a");
+    expect(window.localStorage.getItem("forge:retirement-irmaa:v1:user:user-a")).toBe("{}");
+
+    // Switch to user-b without signOutSafely: retirement inputs wiped first.
+    window.localStorage.setItem("forge:retirement-roth:v1:user:user-a", "{}");
+    window.localStorage.setItem("forge:retirement-roth:v1", "{}");
+    await act(async () => {
+      authState.callback("SIGNED_IN", { user: { id: "user-b" } });
+    });
+    expect(getCacheIdentity()).toBe("user-b");
+    expect(window.localStorage.getItem("forge:retirement-irmaa:v1:user:user-a")).toBeNull();
+    expect(window.localStorage.getItem("forge:retirement-roth:v1:user:user-a")).toBeNull();
+    expect(window.localStorage.getItem("forge:retirement-roth:v1")).toBeNull();
+
+    // Session end (expiry) also wipes.
+    window.localStorage.setItem("forge:retirement-card:v1:user:user-b", "{}");
+    await act(async () => {
+      authState.callback("SIGNED_OUT", null);
+    });
+    expect(getCacheIdentity()).toBeNull();
+    expect(window.localStorage.getItem("forge:retirement-card:v1:user:user-b")).toBeNull();
+
     await act(async () => {
       root.unmount();
     });

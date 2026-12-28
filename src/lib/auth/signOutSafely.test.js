@@ -55,6 +55,39 @@ describe("signOutSafely", () => {
     expect(window.location.href).toBe("/");
   });
 
+  it("on success: wipes retirement planner inputs for every identity plus legacy keys (#930/#931)", async () => {
+    window.localStorage.clear();
+    for (const base of [
+      "forge:retirement-card:v1",
+      "forge:retirement-irmaa:v1",
+      "forge:retirement-roth:v1",
+      "forge:retirement-expense-audit:v1",
+    ]) {
+      window.localStorage.setItem(base, "{}");
+      window.localStorage.setItem(`${base}:user:user-a`, "{}");
+      window.localStorage.setItem(`${base}:user:user-b`, "{}");
+    }
+    window.localStorage.setItem("theme", "dark");
+
+    const result = await signOutSafely({ supabase: fakeSupabase({ error: null }), redirectTo: "/" });
+
+    expect(result).toEqual({ success: true, error: null });
+    expect(Object.keys(window.localStorage)).toEqual(["theme"]);
+  });
+
+  it("on failure: retirement inputs are NOT wiped for the still-signed-in user", async () => {
+    window.localStorage.clear();
+    window.localStorage.setItem("forge:retirement-irmaa:v1:user:user-a", "{}");
+
+    const result = await signOutSafely({
+      supabase: fakeSupabase({ error: { message: "network error" } }),
+      redirectTo: "/",
+    });
+
+    expect(result.success).toBe(false);
+    expect(window.localStorage.getItem("forge:retirement-irmaa:v1:user:user-a")).toBe("{}");
+  });
+
   it("defaults redirectTo to '/' when not specified", async () => {
     const supabase = fakeSupabase({ error: null });
     await signOutSafely({ supabase });

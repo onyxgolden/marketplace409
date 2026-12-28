@@ -12,6 +12,12 @@
 // alone -- clearing those on sign-out would just be a worse experience for the next sign-in on the
 // same device, with no privacy benefit, since none of them hold another user's actual data.
 //
+// Update (#930/#931 fix-forward): that audit predated the retirement planners, whose localStorage
+// inputs (birth years, MAGI, planned sale/conversion amounts, pre-tax balances, named
+// charges/policies -- src/lib/retirement/retirementStorage.js) ARE personal financial data, not
+// preferences. They are now identity-namespaced, never loaded pre-auth, dropped on identity
+// switch, and wiped here on sign-out for every identity.
+//
 // On success: clear the identified cache(s), THEN redirect -- never redirect first and clean up
 // after, since a slow/aborted cleanup after navigation starts could leave stale cached data behind
 // for whoever uses this tab/browser next.
@@ -20,6 +26,7 @@
 
 import { clearDashboardCache } from "@/app/forge/financial/dashboardCache.js";
 import { clearSWRCache } from "@/hooks/swrCache.js";
+import { clearRetirementStorage } from "@/lib/retirement/retirementStorage.js";
 
 // Translates a raw sign-out failure into a short, user-facing message safe to render inline.
 // Sign-out failures are rare (network drops, expired local sessions) and the raw error text is
@@ -65,6 +72,10 @@ export async function signOutSafely({ supabase, redirectTo = "/" }) {
   // Same guarantee for the SWR data cache: drops every persisted entry for every identity, so a
   // shared device never hydrates the previous user's Properties/Tenants/expenses after sign-out.
   clearSWRCache();
+  // Same guarantee for the retirement planners' identity-bound localStorage
+  // inputs (and any legacy identity-less keys): a shared device keeps no
+  // one's birth years, MAGI, balances, or named charges after sign-out.
+  clearRetirementStorage();
   window.location.href = redirectTo;
   return { success: true, error: null };
 }

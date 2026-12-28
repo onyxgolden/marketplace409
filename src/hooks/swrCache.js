@@ -36,6 +36,31 @@ let cacheIdentity = null;
 // restart at 1 after setCacheIdentity() clears the maps.
 let identityEpoch = 0;
 
+// Subscribers that care about the identity itself rather than a cache key
+// (e.g. identity-bound localStorage planners that must reload/drop the
+// previous account's inputs on a switch). Notified on every identity change,
+// including clearSWRCache().
+const identityListeners = new Set();
+
+function notifyIdentityListeners() {
+  for (const fn of [...identityListeners]) {
+    try {
+      fn();
+    } catch {
+      // A misbehaving subscriber must not break the cache for everyone else.
+    }
+  }
+}
+
+/** Subscribe to signed-in identity changes. Returns an unsubscribe function.
+ *  Pair with getCacheIdentity() as the useSyncExternalStore snapshot. */
+export function subscribeCacheIdentity(listener) {
+  identityListeners.add(listener);
+  return () => {
+    identityListeners.delete(listener);
+  };
+}
+
 /** The signed-in user id persisted entries are namespaced under, or null when unknown/signed out. */
 export function getCacheIdentity() {
   return cacheIdentity;
@@ -65,6 +90,7 @@ export function setCacheIdentity(identityId) {
   inflight.clear();
   versions.clear();
   for (const key of listeners.keys()) notify(key);
+  notifyIdentityListeners();
 }
 
 function storageAvailable() {
@@ -340,4 +366,5 @@ export function clearSWRCache() {
   cacheIdentity = null;
   identityEpoch += 1; // orphan every in-flight resolution
   clearPersistedEntries();
+  notifyIdentityListeners();
 }

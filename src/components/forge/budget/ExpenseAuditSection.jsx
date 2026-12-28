@@ -5,7 +5,8 @@ import auditExpenses, {
   chargesFromRecurringPatterns,
 } from "@/domains/retirement/auditExpenses";
 
-const STORAGE_KEY = "forge:retirement-expense-audit:v1";
+import { useIdentityBoundPersistedState } from "@/hooks/useIdentityBoundPersistedState";
+import { RETIREMENT_EXPENSE_AUDIT_KEY } from "@/lib/retirement/retirementStorage.js";
 
 const wholeDollars = new Intl.NumberFormat("en-US", {
   style: "currency",
@@ -18,19 +19,13 @@ const inputClassName =
 
 const DEFAULTS = { charges: [], policies: [], renegotiations: [] };
 
-function loadPersisted() {
-  try {
-    const raw = typeof window === "undefined" ? null : window.localStorage.getItem(STORAGE_KEY);
-    if (!raw) return { ...DEFAULTS };
-    const parsed = JSON.parse(raw);
-    return {
-      charges: Array.isArray(parsed.charges) ? parsed.charges : [],
-      policies: Array.isArray(parsed.policies) ? parsed.policies : [],
-      renegotiations: Array.isArray(parsed.renegotiations) ? parsed.renegotiations : [],
-    };
-  } catch {
-    return { ...DEFAULTS };
-  }
+function sanitizePersisted(parsed) {
+  if (!parsed || typeof parsed !== "object") return { ...DEFAULTS };
+  return {
+    charges: Array.isArray(parsed.charges) ? parsed.charges : [],
+    policies: Array.isArray(parsed.policies) ? parsed.policies : [],
+    renegotiations: Array.isArray(parsed.renegotiations) ? parsed.renegotiations : [],
+  };
 }
 
 function parseNumber(text) {
@@ -74,7 +69,13 @@ const RENEWAL_STATUS_TEXT = {
 };
 
 export default function ExpenseAuditSection() {
-  const [persisted, setPersisted] = useState(loadPersisted);
+  // Identity-bound persistence: manual charges/policies/log are stored only
+  // under the signed-in user's key, never loaded before auth, and dropped
+  // on account switch (same isolation as the IRMAA/Roth sections).
+  const [persisted, updatePersisted] = useIdentityBoundPersistedState(
+    RETIREMENT_EXPENSE_AUDIT_KEY,
+    sanitizePersisted,
+  );
   const [savedMessage, setSavedMessage] = useState("");
   // Ledger charges: read-only patterns from the existing recurring detector.
   // null = not loaded yet; [] with an error note = load failed, manual list
@@ -83,17 +84,9 @@ export default function ExpenseAuditSection() {
   const [ledgerError, setLedgerError] = useState(false);
 
   const update = (patch) => {
-    setPersisted((previous) => ({ ...previous, ...patch }));
+    updatePersisted(patch);
     setSavedMessage("Saved — kept on this device only, nothing sent anywhere.");
   };
-
-  useEffect(() => {
-    try {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(persisted));
-    } catch {
-      // localStorage unavailable — the audit still works, it just won't remember.
-    }
-  }, [persisted]);
 
   useEffect(() => {
     let cancelled = false;

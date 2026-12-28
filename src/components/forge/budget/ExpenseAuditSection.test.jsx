@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import ExpenseAuditSection from "./ExpenseAuditSection.jsx";
+import { setCacheIdentity } from "@/hooks/swrCache.js";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -11,6 +12,7 @@ let root;
 
 beforeEach(() => {
   window.localStorage.clear();
+  setCacheIdentity("user-a");
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
@@ -18,6 +20,7 @@ beforeEach(() => {
 
 afterEach(() => {
   act(() => root.unmount());
+  setCacheIdentity(null);
   container.remove();
   vi.unstubAllGlobals();
 });
@@ -30,7 +33,7 @@ async function render() {
 
 function seed(patch) {
   window.localStorage.setItem(
-    "forge:retirement-expense-audit:v1",
+    "forge:retirement-expense-audit:v1:user:user-a",
     JSON.stringify({ charges: [], policies: [], renegotiations: [], ...patch }),
   );
 }

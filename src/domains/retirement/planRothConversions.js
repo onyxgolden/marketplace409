@@ -5,8 +5,10 @@
 // bracket. Each window year, room left in the target bracket after rental
 // taxable income (after depreciation — can be negative) and other income
 // is the most that can convert at or below that rate. A conversion is
-// ordinary income in the year it happens, so it also lands in MAGI: at
-// age 63+ it sets Medicare premiums two years later (Slice D). The IRMAA
+// ordinary income in the year it happens, so it also lands in MAGI: it
+// sets Medicare premiums two years later for whoever is enrolled that
+// premium year -- including an older spouse, even in years before the
+// primary reaches 63 (Slice D). The IRMAA
 // cross-check calls projectIrmaaImpact itself — one MAGI source of truth,
 // so the two slices cannot disagree.
 //

@@ -1,8 +1,8 @@
 "use client";
-import { useEffect, useMemo, useState } from "react";
+import { useMemo } from "react";
 import projectIrmaaImpact, { IRMAA_TABLE_YEAR } from "@/domains/retirement/projectIrmaaImpact";
-
-const STORAGE_KEY = "forge:retirement-irmaa:v1";
+import { useIdentityBoundPersistedState } from "@/hooks/useIdentityBoundPersistedState";
+import { RETIREMENT_IRMAA_KEY } from "@/lib/retirement/retirementStorage.js";
 
 const wholeDollars = new Intl.NumberFormat("en-US", {
   style: "currency",
@@ -29,15 +29,9 @@ const DEFAULTS = {
   events: [],
 };
 
-function loadPersisted() {
-  try {
-    const raw = typeof window === "undefined" ? null : window.localStorage.getItem(STORAGE_KEY);
-    if (!raw) return { ...DEFAULTS };
-    const parsed = JSON.parse(raw);
-    return { ...DEFAULTS, ...parsed, events: Array.isArray(parsed.events) ? parsed.events : [] };
-  } catch {
-    return { ...DEFAULTS };
-  }
+function sanitizePersisted(parsed) {
+  if (!parsed || typeof parsed !== "object") return { ...DEFAULTS };
+  return { ...DEFAULTS, ...parsed, events: Array.isArray(parsed.events) ? parsed.events : [] };
 }
 
 function parseNumber(text) {
@@ -58,16 +52,9 @@ function Field({ label, hint, children }) {
 }
 
 export default function IrmaaPlannerSection() {
-  const [persisted, setPersisted] = useState(loadPersisted);
-  const update = (patch) => setPersisted((previous) => ({ ...previous, ...patch }));
-
-  useEffect(() => {
-    try {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(persisted));
-    } catch {
-      // localStorage unavailable — the planner still works, it just won't remember.
-    }
-  }, [persisted]);
+  // Identity-bound persistence: inputs are stored only under the signed-in
+  // user's key, never loaded before auth, and dropped on account switch.
+  const [persisted, update] = useIdentityBoundPersistedState(RETIREMENT_IRMAA_KEY, sanitizePersisted);
 
   const result = useMemo(
     () =>
@@ -85,6 +72,13 @@ export default function IrmaaPlannerSection() {
     [persisted],
   );
   const projectedById = new Map(result.events.map((event) => [event.id, event]));
+  // Same-year events stack into one MAGI total and one tier, so each
+  // same-year row repeats that year's combined surcharge -- say so on the
+  // row instead of letting it read as a per-event charge to add up.
+  const eventsPerYear = new Map();
+  for (const event of result.events) {
+    eventsPerYear.set(event.year, (eventsPerYear.get(event.year) ?? 0) + 1);
+  }
 
   const addEvent = () =>
     update({
@@ -108,8 +102,12 @@ export default function IrmaaPlannerSection() {
       <p className="text-sm font-bold text-slate-800 dark:text-slate-200">Medicare / IRMAA timing</p>
       <p className="mt-1 text-xs leading-relaxed text-slate-600 dark:text-slate-400">
         Medicare premiums in a year are set by your income (MAGI) from two years earlier. Income at age 63 sets
-        your first premiums at 65; income at 62 sets premiums for a year before Medicare starts. Figures below use
-        the {IRMAA_TABLE_YEAR} CMS tier table as an estimate — thresholds and premiums are republished every year.
+        your first premiums at 65; income at 62 sets premiums for a year before your Medicare starts. Each spouse
+        has their own clock: an older spouse can already be on Medicare before you turn 63, so income in those
+        years can still raise the older spouse&apos;s premiums two years later even though it never touches yours.
+        Figures below use the {IRMAA_TABLE_YEAR} CMS tier table held flat as an estimate — thresholds and premiums
+        are republished every year — with the same baseline MAGI applied to every event year, and the surcharge
+        charged per person on Medicare in the premium year.
       </p>
 
       <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -234,8 +232,8 @@ export default function IrmaaPlannerSection() {
                 <p className="mt-2 text-xs leading-relaxed text-slate-600 dark:text-slate-400">
                   {projected.personsOnMedicare === 0 ? (
                     <>
-                      Hits {projected.premiumYear} premiums — before Medicare starts, so no IRMAA surcharge from
-                      this event.
+                      Hits {projected.premiumYear} premiums — before either of you is on Medicare, so no IRMAA
+                      surcharge from this event.
                     </>
                   ) : projected.tierIndex === 0 ? (
                     <>
@@ -251,6 +249,9 @@ export default function IrmaaPlannerSection() {
                       {IRMAA_TABLE_YEAR} table estimate).
                     </>
                   )}{" "}
+                  {(eventsPerYear.get(projected.year) ?? 0) > 1
+                    ? `Events in ${projected.year} share one MAGI total: any surcharge shown is that year's combined annual total, repeated on each ${projected.year} event — not an extra charge per event, so don't add the rows together. `
+                    : ""}
                   {projected.ssa44Appealable
                     ? "Work stoppage qualifies for an SSA-44 appeal to use current income instead."
                     : "This kind of income does not qualify for an SSA-44 appeal."}

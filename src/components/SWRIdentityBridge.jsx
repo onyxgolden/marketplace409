@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { createClient } from "@/lib/supabase/client";
 import { setCacheIdentity } from "@/hooks/swrCache.js";
 import { markSWRHydrated } from "@/hooks/swrHydration.js";
+import { clearRetirementStorage } from "@/lib/retirement/retirementStorage.js";
 
 /**
  * Application-wide SWR cache identity boundary. Mounted once in the root layout,
@@ -42,11 +43,28 @@ export default function SWRIdentityBridge({ initialUserId = null }) {
     markSWRHydrated();
   }, []);
 
+  // Last identity the auth subscription reported, seeded with the server's.
+  // Used to tell a genuine switch/sign-out (previous identity existed and is
+  // now gone or different) from a first sign-in (null -> user), which must
+  // not wipe that user's own stored retirement inputs.
+  const lastAuthIdentity = useRef(initialUserId ?? null);
+
   useEffect(() => {
     // INITIAL_SESSION fires immediately on subscribe, covering sessions the
     // server didn't see; later events cover sign-in/out, expiry, and switches.
     const { data: subscription } = supabase.auth.onAuthStateChange((_event, session) => {
-      setCacheIdentity(session?.user?.id ?? null);
+      const nextIdentity = session?.user?.id ?? null;
+      if (lastAuthIdentity.current != null && nextIdentity !== lastAuthIdentity.current) {
+        // Identity switch or session end without signOutSafely (expiry,
+        // replaced session): wipe the retirement planners' identity-bound
+        // localStorage inputs before the new identity can render, so a
+        // shared browser never carries one account's financial inputs into
+        // another's session. signOutSafely clears them too; this covers the
+        // paths that never go through it.
+        clearRetirementStorage();
+      }
+      lastAuthIdentity.current = nextIdentity;
+      setCacheIdentity(nextIdentity);
     });
     return () => subscription.subscription.unsubscribe();
   }, [supabase]);
