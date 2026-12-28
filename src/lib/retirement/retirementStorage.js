@@ -88,16 +88,23 @@ export function loadRetirementState(baseKey, identityId, sanitize) {
 
 /** Persist one planner's inputs under the given identity. No identity ->
  *  no write (in-memory only), so pre-auth edits can never be attributed to
- *  whoever signs in next. */
+ *  whoever signs in next.
+ *
+ *  Returns the actual write result (#943 fix-forward): true only when the
+ *  value was written to storage. Callers must not announce "Saved" on a
+ *  false result -- a skipped (pre-auth) or denied (private mode / quota)
+ *  write leaves the edit in memory only. */
 export function saveRetirementState(baseKey, identityId, value) {
   purgeLegacyRetirementStorage();
   const key = retirementStorageKey(baseKey, identityId);
   const store = storage();
-  if (!key || !store) return;
+  if (!key || !store) return false;
   try {
     store.setItem(key, JSON.stringify(value));
+    return true;
   } catch {
     // localStorage unavailable -- the planner still works, it just won't remember.
+    return false;
   }
 }
 

@@ -1,5 +1,5 @@
 /** @vitest-environment jsdom */
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   RETIREMENT_STORAGE_BASE_KEYS,
   clearRetirementStorage,
@@ -12,6 +12,10 @@ const sanitize = (parsed) => ({ value: parsed?.value ?? "default" });
 
 beforeEach(() => {
   window.localStorage.clear();
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
 });
 
 describe("retirementStorage identity isolation (#930/#931 fix-forward)", () => {
@@ -83,5 +87,19 @@ describe("retirementStorage identity isolation (#930/#931 fix-forward)", () => {
     saveRetirementState(baseKey, "user-b", { value: "b" });
     expect(loadRetirementState(baseKey, "user-a", sanitize)).toEqual({ value: "default" });
     expect(loadRetirementState(baseKey, "user-b", sanitize)).toEqual({ value: "b" });
+  });
+
+  it("saveRetirementState reports the actual write result (#943: no false Saved)", () => {
+    const baseKey = RETIREMENT_STORAGE_BASE_KEYS[0];
+    expect(saveRetirementState(baseKey, "user-a", { value: "a" })).toBe(true);
+    // No identity: skipped write reports false, not success.
+    expect(saveRetirementState(baseKey, null, { value: "pre-auth" })).toBe(false);
+    // Storage denied: swallowed error must still report false.
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("denied");
+    });
+    expect(saveRetirementState(baseKey, "user-a", { value: "b" })).toBe(false);
+    vi.restoreAllMocks();
+    expect(loadRetirementState(baseKey, "user-a", sanitize)).toEqual({ value: "a" });
   });
 });

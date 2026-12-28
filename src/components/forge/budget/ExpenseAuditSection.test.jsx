@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import ExpenseAuditSection from "./ExpenseAuditSection.jsx";
 import { setCacheIdentity } from "@/hooks/swrCache.js";
+import { clearRetirementStorage } from "@/lib/retirement/retirementStorage.js";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -131,6 +132,143 @@ describe("ExpenseAuditSection", () => {
 
     const del = [...container.querySelectorAll("button")].find((b) => b.textContent === "Delete charge");
     act(() => del.click());
+    expect(container.textContent).not.toContain("Delete charge");
+  });
+
+  it("mounted A -> B switch drops A's ledger charges; a late A response never lands in B", async () => {
+    const pattern = (category, accountName) => ({
+      direction: "outbound",
+      category,
+      accountName,
+      accountId: accountName,
+      medianAmount: 100,
+      cadence: "monthly",
+      medianIntervalDays: 30,
+      lastDate: "2026-12-01",
+      occurrences: 6,
+    });
+    // Deferred fetches: A's request is still in flight when the switch happens.
+    const pending = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        () =>
+          new Promise((resolve) => {
+            pending.push(resolve);
+          }),
+      ),
+    );
+    seed({
+      charges: [
+        { id: "c1", vendor: "A-manual-secret", amountText: "20", cadence: "monthly", lastIncreaseDate: "", previousAmountText: "" },
+      ],
+    });
+    await render();
+    expect(pending).toHaveLength(1);
+
+    // In-place identity switch while mounted (bridge wipes retirement
+    // storage first, then sets the new identity).
+    await act(async () => {
+      clearRetirementStorage();
+      setCacheIdentity("user-b");
+    });
+    // B gets its own ledger fetch; A's manual rows and totals are gone.
+    expect(pending).toHaveLength(2);
+    expect(container.textContent).not.toContain("A-manual-secret");
+
+    // B's ledger resolves first and shows.
+    await act(async () => {
+      pending[1]({ ok: true, json: async () => ({ success: true, patterns: [pattern("utilities", "B-account")] }) });
+    });
+    expect(container.textContent).toContain("B-account");
+
+    // A's delayed response arrives after the switch: it must be dropped,
+    // not merged into B's audit.
+    await act(async () => {
+      pending[0]({ ok: true, json: async () => ({ success: true, patterns: [pattern("insurance_premium", "A-account")] }) });
+    });
+    expect(container.textContent).not.toContain("A-account");
+    expect(container.textContent).toContain("B-account");
+  });
+
+  it("mounted A -> null -> A without edits resurrects neither manual rows nor ledger charges", async () => {
+    stubLedger([
+      {
+        direction: "outbound",
+        category: "insurance_premium",
+        accountName: "A-account",
+        accountId: "a1",
+        medianAmount: 100,
+        cadence: "monthly",
+        medianIntervalDays: 30,
+        lastDate: "2026-12-01",
+        occurrences: 6,
+      },
+    ]);
+    seed({
+      charges: [
+        { id: "c1", vendor: "A-manual-secret", amountText: "20", cadence: "monthly", lastIncreaseDate: "", previousAmountText: "" },
+      ],
+    });
+    await render();
+    expect(container.textContent).toContain("A-account");
+    expect(container.textContent).toContain("A-manual-secret");
+
+    await act(async () => {
+      clearRetirementStorage();
+      setCacheIdentity(null);
+    });
+    expect(container.textContent).not.toContain("A-account");
+    expect(container.textContent).not.toContain("A-manual-secret");
+
+    // Same account back in, no intervening edit: purged state stays purged
+    // (the ledger refetch is stubbed to the same payload, so only the
+    // manual row proves non-resurrection; storage must not regain it).
+    await act(async () => {
+      setCacheIdentity("user-a");
+    });
+    expect(container.textContent).not.toContain("A-manual-secret");
+    expect(
+      window.localStorage.getItem("forge:retirement-expense-audit:v1:user:user-a"),
+    ).toBeNull();
+  });
+
+  it("storage-denied edit is not announced as saved", async () => {
+    stubLedger([]);
+    await render();
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("denied");
+    });
+    const add = [...container.querySelectorAll("button")].find((b) => b.textContent === "Add charge");
+    act(() => add.click());
+    expect(container.textContent).not.toContain("Saved —");
+    expect(container.textContent).toContain("Not saved");
+    vi.restoreAllMocks();
+  });
+
+  it("pre-auth edit is announced as on-screen only, never saved", async () => {
+    stubLedger([]);
+    act(() => setCacheIdentity(null));
+    await render();
+    const add = [...container.querySelectorAll("button")].find((b) => b.textContent === "Add charge");
+    act(() => add.click());
+    expect(container.textContent).not.toContain("Saved —");
+    expect(container.textContent).toContain("on screen only");
+    expect(Object.keys(window.localStorage)).toEqual([]);
+  });
+
+  it("save announcement from A does not carry across an identity switch", async () => {
+    stubLedger([]);
+    await render();
+    const add = [...container.querySelectorAll("button")].find((b) => b.textContent === "Add charge");
+    act(() => add.click());
+    expect(container.textContent).toContain("Saved —");
+
+    await act(async () => {
+      clearRetirementStorage();
+      setCacheIdentity("user-b");
+    });
+    expect(container.textContent).not.toContain("Saved —");
     expect(container.textContent).not.toContain("Delete charge");
   });
 });

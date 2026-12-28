@@ -18,6 +18,7 @@ const inputClassName =
   "w-full min-h-11 rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm font-semibold text-slate-900 shadow-sm transition focus:border-sky-500 focus:outline-none focus:ring-2 focus:ring-sky-500/40 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:focus:border-sky-500";
 
 const DEFAULTS = { charges: [], policies: [], renegotiations: [] };
+const NO_LEDGER_CHARGES = [];
 
 function sanitizePersisted(parsed) {
   if (!parsed || typeof parsed !== "object") return { ...DEFAULTS };
@@ -72,41 +73,68 @@ export default function ExpenseAuditSection() {
   // Identity-bound persistence: manual charges/policies/log are stored only
   // under the signed-in user's key, never loaded before auth, and dropped
   // on account switch (same isolation as the IRMAA/Roth sections).
-  const [persisted, updatePersisted] = useIdentityBoundPersistedState(
+  const [persisted, updatePersisted, boundary] = useIdentityBoundPersistedState(
     RETIREMENT_EXPENSE_AUDIT_KEY,
     sanitizePersisted,
   );
-  const [savedMessage, setSavedMessage] = useState("");
+  // Every piece of mounted per-identity state below is keyed to the
+  // identity/session boundary token (#943 fix-forward): when the token
+  // moves (switch, sign-out, expiry, cross-tab purge), the previous
+  // identity's ledger rows, error note, and save announcement stop
+  // rendering in the same commit -- they are never carried across.
+  const [saved, setSaved] = useState({ token: boundary.token, message: "" });
+  const savedMessage = saved.token === boundary.token ? saved.message : "";
   // Ledger charges: read-only patterns from the existing recurring detector.
-  // null = not loaded yet; [] with an error note = load failed, manual list
-  // below still works. Nothing is ever written back to the ledger.
-  const [ledgerCharges, setLedgerCharges] = useState(null);
-  const [ledgerError, setLedgerError] = useState(false);
+  // null = not loaded yet for THIS identity; [] with an error note = load
+  // failed, manual list below still works. Nothing is ever written back
+  // to the ledger.
+  const [ledger, setLedger] = useState({ token: boundary.token, charges: null, error: false });
+  const ledgerCharges =
+    ledger.token === boundary.token ? ledger.charges : boundary.identity == null ? NO_LEDGER_CHARGES : null;
+  const ledgerError = ledger.token === boundary.token ? ledger.error : false;
 
   const update = (patch) => {
-    updatePersisted(patch);
-    setSavedMessage("Saved — kept on this device only, nothing sent anywhere.");
+    // Announce only the actual write result (#943): updatePersisted
+    // writes synchronously and returns whether storage accepted it.
+    const wasSaved = updatePersisted(patch);
+    setSaved({
+      token: boundary.token,
+      message: wasSaved
+        ? "Saved — kept on this device only, nothing sent anywhere."
+        : boundary.identity == null
+          ? "Kept on screen only — sign in to save it on this device."
+          : "Not saved — this browser refused storage, so this stays on screen only and will be lost when you leave.",
+    });
   };
 
   useEffect(() => {
+    // No identity, no ledger fetch: there is no one's ledger to read, and
+    // a pre-auth response could only belong to a session that has ended.
+    if (boundary.identity == null) return undefined;
+    const token = boundary.token;
+    const controller = new AbortController();
     let cancelled = false;
     (async () => {
       try {
-        const response = await fetch("/api/financial/recurring");
+        const response = await fetch("/api/financial/recurring", { signal: controller.signal });
         const payload = await response.json().then((body) => body).catch(() => ({}));
         if (!response.ok) throw new Error(payload.error || "Unable to detect recurring payments.");
-        if (!cancelled) setLedgerCharges(chargesFromRecurringPatterns(payload.patterns ?? []));
+        // A response that arrives after an identity switch is dropped:
+        // the cleanup below cancels this effect when the token moves.
+        if (!cancelled) {
+          setLedger({ token, charges: chargesFromRecurringPatterns(payload.patterns ?? []), error: false });
+        }
       } catch {
         if (!cancelled) {
-          setLedgerCharges([]);
-          setLedgerError(true);
+          setLedger({ token, charges: [], error: true });
         }
       }
     })();
     return () => {
       cancelled = true;
+      controller.abort();
     };
-  }, []);
+  }, [boundary.identity, boundary.token]);
 
   const result = useMemo(
     () =>
