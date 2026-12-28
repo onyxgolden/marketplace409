@@ -8,27 +8,33 @@
 // the payment projection is unaffected either way.
 //
 // No production behavior change until BOTH the slice-1+2 migrations
-// (plus the atomic-delivery fix-forward migration) are applied AND
-// Jason flips FORGE_NOTIFICATIONS_EMAIL_ENABLED=true: with the gate
-// off this returns immediately; pre-migration the RPC is missing and
-// the failure lands in the per-subscriber catch. Recipients are the
-// workspace's owner-kind subscribers (Jason + Brandy shape); with
-// none recorded the trigger no-ops and logs, it never invents a
-// recipient.
+// (plus the atomic-delivery and outbox fix-forward migrations) are
+// applied AND Jason flips FORGE_NOTIFICATIONS_EMAIL_ENABLED=true:
+// with the gate off this returns immediately; pre-migration the
+// intent RPC is missing and this fails closed without queueing.
+// Recipients are the workspace's owner-kind subscribers (Jason +
+// Brandy shape); with none recorded the trigger no-ops and logs, it
+// never invents a recipient.
 //
 // Atomicity (#899 fix-forward): the notification row, the preference
 // read, and the in_app/email delivery rows are written by ONE
 // database function (queue_payment_failed_notification, migration
 // 20261228110000) in a single transaction, keyed by exact
 // owner + dedupe_key (payment_failed:{providerEventId}:{subscriberId}).
-// A transient failure rolls back everything instead of leaving a
-// dedupe-bearing notification with no deliveries; a replay of the
-// same event+subscriber repairs a legacy partial plan instead of
-// dying on UNIQUE_VIOLATION. Durable recovery independent of the
-// settled Stripe event is the repair sweep
-// (repairPaymentFailedNotifications.js, cron route), which finds
-// incomplete plans and queued-but-never-attempted email rows and
-// finishes them -- Stripe never has to redeliver.
+//
+// Durable intent (#939 fix-forward): recovery used to start one
+// record too late -- if the queue RPC rolled back before commit, or
+// the subscriber lookup itself failed, no notification or recovery
+// intent existed, the webhook settled, and the sweep (which starts
+// FROM notifications) could never see the missing event. Now the
+// exact-event outbox intent (record_payment_failed_notification_intent,
+// migration 20261228210000) is persisted BEFORE the subscriber
+// lookup and any queue RPC, and stays pending until every current
+// owner subscriber's plan has converged. The repair sweep lists
+// pending intents and finishes them by exact event; a settled-event
+// reconciliation backstop covers even the intent write failing.
+// Email dispatch itself is serialized by the delivery claim inside
+// attemptEmailDelivery, so webhook/sweep races cannot double-send.
 
 import {
   paymentFailedDedupeKey,
@@ -39,13 +45,18 @@ import {
   emailSendingEnabled,
 } from "./deliverNotificationEmail";
 
+function isMissingRpc(error) {
+  return Boolean(error) && (error.code === "PGRST202" || error.code === "42883");
+}
+
 // Queue (or repair) one exact event+subscriber plan atomically, then
 // dispatch its email row if it is queued and a provider is present.
 // Dispatch failures are recorded on the delivery row itself
 // (failed + detail); a dispatch throw must not lose the notification
 // or break the caller. A queued email row on a replay means the
 // original dispatch never landed (crash between commit and send):
-// dispatching it here is the repair, and the deterministic delivery
+// dispatching it here is the repair, the delivery claim serializes
+// it against a racing sweep/webhook, and the deterministic delivery
 // id keeps the provider idempotency key stable if the original send
 // actually reached the provider. Throws only when the atomic queue
 // itself fails -- callers isolate that per subscriber.
@@ -98,6 +109,94 @@ export async function queuePaymentFailedForSubscriber(db, {
   };
 }
 
+// Converge one exact event for every current owner subscriber:
+// subscriber lookup, then the atomic queue-or-repair per subscriber
+// with per-subscriber failure isolation (one subscriber's transient
+// failure must not block the other's notification). Shared by the
+// webhook trigger and the outbox sweep so both converge identically.
+// Throws only when the subscriber lookup itself fails -- the caller
+// keeps the outbox intent pending either way.
+export async function convergePaymentFailedEvent(db, {
+  ownerId,
+  providerEventId,
+  content,
+  provider = null,
+  nowIso = null,
+}) {
+  const { data: subscribers, error: subscriberError } = await db
+    .from("notification_subscribers")
+    .select("*")
+    .eq("owner_id", ownerId)
+    .eq("kind", "owner");
+  if (subscriberError) throw subscriberError;
+  if (!subscribers || subscribers.length === 0) {
+    console.error("Payment-failed notification skipped: no owner subscriber recorded", {
+      ownerId,
+    });
+    return {
+      queued: 0, duplicates: 0, repaired: 0, failures: 0,
+      subscribers: 0, dispatched: 0,
+    };
+  }
+
+  const now = nowIso || new Date().toISOString();
+  let queued = 0;
+  let duplicates = 0;
+  let repaired = 0;
+  let failures = 0;
+  let dispatched = 0;
+
+  for (const subscriber of subscribers) {
+    try {
+      const outcome = await queuePaymentFailedForSubscriber(db, {
+        ownerId,
+        subscriberId: subscriber.id,
+        dedupeKey: paymentFailedDedupeKey(providerEventId, subscriber.id),
+        title: content.title,
+        body: content.body,
+        linkPath: content.link_path,
+        provider,
+        nowIso: now,
+      });
+      if (outcome.created) queued += 1;
+      else if (outcome.repaired) repaired += 1;
+      else duplicates += 1;
+      if (outcome.dispatchOutcome
+        && outcome.dispatchOutcome.status !== "skipped") {
+        dispatched += 1;
+      }
+    } catch (error) {
+      failures += 1;
+      console.error("Payment-failed notification queue failed for subscriber", {
+        name: error?.name || "Error",
+        code: error?.code || null,
+        ownerId,
+      });
+    }
+  }
+
+  return {
+    queued, duplicates, repaired, failures,
+    subscribers: subscribers.length, dispatched,
+  };
+}
+
+// Complete the outbox intent once every subscriber converged. A
+// completion failure leaves the intent pending; the sweep then
+// re-converges idempotently (duplicates, claim-serialized dispatch)
+// and completes it -- never a double plan or double send.
+export async function completePaymentFailedIntent(db, {
+  ownerId,
+  providerEventId,
+}) {
+  const { data, error } = await db.rpc(
+    "complete_payment_failed_notification_outbox",
+    { p_owner_id: ownerId, p_provider_event_id: providerEventId },
+  );
+  if (error) throw error;
+  return Boolean(data?.completed);
+}
+
 export async function queuePaymentFailedNotification(db, {
   ownerId,
   providerEventId,
@@ -117,53 +216,61 @@ export async function queuePaymentFailedNotification(db, {
       return { queued: 0, skipped: "missing_event_identity" };
     }
 
-    const { data: subscribers, error: subscriberError } = await db
-      .from("notification_subscribers")
-      .select("*")
-      .eq("owner_id", ownerId)
-      .eq("kind", "owner");
-    if (subscriberError) throw subscriberError;
-    if (!subscribers || subscribers.length === 0) {
-      console.error("Payment-failed notification skipped: no owner subscriber recorded", {
-        ownerId,
-      });
-      return { queued: 0, skipped: "no_owner_subscriber" };
-    }
-
     const content = paymentFailedNotificationContent({
       amountCents,
       failureCode,
       tenantName,
       propertyLabel,
     });
-    const now = nowIso || new Date().toISOString();
-    let queued = 0;
-    let duplicates = 0;
-    let repaired = 0;
-    let failures = 0;
 
-    // Per-subscriber isolation: one subscriber's transient failure
-    // must not block the other owner subscriber's notification. The
-    // failed plan rolled back atomically, so the repair sweep (or a
-    // webhook replay) can finish it later by exact event+subscriber.
-    for (const subscriber of subscribers) {
+    // Durable exact-event intent FIRST, before the subscriber
+    // lookup and any queue RPC: from here on, every failure below
+    // (lookup, RPC rollback, crash) leaves a pending intent the
+    // sweep can finish by exact event. If the intent itself cannot
+    // be recorded, fail closed -- queueing without it would reopen
+    // the #939 gap; the settled-event reconciliation is the
+    // backstop for that case.
+    const intent = await db.rpc("record_payment_failed_notification_intent", {
+      p_owner_id: ownerId,
+      p_provider_event_id: providerEventId,
+      p_amount_cents: amountCents,
+      p_failure_code: failureCode,
+      p_title: content.title,
+      p_body: content.body,
+      p_link_path: content.link_path,
+    });
+    if (intent.error) {
+      console.error("Payment-failed notification intent failed", {
+        name: intent.error?.name || "Error",
+        code: intent.error?.code || null,
+        ownerId,
+      });
+      return {
+        queued: 0,
+        skipped: isMissingRpc(intent.error) ? "not_applied" : "error",
+      };
+    }
+
+    const outcome = await convergePaymentFailedEvent(db, {
+      ownerId,
+      providerEventId,
+      content,
+      provider,
+      nowIso,
+    });
+    if (outcome.subscribers === 0) {
+      // Intent stays pending: recording an owner subscriber later
+      // lets the sweep deliver this exact event.
+      return { queued: 0, skipped: "no_owner_subscriber", outboxPending: true };
+    }
+
+    let outboxPending = outcome.failures > 0;
+    if (!outboxPending) {
       try {
-        const outcome = await queuePaymentFailedForSubscriber(db, {
-          ownerId,
-          subscriberId: subscriber.id,
-          dedupeKey: paymentFailedDedupeKey(providerEventId, subscriber.id),
-          title: content.title,
-          body: content.body,
-          linkPath: content.link_path,
-          provider,
-          nowIso: now,
-        });
-        if (outcome.created) queued += 1;
-        else if (outcome.repaired) repaired += 1;
-        else duplicates += 1;
+        await completePaymentFailedIntent(db, { ownerId, providerEventId });
       } catch (error) {
-        failures += 1;
-        console.error("Payment-failed notification queue failed for subscriber", {
+        outboxPending = true;
+        console.error("Payment-failed notification intent completion failed", {
           name: error?.name || "Error",
           code: error?.code || null,
           ownerId,
@@ -171,12 +278,18 @@ export async function queuePaymentFailedNotification(db, {
       }
     }
 
-    return { queued, duplicates, repaired, failures };
+    return {
+      queued: outcome.queued,
+      duplicates: outcome.duplicates,
+      repaired: outcome.repaired,
+      failures: outcome.failures,
+      outboxPending,
+    };
   } catch (error) {
     console.error("Payment-failed notification queue failed", {
       name: error?.name || "Error",
       ownerId: ownerId || null,
     });
-    return { queued: 0, skipped: "error" };
+    return { queued: 0, skipped: "error", outboxPending: true };
   }
 }

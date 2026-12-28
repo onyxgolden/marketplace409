@@ -1,30 +1,42 @@
-// FORGE Notifications #899 fix-forward -- durable recovery sweep for
-// payment_failed delivery plans.
+// FORGE Notifications repair sweep -- durable recovery for
+// payment_failed delivery plans, independent of the settled Stripe
+// event (Stripe will not redeliver after a 200, and the webhook
+// route early-returns settled duplicates).
 //
-// The webhook path can no longer leave a partial plan (the queue RPC
-// is atomic), but two gaps remain by design and this sweep closes
-// both, independent of the settled Stripe event (Stripe will not
-// redeliver after a 200, and the webhook route early-returns settled
-// duplicates):
-//   1. legacy partial plans written before the atomic RPC -- a
-//      dedupe-bearing notification with missing delivery rows;
-//   2. email rows queued but never attempted -- a crash between the
-//      atomic commit and the dispatch.
-// The scan (list_incomplete_payment_failed_notifications) only
-// returns those rows; each is finished through the same atomic
-// queue-or-repair RPC by exact owner + dedupe_key + subscriber, then
-// its queued email is dispatched. Complete plans are never touched,
-// so overlapping sweeps cannot double-plan (unique channel index)
-// or double-send (deterministic delivery id = provider idempotency
-// key; a delivered row is not queued, so it is never redispatched).
+// Three recovery sources, oldest gap first:
+//   1. Settled-event reconciliation (#939 fix-forward): processed
+//      payment_intent.payment_failed webhook events with no outbox
+//      intent -- the intent write itself failed, or the event
+//      settled before the outbox existed -- get an exact-event
+//      intent from the authoritative webhook/payment records,
+//      bounded to a recent window.
+//   2. Pending outbox intents (#939): the queue RPC rolled back
+//      before commit, the subscriber lookup failed, or no owner
+//      subscriber was recorded yet. Each intent is converged by
+//      exact event for every current owner subscriber and completed
+//      only when all of them converge; a still-failing intent stays
+//      pending for the next sweep.
+//   3. Incomplete plans (#899): legacy partial plans (dedupe-bearing
+//      notification with missing delivery rows) and email rows
+//      queued but never attempted (crash between commit and
+//      dispatch), finished through the atomic queue-or-repair RPC.
+// Complete plans are never touched, so overlapping sweeps cannot
+// double-plan (unique channel index) or double-send (delivery
+// claim serializes provider calls; deterministic delivery id =
+// provider idempotency key; a delivered row is never redispatched).
 //
 // Gate: with FORGE_NOTIFICATIONS_EMAIL_ENABLED off this is a no-op
 // (nothing scanned, written, or sent) -- merging/scheduling the
-// sweep activates nothing. Pre-migration the scan RPC is missing and
-// the sweep reports not_applied instead of failing loud in cron logs.
+// sweep activates nothing. Pre-migration the outbox RPCs are
+// missing and the sweep reports not_applied instead of failing loud
+// in cron logs.
 
 import { emailSendingEnabled } from "./deliverNotificationEmail";
-import { queuePaymentFailedForSubscriber } from "./queuePaymentFailedNotification";
+import {
+  completePaymentFailedIntent,
+  convergePaymentFailedEvent,
+  queuePaymentFailedForSubscriber,
+} from "./queuePaymentFailedNotification";
 
 // PostgREST reports a missing function as PGRST202 (schema cache);
 // direct Postgres is 42883 (undefined_function). Either means the
@@ -33,45 +45,81 @@ function isMissingRpc(error) {
   return Boolean(error) && (error.code === "PGRST202" || error.code === "42883");
 }
 
+const NOT_APPLIED = {
+  scanned: 0, repaired: 0, dispatched: 0, failures: 0,
+  reconciled: 0, outboxScanned: 0, outboxRecovered: 0,
+  skipped: "not_applied",
+};
+
 export async function repairIncompletePaymentFailedNotifications(db, {
   provider = null,
   env = process.env,
   nowIso = null,
   limit = 100,
   queuedOlderThanMinutes = 15,
+  reconcileWindowDays = 7,
   dryRun = false,
 } = {}) {
   if (!emailSendingEnabled(env)) {
     return {
       scanned: 0, repaired: 0, dispatched: 0, failures: 0,
+      reconciled: 0, outboxScanned: 0, outboxRecovered: 0,
       skipped: "email_sending_disabled",
     };
   }
   const now = nowIso || new Date().toISOString();
   // Only queued email rows older than this are dispatch-eligible, so
   // the sweep never races a live webhook dispatch of a fresh row.
+  // (Pending intents need no age guard: convergence is idempotent
+  // and the delivery claim serializes any racing dispatch.)
   const queuedBefore = new Date(
     new Date(now).getTime() - queuedOlderThanMinutes * 60 * 1000,
   ).toISOString();
+  const reconcileSince = new Date(
+    new Date(now).getTime() - reconcileWindowDays * 24 * 60 * 60 * 1000,
+  ).toISOString();
 
+  // 1. Reconcile settled events with no intent (count-only on
+  // dryRun). Pre-migration this is the first missing RPC.
+  const reconcile = await db.rpc("reconcile_settled_payment_failed_events", {
+    p_limit: limit,
+    p_since: reconcileSince,
+    p_dry_run: dryRun,
+  });
+  if (reconcile.error) {
+    if (isMissingRpc(reconcile.error)) return { ...NOT_APPLIED };
+    throw reconcile.error;
+  }
+  const reconciled = reconcile.data?.reconciled || 0;
+  const wouldReconcile = reconcile.data?.would_reconcile || 0;
+
+  // 2. Pending exact-event intents.
+  const pending = await db.rpc(
+    "list_pending_payment_failed_notification_outbox",
+    { p_limit: limit },
+  );
+  if (pending.error) {
+    if (isMissingRpc(pending.error)) return { ...NOT_APPLIED };
+    throw pending.error;
+  }
+  const intents = pending.data || [];
+
+  // 3. Incomplete plans / stale queued email.
   const { data, error } = await db.rpc(
     "list_incomplete_payment_failed_notifications",
     { p_limit: limit, p_queued_before: queuedBefore },
   );
   if (error) {
-    if (isMissingRpc(error)) {
-      return {
-        scanned: 0, repaired: 0, dispatched: 0, failures: 0,
-        skipped: "not_applied",
-      };
-    }
+    if (isMissingRpc(error)) return { ...NOT_APPLIED };
     throw error;
   }
-
   const incomplete = data || [];
+
   if (dryRun) {
     return {
       scanned: incomplete.length, repaired: 0, dispatched: 0, failures: 0,
+      reconciled: 0, wouldReconcile,
+      outboxScanned: intents.length, outboxRecovered: 0,
       dryRun: true,
     };
   }
@@ -79,6 +127,43 @@ export async function repairIncompletePaymentFailedNotifications(db, {
   let repaired = 0;
   let dispatched = 0;
   let failures = 0;
+  let outboxRecovered = 0;
+
+  for (const intent of intents) {
+    try {
+      const outcome = await convergePaymentFailedEvent(db, {
+        ownerId: intent.owner_id,
+        providerEventId: intent.provider_event_id,
+        content: {
+          title: intent.title,
+          body: intent.body,
+          link_path: intent.link_path,
+        },
+        provider,
+        nowIso: now,
+      });
+      repaired += outcome.queued + outcome.repaired;
+      dispatched += outcome.dispatched;
+      failures += outcome.failures;
+      if (outcome.subscribers > 0 && outcome.failures === 0) {
+        await completePaymentFailedIntent(db, {
+          ownerId: intent.owner_id,
+          providerEventId: intent.provider_event_id,
+        });
+        outboxRecovered += 1;
+      }
+    } catch (intentError) {
+      // Subscriber lookup or completion failed: intent stays
+      // pending, next sweep retries the exact event.
+      failures += 1;
+      console.error("Payment-failed notification outbox recovery failed", {
+        name: intentError?.name || "Error",
+        code: intentError?.code || null,
+        ownerId: intent.owner_id,
+      });
+    }
+  }
+
   for (const row of incomplete) {
     try {
       const outcome = await queuePaymentFailedForSubscriber(db, {
@@ -92,7 +177,10 @@ export async function repairIncompletePaymentFailedNotifications(db, {
         nowIso: now,
       });
       if (outcome.repaired || outcome.created) repaired += 1;
-      if (outcome.dispatchOutcome) dispatched += 1;
+      if (outcome.dispatchOutcome
+        && outcome.dispatchOutcome.status !== "skipped") {
+        dispatched += 1;
+      }
     } catch (rowError) {
       failures += 1;
       console.error("Payment-failed notification repair failed", {
@@ -102,5 +190,13 @@ export async function repairIncompletePaymentFailedNotifications(db, {
       });
     }
   }
-  return { scanned: incomplete.length, repaired, dispatched, failures };
+  return {
+    scanned: incomplete.length,
+    repaired,
+    dispatched,
+    failures,
+    reconciled,
+    outboxScanned: intents.length,
+    outboxRecovered,
+  };
 }

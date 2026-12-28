@@ -68,7 +68,14 @@ describe("repair-payment-failed cron route", () => {
     expect(await result.json()).toMatchObject({
       success: true, dryRun: true, scanned: 1, repaired: 0, dispatched: 0,
     });
-    expect(rpc).toHaveBeenCalledTimes(1);
-    expect(rpc.mock.calls[0][0]).toBe("list_incomplete_payment_failed_notifications");
+    // Dry run scans all three recovery sources count-only:
+    // settled-event reconciliation, pending outbox intents, and
+    // incomplete plans -- no repair, no send.
+    expect(rpc.mock.calls.map((call) => call[0])).toEqual([
+      "reconcile_settled_payment_failed_events",
+      "list_pending_payment_failed_notification_outbox",
+      "list_incomplete_payment_failed_notifications",
+    ]);
+    expect(rpc.mock.calls[0][1]).toMatchObject({ p_dry_run: true });
   });
 });

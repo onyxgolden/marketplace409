@@ -26,7 +26,10 @@ import { POST as retryDelivery } from "./deliveries/[deliveryId]/retry/route";
 // other owner's rows here. Delete simulates the FK rules: subscriber
 // delete sets notifications.subscriber_id null and cascades preferences;
 // notification delete cascades deliveries. Preference insert enforces
-// the unique (owner, subscriber, category, channel).
+// the unique (owner, subscriber, category, channel). The rpc double
+// implements claim_notification_email_delivery (20261228210000):
+// atomic check-and-set, so create/retry dispatch is claim-serialized
+// here exactly as in production.
 function makeClient(
   {
     subscribers = [], notifications = [], preferences = [], deliveries = [],
@@ -82,8 +85,9 @@ function makeClient(
     let payload = null;
     const matched = () =>
       state[table].filter((row) => filters.every(([c, v]) => row[c] === v));
+    let returning = false;
     const node = {
-      select: vi.fn(() => node),
+      select: vi.fn(() => { if (op === "update") returning = true; return node; }),
       order: vi.fn(() => node),
       eq: vi.fn((column, value) => { filters.push([column, value]); return node; }),
       insert: vi.fn((value) => { op = "insert"; payload = value; return node; }),
@@ -127,8 +131,12 @@ function makeClient(
           deleteSideEffects(table, rows);
           result = { data: null, error: null };
         } else if (op === "update") {
-          for (const row of matched()) Object.assign(row, payload);
-          result = { data: null, error: null };
+          const rows = matched();
+          for (const row of rows) Object.assign(row, payload);
+          result = {
+            data: returning ? rows.map((row) => ({ ...row })) : null,
+            error: null,
+          };
         } else {
           result = { data: matched(), error: null };
         }
@@ -137,7 +145,33 @@ function makeClient(
     };
     return node;
   }
-  return { client: { from: vi.fn(from) }, state };
+  async function rpc(name, params) {
+    if (name !== "claim_notification_email_delivery") {
+      return { data: null, error: { code: "PGRST202" } };
+    }
+    const row = state.notification_deliveries.find((entry) =>
+      entry.owner_id === params.p_owner_id && entry.id === params.p_delivery_id);
+    if (!row) {
+      return { data: { claimed: false, reason: "not_found", delivery: null }, error: null };
+    }
+    const claimable = row.channel === "email"
+      && ["queued", "failed"].includes(row.status)
+      && (row.attempts || 0) < 3
+      && (!row.claim_expires_at
+        || new Date(row.claim_expires_at).getTime() <= Date.now());
+    if (!claimable) {
+      const reason = row.channel !== "email" ? "not_email"
+        : row.status === "delivered" ? "already_delivered"
+        : row.status === "suppressed" ? "suppressed"
+        : (row.attempts || 0) >= 3 ? "capped" : "claim_held";
+      return { data: { claimed: false, reason, delivery: { ...row } }, error: null };
+    }
+    row.claim_token = params.p_claim_token;
+    row.claim_expires_at = new Date(
+      Date.now() + params.p_ttl_seconds * 1000).toISOString();
+    return { data: { claimed: true, reason: null, delivery: { ...row } }, error: null };
+  }
+  return { client: { from: vi.fn(from), rpc: vi.fn(rpc) }, state };
 }
 
 const OWNER = "user_1";

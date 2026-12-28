@@ -1,9 +1,10 @@
 // Slice 2 email dispatch + payment_failed trigger, against an
 // in-memory table double that honors eq filters and the atomic
-// queue RPC contract (20261228110000: create-or-repair by exact
-// owner + dedupe_key, preferences planned in the same call; the SQL
-// itself is proven in notifications.migration.test.js). Provider is
-// a double -- no test sends to a real person.
+// queue/outbox/claim RPC contracts (20261228110000 create-or-repair
+// by exact owner + dedupe_key; 20261228210000 exact-event intent +
+// delivery claim; the SQL itself is proven in
+// notifications.migration.test.js). Provider is a double -- no test
+// sends to a real person.
 import { describe, expect, it, vi } from "vitest";
 import {
   attemptEmailDelivery,
@@ -21,6 +22,7 @@ function makeDb(seed = {}) {
     notification_preferences: [],
     notification_deliveries: [],
     notification_templates: [],
+    payment_failed_notification_outbox: [],
     rental_email_settings: [
       { owner_id: OWNER, provider: "resend", sender_name: SENDER.senderName, sender_email: SENDER.senderEmail, status: "active" },
     ],
@@ -34,8 +36,9 @@ function makeDb(seed = {}) {
     let payload = null;
     const matched = () => state[table].filter(
       (row) => filters.every(([column, value]) => row[column] === value));
+    let returning = false;
     const node = {
-      select: () => node,
+      select: () => { if (op === "update") returning = true; return node; },
       eq: (column, value) => { filters.push([column, value]); return node; },
       insert: (value) => { op = "insert"; payload = value; return node; },
       update: (value) => { op = "update"; payload = value; return node; },
@@ -54,8 +57,9 @@ function makeDb(seed = {}) {
             result = { data: null, error: null };
           }
         } else if (op === "update") {
-          for (const row of matched()) Object.assign(row, payload);
-          result = { data: null, error: null };
+          const rows = matched();
+          for (const row of rows) Object.assign(row, payload);
+          result = { data: returning ? rows.map((row) => ({ ...row })) : null, error: null };
         } else {
           result = { data: matched(), error: null };
         }
@@ -65,6 +69,52 @@ function makeDb(seed = {}) {
     return node;
   }
   async function rpc(name, params) {
+    if (name === "claim_notification_email_delivery") {
+      // Atomic check-and-set, mirroring the SQL UPDATE.
+      const row = state.notification_deliveries.find((entry) =>
+        entry.owner_id === params.p_owner_id && entry.id === params.p_delivery_id);
+      if (!row) return { data: { claimed: false, reason: "not_found", delivery: null }, error: null };
+      const claimable = row.channel === "email"
+        && ["queued", "failed"].includes(row.status)
+        && (row.attempts || 0) < 3
+        && (!row.claim_expires_at
+          || new Date(row.claim_expires_at).getTime() <= Date.now());
+      if (!claimable) {
+        const reason = row.channel !== "email" ? "not_email"
+          : row.status === "delivered" ? "already_delivered"
+          : row.status === "suppressed" ? "suppressed"
+          : (row.attempts || 0) >= 3 ? "capped" : "claim_held";
+        return { data: { claimed: false, reason, delivery: { ...row } }, error: null };
+      }
+      row.claim_token = params.p_claim_token;
+      row.claim_expires_at = new Date(
+        Date.now() + params.p_ttl_seconds * 1000).toISOString();
+      return { data: { claimed: true, reason: null, delivery: { ...row } }, error: null };
+    }
+    if (name === "record_payment_failed_notification_intent") {
+      let row = state.payment_failed_notification_outbox.find((entry) =>
+        entry.owner_id === params.p_owner_id
+        && entry.provider_event_id === params.p_provider_event_id);
+      const created = !row;
+      if (created) {
+        row = {
+          owner_id: params.p_owner_id,
+          provider_event_id: params.p_provider_event_id,
+          title: params.p_title, body: params.p_body,
+          link_path: params.p_link_path, status: "pending",
+        };
+        state.payment_failed_notification_outbox.push(row);
+      }
+      return { data: { created, status: row.status }, error: null };
+    }
+    if (name === "complete_payment_failed_notification_outbox") {
+      const row = state.payment_failed_notification_outbox.find((entry) =>
+        entry.owner_id === params.p_owner_id
+        && entry.provider_event_id === params.p_provider_event_id
+        && entry.status === "pending");
+      if (row) row.status = "completed";
+      return { data: { completed: Boolean(row) }, error: null };
+    }
     if (name !== "queue_payment_failed_notification") {
       return { data: null, error: { code: "PGRST202" } };
     }
@@ -220,6 +270,90 @@ describe("attemptEmailDelivery", () => {
     expect(state.notification_deliveries[0].detail).toContain("no email address");
   });
 
+  it("concurrent attempts on one row invoke the provider exactly once (delivery claim, #939)", async () => {
+    const { db, state } = makeDb({ notification_deliveries: [emailRow()] });
+    let releaseSend;
+    const send = vi.fn(() => new Promise((resolve) => {
+      releaseSend = () => resolve({ messageId: "msg_race" });
+    }));
+    const attempt = () => attemptEmailDelivery(db, {
+      ownerId: OWNER, notification, subscriber,
+      delivery: emailRow(), provider: { send }, sender: SENDER,
+    });
+    const first = attempt();
+    // Let the first attempt win the claim and reach the provider.
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    const second = await attempt();
+    expect(second).toMatchObject({ status: "skipped", reason: "claim_held" });
+    expect(send).toHaveBeenCalledTimes(1);
+    releaseSend();
+    expect((await first).status).toBe("delivered");
+    expect(state.notification_deliveries[0]).toMatchObject({
+      status: "delivered", attempts: 1,
+      claim_token: null, claim_expires_at: null,
+    });
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it("a live claim held by another attempt blocks dispatch; an expired claim is reclaimable", async () => {
+    const held = emailRow({
+      claim_token: "other-token",
+      claim_expires_at: new Date(Date.now() + 600000).toISOString(),
+    });
+    const { db, state } = makeDb({ notification_deliveries: [held] });
+    const send = vi.fn(async () => ({ messageId: "msg_x" }));
+    const blocked = await attemptEmailDelivery(db, {
+      ownerId: OWNER, notification, subscriber,
+      delivery: emailRow(), provider: { send }, sender: SENDER,
+    });
+    expect(blocked).toMatchObject({ status: "skipped", reason: "claim_held" });
+    expect(send).not.toHaveBeenCalled();
+
+    state.notification_deliveries[0].claim_expires_at =
+      new Date(Date.now() - 1000).toISOString();
+    const reclaimed = await attemptEmailDelivery(db, {
+      ownerId: OWNER, notification, subscriber,
+      delivery: emailRow(), provider: { send }, sender: SENDER,
+    });
+    expect(reclaimed.status).toBe("delivered");
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it("outcome write is token-fenced: a claim lost mid-send throws instead of overwriting", async () => {
+    const { db, state } = makeDb({ notification_deliveries: [emailRow()] });
+    const send = vi.fn(async () => {
+      // Claim expired and was reclaimed while the provider call ran.
+      state.notification_deliveries[0].claim_token = "new-holder";
+      state.notification_deliveries[0].claim_expires_at =
+        new Date(Date.now() + 600000).toISOString();
+      return { messageId: "msg_late" };
+    });
+    await expect(attemptEmailDelivery(db, {
+      ownerId: OWNER, notification, subscriber,
+      delivery: emailRow(), provider: { send }, sender: SENDER,
+    })).rejects.toMatchObject({ code: "claim_lost" });
+    // The new holder's claim is untouched; no outcome was recorded.
+    expect(state.notification_deliveries[0]).toMatchObject({
+      status: "queued", attempts: 0, claim_token: "new-holder",
+    });
+  });
+
+  it("pre-migration (claim RPC missing) fails closed: skipped, provider never called", async () => {
+    const { db, state } = makeDb({ notification_deliveries: [emailRow()] });
+    const noClaimDb = {
+      from: db.from,
+      rpc: async () => ({ data: null, error: { code: "PGRST202" } }),
+    };
+    const send = vi.fn(async () => ({ messageId: "msg_x" }));
+    const outcome = await attemptEmailDelivery(noClaimDb, {
+      ownerId: OWNER, notification, subscriber,
+      delivery: emailRow(), provider: { send }, sender: SENDER,
+    });
+    expect(outcome).toMatchObject({ status: "skipped", reason: "not_applied" });
+    expect(send).not.toHaveBeenCalled();
+    expect(state.notification_deliveries[0].status).toBe("queued");
+  });
+
   it("dispatch loads the category template and renders placeholders", async () => {
     const { db, state } = makeDb({
       notifications: [notification],
@@ -273,7 +407,7 @@ describe("queuePaymentFailedNotification trigger", () => {
       failureCode: "card_declined", provider: { send }, env,
       nowIso: "2026-12-25T16:00:00Z",
     });
-    expect(result).toEqual({ queued: 1, duplicates: 0, repaired: 0, failures: 0 });
+    expect(result).toEqual({ queued: 1, duplicates: 0, repaired: 0, failures: 0, outboxPending: false });
     expect(state.notifications).toHaveLength(1);
     expect(state.notifications[0]).toMatchObject({
       category: "payment_failed",
@@ -294,8 +428,8 @@ describe("queuePaymentFailedNotification trigger", () => {
     };
     const first = await queuePaymentFailedNotification(db, args);
     const second = await queuePaymentFailedNotification(db, args);
-    expect(first).toEqual({ queued: 1, duplicates: 0, repaired: 0, failures: 0 });
-    expect(second).toEqual({ queued: 0, duplicates: 1, repaired: 0, failures: 0 });
+    expect(first).toEqual({ queued: 1, duplicates: 0, repaired: 0, failures: 0, outboxPending: false });
+    expect(second).toEqual({ queued: 0, duplicates: 1, repaired: 0, failures: 0, outboxPending: false });
     expect(state.notifications).toHaveLength(1);
     expect(send).toHaveBeenCalledTimes(1);
   });
@@ -325,7 +459,7 @@ describe("queuePaymentFailedNotification trigger", () => {
       ownerId: OWNER, providerEventId: "evt_3", amountCents: 10000,
       provider: { send: vi.fn() }, env,
     });
-    expect(result).toEqual({ queued: 0, skipped: "no_owner_subscriber" });
+    expect(result).toEqual({ queued: 0, skipped: "no_owner_subscriber", outboxPending: true });
     expect(state.notifications).toHaveLength(0);
   });
 });
