@@ -1,12 +1,20 @@
 // FORGE Rental quiz slice 1 -- lead RPC proof against real PostgreSQL
 // (PGlite). Applies the SHIPPED CRM contacts + tags migrations and the
-// quiz migration from disk, then proves: service_role submit creates a
-// prospect contact tagged rental-quiz, repeat email reuses it, the
-// hardcoded 5/hr rate limit trips, invalid email raises, anon has NO
-// direct CRM table access, and -- #918 negative control -- a DIRECT
-// anon/authenticated RPC call is refused by Postgres (service_role-
-// only grant), so caller-chosen owner_id/limits cannot bypass the
-// route. Only workspace/rental prereqs stubbed.
+// quiz migrations from disk (20261226230000 + the #918 append-only
+// fix-forward 20261228180000), then proves: service_role submit
+// creates a prospect contact tagged rental-quiz, repeat email reuses
+// it WITHOUT replacing its notes (append-only intake events instead),
+// the hardcoded 5/hr rate limit trips, invalid email raises, anon has
+// NO direct CRM table access, and -- #918 negative controls -- a
+// DIRECT anon/authenticated RPC call is refused by Postgres
+// (service_role-only grant), so caller-chosen owner_id/limits cannot
+// bypass the route, and a resubmission cannot overwrite owner notes.
+// Only workspace/rental prereqs stubbed. True simultaneous-session
+// racing (distinct IP hashes, same email / tag creation) cannot run
+// on PGlite's single connection; it is proven against a real
+// multi-session PostgreSQL cluster in the fix-forward evidence, and
+// the email advisory lock + atomic tag upsert are asserted in the
+// shipped SQL here.
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
@@ -49,6 +57,7 @@ beforeEach(async () => {
   await db.exec(migrationSql("20261224230000_forge_crm_contacts_companies.sql"));
   await db.exec(migrationSql("20261225120000_forge_crm_tags_import_linkage.sql"));
   await db.exec(migrationSql("20261226230000_forge_rental_quiz_lead.sql"));
+  await db.exec(migrationSql("20261228180000_forge_rental_quiz_append_only.sql"));
 }, 60000);
 afterEach(async () => {
   await db.close();
@@ -86,15 +95,60 @@ describe("rental_quiz_submit (service_role only, real Postgres)", () => {
     expect(rows[0].notes).toBe("quiz note");
   });
 
-  it60("repeat email reuses the lead and refreshes the note, no duplicate", async () => {
-    await submitAsService({ note: "first" });
-    const second = await submitAsService({ note: "second" });
+  it60("repeat email reuses the lead, appends an intake event, never replaces notes (#918 fix-forward)", async () => {
+    await submitAsService({ note: "first answers + UTM" });
+    // Owner edits the CRM note after the first submission.
+    await db.query(
+      "update crm_contacts set notes = 'OWNER NOTE: called, qualified' where owner_id = $1",
+      [OWNER],
+    );
+    // A stranger who knows the lead's email resubmits from another IP.
+    const second = await submitAsService({ note: "attacker replacement", ip: "hash-2" });
     expect(second).toEqual({ rate_limited: false, created: false });
     const { rows } = await db.query(
       "select notes from crm_contacts where owner_id = $1", [OWNER],
     );
     expect(rows).toHaveLength(1);
-    expect(rows[0].notes).toBe("second");
+    expect(rows[0].notes).toBe("OWNER NOTE: called, qualified");
+    // Both submissions survive as separate untrusted intake events.
+    const { rows: events } = await db.query(
+      "select note, ip_hash from rental_quiz_intake_events where owner_id = $1 order by created_at, note",
+      [OWNER],
+    );
+    expect(events.map((e) => e.note)).toEqual([
+      "first answers + UTM", "attacker replacement",
+    ]);
+    expect(events.map((e) => e.ip_hash).sort()).toEqual(["hash-1", "hash-2"]);
+  });
+
+  it60("distinct IP hashes, same email: one contact, two events; different emails share one tag", async () => {
+    const a = await submitAsService({ email: "same@example.com", ip: "ip-a" });
+    const b = await submitAsService({ email: "SAME@example.com", ip: "ip-b" });
+    const c = await submitAsService({ email: "other@example.com", ip: "ip-c" });
+    expect([a.created, b.created, c.created]).toEqual([true, false, true]);
+    const { rows: contacts } = await db.query(
+      "select email from crm_contacts where owner_id = $1 order by email", [OWNER],
+    );
+    expect(contacts.map((r) => r.email)).toEqual([
+      "other@example.com", "same@example.com",
+    ]);
+    const { rows: tags } = await db.query(
+      "select count(*)::int as n from crm_tags where owner_id = $1 and lower(trim(name)) = 'rental-quiz'",
+      [OWNER],
+    );
+    expect(tags[0].n).toBe(1);
+    const { rows: events } = await db.query(
+      "select count(*)::int as n from rental_quiz_intake_events where owner_id = $1",
+      [OWNER],
+    );
+    expect(events[0].n).toBe(3);
+  });
+
+  it60("shipped SQL serializes per owner+email and upserts the tag atomically", async () => {
+    const sql = migrationSql("20261228180000_forge_rental_quiz_append_only.sql");
+    expect(sql).toContain("p_owner_id || ':email:' || v_email");
+    expect(sql).toContain("on conflict (owner_id, lower(trim(name))) do nothing");
+    expect(sql).not.toMatch(/update\s+crm_contacts\s+set\s+notes/i);
   });
 
   it60("hardcoded rate limit trips at 5/hr per IP hash, writes no lead (negative control)", async () => {
@@ -144,6 +198,7 @@ describe("rental_quiz_submit (service_role only, real Postgres)", () => {
       await expect(db.query("select * from crm_contacts")).rejects.toThrow();
       await expect(db.query("select * from crm_tags")).rejects.toThrow();
       await expect(db.query("select * from rental_quiz_attempts")).rejects.toThrow();
+      await expect(db.query("select * from rental_quiz_intake_events")).rejects.toThrow();
       await expect(db.query(
         "insert into crm_contacts (owner_id, id, first_name) values ($1, 'x', 'X')",
         [OWNER],
