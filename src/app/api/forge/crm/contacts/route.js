@@ -16,7 +16,7 @@ import {
   fetchTagsAndLinks,
   insertRecord,
   notAppliedResponse,
-  syncTagAssignments,
+  saveRecordWithTags,
   validateLinkTargets,
 } from "../crmRouteShared";
 
@@ -127,13 +127,17 @@ export async function POST(request) {
       created_at: now,
       updated_at: now,
     };
-    const inserted = await insertRecord(
-      authenticated.supabaseClient, "crm_contacts", contact);
-    if (inserted.response) return inserted.response;
-    const synced = await syncTagAssignments(
-      authenticated.supabaseClient, authenticated.effectiveOwnerId,
-      "contact", contact.id, tagIds);
-    if (synced.response) return synced.response;
+    if (tagIds && tagIds.length) {
+      // Atomic record + tags (#898): unknown tag rolls back the insert.
+      const saved = await saveRecordWithTags(
+        authenticated.supabaseClient, authenticated.effectiveOwnerId,
+        "contact", contact.id, true, value, tagIds);
+      if (saved.response) return saved.response;
+    } else {
+      const inserted = await insertRecord(
+        authenticated.supabaseClient, "crm_contacts", contact);
+      if (inserted.response) return inserted.response;
+    }
     const at = companyName ? ` at ${companyName}` : "";
     return NextResponse.json({
       success: true,

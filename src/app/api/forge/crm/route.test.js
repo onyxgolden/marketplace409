@@ -225,7 +225,53 @@ function makeClient(
     };
     return node;
   }
-  return { client: { from: vi.fn(from) }, state };
+  // Double for crm_save_record_with_tags (#898 atomic RPC): validates
+  // tags before any write, then record + link replacement together.
+  // Real transactional rollback is proven against PostgreSQL in
+  // crmAtomic.migration.test.js; this double mirrors the contract.
+  async function rpc(name, params) {
+    if (name !== "crm_save_record_with_tags") {
+      return { data: null, error: { code: "PGRST202", message: `Could not find the function public.${name}` } };
+    }
+    if (missingTables.includes("crm_tags") || missingTables.includes("crm_tag_links")) {
+      return { data: null, error: { code: "PGRST202", message: "Could not find the function public.crm_save_record_with_tags in the schema cache" } };
+    }
+    const {
+      p_owner_id: ownerId, p_kind: kind, p_record_id: recordId,
+      p_is_new: isNew, p_record: record, p_tag_ids: tagIds,
+    } = params;
+    const table = kind === "contact" ? "crm_contacts" : "crm_companies";
+    const keyField = kind === "contact" ? "contact_id" : "company_id";
+    const uniqueTagIds = [...new Set(tagIds || [])];
+    const known = new Set(state.crm_tags
+      .filter((tag) => tag.owner_id === ownerId).map((tag) => tag.id));
+    if (uniqueTagIds.some((id) => !known.has(id))) {
+      return { data: null, error: { code: "P0001", message: "crm_tag_not_found" } };
+    }
+    let row;
+    if (isNew) {
+      row = { owner_id: ownerId, id: recordId, ...record };
+      state[table].push(row);
+    } else {
+      row = state[table].find((r) => r.owner_id === ownerId && r.id === recordId);
+      if (!row) {
+        return { data: null, error: { code: "P0001", message: "crm_record_not_found" } };
+      }
+      Object.assign(row, record);
+    }
+    state.crm_tag_links = state.crm_tag_links.filter(
+      (link) => !(link.owner_id === ownerId && link[keyField] === recordId));
+    for (const tagId of uniqueTagIds) {
+      state.crm_tag_links.push({
+        owner_id: ownerId, id: `crm_tag_link_test_${tagId}`,
+        tag_id: tagId,
+        contact_id: kind === "contact" ? recordId : null,
+        company_id: kind === "company" ? recordId : null,
+      });
+    }
+    return { data: { ...row }, error: null };
+  }
+  return { client: { from: vi.fn(from), rpc: vi.fn(rpc) }, state };
 }
 
 // Realistic PostgREST schema-cache error shapes (production, Dec 25:
@@ -836,6 +882,45 @@ describe("tags API (slice 4)", () => {
       { params: Promise.resolve({ contactId: "ct_a" }) });
     expect(bad.status).toBe(400);
     expect(state.crm_tag_links.filter((l) => l.contact_id === "ct_a")).toHaveLength(1);
+  });
+
+  it("unknown tag on POST creates nothing; retry makes exactly one record (#898)", async () => {
+    const { client, state } = makeClient(seed());
+    auth(client);
+    const badContact = await postContact(request("POST", {
+      firstName: "Pat", email: "pat@example.com", tagIds: ["tg_nope"],
+    }));
+    expect(badContact.status).toBe(400);
+    expect(state.crm_contacts.some((c) => c.first_name === "Pat")).toBe(false);
+    const badCompany = await postCompany(request("POST", {
+      name: "Pat Co", tagIds: ["tg_x"],
+    }));
+    expect(badCompany.status).toBe(400);
+    expect(state.crm_companies.some((c) => c.name === "Pat Co")).toBe(false);
+    const retry = await postContact(request("POST", {
+      firstName: "Pat", email: "pat@example.com", tagIds: ["tg_b"],
+    }));
+    expect(retry.status).toBe(200);
+    expect(state.crm_contacts.filter((c) => c.email === "pat@example.com"))
+      .toHaveLength(1);
+  });
+
+  it("unknown tag on PATCH leaves record fields and tag set unchanged (#898)", async () => {
+    const { client, state } = makeClient(seed());
+    auth(client);
+    const bad = await patchContact(request("PATCH", {
+      firstName: "Janet", tagIds: ["tg_nope"],
+    }), { params: Promise.resolve({ contactId: "ct_a" }) });
+    expect(bad.status).toBe(400);
+    expect(state.crm_contacts.find((c) => c.id === "ct_a").first_name).toBe("Jane");
+    expect(state.crm_tag_links.filter((l) => l.contact_id === "ct_a")
+      .map((l) => l.tag_id).sort()).toEqual(["tg_a", "tg_b"]);
+    const badCompany = await patchCompany(request("PATCH", {
+      name: "Renamed LLC", tagIds: [],
+    }), { params: Promise.resolve({ companyId: "co_missing" }) });
+    expect(badCompany.status).toBe(404);
+    expect(state.crm_companies.find((c) => c.id === "co_a").name)
+      .toBe("Acme CPA Group");
   });
 
   it("lists still load with empty tags before slice 4 is applied", async () => {

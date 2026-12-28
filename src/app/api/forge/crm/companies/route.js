@@ -14,7 +14,7 @@ import {
   fetchTagsAndLinks,
   insertRecord,
   isMissingTable,
-  syncTagAssignments,
+  saveRecordWithTags,
   validateLinkTargets,
 } from "../crmRouteShared";
 
@@ -122,13 +122,17 @@ export async function POST(request) {
       created_at: now,
       updated_at: now,
     };
-    const inserted = await insertRecord(
-      authenticated.supabaseClient, "crm_companies", company);
-    if (inserted.response) return inserted.response;
-    const synced = await syncTagAssignments(
-      authenticated.supabaseClient, authenticated.effectiveOwnerId,
-      "company", company.id, tagIds);
-    if (synced.response) return synced.response;
+    if (tagIds && tagIds.length) {
+      // Atomic record + tags (#898): unknown tag rolls back the insert.
+      const saved = await saveRecordWithTags(
+        authenticated.supabaseClient, authenticated.effectiveOwnerId,
+        "company", company.id, true, value, tagIds);
+      if (saved.response) return saved.response;
+    } else {
+      const inserted = await insertRecord(
+        authenticated.supabaseClient, "crm_companies", company);
+      if (inserted.response) return inserted.response;
+    }
     return NextResponse.json({ success: true, companyId: company.id, message: `Saved company ${value.name}.` });
   } catch (error) {
     console.error("CRM company create error", error);

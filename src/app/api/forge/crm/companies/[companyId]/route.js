@@ -4,7 +4,7 @@ import { validateCompanyInput } from "@/domains/crm/crm";
 import {
   isMissingTable,
   notAppliedResponse,
-  syncTagAssignments,
+  saveRecordWithTags,
   updateRecord,
   validateLinkTargets,
 } from "../../crmRouteShared";
@@ -27,6 +27,15 @@ export async function PATCH(request, { params }) {
       authenticated.supabaseClient, authenticated.effectiveOwnerId, value);
     if (linkCheck.response) return linkCheck.response;
 
+    if (tagIds !== undefined) {
+      // Atomic record + tags (#898): record update and tag-set
+      // replacement commit or roll back together.
+      const saved = await saveRecordWithTags(
+        authenticated.supabaseClient, authenticated.effectiveOwnerId,
+        "company", companyId, false, value, tagIds);
+      if (saved.response) return saved.response;
+      return NextResponse.json({ success: true, message: `Saved company ${saved.data.name}.` });
+    }
     let data = null;
     if (Object.keys(value).length) {
       const patch = { ...value, updated_at: new Date().toISOString() };
@@ -50,10 +59,6 @@ export async function PATCH(request, { params }) {
       if (!existing) return NextResponse.json({ error: "Company not found." }, { status: 404 });
       data = existing;
     }
-    const synced = await syncTagAssignments(
-      authenticated.supabaseClient, authenticated.effectiveOwnerId,
-      "company", companyId, tagIds);
-    if (synced.response) return synced.response;
     return NextResponse.json({ success: true, message: `Saved company ${data.name}.` });
   } catch (error) {
     console.error("CRM company update error", error);
