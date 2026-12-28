@@ -2,7 +2,8 @@ import { NextResponse } from "next/server";
 import { createAuthenticatedForgeApplication } from "@/lib/supabase/createAuthenticatedForgeApplication";
 import {
   checkoutExpiryTooSoon, classifyCheckoutSessionSettlement,
-  isPaidGateEnabled, mapStripeSubscriptionStatus,
+  isPaidGateEnabled, isStripeCheckoutUrl, mapStripeSubscriptionStatus,
+  providerMetadataBound,
 } from "@/domains/publishing/paidTiers";
 import { isMissing, notAppliedResponse } from "../publishingRouteShared";
 import {
@@ -153,16 +154,22 @@ export async function POST(request) {
       } catch {
         return settlementUnknownResponse();
       }
-      const priorIntentId = priorSession?.metadata?.forge_intent_id;
+      // #936 positive exact binding: owner+member+tier+intent must
+      // ALL be present and equal. Missing metadata (legacy/unbound
+      // or an unrelated planted session) stays unknown -- a genuine
+      // read of someone else's expired session never releases A.
       if (!priorSession || priorSession.id !== reserve.stripe_session_id
-        || (priorIntentId && priorIntentId !== reserve.intent_id)) {
+        || !providerMetadataBound(priorSession.metadata, {
+          ownerId, memberId: member.id,
+          tierId: reserve.tier_id, intentId: reserve.intent_id,
+        })) {
         return settlementUnknownResponse();
       }
       const settlement = classifyCheckoutSessionSettlement(priorSession);
       if (settlement === "open") {
         // A is still payable: hand back A itself (same tier/interval
         // only), never mint B beside it.
-        if (priorSession.url
+        if (isStripeCheckoutUrl(priorSession.url)
           && reserve.tier_id === tier.id
           && reserve.billing_interval === interval) {
           return NextResponse.json({
@@ -185,6 +192,10 @@ export async function POST(request) {
       // not just on the parked intent.
       let subscriptionPayload = null;
       if (settlement === "paid") {
+        // Snapshot fence (#936): stamp BEFORE the provider read so
+        // SQL can refuse to overwrite a signed projection whose
+        // event was created at/after this snapshot was taken.
+        const snapshotAt = Math.floor(Date.now() / 1000);
         let subscription = priorSession.subscription;
         if (typeof subscription === "string" && subscription) {
           try {
@@ -193,7 +204,13 @@ export async function POST(request) {
             subscription = null;
           }
         }
-        if (subscription?.id) {
+        // Exact subscription identity: project only a subscription
+        // positively bound to this owner/member/tier/intent.
+        if (subscription?.id && providerMetadataBound(
+          subscription.metadata, {
+            ownerId, memberId: member.id,
+            tierId: reserve.tier_id, intentId: reserve.intent_id,
+          })) {
           const periodEnd = subscription.current_period_end
             || subscription.items?.data?.[0]?.current_period_end;
           subscriptionPayload = {
@@ -207,6 +224,7 @@ export async function POST(request) {
             canceledAt: Number.isFinite(subscription.canceled_at)
               ? new Date(subscription.canceled_at * 1000).toISOString()
               : null,
+            snapshotAt,
           };
         }
       }
@@ -219,6 +237,7 @@ export async function POST(request) {
           p_session_id: reserve.stripe_session_id,
           p_outcome: settlement,
           p_subscription: subscriptionPayload,
+          p_session_metadata: priorSession.metadata,
         });
       if (reconcileError) {
         if (isMissing(reconcileError)
@@ -269,6 +288,11 @@ export async function POST(request) {
         { error: "Unable to reserve a checkout link. Try again." },
         { status: 502 });
     }
+    if (reserve.checkout_url && !isStripeCheckoutUrl(reserve.checkout_url)) {
+      // Stored URL without Stripe provenance (legacy/forged row):
+      // never hand it out.
+      return settlementUnknownResponse();
+    }
     if (reserve.checkout_url) {
       return NextResponse.json({
         success: true,
@@ -313,17 +337,38 @@ export async function POST(request) {
       success_url: `${siteUrl}/blog?checkout=success`,
       cancel_url: `${siteUrl}/blog?checkout=canceled`,
     }, { idempotencyKey: reserve.idempotency_key });
-    if (!session?.url) {
+    if (!session?.url || !isStripeCheckoutUrl(session.url)
+      || !providerMetadataBound(session.metadata, {
+        ownerId, memberId: member.id,
+        tierId: tier.id, intentId: reserve.intent_id,
+      })) {
+      // Provider result not positively bound to this intent (or URL
+      // without Stripe provenance): record nothing, hand out
+      // nothing. A retry reuses the same idempotency key.
       return NextResponse.json(
-        { error: "Stripe did not return a checkout link. Try again." },
-        { status: 502 });
+        {
+          error: `${member.email}'s checkout could not be verified `
+            + "against the reserved link — no checkout link was "
+            + "handed out. Try again once it settles.",
+          ambiguousCheckout: true,
+        },
+        { status: 409 });
     }
-    const { data: recorded, error: recordError } = await authenticated
-      .supabaseClient.rpc("publishing_record_checkout_session", {
+    // #936 service-only, identity-bound record path: authenticated
+    // callers have no EXECUTE on this RPC (SQL), so a workspace
+    // caller cannot plant an unrelated session/URL. No service
+    // client = no record = no URL handed out.
+    const recordService = publishingServiceClient();
+    if (!recordService) return settlementUnknownResponse();
+    const { data: recorded, error: recordError } = await recordService
+      .rpc("publishing_record_checkout_session", {
         p_owner_id: ownerId,
         p_intent_id: reserve.intent_id,
+        p_member_id: member.id,
+        p_tier_id: tier.id,
         p_session_id: session.id,
         p_checkout_url: session.url,
+        p_session_metadata: session.metadata,
       });
     if (recordError) {
       if (isMissing(recordError) || ["PGRST202", "42883"].includes(recordError.code)) return notAppliedResponse();
@@ -335,7 +380,7 @@ export async function POST(request) {
     // session.url, which would hand out a link outside the durable
     // one-intent guard.
     if (!["recorded", "reuse"].includes(recorded?.outcome)
-      || !recorded.checkout_url) {
+      || !isStripeCheckoutUrl(recorded.checkout_url)) {
       return NextResponse.json(
         {
           error: `${member.email}'s checkout could not be recorded `

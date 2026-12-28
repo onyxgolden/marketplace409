@@ -173,7 +173,15 @@ function auth(client) {
   createAuthenticatedForgeApplication.mockResolvedValue({
     supabaseClient: client, effectiveOwnerId: OWNER,
   });
+  // Record/reconcile are service-role only (#936); the in-memory
+  // client stands in for the service client unless a test
+  // overrides createClient with its own service stub.
+  createClient.mockReturnValue(client);
 }
+const META = (intentId, over = {}) => ({
+  forge_owner_id: OWNER, forge_member_id: "m1", forge_tier_id: "tier-1",
+  forge_intent_id: intentId, ...over,
+});
 
 beforeEach(() => {
   stripeState.constructed = 0;
@@ -280,6 +288,7 @@ describe("checkout gate", () => {
     auth(makeClient({ publishing_tiers: [TIER], publishing_members: [MEMBER] }));
     stripeState.checkoutCreate.mockResolvedValue({
       id: "cs_test_1", url: "https://checkout.stripe.com/c/pay/cs_test_1",
+      metadata: META("intent-m1"),
     });
     const response = await postCheckout(
       req({ tierId: "tier-1", memberId: "m1", interval: "yearly" }));
@@ -315,6 +324,7 @@ describe("checkout gate", () => {
     auth(client);
     stripeState.checkoutCreate.mockResolvedValue({
       id: "cs_test_1", url: "https://checkout.stripe.com/c/pay/cs_test_1",
+      metadata: META("intent-m1"),
     });
     const first = await postCheckout(req({ tierId: "tier-1", memberId: "m1" }));
     expect(first.status).toBe(200);
@@ -468,6 +478,12 @@ describe("checkout settlement_unknown (#920 duplicate-payment window)", () => {
       rpcCalls: [],
       rpc: vi.fn(async (name, args) => {
         service.rpcCalls.push([name, args]);
+        if (name === "publishing_record_checkout_session") {
+          return {
+            data: { outcome: "recorded", checkout_url: args.p_checkout_url },
+            error: null,
+          };
+        }
         return { data: reconcileData, error: null };
       }),
     };
@@ -486,8 +502,9 @@ describe("checkout settlement_unknown (#920 duplicate-payment window)", () => {
         id: "sub_A", customer: "cus_A", status: "active",
         current_period_end: Math.floor(Date.now() / 1000) + 30 * 86400,
         cancel_at_period_end: false, canceled_at: null,
+        metadata: META("intent-A"),
       },
-      metadata: { forge_intent_id: "intent-A" },
+      metadata: META("intent-A"),
     });
     const response = await postCheckout(req({ tierId: "tier-1", memberId: "m1" }));
     const body = await response.json();
@@ -504,6 +521,9 @@ describe("checkout settlement_unknown (#920 duplicate-payment window)", () => {
     });
     expect(service.rpcCalls[0][1].p_subscription.stripeSubscriptionId)
       .toBe("sub_A");
+    expect(service.rpcCalls[0][1].p_session_metadata).toEqual(META("intent-A"));
+    expect(service.rpcCalls[0][1].p_subscription.snapshotAt)
+      .toBeGreaterThan(0);
   });
 
   it("authoritative expired+unpaid releases the slot, then B mints once", async () => {
@@ -517,10 +537,11 @@ describe("checkout settlement_unknown (#920 duplicate-payment window)", () => {
     stripeState.checkoutRetrieve.mockResolvedValue({
       id: "cs_A", status: "expired", payment_status: "unpaid",
       customer: "cus_A", subscription: null,
-      metadata: { forge_intent_id: "intent-A" },
+      metadata: META("intent-A"),
     });
     stripeState.checkoutCreate.mockResolvedValue({
       id: "cs_B", url: "https://checkout.stripe.com/c/pay/cs_B",
+      metadata: META("intent-B"),
     });
     const response = await postCheckout(req({ tierId: "tier-1", memberId: "m1" }));
     const body = await response.json();
@@ -539,13 +560,13 @@ describe("checkout settlement_unknown (#920 duplicate-payment window)", () => {
       { reserve: unknownA, retrieve: () => Promise.reject(new Error("stripe down")) },
       { reserve: unknownA, retrieve: () => Promise.resolve({
         id: "cs_A", status: "complete", payment_status: "unpaid",
-        metadata: { forge_intent_id: "intent-A" } }) },
+        metadata: META("intent-A") }) },
       { reserve: unknownA, retrieve: () => Promise.resolve({
         id: "cs_A", status: "open", payment_status: "unpaid", url: null,
-        metadata: { forge_intent_id: "intent-A" } }) },
+        metadata: META("intent-A") }) },
       { reserve: unknownA, retrieve: () => Promise.resolve({
         id: "cs_A", status: "expired", payment_status: "unpaid",
-        metadata: { forge_intent_id: "intent-OTHER" } }) },
+        metadata: META("intent-OTHER") }) },
     ];
     for (const testCase of cases) {
       auth(settlementClient([testCase.reserve]));
@@ -571,7 +592,7 @@ describe("checkout settlement_unknown (#920 duplicate-payment window)", () => {
     stripeState.checkoutRetrieve.mockResolvedValue({
       id: "cs_A", status: "open", payment_status: "unpaid",
       url: "https://checkout.stripe.com/c/pay/cs_A",
-      metadata: { forge_intent_id: "intent-A" },
+      metadata: META("intent-A"),
     });
     const response = await postCheckout(req({ tierId: "tier-1", memberId: "m1" }));
     const body = await response.json();
@@ -598,6 +619,7 @@ describe("checkout settlement_unknown (#920 duplicate-payment window)", () => {
       auth(client);
       stripeState.checkoutCreate.mockResolvedValue({
         id: "cs_B", url: "https://checkout.stripe.com/c/pay/cs_B",
+        metadata: META("intent-m1"),
       });
       const response = await postCheckout(
         req({ tierId: "tier-1", memberId: "m1" }));
@@ -629,6 +651,7 @@ describe("checkout settlement_unknown (#920 duplicate-payment window)", () => {
     auth(client);
     stripeState.checkoutCreate.mockResolvedValue({
       id: "cs_second", url: "https://checkout.stripe.com/c/pay/cs_second",
+      metadata: META("intent-m1"),
     });
     const first = await postCheckout(req({ tierId: "tier-1", memberId: "m1" }));
     expect(first.status).toBe(200);
@@ -655,6 +678,7 @@ describe("checkout settlement_unknown (#920 duplicate-payment window)", () => {
     process.env.FORGE_PUBLISHING_PAID_ENABLED = "true";
     stripeState.checkoutCreate.mockResolvedValue({
       id: "cs_late", url: "https://checkout.stripe.com/c/pay/cs_late",
+      metadata: META("intent-m1"),
     });
     for (const expiresAt of [
       new Date(Date.now() + 10 * 60 * 1000).toISOString(), null, "junk",
@@ -678,6 +702,114 @@ describe("checkout settlement_unknown (#920 duplicate-payment window)", () => {
       expect(body.checkoutUrl).toBeUndefined();
     }
     expect(stripeState.checkoutCreate).not.toHaveBeenCalled();
+  });
+
+
+  it("#936 lost record: unrelated/missing-metadata session never releases A", async () => {
+    process.env.FORGE_PUBLISHING_PAID_ENABLED = "true";
+    // Real A was created but its record was lost; the stored id
+    // points at an unrelated expired session. Missing metadata,
+    // wrong member, wrong tier, wrong owner: all stay unknown,
+    // reconcile RPC never called, B never mints.
+    const cases = [
+      {},
+      { forge_intent_id: "intent-A" },
+      META("intent-A", { forge_member_id: "m-other" }),
+      META("intent-A", { forge_tier_id: "tier-other" }),
+      META("intent-A", { forge_owner_id: "owner-other" }),
+      undefined,
+    ];
+    for (const metadata of cases) {
+      auth(settlementClient([unknownA]));
+      const service = serviceClient({ outcome: "released" });
+      stripeState.checkoutRetrieve.mockResolvedValue({
+        id: "cs_A", status: "expired", payment_status: "unpaid",
+        metadata,
+      });
+      const response = await postCheckout(
+        req({ tierId: "tier-1", memberId: "m1" }));
+      const body = await response.json();
+      expect(response.status).toBe(409);
+      expect(body.settlementUnknown).toBe(true);
+      expect(body.checkoutUrl).toBeUndefined();
+      expect(service.rpcCalls).toHaveLength(0);
+      stripeState.checkoutRetrieve.mockReset();
+    }
+    expect(stripeState.checkoutCreate).not.toHaveBeenCalled();
+  });
+
+  it("#936 record goes through service client only, identity-bound args", async () => {
+    process.env.FORGE_PUBLISHING_PAID_ENABLED = "true";
+    const client = makeClient({
+      publishing_tiers: [TIER], publishing_members: [MEMBER],
+    });
+    auth(client);
+    const service = serviceClient({ outcome: "released" });
+    stripeState.checkoutCreate.mockResolvedValue({
+      id: "cs_new", url: "https://checkout.stripe.com/c/pay/cs_new",
+      metadata: META("intent-m1"),
+    });
+    const response = await postCheckout(req({ tierId: "tier-1", memberId: "m1" }));
+    expect(response.status).toBe(200);
+    // Authenticated client never records; service client does, with
+    // member/tier/metadata binding arguments.
+    expect(client.rpcCalls.map(([name]) => name))
+      .not.toContain("publishing_record_checkout_session");
+    const record = service.rpcCalls.find(
+      ([name]) => name === "publishing_record_checkout_session");
+    expect(record[1]).toMatchObject({
+      p_owner_id: OWNER, p_intent_id: "intent-m1",
+      p_member_id: "m1", p_tier_id: "tier-1",
+      p_session_id: "cs_new",
+      p_session_metadata: META("intent-m1"),
+    });
+  });
+
+  it("#936 unbound created session / non-Stripe URL: nothing recorded or handed out", async () => {
+    process.env.FORGE_PUBLISHING_PAID_ENABLED = "true";
+    const cases = [
+      { id: "cs_x", url: "https://checkout.stripe.com/c/pay/cs_x" },
+      { id: "cs_x", url: "https://checkout.stripe.com/c/pay/cs_x",
+        metadata: META("intent-OTHER") },
+      { id: "cs_x", url: "https://evil.example.com/c/pay/cs_x",
+        metadata: META("intent-m1") },
+      { id: "cs_x", url: "https://checkout.stripe.com.evil.example.com/c/pay/cs_x",
+        metadata: META("intent-m1") },
+    ];
+    for (const session of cases) {
+      const client = makeClient({
+        publishing_tiers: [TIER], publishing_members: [MEMBER],
+      });
+      auth(client);
+      const service = serviceClient({ outcome: "released" });
+      stripeState.checkoutCreate.mockResolvedValue(session);
+      const response = await postCheckout(
+        req({ tierId: "tier-1", memberId: "m1" }));
+      const body = await response.json();
+      expect(response.status).toBe(409);
+      expect(body.checkoutUrl).toBeUndefined();
+      expect(service.rpcCalls).toHaveLength(0);
+    }
+  });
+
+  it("#936 paid session but unbound subscription: no projection payload", async () => {
+    process.env.FORGE_PUBLISHING_PAID_ENABLED = "true";
+    auth(settlementClient([unknownA]));
+    const service = serviceClient(
+      { outcome: "settlement_paid", projected: false });
+    stripeState.checkoutRetrieve.mockResolvedValue({
+      id: "cs_A", status: "complete", payment_status: "paid",
+      subscription: {
+        id: "sub_A", customer: "cus_A", status: "active",
+        current_period_end: Math.floor(Date.now() / 1000) + 30 * 86400,
+        metadata: { forge_intent_id: "intent-A" },
+      },
+      metadata: META("intent-A"),
+    });
+    const response = await postCheckout(req({ tierId: "tier-1", memberId: "m1" }));
+    expect(response.status).toBe(409);
+    expect((await response.json()).settlementPaid).toBe(true);
+    expect(service.rpcCalls[0][1].p_subscription).toBeNull();
   });
 
   it("gate OFF: settlement path unreachable, zero Stripe construction", async () => {
