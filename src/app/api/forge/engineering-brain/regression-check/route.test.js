@@ -7,27 +7,40 @@ import { POST } from "./route";
 
 const PROGRAMMER_EMAIL = "jasonmorgan99@gmail.com";
 
-function fakeQuery(result) {
+function fakeQuery(result, countValue = 0) {
+  let countQuery = false;
   const builder = {
-    select: () => builder,
+    select: (columns, opts) => { countQuery = opts?.count === "exact"; return builder; },
     eq: () => builder,
     not: () => builder,
     order: () => builder,
     limit: () => builder,
     range: () => builder,
     maybeSingle: () => Promise.resolve(result),
-    then: (resolve) => resolve(result),
+    then: (resolve) => resolve(countQuery ? { count: countValue, error: null } : result),
   };
   return builder;
 }
 
-const runRow = { id: "run_1", commit_sha: "sha1", generated_at: new Date().toISOString(), completed_at: new Date().toISOString() };
+const runRow = {
+  id: "run_1", commit_sha: "sha1", index_content_hash: "hash1",
+  generated_at: new Date().toISOString(), created_at: new Date().toISOString(),
+  completed_at: new Date().toISOString(),
+  expected_record_count: 0, expected_excluded_count: 0, expected_bug_fix_count: 1,
+  child_content_digest: "a".repeat(32), bug_catalog_digest: "b".repeat(32), bug_catalog_head: "head1",
+};
 const bugRows = [
   { sha: "aaa111", date: "2026-10-01", subject: "Fix login", pr: 1, class: "auth", files: ["src/auth.js"] },
 ];
 
 function fakeSupabaseClient({ authorized = true, run = runRow, bugs = bugRows } = {}) {
   return {
+    // ProgrammerAuthorizationApplication authorizes via the forge_is_programmer()
+    // RPC (stable user-ID grant), not email.
+    rpc: (fn) => {
+      if (fn !== "forge_is_programmer") throw new Error(`Unexpected rpc: ${fn}`);
+      return Promise.resolve({ data: authorized, error: null });
+    },
     auth: {
       getUser: () => Promise.resolve({
         data: { user: authorized ? { email: PROGRAMMER_EMAIL } : { email: "intruder@example.com" } },
@@ -36,7 +49,7 @@ function fakeSupabaseClient({ authorized = true, run = runRow, bugs = bugRows } 
     },
     from: (table) => {
       if (table === "engineering_brain_runs") return fakeQuery({ data: run, error: null });
-      if (table === "engineering_brain_bug_fixes") return fakeQuery({ data: bugs, error: null });
+      if (table === "engineering_brain_bug_fixes") return fakeQuery({ data: bugs, error: null }, bugs.length);
       throw new Error(`Unexpected table: ${table}`);
     },
   };
@@ -87,5 +100,17 @@ describe("POST /api/forge/engineering-brain/regression-check", () => {
     const response = await POST(postRequest({ paths: ["src/unrelated.js"] }));
     const body = await response.json();
     expect(body.exposures).toEqual([]);
+  });
+});
+
+describe("POST /api/forge/engineering-brain/regression-check #960 read-back", () => {
+  it("pre-fence marked run only: 404 legacy-unverified, no exposures from an unverified catalog", async () => {
+    const oldMarked = { ...runRow, child_content_digest: null, bug_catalog_digest: null, bug_catalog_head: null };
+    mocks.createClient.mockResolvedValue(fakeSupabaseClient({ run: oldMarked }));
+    const response = await POST(postRequest({ paths: ["src/auth.js"] }));
+    expect(response.status).toBe(404);
+    const body = await response.json();
+    expect(body.runStatus).toBe("legacy-unverified");
+    expect(body.exposures).toBeUndefined();
   });
 });

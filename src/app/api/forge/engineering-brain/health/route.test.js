@@ -26,8 +26,16 @@ const runRow = {
   id: "run_1",
   commit_sha: "sha1",
   extractor_version: 2,
+  index_content_hash: "hash1",
   generated_at: new Date().toISOString(),
+  created_at: new Date().toISOString(),
   completed_at: new Date().toISOString(),
+  expected_record_count: 0,
+  expected_excluded_count: 0,
+  expected_bug_fix_count: 1,
+  child_content_digest: "a".repeat(32),
+  bug_catalog_digest: "b".repeat(32),
+  bug_catalog_head: "head1",
 };
 
 const bugRows = [

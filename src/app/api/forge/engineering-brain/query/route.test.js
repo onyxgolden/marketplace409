@@ -11,16 +11,17 @@ function request(url) {
   return new Request(url);
 }
 
-function fakeQuery(result) {
+function fakeQuery(result, countValue = 0) {
+  let countQuery = false;
   const builder = {
-    select: () => builder,
+    select: (columns, opts) => { countQuery = opts?.count === "exact"; return builder; },
     eq: () => builder,
     not: () => builder,
     order: () => builder,
     limit: () => builder,
     range: () => builder,
     maybeSingle: () => Promise.resolve(result),
-    then: (resolve) => resolve(result),
+    then: (resolve) => resolve(countQuery ? { count: countValue, error: null } : result),
   };
   return builder;
 }
@@ -31,7 +32,14 @@ const runRow = {
   extractor_version: 2,
   index_content_hash: "hash1",
   generated_at: "2026-01-01T00:00:00.000Z",
+  created_at: "2026-01-01T00:00:00.000Z",
   completed_at: "2026-01-01T00:05:00.000Z",
+  expected_record_count: 2,
+  expected_excluded_count: 0,
+  expected_bug_fix_count: 0,
+  child_content_digest: "a".repeat(32),
+  bug_catalog_digest: "b".repeat(32),
+  bug_catalog_head: "head1",
 };
 
 const recordRows = [
@@ -41,6 +49,12 @@ const recordRows = [
 
 function fakeSupabaseClient({ authorized = true, run = runRow, records = recordRows } = {}) {
   return {
+    // ProgrammerAuthorizationApplication authorizes via the forge_is_programmer()
+    // RPC (stable user-ID grant), not email.
+    rpc: (fn) => {
+      if (fn !== "forge_is_programmer") throw new Error(`Unexpected rpc: ${fn}`);
+      return Promise.resolve({ data: authorized, error: null });
+    },
     auth: {
       getUser: () => Promise.resolve({
         data: { user: authorized ? { email: PROGRAMMER_EMAIL } : { email: "someone-else@example.com" } },
@@ -49,7 +63,9 @@ function fakeSupabaseClient({ authorized = true, run = runRow, records = recordR
     },
     from: (table) => {
       if (table === "engineering_brain_runs") return fakeQuery({ data: run, error: null });
-      if (table === "engineering_brain_records") return fakeQuery({ data: records, error: null });
+      if (table === "engineering_brain_records") return fakeQuery({ data: records, error: null }, records.length);
+      if (table === "engineering_brain_bug_fixes") return fakeQuery({ data: [], error: null }, 0);
+      if (table === "engineering_brain_excluded") return fakeQuery({ data: [], error: null }, 0);
       throw new Error(`Unexpected table: ${table}`);
     },
   };
@@ -112,5 +128,16 @@ describe("GET /api/forge/engineering-brain/query", () => {
     mocks.createClient.mockResolvedValue(fakeSupabaseClient());
     const response = await GET(request("http://localhost/api/forge/engineering-brain/query?maxResults=99999"));
     expect(response.status).toBe(200);
+  });
+});
+
+describe("GET /api/forge/engineering-brain/query #960 read-back", () => {
+  it("pre-fence marked run only: 404 legacy-unverified, never served as complete", async () => {
+    const oldMarked = { ...runRow, child_content_digest: null, bug_catalog_digest: null, bug_catalog_head: null };
+    mocks.createClient.mockResolvedValue(fakeSupabaseClient({ run: oldMarked }));
+    const response = await GET(request("http://localhost/api/forge/engineering-brain/query?q=foo"));
+    expect(response.status).toBe(404);
+    const body = await response.json();
+    expect(body.runStatus).toBe("legacy-unverified");
   });
 });

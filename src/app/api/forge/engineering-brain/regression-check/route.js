@@ -4,8 +4,8 @@ import { createClient } from "@/lib/supabase/server";
 import { ProgrammerAuthorizationApplication } from "@/application/developer/ProgrammerAuthorizationApplication";
 
 import {
-  fetchLatestRunStatus,
-  fetchBugFixesForRun,
+  fetchVerifiedRunSnapshot,
+  BrainSnapshotDegradedError,
 } from "../../../../../../scripts/engineering-brain/persistence/readEngineeringBrainFromSupabase.mjs";
 import { matchRegressions } from "../../../../../../scripts/engineering-brain/health/matchRegressions.mjs";
 
@@ -37,32 +37,43 @@ export async function POST(request) {
   }
   const revision = typeof body.revision === "string" ? body.revision.slice(0, 80) : null;
 
-  const runStatus = await fetchLatestRunStatus(supabase);
-  const latestRun = runStatus.run;
-  if (!latestRun) {
-    return NextResponse.json({
-      error: runStatus.status === "none"
-        ? "No indexed run found yet. Run the sync workflow first."
-        : `No verified complete indexed run yet (newest run is ${runStatus.status}). Run the sync workflow to publish one.`,
-      runStatus: runStatus.status,
-    }, { status: 404 });
-  }
-
-  let bugCatalog = [];
+  // Verified fenced snapshot only (#960 read-back): a pre-fence completion marker is
+  // legacy-unverified and an unapplied fencing migration is schema-not-ready, never
+  // served as complete; the catalog is re-verified against the selected generation
+  // after reading, so a retention prune mid-read restarts bounded or refuses
+  // degraded instead of reporting no exposures from a truncated catalog.
+  let snapshot;
   try {
-    const rows = await fetchBugFixesForRun(supabase, latestRun.id);
-    bugCatalog = rows.map((row) => ({
-      sha: row.sha,
-      date: row.date,
-      subject: row.subject,
-      pr: row.pr,
-      class: row.class,
-      files: row.files || [],
-    }));
-  } catch {
+    snapshot = await fetchVerifiedRunSnapshot(supabase, {
+      includeRecords: false,
+      includeBugFixes: true,
+    });
+  } catch (error) {
+    if (error instanceof BrainSnapshotDegradedError) {
+      return NextResponse.json({
+        error: "The bug catalog changed during read-back; retry shortly.",
+        runStatus: "degraded",
+      }, { status: 503 });
+    }
     return NextResponse.json({ error: "Unable to load the bug catalog." }, { status: 500 });
   }
+  if (!snapshot.run) {
+    return NextResponse.json({
+      error: snapshot.status === "none"
+        ? "No indexed run found yet. Run the sync workflow first."
+        : `No verified complete indexed run yet (newest run is ${snapshot.status}). Run the sync workflow to publish one.`,
+      runStatus: snapshot.status,
+    }, { status: 404 });
+  }
+  const bugCatalog = snapshot.bugFixes.map((row) => ({
+    sha: row.sha,
+    date: row.date,
+    subject: row.subject,
+    pr: row.pr,
+    class: row.class,
+    files: row.files || [],
+  }));
 
   const exposures = matchRegressions({ changedPaths: paths, bugCatalog, revision });
-  return NextResponse.json({ success: true, exposures, advisory: true, runStatus: "complete", newerUnverifiedStatus: runStatus.newerUnverifiedStatus });
+  return NextResponse.json({ success: true, exposures, advisory: true, runStatus: "complete", newerUnverifiedStatus: snapshot.newerUnverifiedStatus });
 }
