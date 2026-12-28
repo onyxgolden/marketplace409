@@ -87,7 +87,7 @@ function atomicMigrationSql() {
 function outboxMigrationSql() {
   return readFileSync(
     join(HERE, "..", "..", "..", "supabase", "migrations",
-      "20261228210000_forge_notifications_payment_failed_outbox.sql"),
+      "20261228211000_forge_notifications_payment_failed_outbox.sql"),
     "utf8",
   );
 }

@@ -20,7 +20,7 @@
 // Delivery claim (#939 fix-forward): every attempt first wins the
 // atomic claim_notification_email_delivery RPC (token + expiry from
 // the database clock at the claim instant, migration
-// 20261228210000), so webhook, sweep, create, and retry racing one
+// 20261228211000), so webhook, sweep, create, and retry racing one
 // row cannot invoke the provider twice -- plan uniqueness alone was
 // not serialization. Outcome writes are fenced by the claim token
 // and clear it; a lost claim (expiry + reclaim mid-send) makes the

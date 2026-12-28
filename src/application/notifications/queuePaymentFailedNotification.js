@@ -28,7 +28,7 @@
 // intent existed, the webhook settled, and the sweep (which starts
 // FROM notifications) could never see the missing event. Now the
 // exact-event outbox intent (record_payment_failed_notification_intent,
-// migration 20261228210000) is persisted BEFORE the subscriber
+// migration 20261228211000) is persisted BEFORE the subscriber
 // lookup and any queue RPC, and stays pending until every current
 // owner subscriber's plan has converged. The repair sweep lists
 // pending intents and finishes them by exact event; a settled-event

@@ -6,7 +6,7 @@
 //
 // The db double implements the RPC contracts from
 // 20261228110000_forge_notifications_atomic_delivery.sql and
-// 20261228210000_forge_notifications_payment_failed_outbox.sql (the
+// 20261228211000_forge_notifications_payment_failed_outbox.sql (the
 // SQL itself is proven against real PostgreSQL in
 // notifications.migration.test.js): exact-event intent recorded
 // first, one queue call creates the notification AND its

@@ -27,7 +27,7 @@ import { POST as retryDelivery } from "./deliveries/[deliveryId]/retry/route";
 // delete sets notifications.subscriber_id null and cascades preferences;
 // notification delete cascades deliveries. Preference insert enforces
 // the unique (owner, subscriber, category, channel). The rpc double
-// implements claim_notification_email_delivery (20261228210000):
+// implements claim_notification_email_delivery (20261228211000):
 // atomic check-and-set, so create/retry dispatch is claim-serialized
 // here exactly as in production.
 function makeClient(

@@ -1,7 +1,7 @@
 // Slice 2 email dispatch + payment_failed trigger, against an
 // in-memory table double that honors eq filters and the atomic
 // queue/outbox/claim RPC contracts (20261228110000 create-or-repair
-// by exact owner + dedupe_key; 20261228210000 exact-event intent +
+// by exact owner + dedupe_key; 20261228211000 exact-event intent +
 // delivery claim; the SQL itself is proven in
 // notifications.migration.test.js). Provider is a double -- no test
 // sends to a real person.
