@@ -3,7 +3,11 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("@/lib/supabase/createAuthenticatedForgeApplication", () => ({
   createAuthenticatedForgeApplication: vi.fn(),
 }));
+vi.mock("@/lib/supabase/createTimekeeperExportServiceClient", () => ({
+  createTimekeeperExportServiceClient: vi.fn(),
+}));
 import { createAuthenticatedForgeApplication } from "@/lib/supabase/createAuthenticatedForgeApplication";
+import { createTimekeeperExportServiceClient } from "@/lib/supabase/createTimekeeperExportServiceClient";
 import { splitWeekHours, weekStartFor } from "@/domains/timekeeper/timekeeper";
 import { GET as getBundle } from "./route";
 import { POST as postJob } from "./jobs/route";
@@ -25,16 +29,22 @@ const TABLES = [
   "tk_time_entries", "tk_revisions", "tk_exports",
 ];
 
-// In-memory double honoring the post-#919/#940 contract: reads are
-// eq/order/range/count selects; ALL writes go through rpc() with the
-// same outcomes/messages as the SQL functions, applied atomically
-// (state snapshot restored on error). The SQL itself is proven
-// against real PostgreSQL in timekeeper.migration.test.js; this
-// double proves the routes call the right RPC and map outcomes.
+// In-memory double honoring the post-#919/#940/#961 contract: reads
+// are eq/order/range/count selects; ALL writes go through rpc() with
+// the same outcomes/messages as the SQL functions, applied
+// atomically (state snapshot restored on error). Finalize is
+// trusted-only (#961): the authenticated client is refused, only
+// client.serviceClient (the route's service-role client) may call
+// it, and only for the actor who began the export. The SQL itself
+// is proven against real PostgreSQL in
+// timekeeper.migration.test.js; this double proves the routes call
+// the right RPC through the right client and map outcomes.
 function makeClient({ missingTables = [], missingRpc = false } = {}) {
   const state = Object.fromEntries(TABLES.map((table) => [table, []]));
   let seq = 0;
-  const client = { state, beforeRpc: null, corruptSnapshot: false };
+  const client = {
+    state, beforeRpc: null, corruptSnapshot: false, rpcCalls: [],
+  };
 
   function from(table) {
     const filters = [];
@@ -362,12 +372,17 @@ function makeClient({ missingTables = [], missingRpc = false } = {}) {
     },
     tk_finalize_export({
       p_export_id, p_file_sha256, p_row_count, p_snapshot_sha256,
+      p_actor_user_id,
     }) {
       const row = state.tk_exports.find((entry) => entry.id === p_export_id);
       if (!row) throw tkError("TK_NOT_FOUND: That export was not found.");
       if (!/^[0-9a-f]{64}$/.test(p_file_sha256 || "")
-        || !/^[0-9a-f]{64}$/.test(p_snapshot_sha256 || "")) {
-        throw tkError("TK_INVALID: Export finalization needs the CSV file hash, the snapshot hash, and the verified row count.");
+        || !/^[0-9a-f]{64}$/.test(p_snapshot_sha256 || "")
+        || !p_actor_user_id) {
+        throw tkError("TK_INVALID: Export finalization needs the CSV file hash, the snapshot hash, the verified row count, and the exporting user.");
+      }
+      if (row.generated_by_user_id !== p_actor_user_id) {
+        throw tkError("TK_FORBIDDEN: This export can only be finalized for the user who started it. Nothing was finalized.");
       }
       if (row.status === "finalized") {
         if (row.file_sha256 === p_file_sha256
@@ -389,7 +404,7 @@ function makeClient({ missingTables = [], missingRpc = false } = {}) {
       row.status = "finalized";
       row.file_sha256 = p_file_sha256;
       row.finalized_at = "now";
-      row.finalized_by_user_id = OWNER;
+      row.finalized_by_user_id = p_actor_user_id;
       return {
         outcome: "ok", export_id: p_export_id, status: "finalized",
         already_finalized: false, file_sha256: p_file_sha256,
@@ -415,9 +430,18 @@ function makeClient({ missingTables = [], missingRpc = false } = {}) {
     },
   };
 
-  async function rpc(name, params) {
+  async function rpc(name, params, trusted = false) {
+    client.rpcCalls.push({ name, params, trusted });
     if (missingRpc || missingTables.length) {
       return { data: null, error: { code: "PGRST202", message: "function not found" } };
+    }
+    // #961 ACL: finalize is service_role-only; the authenticated
+    // client gets permission denied, exactly like PostgREST.
+    if (name === "tk_finalize_export" && !trusted) {
+      return {
+        data: null,
+        error: { code: "42501", message: "permission denied for function tk_finalize_export" },
+      };
     }
     if (client.beforeRpc) client.beforeRpc(name, params, state);
     const snapshot = structuredClone(state);
@@ -430,7 +454,8 @@ function makeClient({ missingTables = [], missingRpc = false } = {}) {
   }
 
   client.from = from;
-  client.rpc = rpc;
+  client.rpc = (name, params) => rpc(name, params, false);
+  client.serviceClient = { rpc: (name, params) => rpc(name, params, true) };
   return client;
 }
 
@@ -445,8 +470,9 @@ async function json(response) {
 beforeEach(() => {
   client = makeClient();
   createAuthenticatedForgeApplication.mockResolvedValue({
-    supabaseClient: client, effectiveOwnerId: OWNER,
+    supabaseClient: client, effectiveOwnerId: OWNER, user: { id: OWNER },
   });
+  createTimekeeperExportServiceClient.mockReturnValue(client.serviceClient);
 });
 
 async function seedJobCraftWorker() {
@@ -627,6 +653,39 @@ describe("timekeeper routes", () => {
     expect(exported.body.exportStatus).toBe("finalized");
     expect(record.finalized_by_user_id).toBe(OWNER);
     expect(record.generated_by_user_id).toBe(OWNER);
+    // #961: finalize went through the trusted service client with
+    // the session actor, never the authenticated client.
+    const finalizeCalls = client.rpcCalls
+      .filter((call) => call.name === "tk_finalize_export");
+    expect(finalizeCalls).toHaveLength(1);
+    expect(finalizeCalls[0].trusted).toBe(true);
+    expect(finalizeCalls[0].params.p_actor_user_id).toBe(OWNER);
+    expect(finalizeCalls[0].params.p_file_sha256).toBe(record.file_sha256);
+  });
+
+  it("export fails closed without the trusted finalizer, recording nothing", async () => {
+    const { jobId, workerId } = await seedJobCraftWorker();
+    const created = await json(await postTimesheet(request({
+      jobId, workDate: "2026-12-21", crewName: "Crew A",
+      entries: [{ workerId, costCode: "AREA-10", hours: 12 }],
+    })));
+    await patchTimesheet(request({ status: "approved" }),
+      { params: { timesheetId: created.body.timesheetId } });
+    await patchTimesheet(request({ status: "locked" }),
+      { params: { timesheetId: created.body.timesheetId } });
+    // No service key configured: no pending row, no CSV, no success
+    // -- and never a fallback to authenticated finalization.
+    createTimekeeperExportServiceClient.mockReturnValue(null);
+    const refused = await json(await postExport(request({
+      jobId, format: "adp_csv", periodStart: "2026-12-21", periodEnd: "2026-12-27",
+    })));
+    expect(refused.status).toBe(503);
+    expect(refused.body.success).toBeUndefined();
+    expect(refused.body.csv).toBeUndefined();
+    expect(refused.body.error).toMatch(/trusted export finalizer is not configured/);
+    expect(client.state.tk_exports).toHaveLength(0);
+    expect(client.rpcCalls.filter((call) => call.name === "tk_finalize_export"))
+      .toHaveLength(0);
   });
 
   it("export never reports success on an incomplete snapshot", async () => {
