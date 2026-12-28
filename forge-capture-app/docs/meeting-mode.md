@@ -4,7 +4,12 @@ FORGE Capture's **Meeting mode** records microphone audio locally (browser
 `MediaRecorder`, no network) and gets it transcribed by a local Whisper
 model — without Capture itself ever touching the network or holding AI
 credentials. The finished transcript appears with timestamps, search and
-copy; the original audio is never modified.
+copy; the original audio is never modified. From the transcript view,
+**Summarize** queues a second spool job (`job_type: "summarize"`) that a
+**local** model turns into a summary, decisions and action items —
+rendered above the segments, stored as `<stem>.summary.json`. No cloud
+summarization: sending a transcript to a cloud service would need
+Jason's explicit word, and this slice does not do it.
 
 ## The honest design: a local spool, not fake network access
 
@@ -22,8 +27,8 @@ meet at a **local job spool on disk**:
 
 `<app-data>` is `%LOCALAPPDATA%\FORGE Capture` on Windows and
 `~/.local/share/forge-capture` on other hosts. Transcription jobs share
-the spool with AI Edit jobs; the `job_type` field tells them apart
-(`"transcribe"` vs `"ai-edit"`).
+the spool with AI Edit and summarize jobs; the `job_type` field tells
+them apart (`"transcribe"` vs `"summarize"` vs `"ai-edit"`).
 
 ## Job lifecycle
 
@@ -54,6 +59,25 @@ the spool with AI Edit jobs; the `job_type` field tells them apart
    stores it as `<audio-stem>.transcript.json` next to the untouched audio,
    moves the job to `imported/` so it can never be imported twice, and
    returns the transcript (segments inline) for display.
+
+7. **Summarize** (transcript view, beside Search/Copy): `meeting_summarize_submit`
+   reads the stored `<stem>.transcript.json` back from disk (segments are
+   never taken from the webview), re-validates them with the same strict
+   parser as transcript import, refuses an empty/no-speech transcript,
+   and spools a `summarize` job: `input.transcript.json` (the segments)
+   plus `job.json`, **manifest renamed into place last** (atomic — a
+   crash mid-spool never yields a half job). The UI polls every 2 s
+   (`meeting_summarize_poll`, same directory-presence check) and
+   auto-imports on done. `meeting_summarize_import` **claims the job by
+   atomically renaming `done/<job-id>` to `imported/<job-id>` first** —
+   two imports can never both run — then validates `result.json`
+   strictly (byte bound checked before parsing; see schema below),
+   stores `<stem>.summary.json` beside the untouched audio/transcript
+   (two-phase write), and returns the summary for display. On
+   validation failure the claim is rolled back to `done/` and the UI
+   shows the reason verbatim; the job is not silently consumed.
+   Queued-with-no-runner (hint after 10 s) and failed-with-reason states
+   are shown honestly, exactly like transcription.
 
 ### Crash recovery
 
@@ -131,6 +155,85 @@ unvalidated runner output.
 On `failed/`: the runner writes `error.txt` (plain text, first 500 chars
 shown in the UI) and moves the job to `failed/`.
 
+## Summarize job: `job.json` + input + `result.json` schemas
+
+`job.json` (`SummarizeJobManifest`, core/src/meeting.rs):
+
+```json
+{
+  "job_id": "sum-1727212800000-43",
+  "job_type": "summarize",
+  "meeting_id": "mtg-1727212790000-7",
+  "audio_file": "meeting-2026-09-25t05-00-00z.webm",
+  "transcript_file": "meeting-2026-09-25t05-00-00z.transcript.json",
+  "created_at": "2026-09-25T05:05:00Z",
+  "status": "queued"
+}
+```
+
+- `audio_file`/`transcript_file` are library-relative single filenames
+  (path-safe: no separators, no `..`); the transcript must be exactly
+  `<audio-stem>.transcript.json`, so a tampered manifest cannot point
+  the summary write at another recording or outside the library.
+
+`input.transcript.json` (the runner's input, written by the app):
+
+```json
+{
+  "schemaVersion": 1,
+  "meetingId": "mtg-1727212790000-7",
+  "audioFile": "meeting-2026-09-25t05-00-00z.webm",
+  "transcriptFile": "meeting-2026-09-25t05-00-00z.transcript.json",
+  "language": "en",
+  "durationSec": 12.5,
+  "segments": [
+    { "start": 0.0, "end": 4.2, "text": "Hello everyone" },
+    { "start": 4.2, "end": 12.5, "text": "Jason will send the quote Friday." }
+  ]
+}
+```
+
+The runner MUST write exactly this `result.json` shape before moving
+the job to `done/` (unknown fields are rejected):
+
+```json
+{
+  "job_id": "sum-1727212800000-43",
+  "summary": "The team reviewed the budget and agreed to ship Friday.",
+  "action_items": [
+    { "text": "Send the quote", "owner": "Jason", "due": "Friday" },
+    { "text": "Book the room" }
+  ],
+  "decisions": ["Ship Friday"],
+  "model": "qwen3-30b local"
+}
+```
+
+Field rules (enforced by `parse_summary_result`, core/src/meeting.rs):
+
+- The file is at most **4 MiB** — the byte bound is checked **before**
+  any JSON parsing.
+- `job_id` (required): MUST equal the job's id and match the job-id
+  pattern. `summary` (required, non-empty, ≤ 20,000 chars) and `model`
+  (required, non-empty, ≤ 200 chars — name the **local** model; an
+  unnamed summary is not rendered).
+- `action_items` (optional, default `[]`, ≤ 200): each `text`
+  non-empty ≤ 1,000 chars; `owner` (≤ 120) / `due` (≤ 64) optional —
+  omit them rather than sending blanks. Owner/due are
+  **model-extracted claims, not verified assignments**: the UI and the
+  copied text label them as such, and nothing auto-creates tasks or
+  writes to FORGE from them in this slice.
+- `decisions` (optional, default `[]`, ≤ 200): each non-empty
+  ≤ 1,000 chars. Empty lists are valid — a meeting may decide nothing.
+
+On validation failure the claim rolls back to `done/`, the UI shows
+the reason, and no `<stem>.summary.json` is written. On `failed/` the
+runner writes `error.txt` (first 500 chars shown) as with transcription.
+
+Stored summary document (`<stem>.summary.json`, written by the app):
+`{ schemaVersion, jobId, meetingId, audioFile, transcriptFile,
+summary: <the validated result.json>, importedAt }`.
+
 ## The runner: what Jason still needs (named gap)
 
 Until a runner exists, jobs wait honestly in `pending/` and the UI says
@@ -139,15 +242,20 @@ Until a runner exists, jobs wait honestly in `pending/` and the UI says
 (Koe Jr's lane — it hosts the RTX 5080 and the local AI stack) that:
 
 - watches `ai-spool/pending/` for new `<job-id>/` directories whose
-  `job.json` has `"job_type": "transcribe"` (ignore incomplete dirs
-  without `job.json`),
+  `job.json` has `"job_type": "transcribe"` or `"summarize"` (ignore
+  incomplete dirs without `job.json`),
 - moves each job to `processing/` (atomic rename = claim),
 - transcribes `input.<ext>` with local Whisper (`faster-whisper` on the
   RTX 5080 is the sane default; `language_hint: "auto"` means detect,
   otherwise pass the hint through as the model language),
+- for `summarize` jobs: reads `input.transcript.json` segments,
+  summarizes with a **local** model only (the iBUYPOWER local stack —
+  no cloud API, no transcript leaving the box), writes the summary
+  `result.json` in the schema above naming that model, then moves the
+  dir to `done/` (or `error.txt` + `failed/`),
 - writes `result.json` in the schema above, then moves the dir to `done/`
   (or writes `error.txt` and moves to `failed/`),
-- never modifies `input.<ext>` or `job.json`.
+- never modifies `input.<ext>`, `input.transcript.json`, or `job.json`.
 
 Security notes for whoever writes the runner:
 
@@ -155,15 +263,20 @@ Security notes for whoever writes the runner:
   secrets are stored in Capture or in this repo.
 - Treat `result.json` as untrusted input (it already is: the app validates
   every field before display).
-- Audio is Jason's own voice/meetings; keep it on the local box — no
-  cloud transcription without his explicit word.
+- Audio and transcripts are Jason's own voice/meetings; keep them on
+  the local box — no cloud transcription or cloud summarization
+  without his explicit word.
 
 ## What this slice does NOT do
 
 - No network calls from Capture itself.
 - No credentials invented, embedded, or requested.
-- No transcription inside Capture — the runner (local Whisper) is a
-  separate, named piece of work.
+- No transcription or summarization inside Capture — the runner
+  (local Whisper + local summary model) is a separate, named piece
+  of work. Until it handles `summarize` jobs, they wait honestly in
+  `pending/` and the UI says so.
+- No auto-created tasks and no FORGE writes from action items —
+  owner/due are model-extracted and labeled, nothing more (Slice 1).
 - No modification of the original audio, ever.
 - No silent failure: every state (queued with no runner, failed with the
   runner's error, done awaiting import) is shown in the UI with an explicit

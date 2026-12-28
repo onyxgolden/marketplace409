@@ -5038,6 +5038,16 @@ fn meeting_job_id(state: &State<AppState>) -> String {
     format!("tr-{millis}-{counter}")
 }
 
+fn meeting_summary_job_id(state: &State<AppState>) -> String {
+    let mut counter = state.id_counter.lock().unwrap();
+    *counter += 1;
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    format!("sum-{millis}-{counter}")
+}
+
 fn meeting_id(state: &State<AppState>) -> String {
     let mut counter = state.id_counter.lock().unwrap();
     *counter += 1;
@@ -5148,6 +5158,22 @@ struct MeetingImportDto {
     /// The validated segments, inline so the UI can render without a
     /// file-read round trip. The durable copy is `transcript_path`.
     segments: Vec<forge_capture_core::meeting::TranscriptSegment>,
+}
+
+#[derive(Debug, Serialize, Clone)]
+struct MeetingSummarySubmitDto {
+    #[serde(rename = "jobId")]
+    job_id: String,
+}
+
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct MeetingSummaryImportDto {
+    summary_path: String,
+    summary: String,
+    action_items: Vec<forge_capture_core::meeting::SummaryActionItem>,
+    decisions: Vec<String>,
+    model: String,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -5902,6 +5928,363 @@ fn meeting_import(jobId: String, _state: State<AppState>) -> Result<MeetingImpor
         duration_sec: result.duration_sec,
         segments: result.segments.clone(),
     })
+}
+
+/// Read a file with a hard byte bound enforced BEFORE parsing (and
+/// before allocating for the whole file): metadata length is checked
+/// first, then the read itself is capped at `max_bytes + 1` so a
+/// file that grows between stat and read still cannot exceed it.
+fn read_file_bounded(
+    path: &std::path::Path,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let len = std::fs::metadata(path)
+        .map_err(|e| format!("cannot read {label}: {e}"))?
+        .len();
+    if len > max_bytes as u64 {
+        return Err(format!(
+            "{label} is {len} bytes, over the {max_bytes} byte cap"
+        ));
+    }
+    let file = std::fs::File::open(path).map_err(|e| format!("cannot read {label}: {e}"))?;
+    let mut buf = Vec::new();
+    file.take(max_bytes as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("cannot read {label}: {e}"))?;
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "{label} is over the {max_bytes} byte cap"
+        ));
+    }
+    Ok(buf)
+}
+
+/// Queue a `summarize` job for an already-imported transcript. The
+/// segments come from the stored `<stem>.transcript.json` on disk —
+/// never from the webview — are re-validated with the same strict
+/// parser as transcript import, and are spooled as
+/// `input.transcript.json` with the manifest renamed into place
+/// LAST (atomic, so a crash mid-spool never yields a half job).
+/// Local only: the runner must use a local model; Capture itself
+/// sends nothing anywhere.
+#[tauri::command]
+#[allow(non_snake_case)]
+fn meeting_summarize_submit(
+    audioFile: String,
+    state: State<AppState>,
+) -> Result<MeetingSummarySubmitDto, String> {
+    let stem_hint = audioFile
+        .strip_suffix(".webm")
+        .or_else(|| audioFile.strip_suffix(".m4a"))
+        .unwrap_or(&audioFile);
+    let transcript_file = format!("{stem_hint}.transcript.json");
+    // Path-safe pair check (single component, matching stem) before
+    // either name is joined onto the captures directory.
+    // (Returned stem is already bound into transcript_file.)
+    forge_capture_core::meeting::summary_source_stem(&audioFile, &transcript_file)?;
+    let dir = captures_dir()?;
+    let transcript_path = dir.join(&transcript_file);
+    if !transcript_path.is_file() {
+        return Err(format!(
+            "no stored transcript for {audioFile} — transcribe the recording first"
+        ));
+    }
+    let doc_bytes = read_file_bounded(
+        &transcript_path,
+        forge_capture_core::meeting::MAX_SUMMARY_INPUT_BYTES,
+        "stored transcript",
+    )?;
+    let doc: serde_json::Value = serde_json::from_slice(&doc_bytes)
+        .map_err(|e| format!("stored transcript is not valid JSON: {e}"))?;
+    if doc.get("audioFile").and_then(|v| v.as_str()) != Some(audioFile.as_str()) {
+        return Err(format!(
+            "stored transcript {transcript_file} does not belong to {audioFile}"
+        ));
+    }
+    let meeting_id = doc
+        .get("meetingId")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "stored transcript is missing its meetingId".to_string())?;
+    let transcribe_job_id = doc
+        .get("jobId")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "stored transcript is missing its jobId".to_string())?;
+    let transcript_value = doc
+        .get("transcript")
+        .ok_or_else(|| "stored transcript is missing its transcript".to_string())?;
+    let transcript_bytes = serde_json::to_vec(transcript_value)
+        .map_err(|e| format!("cannot encode stored transcript: {e}"))?;
+    let transcript =
+        forge_capture_core::meeting::parse_transcript_result(transcribe_job_id, &transcript_bytes)?;
+    if transcript
+        .segments
+        .iter()
+        .all(|s| s.text.trim().is_empty())
+    {
+        return Err(
+            "nothing to summarize: the transcript has no speech segments".to_string(),
+        );
+    }
+    let input_doc = serde_json::json!({
+        "schemaVersion": 1,
+        "meetingId": meeting_id,
+        "audioFile": audioFile,
+        "transcriptFile": transcript_file,
+        "language": transcript.language,
+        "durationSec": transcript.duration_sec,
+        "segments": transcript.segments,
+    });
+    let input_json = serde_json::to_string_pretty(&input_doc)
+        .map_err(|e| format!("cannot encode summary input: {e}"))?;
+    let spool = ai_spool_dir()?;
+    // Idempotent enqueue: an in-flight (pending/processing) summarize
+    // job for this transcript is returned instead of spooling a twin.
+    // A done/failed/imported job does not block a fresh run — in
+    // particular, retrying after an import validation failure (claim
+    // rolled back to done/) must get a new job, not the bad result.
+    for sub in [ai_edit::SPOOL_PENDING, ai_edit::SPOOL_PROCESSING] {
+        if let Ok(entries) = std::fs::read_dir(spool.join(sub)) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !forge_capture_core::ai_edit::validate_job_id(&name) {
+                    continue;
+                }
+                let manifest = read_file_bounded(
+                    &entry.path().join(ai_edit::JOB_MANIFEST),
+                    64 * 1024,
+                    "summary job manifest",
+                )
+                .ok()
+                .and_then(|bytes| {
+                    serde_json::from_slice::<
+                        forge_capture_core::meeting::SummarizeJobManifest,
+                    >(&bytes)
+                    .ok()
+                });
+                if let Some(manifest) = manifest {
+                    if manifest.job_type
+                        == forge_capture_core::meeting::JOB_TYPE_SUMMARIZE
+                        && manifest.transcript_file == transcript_file
+                        && manifest.job_id == name
+                    {
+                        return Ok(MeetingSummarySubmitDto { job_id: name });
+                    }
+                }
+            }
+        }
+    }
+    let job_id = meeting_summary_job_id(&state);
+    debug_assert!(forge_capture_core::ai_edit::validate_job_id(&job_id));
+    let job_dir = spool
+        .join(forge_capture_core::ai_edit::SPOOL_PENDING)
+        .join(&job_id);
+    // Exclusive create: a job id collision fails instead of merging
+    // two jobs into one directory.
+    std::fs::create_dir(&job_dir).map_err(|e| format!("cannot spool summarize job: {e}"))?;
+    let spool_result = (|| -> Result<(), String> {
+        let input_temp = job_dir.join(format!(
+            "{}.{job_id}.part",
+            forge_capture_core::meeting::JOB_INPUT_TRANSCRIPT
+        ));
+        std::fs::write(&input_temp, input_json.as_bytes())
+            .map_err(|e| format!("cannot spool transcript segments: {e}"))?;
+        std::fs::rename(
+            &input_temp,
+            job_dir.join(forge_capture_core::meeting::JOB_INPUT_TRANSCRIPT),
+        )
+        .map_err(|e| format!("cannot finalize transcript segments: {e}"))?;
+        let manifest = forge_capture_core::meeting::SummarizeJobManifest::new(
+            &job_id,
+            meeting_id,
+            &audioFile,
+            &transcript_file,
+            &forge_capture_core::timestamp::now_utc_iso8601(),
+        );
+        let manifest_json = serde_json::to_string_pretty(&manifest)
+            .map_err(|e| format!("cannot encode summarize manifest: {e}"))?;
+        // Manifest last AND atomic: written to a `.part` name, then
+        // renamed to job.json. A job directory without job.json is
+        // ignored by the runner contract.
+        let manifest_temp = job_dir.join(format!(
+            "{}.{job_id}.part",
+            forge_capture_core::ai_edit::JOB_MANIFEST
+        ));
+        std::fs::write(&manifest_temp, manifest_json.as_bytes())
+            .map_err(|e| format!("cannot spool summarize manifest: {e}"))?;
+        std::fs::rename(
+            &manifest_temp,
+            job_dir.join(forge_capture_core::ai_edit::JOB_MANIFEST),
+        )
+        .map_err(|e| format!("cannot finalize summarize manifest: {e}"))?;
+        Ok(())
+    })();
+    if let Err(e) = spool_result {
+        // No half job left behind for the runner to trip over.
+        let _ = std::fs::remove_dir_all(&job_dir);
+        return Err(e);
+    }
+    Ok(MeetingSummarySubmitDto { job_id })
+}
+
+/// Poll a summarize job's status. Pure directory-presence check,
+/// mirroring `meeting_poll`.
+#[tauri::command]
+#[allow(non_snake_case)]
+fn meeting_summarize_poll(
+    jobId: String,
+    state: State<AppState>,
+) -> Result<MeetingPollDto, String> {
+    if !forge_capture_core::ai_edit::validate_job_id(&jobId) {
+        return Err("invalid summary job id".to_string());
+    }
+    let _ = state;
+    let spool = ai_spool_dir()?;
+    let presence = |sub: &str| spool.join(sub).join(&jobId).is_dir();
+    let status = ai_edit::status_from_presence(
+        presence(ai_edit::SPOOL_PENDING),
+        presence(ai_edit::SPOOL_PROCESSING),
+        presence(ai_edit::SPOOL_DONE),
+        presence(ai_edit::SPOOL_FAILED),
+        presence(ai_edit::SPOOL_IMPORTED),
+    )
+    .ok_or_else(|| format!("unknown summary job: {jobId}"))?;
+    let reason = if status == ai_edit::AiJobStatus::Failed {
+        let err_path = spool
+            .join(ai_edit::SPOOL_FAILED)
+            .join(&jobId)
+            .join(ai_edit::JOB_ERROR_TXT);
+        read_file_bounded(&err_path, 64 * 1024, "summary runner error")
+            .ok()
+            .map(|bytes| {
+                String::from_utf8_lossy(&bytes)
+                    .chars()
+                    .take(500)
+                    .collect::<String>()
+            })
+    } else {
+        None
+    };
+    Ok(MeetingPollDto {
+        job_id: jobId,
+        status: status.as_str().to_string(),
+        reason,
+    })
+}
+
+/// Validate + store a claimed summarize job (already renamed into
+/// `imported/` by `meeting_summarize_import`). Split out so the
+/// caller can roll the claim back to `done/` on any failure here.
+fn import_claimed_summary(
+    claimed_dir: &std::path::Path,
+    job_id: &str,
+) -> Result<MeetingSummaryImportDto, String> {
+    let result_bytes = read_file_bounded(
+        &claimed_dir.join(forge_capture_core::meeting::JOB_RESULT_JSON),
+        forge_capture_core::meeting::MAX_SUMMARY_RESULT_BYTES,
+        "summary result",
+    )?;
+    // The summary comes from an external runner: byte bound first
+    // (read_file_bounded + parse), then strict field validation.
+    let result = forge_capture_core::meeting::parse_summary_result(job_id, &result_bytes)?;
+    let manifest_bytes = read_file_bounded(
+        &claimed_dir.join(ai_edit::JOB_MANIFEST),
+        64 * 1024,
+        "summary job manifest",
+    )?;
+    let manifest: forge_capture_core::meeting::SummarizeJobManifest =
+        serde_json::from_slice(&manifest_bytes)
+            .map_err(|_| "summary job manifest is missing or corrupt".to_string())?;
+    if manifest.job_type != forge_capture_core::meeting::JOB_TYPE_SUMMARIZE {
+        return Err(format!(
+            "job {job_id} is not a summarize job (job_type={})",
+            manifest.job_type
+        ));
+    }
+    if manifest.job_id != job_id {
+        return Err(format!(
+            "summary manifest job_id mismatch: expected {job_id}, got {}",
+            manifest.job_id
+        ));
+    }
+    // Path-safe pair check: the summary lands beside exactly the
+    // recording the manifest names, nowhere else.
+    let stem = forge_capture_core::meeting::summary_source_stem(
+        &manifest.audio_file,
+        &manifest.transcript_file,
+    )?;
+    let dir = captures_dir()?;
+    let summary_name = format!("{stem}.summary.json");
+    let summary_path = dir.join(&summary_name);
+    let doc = serde_json::json!({
+        "schemaVersion": 1,
+        "jobId": job_id,
+        "meetingId": manifest.meeting_id,
+        "audioFile": manifest.audio_file,
+        "transcriptFile": manifest.transcript_file,
+        "summary": result,
+        "importedAt": forge_capture_core::timestamp::now_utc_iso8601(),
+    });
+    let doc_json =
+        serde_json::to_string_pretty(&doc).map_err(|e| format!("cannot encode summary: {e}"))?;
+    // Two-phase write: the summary is never half-visible.
+    let temp_path = dir.join(format!("{summary_name}.{job_id}.part"));
+    std::fs::write(&temp_path, doc_json.as_bytes())
+        .map_err(|e| format!("cannot write summary temp file: {e}"))?;
+    if let Err(e) = std::fs::rename(&temp_path, &summary_path) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(format!("cannot finalize summary: {e}"));
+    }
+    Ok(MeetingSummaryImportDto {
+        summary_path: summary_path.to_string_lossy().into_owned(),
+        summary: result.summary.clone(),
+        action_items: result.action_items.clone(),
+        decisions: result.decisions.clone(),
+        model: result.model.clone(),
+    })
+}
+
+/// Import a finished summary: claim the job by atomically renaming
+/// `done/<job-id>` to `imported/<job-id>` FIRST (so two imports can
+/// never both run — the loser finds no `done/` directory), then
+/// validate + store `<audio-stem>.summary.json`. On validation
+/// failure the claim is rolled back to `done/` so the reason stays
+/// visible and the job is not silently consumed.
+#[tauri::command]
+#[allow(non_snake_case)]
+fn meeting_summarize_import(
+    jobId: String,
+    _state: State<AppState>,
+) -> Result<MeetingSummaryImportDto, String> {
+    if !forge_capture_core::ai_edit::validate_job_id(&jobId) {
+        return Err("invalid summary job id".to_string());
+    }
+    let spool = ai_spool_dir()?;
+    let done_dir = spool.join(ai_edit::SPOOL_DONE).join(&jobId);
+    let claimed_dir = spool.join(ai_edit::SPOOL_IMPORTED).join(&jobId);
+    if let Err(e) = std::fs::rename(&done_dir, &claimed_dir) {
+        if claimed_dir.is_dir() && !done_dir.is_dir() {
+            return Err(format!(
+                "summary job {jobId} was already imported or is being imported"
+            ));
+        }
+        return Err(format!(
+            "summary job {jobId} has no finished result to import ({e})"
+        ));
+    }
+    match import_claimed_summary(&claimed_dir, &jobId) {
+        Ok(dto) => Ok(dto),
+        Err(e) => {
+            if let Err(rollback) = std::fs::rename(&claimed_dir, &done_dir) {
+                return Err(format!(
+                    "{e} — and the job could not be moved back to done/ ({rollback}); \
+                     it remains claimed in imported/{jobId}"
+                ));
+            }
+            Err(e)
+        }
+    }
 }
 
 /// Narration root path for the UI (status line + diagnostics).
@@ -7280,6 +7663,9 @@ fn main() {
             meeting_upload_finish,
             meeting_poll,
             meeting_import,
+            meeting_summarize_submit,
+            meeting_summarize_poll,
+            meeting_summarize_import,
             meeting_recover,
             narration_root_path,
             narration_list_presenters,
@@ -7551,6 +7937,44 @@ mod dto_ipc_tests {
         assert!(meeting_audio_extension("video/webm").is_err());
         assert!(meeting_audio_extension("audio/webm-evil").is_err());
         assert!(meeting_audio_extension("").is_err());
+    }
+
+    #[test]
+    fn meeting_summary_dtos_match_ui_payloads() {
+        // ui/meeting-core.js summarize(): invoke("meeting_summarize_submit",
+        //   { audioFile }) -> { jobId }; poll mirrors meeting_poll;
+        // import -> { summaryPath, summary, actionItems, decisions, model }
+        // with owner/due omitted (not null) when the model extracted none.
+        let submit = serde_json::to_value(MeetingSummarySubmitDto {
+            job_id: "sum-1-2".to_string(),
+        })
+        .unwrap();
+        assert_eq!(submit["jobId"], "sum-1-2");
+        let import = serde_json::to_value(MeetingSummaryImportDto {
+            summary_path: "/lib/meeting-x.summary.json".to_string(),
+            summary: "Budget reviewed.".to_string(),
+            action_items: vec![
+                forge_capture_core::meeting::SummaryActionItem {
+                    text: "Send the quote".to_string(),
+                    owner: Some("Jason".to_string()),
+                    due: None,
+                },
+                forge_capture_core::meeting::SummaryActionItem {
+                    text: "Book the room".to_string(),
+                    owner: None,
+                    due: None,
+                },
+            ],
+            decisions: vec!["Ship Friday".to_string()],
+            model: "qwen3-30b local".to_string(),
+        })
+        .unwrap();
+        assert_eq!(import["summaryPath"], "/lib/meeting-x.summary.json");
+        assert_eq!(import["actionItems"][0]["owner"], "Jason");
+        assert!(import["actionItems"][0].get("due").is_none());
+        assert!(import["actionItems"][1].get("owner").is_none());
+        assert_eq!(import["decisions"][0], "Ship Friday");
+        assert_eq!(import["model"], "qwen3-30b local");
     }
 
     #[test]

@@ -680,6 +680,53 @@ export function searchSegments(segments, query) {
   return out;
 }
 
+/// Assemble the summary's plain text for copy-to-clipboard. Owner/due
+/// are labeled model-extracted here too, so a pasted summary never
+/// presents them as verified assignments. Mirror of core/src/meeting.rs
+/// `summary_text` — keep them in lockstep.
+export function summaryText(summary) {
+  if (!summary) return "";
+  let out = `Summary (local model: ${String(summary.model || "").trim()})\n${String(summary.summary || "").trim()}`;
+  const decisions = summary.decisions || [];
+  if (decisions.length > 0) {
+    out += "\n\nDecisions:";
+    for (const decision of decisions) out += `\n- ${String(decision).trim()}`;
+  }
+  const items = summary.actionItems || [];
+  if (items.length > 0) {
+    out += "\n\nAction items (owner/due model-extracted, not verified):";
+    for (const item of items) {
+      out += `\n- ${String(item.text || "").trim()}`;
+      const extras = [];
+      if (item.owner) extras.push(`owner: ${String(item.owner).trim()}`);
+      if (item.due) extras.push(`due: ${String(item.due).trim()}`);
+      if (extras.length > 0) out += ` (${extras.join("; ")})`;
+    }
+  }
+  return out;
+}
+
+/// Normalize a `meeting_summarize_import` response into the shape the
+/// UI renders. The backend already validated the runner result
+/// strictly (core/src/meeting.rs `parse_summary_result`); this only
+/// pins defaults so rendering never trips on a missing list.
+export function normalizeSummaryResult(res) {
+  const r = res || {};
+  return {
+    summary: typeof r.summary === "string" ? r.summary : "",
+    actionItems: Array.isArray(r.actionItems)
+      ? r.actionItems.map((item) => ({
+          text: String((item && item.text) || ""),
+          owner: item && item.owner ? String(item.owner) : null,
+          due: item && item.due ? String(item.due) : null,
+        }))
+      : [],
+    decisions: Array.isArray(r.decisions) ? r.decisions.map((d) => String(d)) : [],
+    model: typeof r.model === "string" ? r.model : "",
+    summaryPath: r.summaryPath || null,
+  };
+}
+
 /// Mirror of core/src/meeting.rs `validate_language_hint`.
 export function validateLanguageHint(hint) {
   if (hint === "auto") return { ok: true };
@@ -753,6 +800,7 @@ export class MeetingSession {
     // must never be revived by that. dispose() is the only thing that
     // ever sets this true.
     this.disposed = false;
+    this.summaryPollTimer = null;
     this.reset();
   }
 
@@ -765,6 +813,16 @@ export class MeetingSession {
     this.audioPath = null;
     this.reason = null;
     this.transcript = null; // { segments, durationSec, transcriptPath }
+    // Summary sub-state (Slice 1): independent of the recording state
+    // machine above — a summary job queues/polls/imports while the
+    // session itself stays "imported" with its transcript on screen.
+    this.summary = null; // normalizeSummaryResult() shape
+    this.summaryState = "idle"; // idle|queued|processing|importing|imported|failed
+    this.summaryJobId = null;
+    this.summaryReason = null;
+    this.summarySubmittedAt = 0;
+    this.summaryRunnerHint = false;
+    this.stopSummaryPolling();
     this.devices = [];
     this.deviceId = ""; // "" = system default
     this.deviceLabel = "";
@@ -835,6 +893,8 @@ export class MeetingSession {
       elapsedMs: this.startedAt ? Date.now() - this.startedAt : 0,
       receivedBytes: this.receivedBytes,
       runnerHint: this.runnerHint,
+      summaryState: this.summaryState,
+      summaryText: this.summaryStatusText(),
       ...extra,
     });
   }
@@ -905,6 +965,12 @@ export class MeetingSession {
   }
 
   async startRecording({ deviceId = "", languageHint = "auto", expectedIdentity = null } = {}) {
+    // #884 advisory: a disposed session is permanently dead — refuse
+    // BEFORE reset()/state checks, so reuse after dispose() can never
+    // revive it into acquiring the microphone again. (The in-flight
+    // fences below cover dispose() landing mid-attempt; this covers
+    // dispose() having already landed before the attempt starts.)
+    if (this.disposed) throw new Error("cannot record: session disposed");
     if (this.state !== "idle" && this.state !== "cancelled" && this.state !== "failed") {
       throw new Error(`cannot record from state ${this.state}`);
     }
@@ -1245,6 +1311,7 @@ export class MeetingSession {
    * recording and go straight to polling.
    */
   adoptJob(jobId, fileName) {
+    if (this.disposed) throw new Error("cannot adopt a job: session disposed");
     if (this.state !== "idle") throw new Error(`cannot adopt a job from state ${this.state}`);
     this.reset();
     this.jobId = jobId;
@@ -1326,6 +1393,166 @@ export class MeetingSession {
     return this.transcript;
   }
 
+  // --- summary (Slice 1) -----------------------------------------------------
+  // A `summarize` job on the same local spool as transcription: the
+  // backend spools the stored transcript's segments, an external
+  // runner summarizes with a LOCAL model, and the validated result
+  // imports as `<stem>.summary.json`. No cloud, no auto-created
+  // tasks — action-item owner/due stay labeled model-extracted.
+
+  summaryStatusText() {
+    switch (this.summaryState) {
+      case "queued":
+        return this.summaryRunnerHint
+          ? "Still queued — no local summary runner has picked up the job yet. See Help → Meeting mode for the runner setup."
+          : "Queued — waiting for the local summary runner…";
+      case "processing":
+        return this.summaryRunnerHint
+          ? "Still summarizing — the local runner is taking a while. See Help → Meeting mode for the runner setup."
+          : "Summarizing locally…";
+      case "importing":
+        return "Importing the summary…";
+      case "imported":
+        return "Summary ready.";
+      case "failed":
+        return `Summary failed: ${this.summaryReason || "unknown error"}`;
+      default:
+        return "";
+    }
+  }
+
+  emitSummary() {
+    this.emit({ kind: "summary" });
+  }
+
+  /**
+   * Enqueue a summarize job for this session's imported transcript.
+   * The backend reads the segments from the stored transcript file
+   * (keyed by audio file name), never from the webview.
+   */
+  async summarize() {
+    if (this.disposed) throw new Error("cannot summarize: session disposed");
+    if (!this.transcript || !this.fileName) {
+      throw new Error("no transcript to summarize yet");
+    }
+    if (!this.transcript.segments || this.transcript.segments.length === 0) {
+      throw new Error("nothing to summarize: the transcript has no speech segments");
+    }
+    if (["queued", "processing", "importing"].includes(this.summaryState)) {
+      throw new Error("a summary job is already in progress");
+    }
+    this.summaryState = "queued";
+    this.summaryReason = null;
+    this.summaryRunnerHint = false;
+    this.emitSummary();
+    try {
+      const res = await this.invoke("meeting_summarize_submit", {
+        audioFile: this.fileName,
+      });
+      if (!res || !res.jobId) throw new Error("backend returned no summary job id");
+      if (this.disposed) return null;
+      this.summaryJobId = res.jobId;
+      this.summarySubmittedAt = Date.now();
+      this.emitSummary();
+      this.startSummaryPolling();
+      return res.jobId;
+    } catch (err) {
+      if (this.disposed) return null;
+      this.summaryState = "failed";
+      this.summaryReason = String((err && err.message) || err);
+      this.emitSummary();
+      throw err;
+    }
+  }
+
+  startSummaryPolling() {
+    this.stopSummaryPolling();
+    const timer = setInterval(() => {
+      this.pollSummaryOnce().catch(() => {
+        /* pollSummaryOnce reports failures through onEvent itself */
+      });
+    }, MEETING_POLL_MS);
+    this.summaryPollTimer = timer;
+  }
+
+  stopSummaryPolling() {
+    if (this.summaryPollTimer !== null && this.summaryPollTimer !== undefined) {
+      clearInterval(this.summaryPollTimer);
+      this.summaryPollTimer = null;
+    }
+  }
+
+  /** Single summary poll round; returns the new summary state. */
+  async pollSummaryOnce(now = Date.now()) {
+    if (!["queued", "processing"].includes(this.summaryState) || !this.summaryJobId) {
+      return this.summaryState;
+    }
+    let res;
+    try {
+      res = await this.invoke("meeting_summarize_poll", { jobId: this.summaryJobId });
+    } catch (err) {
+      this.stopSummaryPolling();
+      this.summaryState = "failed";
+      this.summaryReason = String((err && err.message) || err);
+      this.emitSummary();
+      return this.summaryState;
+    }
+    if (this.disposed) return this.summaryState;
+    const status = res && res.status;
+    if (status === "done") {
+      this.stopSummaryPolling();
+      await this.importSummary();
+    } else if (status === "failed") {
+      this.stopSummaryPolling();
+      this.summaryState = "failed";
+      this.summaryReason =
+        (res && res.reason) || "the local summary runner reported a failure";
+      this.emitSummary();
+    } else if (status === "imported") {
+      // Claimed by another importer (or a crash mid-import): this
+      // session will never receive the summary, so say so instead
+      // of polling forever. Summarize can be run again.
+      this.stopSummaryPolling();
+      this.summaryState = "failed";
+      this.summaryReason =
+        "the summary job was already imported elsewhere — run Summarize again";
+      this.emitSummary();
+    } else if (status === "queued" || status === "processing") {
+      this.summaryState = status;
+      this.summaryRunnerHint = now - this.summarySubmittedAt > MEETING_RUNNER_HINT_MS;
+      this.emitSummary();
+    }
+    // Unknown status strings are ignored, same as transcript polling.
+    return this.summaryState;
+  }
+
+  /** Import the finished summary. The backend claims the job
+   * atomically and refuses a second import. */
+  async importSummary() {
+    this.summaryState = "importing";
+    this.emitSummary();
+    try {
+      const res = await this.invoke("meeting_summarize_import", {
+        jobId: this.summaryJobId,
+      });
+      if (this.disposed) return null;
+      this.summary = normalizeSummaryResult(res);
+      this.summaryState = "imported";
+      this.summaryReason = null;
+      this.emitSummary();
+      return this.summary;
+    } catch (err) {
+      if (this.disposed) return null;
+      // Honest failure: the backend rolled the claim back to done/
+      // (validation) or named where the job sits; the reason shows
+      // verbatim and Summarize can be run again.
+      this.summaryState = "failed";
+      this.summaryReason = String((err && err.message) || err);
+      this.emitSummary();
+      return null;
+    }
+  }
+
   cancel() {
     if (!this.active) return;
     if (this.state === "recording" || this.state === "starting" || this.state === "stopping") {
@@ -1362,6 +1589,7 @@ export class MeetingSession {
     // method therefore could not have stopped itself.
     this.disposed = true;
     this.stopPolling();
+    this.stopSummaryPolling();
     this.stopMeter();
     try {
       this.stopRecorder();
