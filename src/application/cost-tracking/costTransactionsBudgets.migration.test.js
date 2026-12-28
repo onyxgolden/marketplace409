@@ -184,7 +184,10 @@ describe("cost transactions + budgets migration", () => {
 
   it60("revision trigger records insert and update with old/new, actor, reason", async () => {
     await asUser(OWNER_A, insertBudget(OWNER_A, "b1", { amount: 1000, reason: "Original budget" }));
-    await asUser(OWNER_A, `update cost_budget_lines
+    // The co-owner makes the edit, so the co-owner is the revision actor.
+    // (20261228140000 derives the actor from auth.uid(), not updated_by;
+    // spoofed-column cases live in costIntegrity897.migration.test.js.)
+    await asUser(CO_OWNER, `update cost_budget_lines
       set budget_amount = 1250, revision_reason = 'Scope added', updated_by = '${CO_OWNER}'
       where id = 'b1'`);
     const { rows } = await asUser(OWNER_A,
