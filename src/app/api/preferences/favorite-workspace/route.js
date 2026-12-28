@@ -5,7 +5,23 @@ import { WORKSPACES } from "@/lib/workspaces";
 // Derived from the registry so a new workspace tile can be favorited the
 // day it ships (the old hardcoded list silently rejected newer tiles).
 // "health" is a dashboard tile, not a workspace, so it stays explicit.
+// NOTE: the database CHECK must allow the same set -- a registry addition
+// needs a widening migration (see 20261228130000_widen_favorite_workspace_check.sql).
+// Until that migration is applied the database rejects newer ids; PATCH
+// below turns that check-violation into a plain-words refusal, not a 500.
 const VALID_WORKSPACE_IDS = new Set([...WORKSPACES.map((workspace) => workspace.id), "health"]);
+
+const FAVORITE_CHECK_CONSTRAINT = "user_workspace_preferences_favorite_workspace_id_check";
+
+// Postgres check_violation (23514) on the favorite CHECK means the widening
+// migration has not been applied to this database yet -- the id is valid in
+// the registry, the schema just does not know it yet. PostgREST surfaces the
+// SQLSTATE as error.code and names the constraint in message/details.
+function isUnappliedFavoriteCheck(error) {
+  if (!error) return false;
+  const text = `${error.message || ""} ${error.details || ""}`;
+  return error.code === "23514" && text.includes(FAVORITE_CHECK_CONSTRAINT);
+}
 
 async function requireUser(supabase) {
   const { data: { user }, error } = await supabase.auth.getUser();
@@ -43,6 +59,15 @@ export async function PATCH(request) {
   const { error } = await supabase
     .from("user_workspace_preferences")
     .upsert({ user_id: authed.user.id, favorite_workspace_id: favoriteWorkspaceId, updated_at: new Date().toISOString() }, { onConflict: "user_id" });
+  if (isUnappliedFavoriteCheck(error)) {
+    return NextResponse.json(
+      {
+        error: "That favorite can't be saved yet -- the database update for the newer workspaces hasn't been applied. Your current favorite is unchanged.",
+        code: "favorite_workspace_not_yet_supported",
+      },
+      { status: 409 },
+    );
+  }
   if (error) return NextResponse.json({ error: "Unable to save your favorite workspace." }, { status: 500 });
 
   return NextResponse.json({ success: true, favoriteWorkspaceId });
