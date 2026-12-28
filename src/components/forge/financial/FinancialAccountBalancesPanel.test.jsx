@@ -29,6 +29,20 @@ function expandGroup(container, key) {
   return group;
 }
 
+function clickButton(scope, text) {
+  const button = Array.from(scope.querySelectorAll("button")).find((candidate) => candidate.textContent === text);
+  expect(button).toBeTruthy();
+  act(() => { button.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
+  return button;
+}
+function setInputValue(input, value) {
+  const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
+  act(() => {
+    setter.call(input, value);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+}
+
 const EMPTY = { accountBalances: { success: true, accounts: [] }, assets: { success: true, assets: [] }, investmentAccounts: { success: true, accounts: [] } };
 
 // Routes each fetch() call to the matching fixture by URL, independent of call order, so a test
@@ -985,5 +999,83 @@ describe("FinancialAccountBalancesPanel -- position-aware dedup", () => {
     expect(cancelButton).toBeTruthy();
     act(() => { cancelButton.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
     expect(row.querySelector("form")).toBeNull();
+  });
+
+  it("cancel discards an asset edit: reopening shows the persisted value/date and no stale error (#929 fix-forward)", async () => {
+    stubFetch({
+      assets: {
+        success: true,
+        assets: [{
+          id: "asset-1", name: "2015 Toyota Tacoma", assetClass: "vehicle", ownershipScope: "personal",
+          latestValuation: { amountCents: 1800000, effectiveDate: "2026-08-01" },
+        }],
+      },
+    });
+    mounted = mount(<FinancialAccountBalancesPanel />);
+    await flush();
+    expandGroup(mounted.container, "assets");
+    const row = mounted.container.querySelector('[data-account-balance-row="asset-1"]');
+
+    clickButton(row, "Edit");
+    setInputValue(row.querySelector('input[type="number"]'), "-5");
+    setInputValue(row.querySelector('input[type="date"]'), "2026-12-01");
+    await act(async () => { row.querySelector("form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); await flush(); });
+    expect(row.querySelector('[role="alert"]')).not.toBeNull();
+
+    clickButton(row, "Cancel");
+    expect(row.querySelector("form")).toBeNull();
+    clickButton(row, "Edit");
+    // The canceled -5 / 2026-12-01 must not still be sitting in the form ready
+    // to be saved as a valuation by accident.
+    expect(row.querySelector('input[type="number"]').value).toBe("18000");
+    expect(row.querySelector('input[type="date"]').value).toBe("2026-08-01");
+    expect(row.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it("cancel discards a balance edit: reopening shows the persisted balance/date (#929 fix-forward)", async () => {
+    stubFetch({
+      accountBalances: {
+        success: true,
+        accounts: [{
+          id: "acct-1", name: "Manual Checking", type: "depository", kind: "asset",
+          latestBalance: { currentBalanceCents: 100000, asOf: "2026-08-01", provider: "manual", editable: true },
+        }],
+      },
+    });
+    mounted = mount(<FinancialAccountBalancesPanel />);
+    await flush();
+    expandGroup(mounted.container, "banking");
+    const row = mounted.container.querySelector('[data-account-balance-row="acct-1"]');
+
+    clickButton(row, "Edit");
+    setInputValue(row.querySelector('input[type="number"]'), "777");
+    setInputValue(row.querySelector('input[type="date"]'), "2026-12-01");
+    clickButton(row, "Cancel");
+    clickButton(row, "Edit");
+    expect(row.querySelector('input[type="number"]').value).toBe("1000");
+    expect(row.querySelector('input[type="date"]').value).toBe("2026-08-01");
+  });
+
+  it("Cancel cannot dismiss an asset edit while its save is still pending (#929 fix-forward)", async () => {
+    const fetchMock = vi.fn(async (url, init) => {
+      if (url === "/api/financial/assets" && init?.method === "PATCH") return new Promise(() => {});
+      if (url === "/api/financial/account-balances") return { ok: true, json: async () => ({ success: true, accounts: [] }) };
+      if (url === "/api/financial/assets") return { ok: true, json: async () => ({ success: true, assets: [{ id: "asset-1", name: "2015 Toyota Tacoma", assetClass: "vehicle", ownershipScope: "personal", latestValuation: { amountCents: 1800000, effectiveDate: "2026-08-01" } }] }) };
+      if (url === "/api/financial/investment-accounts") return { ok: true, json: async () => ({ success: true, accounts: [] }) };
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    mounted = mount(<FinancialAccountBalancesPanel />);
+    await flush();
+    expandGroup(mounted.container, "assets");
+    const row = mounted.container.querySelector('[data-account-balance-row="asset-1"]');
+
+    clickButton(row, "Edit");
+    await act(async () => { row.querySelector("form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); await flush(); });
+    const cancelButton = Array.from(row.querySelectorAll("button")).find((button) => button.textContent === "Cancel");
+    expect(cancelButton.disabled).toBe(true);
+    act(() => { cancelButton.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
+    // Still editing: a cancel mid-save must not imply the valuation was discarded.
+    expect(row.querySelector("form")).not.toBeNull();
   });
 });

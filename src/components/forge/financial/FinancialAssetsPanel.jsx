@@ -39,16 +39,22 @@ export default function FinancialAssetsPanel() {
   const properties = data?.properties ?? [];
   const [showForm, setShowForm] = useState(false);
   const formRef = useRef(null);
-  // The form renders at the top of the panel, far above the asset rows on a
-  // phone: tapping Edit down the list opened it off-screen and read as a dead
-  // button (Jason, Dec 27). Bring it into view whenever it opens.
-  useEffect(() => {
-    if (showForm) formRef.current?.scrollIntoView?.({ behavior: "smooth", block: "start" });
-  }, [showForm]);
   const [editingAssetId, setEditingAssetId] = useState(null);
   const [form, setForm] = useState(emptyForm);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
+  // Bumped on every explicit Add/Edit click so the scroll effect below fires
+  // even when the form is already open and only the selected row changes
+  // (or the same row is tapped again) -- showForm alone does not change then,
+  // and the tap read as inert below the fold (#929 fix-forward).
+  const [formOpenCount, setFormOpenCount] = useState(0);
+  // The form renders at the top of the panel, far above the asset rows on a
+  // phone: tapping Edit down the list opened it off-screen and read as a dead
+  // button (Jason, Dec 27). Bring it into view whenever it opens or the
+  // editing identity changes.
+  useEffect(() => {
+    if (showForm) formRef.current?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+  }, [showForm, editingAssetId, formOpenCount]);
 
   const totals = useMemo(() => {
     const rows = assets || [];
@@ -74,12 +80,26 @@ export default function FinancialAssetsPanel() {
   }
 
   function beginCreate() {
+    if (saving) return;
     setEditingAssetId(null);
     setForm(emptyForm());
+    setError("");
+    setFormOpenCount((count) => count + 1);
     setShowForm(true);
   }
 
+  // Cancel discards: clear the form and any save error so canceled values
+  // cannot reappear on reopen, and never dismiss mid-save (#929 fix-forward).
+  function cancelForm() {
+    if (saving) return;
+    setShowForm(false);
+    setEditingAssetId(null);
+    setForm(emptyForm());
+    setError("");
+  }
+
   function beginEdit(asset) {
+    if (saving) return;
     setEditingAssetId(asset.id);
     setForm({
       name: asset.name,
@@ -92,6 +112,8 @@ export default function FinancialAssetsPanel() {
       linkedPropertyId: asset.linkedPropertyId || "",
       notes: asset.notes || "",
     });
+    setError("");
+    setFormOpenCount((count) => count + 1);
     setShowForm(true);
   }
 
@@ -126,7 +148,7 @@ export default function FinancialAssetsPanel() {
       <div className="rounded-3xl border border-slate-700 bg-[linear-gradient(135deg,#111b31_0%,#0b1325_55%,#17233c_100%)] p-6 text-white shadow-xl">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div><p className="text-xs font-black uppercase tracking-[0.22em] text-cyan-400">FORGE Assets</p><h2 className="mt-2 text-3xl font-black">Net worth building blocks</h2><p className="mt-2 max-w-2xl text-sm text-slate-300">Track property, vehicles, equipment, trailers, collectibles, and crypto separately from income and expenses.</p></div>
-          <button type="button" onClick={beginCreate} className={`inline-flex items-center gap-2 rounded-full px-5 py-2 text-sm font-black ${goldControlClassName}`}><Plus size={17} /> Add asset</button>
+          <button type="button" onClick={beginCreate} disabled={saving} className={`inline-flex items-center gap-2 rounded-full px-5 py-2 text-sm font-black disabled:opacity-60 ${goldControlClassName}`}><Plus size={17} /> Add asset</button>
         </div>
         {isRefreshing ? <p role="status" className="mt-4 text-xs font-bold text-slate-400">Updating…</p> : null}
         {loadError ? <p role="status" className="mt-4 text-xs font-bold text-slate-400">Could not refresh — showing the last saved assets.</p> : null}
@@ -146,7 +168,7 @@ export default function FinancialAssetsPanel() {
         <label className="text-sm font-bold">Purchase date (optional)<input type="date" value={form.purchaseDate} onChange={(e) => setForm({ ...form, purchaseDate: e.target.value })} className="mt-1 w-full rounded-xl border px-3 py-2 dark:bg-slate-800" /></label>
         <label className="text-sm font-bold md:col-span-2">Linked rental property (optional)<select value={form.linkedPropertyId} onChange={(e) => setForm({ ...form, linkedPropertyId: e.target.value })} className="mt-1 w-full rounded-xl border px-3 py-2 dark:bg-slate-800"><option value="">Portfolio-wide / not property-specific</option>{properties.map((property) => <option key={property.id} value={property.id}>{property.label}</option>)}</select></label>
         <label className="text-sm font-bold md:col-span-2">Notes<textarea value={form.notes} onChange={(e) => setForm({ ...form, notes: e.target.value })} className="mt-1 min-h-20 w-full rounded-xl border px-3 py-2 dark:bg-slate-800" /></label>
-        <div className="md:col-span-2 flex gap-3"><button disabled={saving} className={`rounded-full px-5 py-2 text-sm font-black ${goldControlClassName}`}>{saving ? "Saving…" : editingAssetId ? "Save new valuation" : "Save asset"}</button><button type="button" onClick={() => { setShowForm(false); setEditingAssetId(null); }} className="rounded-full bg-slate-100 px-5 py-2 text-sm font-black dark:bg-slate-800">Cancel</button></div>
+        <div className="md:col-span-2 flex gap-3"><button disabled={saving} className={`rounded-full px-5 py-2 text-sm font-black ${goldControlClassName}`}>{saving ? "Saving…" : editingAssetId ? "Save new valuation" : "Save asset"}</button><button type="button" onClick={cancelForm} disabled={saving} className="rounded-full bg-slate-100 px-5 py-2 text-sm font-black disabled:opacity-60 dark:bg-slate-800">Cancel</button></div>
       </form>}
 
       {error && <p role="alert" className="rounded-2xl bg-rose-50 p-4 font-bold text-rose-800 dark:bg-rose-950/30 dark:text-rose-300">{error}</p>}
@@ -158,7 +180,7 @@ export default function FinancialAssetsPanel() {
           onAction={beginCreate}
         />
       ) : null}
-      <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">{grouped.map((group) => <section key={group.key} className="rounded-3xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-700 dark:bg-slate-900"><div className="flex items-center gap-3"><span className="rounded-xl bg-slate-100 p-2 dark:bg-slate-800"><group.icon size={20} /></span><h3 className="text-lg font-black">{group.label}</h3><span className="ml-auto text-sm font-black text-slate-500">{money.format(group.assets.reduce((sum, asset) => sum + Number(asset.latestValuation?.amountCents || 0), 0) / 100)}</span></div><div className="mt-4 divide-y divide-slate-200 dark:divide-slate-700">{group.assets.map((asset) => { const property = properties.find((item) => item.id === asset.linkedPropertyId); return <div key={asset.id} className="flex items-center justify-between gap-4 py-3"><div><p className="font-black">{asset.name}</p><p className="text-xs font-bold uppercase tracking-wide text-slate-500">{asset.ownershipScope} · {asset.latestValuation?.source || "no valuation"}{property ? ` · ${property.label}` : ""}</p></div><div className="flex items-center gap-3"><div className="text-right"><p className="font-black tabular-nums">{money.format(Number(asset.latestValuation?.amountCents || 0) / 100)}</p><p className="text-xs text-slate-500">as of {asset.latestValuation?.effectiveDate || "—"}</p></div><button type="button" onClick={() => beginEdit(asset)} aria-label={`Edit ${asset.name}`} className="min-h-[44px] min-w-[44px] rounded-xl bg-slate-100 p-2 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 lg:min-h-0 lg:min-w-0"><Pencil size={16} /></button><button type="button" onClick={() => retire(asset).catch((thrown) => setError(thrown.message))} aria-label={`Retire ${asset.name}`} className="min-h-[44px] min-w-[44px] rounded-xl bg-rose-50 p-2 text-rose-700 hover:bg-rose-100 dark:bg-rose-950/30 dark:text-rose-300 lg:min-h-0 lg:min-w-0"><Trash2 size={16} /></button></div></div>; })}</div></section>)}</div>
+      <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">{grouped.map((group) => <section key={group.key} className="rounded-3xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-700 dark:bg-slate-900"><div className="flex items-center gap-3"><span className="rounded-xl bg-slate-100 p-2 dark:bg-slate-800"><group.icon size={20} /></span><h3 className="text-lg font-black">{group.label}</h3><span className="ml-auto text-sm font-black text-slate-500">{money.format(group.assets.reduce((sum, asset) => sum + Number(asset.latestValuation?.amountCents || 0), 0) / 100)}</span></div><div className="mt-4 divide-y divide-slate-200 dark:divide-slate-700">{group.assets.map((asset) => { const property = properties.find((item) => item.id === asset.linkedPropertyId); return <div key={asset.id} className="flex items-center justify-between gap-4 py-3"><div><p className="font-black">{asset.name}</p><p className="text-xs font-bold uppercase tracking-wide text-slate-500">{asset.ownershipScope} · {asset.latestValuation?.source || "no valuation"}{property ? ` · ${property.label}` : ""}</p></div><div className="flex items-center gap-3"><div className="text-right"><p className="font-black tabular-nums">{money.format(Number(asset.latestValuation?.amountCents || 0) / 100)}</p><p className="text-xs text-slate-500">as of {asset.latestValuation?.effectiveDate || "—"}</p></div><button type="button" onClick={() => beginEdit(asset)} disabled={saving} aria-label={`Edit ${asset.name}`} className="min-h-[44px] min-w-[44px] rounded-xl bg-slate-100 p-2 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 lg:min-h-0 lg:min-w-0"><Pencil size={16} /></button><button type="button" onClick={() => retire(asset).catch((thrown) => setError(thrown.message))} aria-label={`Retire ${asset.name}`} className="min-h-[44px] min-w-[44px] rounded-xl bg-rose-50 p-2 text-rose-700 hover:bg-rose-100 dark:bg-rose-950/30 dark:text-rose-300 lg:min-h-0 lg:min-w-0"><Trash2 size={16} /></button></div></div>; })}</div></section>)}</div>
         </>
       ) : null}
     </section>
