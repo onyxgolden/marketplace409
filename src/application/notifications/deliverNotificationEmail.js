@@ -9,7 +9,9 @@
 //     rental_email_settings (same Resend stack as Rental email); no
 //     active settings -> failed, loud, no invented from-address;
 //   - provider success -> delivered + provider message id;
-//   - provider failure -> failed + provider detail, attempts counted.
+//   - provider error after handoff -> 'unknown' (acceptance not
+//     disproved), attempt already counted at handoff, never
+//     auto-resent; known pre-handoff failures -> failed, counted.
 // Retry is bounded by MAX_EMAIL_ATTEMPTS (domain): a row at the cap is
 // never attempted again and stays failed until a person acts. Nothing
 // here sends unless the caller passes a provider AND the enable gate
@@ -17,19 +19,28 @@
 // notificationsRouteShared / the trigger. Tests inject a provider
 // double; no test sends to a real person.
 //
-// Delivery claim (#939 fix-forward): every attempt first wins the
-// atomic claim_notification_email_delivery RPC (token + expiry from
-// the database clock at the claim instant, migration
-// 20261228211000), so webhook, sweep, create, and retry racing one
-// row cannot invoke the provider twice -- plan uniqueness alone was
-// not serialization. Outcome writes are fenced by the claim token
-// and clear it; a lost claim (expiry + reclaim mid-send) makes the
-// outcome write match zero rows and throw instead of overwriting
-// the new owner's outcome. Pre-migration the claim RPC is missing
-// and the attempt fails closed (skipped, provider never called):
-// no unclaimed dispatch. An expired claim is reclaimable, and the
-// deterministic delivery id keeps the provider idempotency key
-// stable if the original send actually reached the provider.
+// Delivery claim + durable handoff (#939/#958 fix-forwards): every
+// attempt first wins the atomic claim_notification_email_delivery
+// RPC (token + expiry from the database clock at the claim instant,
+// migration 20261228211000), so webhook, sweep, create, and retry
+// racing one row cannot invoke the provider twice -- plan uniqueness
+// alone was not serialization. Immediately before the provider call
+// the attempt must also win begin_notification_email_handoff
+// (20261228242000): one conditional update that re-checks the claim
+// token is still unexpired at that last moment, counts the attempt,
+// and persists status 'unknown' (handed off, outcome unconfirmed)
+// BEFORE the provider is invoked. A stale owner never reaches the
+// provider; a crash after acceptance or a lost outcome write leaves
+// a counted 'unknown' row that expiry/reclaim can never resend --
+// a stable idempotency key is not proof of indefinite provider
+// retention, so unknown is resolved only by a person who checked
+// with the provider (resolve_notification_email_outcome_unknown),
+// never automatically. Outcome writes are fenced by the claim token
+// and clear it; a lost claim makes the outcome write match zero
+// rows and throw instead of overwriting the new holder's row, and
+// the row stays 'unknown' either way. Pre-migration the claim or
+// handoff RPC is missing and the attempt fails closed (skipped,
+// provider never called): no unclaimed, unrecorded dispatch.
 
 import {
   MAX_EMAIL_ATTEMPTS,
@@ -89,11 +100,38 @@ export async function claimEmailDelivery(db, { ownerId, delivery }) {
   };
 }
 
+// Persist the fenced attempt + honest 'unknown' outcome immediately
+// before the provider call, re-checking at that last moment that the
+// claim token still owns an unexpired lease. Returns
+// { begun, reason, delivery }; begun=false means a stale/lost owner
+// (or an already-unknown row) and the provider must NOT be called.
+// Pre-migration the RPC is missing: reason 'not_applied', fail
+// closed -- no unrecorded handoff.
+export async function beginEmailHandoff(db, { ownerId, delivery, claimToken }) {
+  const { data, error } = await db.rpc("begin_notification_email_handoff", {
+    p_owner_id: ownerId,
+    p_delivery_id: delivery.id,
+    p_claim_token: claimToken,
+    p_ttl_seconds: EMAIL_CLAIM_TTL_SECONDS,
+  });
+  if (error) {
+    if (isMissingRpc(error)) {
+      return { begun: false, reason: "not_applied", delivery: null };
+    }
+    throw error;
+  }
+  return {
+    begun: Boolean(data?.begun),
+    reason: data?.reason || null,
+    delivery: data?.delivery || null,
+  };
+}
+
 // Token-fenced outcome write: only the claim holder may record the
 // outcome, and recording clears the claim. Zero matched rows means
-// the claim was lost (expired and reclaimed) -- throw rather than
-// overwrite the new holder's row; the caller logs it and the
-// deterministic provider idempotency key bounds any duplicate.
+// the claim was lost -- throw rather than overwrite the new holder's
+// row; a handed-off row stays 'unknown' (never auto-resent) whether
+// or not this write lands.
 async function recordOutcome(db, ownerId, delivery, fields, claimToken) {
   const { data, error } = await db
     .from("notification_deliveries")
@@ -148,6 +186,7 @@ export async function attemptEmailDelivery(db, {
       claim_held: "Another send attempt is already in progress for this email. Nothing was sent again.",
       already_delivered: "This email was already delivered. Nothing was sent again.",
       suppressed: "This email was suppressed by the subscriber's preferences. Nothing was sent.",
+      outcome_unknown: "This email was already handed to the provider and its outcome is not confirmed. It will not be sent again automatically -- check with the provider before resolving it.",
       not_applied: "Email delivery claims are not set up yet, so nothing was sent.",
       not_found: "The delivery no longer exists. Nothing was sent.",
       not_email: "Not an email delivery.",
@@ -203,8 +242,54 @@ export async function attemptEmailDelivery(db, {
   }
 
   const { subject, bodyText } = renderEmailTemplate(template, notification, subscriber);
+
+  // Durable handoff BEFORE the provider call (#958): counts the
+  // attempt and persists 'unknown' only while this claim is still
+  // unexpired at this last moment. A stale owner (lease lapsed
+  // during the reads above, or reclaimed) never calls the provider.
+  const handoff = await beginEmailHandoff(db, {
+    ownerId, delivery: claimedDelivery, claimToken: claim.claimToken,
+  });
+  if (!handoff.begun) {
+    if (handoff.reason === "not_applied") {
+      // Handoff migration not applied yet: release the claim with
+      // the pre-attempt status/attempts untouched, send nothing.
+      await recordOutcome(db, ownerId, claimedDelivery, {
+        status: claimedDelivery.status,
+        detail: "Email provider handoff recording is not set up yet, so nothing was sent.",
+        attempts,
+      }, claim.claimToken);
+      return {
+        status: "skipped", reason: "not_applied", attempts,
+        detail: "Email provider handoff recording is not set up yet, so nothing was sent.",
+      };
+    }
+    const freshAttempts = handoff.delivery?.attempts ?? attempts;
+    const details = {
+      claim_lost: "This send attempt lost its claim before reaching the provider. Nothing was sent by this attempt.",
+      outcome_unknown: "This email was already handed to the provider and its outcome is not confirmed. It will not be sent again automatically -- check with the provider before resolving it.",
+      already_delivered: "This email was already delivered. Nothing was sent again.",
+      suppressed: "This email was suppressed by the subscriber's preferences. Nothing was sent.",
+      not_found: "The delivery no longer exists. Nothing was sent.",
+    };
+    if (handoff.reason === "capped") {
+      return {
+        status: "failed", capped: true, attempts: freshAttempts,
+        detail: `Retry limit reached (${MAX_EMAIL_ATTEMPTS} attempts). This email will not be retried automatically.`,
+      };
+    }
+    return {
+      status: "skipped",
+      reason: handoff.reason,
+      attempts: freshAttempts,
+      detail: details[handoff.reason] || "This email was not handed to the provider. Nothing was sent.",
+    };
+  }
+  const handoffAttempts = handoff.delivery?.attempts ?? attempts + 1;
+
+  let sent;
   try {
-    const sent = await provider.send({
+    sent = await provider.send({
       id: claimedDelivery.id,
       ownerId,
       senderName: resolvedSender.senderName,
@@ -213,21 +298,39 @@ export async function attemptEmailDelivery(db, {
       subject,
       bodyText,
     });
-    const detail = `Delivered by email to ${subscriber.email}.`;
-    await recordOutcome(db, ownerId, claimedDelivery, {
-      status: "delivered",
-      detail,
-      attempts: attempts + 1,
-      provider_message_id: sent?.messageId ? String(sent.messageId) : null,
-      attempted_at: now,
-    }, claim.claimToken);
-    return { status: "delivered", detail, attempts: attempts + 1 };
   } catch (error) {
+    // A provider-call error after handoff does not prove the email
+    // was not accepted (no proved provider semantics in this stack),
+    // so the outcome stays honestly 'unknown': record the error
+    // detail and release the claim, but never mark it retryable
+    // 'failed' and never resend automatically. A person who checked
+    // with the provider resolves it.
     const reason = error instanceof Error && error.message
       ? error.message
       : "Provider delivery failed.";
-    return fail(`Failed: ${reason}`);
+    const detail = `Unknown: handed to the email provider, but the outcome is not confirmed (${reason}). `
+      + "It will not be sent again automatically -- check with the provider before resolving it.";
+    await recordOutcome(db, ownerId, claimedDelivery, {
+      status: "unknown",
+      detail,
+      attempts: handoffAttempts,
+      attempted_at: now,
+    }, claim.claimToken);
+    return { status: "unknown", detail, attempts: handoffAttempts };
   }
+  const detail = `Delivered by email to ${subscriber.email}.`;
+  // The attempt was already counted at handoff; recording the
+  // confirmed outcome must not count it again. If this write is
+  // lost (claim_lost throw), the row stays 'unknown' and is never
+  // auto-resent.
+  await recordOutcome(db, ownerId, claimedDelivery, {
+    status: "delivered",
+    detail,
+    attempts: handoffAttempts,
+    provider_message_id: sent?.messageId ? String(sent.messageId) : null,
+    attempted_at: now,
+  }, claim.claimToken);
+  return { status: "delivered", detail, attempts: handoffAttempts };
 }
 
 // Load everything one delivery attempt needs (notification, subscriber,

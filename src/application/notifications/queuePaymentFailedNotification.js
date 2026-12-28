@@ -30,9 +30,14 @@
 // exact-event outbox intent (record_payment_failed_notification_intent,
 // migration 20261228211000) is persisted BEFORE the subscriber
 // lookup and any queue RPC, and stays pending until every current
-// owner subscriber's plan has converged. The repair sweep lists
-// pending intents and finishes them by exact event; a settled-event
-// reconciliation backstop covers even the intent write failing.
+// owner subscriber's plan has converged. The repair sweep lists DUE
+// pending intents and finishes them by exact event, deferring
+// non-converged ones with bounded backoff so they cannot starve
+// later events (#958). A settled-event reconciliation backstop
+// covers the intent write failing only while the payment is still
+// 'failed' at sweep time; if it later succeeded first, that
+// historical failure is superseded and intentionally not recreated
+// -- exact-event recovery is this intent path, not the backstop.
 // Email dispatch itself is serialized by the delivery claim inside
 // attemptEmailDelivery, so webhook/sweep races cannot double-send.
 
@@ -52,14 +57,16 @@ function isMissingRpc(error) {
 // Queue (or repair) one exact event+subscriber plan atomically, then
 // dispatch its email row if it is queued and a provider is present.
 // Dispatch failures are recorded on the delivery row itself
-// (failed + detail); a dispatch throw must not lose the notification
+// (failed/unknown + detail); a dispatch throw must not lose the
+// notification
 // or break the caller. A queued email row on a replay means the
 // original dispatch never landed (crash between commit and send):
-// dispatching it here is the repair, the delivery claim serializes
-// it against a racing sweep/webhook, and the deterministic delivery
-// id keeps the provider idempotency key stable if the original send
-// actually reached the provider. Throws only when the atomic queue
-// itself fails -- callers isolate that per subscriber.
+// dispatching it here is the repair, and the delivery claim +
+// durable handoff serialize it against a racing sweep/webhook: a
+// row already handed off is 'unknown' (never queued), so it is
+// never redispatched on an idempotency-key assumption. Throws only
+// when the atomic queue itself fails -- callers isolate that per
+// subscriber.
 export async function queuePaymentFailedForSubscriber(db, {
   ownerId,
   subscriberId,
@@ -195,6 +202,23 @@ export async function completePaymentFailedIntent(db, {
   );
   if (error) throw error;
   return Boolean(data?.completed);
+}
+
+// Defer a pending intent that did not converge this sweep: bounded
+// exponential backoff persisted in the database (60s doubling,
+// 1-hour cap, migration 20261228242000), so a batch of permanently
+// ineligible intents rotates out of the sweep window instead of
+// starving newer valid events forever.
+export async function deferPaymentFailedIntent(db, {
+  ownerId,
+  providerEventId,
+}) {
+  const { data, error } = await db.rpc(
+    "defer_payment_failed_notification_outbox",
+    { p_owner_id: ownerId, p_provider_event_id: providerEventId },
+  );
+  if (error) throw error;
+  return Boolean(data?.deferred);
 }
 
 export async function queuePaymentFailedNotification(db, {

@@ -71,13 +71,14 @@ export const NOTIFICATION_CHANNEL_LABELS = {
   push: "Push",
 };
 
-export const DELIVERY_STATUSES = ["queued", "delivered", "failed", "suppressed"];
+export const DELIVERY_STATUSES = ["queued", "delivered", "failed", "suppressed", "unknown"];
 
 export const DELIVERY_STATUS_LABELS = {
   queued: "Queued",
   delivered: "Delivered",
   failed: "Failed",
   suppressed: "Suppressed",
+  unknown: "Unknown — handed to the mail provider, outcome not confirmed",
 };
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -287,7 +288,10 @@ export function effectivePreferences(preferences) {
 // Bounded email retry: at most this many send attempts per delivery
 // row, ever. A row that hits the cap stays failed in the log (fails
 // loud) until a person deletes/recreates it -- nothing retries
-// silently or forever. Flagged for Claude cross-review.
+// silently or forever. An 'unknown' row (handed to the provider,
+// outcome unconfirmed, #958) is never retryable automatically or by
+// hand: acceptance was not disproved, so only a provider-checked
+// manual resolution (delivered / confirmed not sent) moves it.
 export const MAX_EMAIL_ATTEMPTS = 3;
 
 export function canRetryDelivery(delivery) {

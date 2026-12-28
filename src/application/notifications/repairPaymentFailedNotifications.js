@@ -7,23 +7,30 @@
 //   1. Settled-event reconciliation (#939 fix-forward): processed
 //      payment_intent.payment_failed webhook events with no outbox
 //      intent -- the intent write itself failed, or the event
-//      settled before the outbox existed -- get an exact-event
-//      intent from the authoritative webhook/payment records,
-//      bounded to a recent window.
-//   2. Pending outbox intents (#939): the queue RPC rolled back
+//      settled before the outbox existed -- get an intent from the
+//      webhook record joined to the CURRENT rental payment, bounded
+//      to a recent window. Delimited (#958): this is NOT exact-event
+//      recovery. It requires rental_payments.status = 'failed' at
+//      sweep time, so if the intent write failed and the payment
+//      later succeeded before the sweep, that historical failure is
+//      superseded by the success and intentionally not recreated.
+//   2. Pending outbox intents (#939/#958): the queue RPC rolled back
 //      before commit, the subscriber lookup failed, or no owner
-//      subscriber was recorded yet. Each intent is converged by
+//      subscriber was recorded yet. Each DUE intent is converged by
 //      exact event for every current owner subscriber and completed
-//      only when all of them converge; a still-failing intent stays
-//      pending for the next sweep.
+//      only when all of them converge; a non-converged intent is
+//      deferred with bounded persisted backoff (attempts +
+//      next_attempt_at) so a batch of permanently ineligible old
+//      intents rotates out of the window instead of starving newer
+//      valid events forever.
 //   3. Incomplete plans (#899): legacy partial plans (dedupe-bearing
 //      notification with missing delivery rows) and email rows
 //      queued but never attempted (crash between commit and
 //      dispatch), finished through the atomic queue-or-repair RPC.
 // Complete plans are never touched, so overlapping sweeps cannot
-// double-plan (unique channel index) or double-send (delivery
-// claim serializes provider calls; deterministic delivery id =
-// provider idempotency key; a delivered row is never redispatched).
+// double-plan (unique channel index) or double-send (delivery claim
+// + durable handoff serialize provider calls; a delivered or
+// 'unknown' handed-off row is never redispatched).
 //
 // Gate: with FORGE_NOTIFICATIONS_EMAIL_ENABLED off this is a no-op
 // (nothing scanned, written, or sent) -- merging/scheduling the
@@ -35,6 +42,7 @@ import { emailSendingEnabled } from "./deliverNotificationEmail";
 import {
   completePaymentFailedIntent,
   convergePaymentFailedEvent,
+  deferPaymentFailedIntent,
   queuePaymentFailedForSubscriber,
 } from "./queuePaymentFailedNotification";
 
@@ -47,7 +55,7 @@ function isMissingRpc(error) {
 
 const NOT_APPLIED = {
   scanned: 0, repaired: 0, dispatched: 0, failures: 0,
-  reconciled: 0, outboxScanned: 0, outboxRecovered: 0,
+  reconciled: 0, outboxScanned: 0, outboxRecovered: 0, outboxDeferred: 0,
   skipped: "not_applied",
 };
 
@@ -63,7 +71,7 @@ export async function repairIncompletePaymentFailedNotifications(db, {
   if (!emailSendingEnabled(env)) {
     return {
       scanned: 0, repaired: 0, dispatched: 0, failures: 0,
-      reconciled: 0, outboxScanned: 0, outboxRecovered: 0,
+      reconciled: 0, outboxScanned: 0, outboxRecovered: 0, outboxDeferred: 0,
       skipped: "email_sending_disabled",
     };
   }
@@ -119,7 +127,7 @@ export async function repairIncompletePaymentFailedNotifications(db, {
     return {
       scanned: incomplete.length, repaired: 0, dispatched: 0, failures: 0,
       reconciled: 0, wouldReconcile,
-      outboxScanned: intents.length, outboxRecovered: 0,
+      outboxScanned: intents.length, outboxRecovered: 0, outboxDeferred: 0,
       dryRun: true,
     };
   }
@@ -128,8 +136,10 @@ export async function repairIncompletePaymentFailedNotifications(db, {
   let dispatched = 0;
   let failures = 0;
   let outboxRecovered = 0;
+  let outboxDeferred = 0;
 
   for (const intent of intents) {
+    let converged = false;
     try {
       const outcome = await convergePaymentFailedEvent(db, {
         ownerId: intent.owner_id,
@@ -151,16 +161,39 @@ export async function repairIncompletePaymentFailedNotifications(db, {
           providerEventId: intent.provider_event_id,
         });
         outboxRecovered += 1;
+        converged = true;
       }
     } catch (intentError) {
       // Subscriber lookup or completion failed: intent stays
-      // pending, next sweep retries the exact event.
+      // pending and is deferred below, so the next sweep window
+      // rotates to later intents instead of starving them (#958).
       failures += 1;
       console.error("Payment-failed notification outbox recovery failed", {
         name: intentError?.name || "Error",
         code: intentError?.code || null,
         ownerId: intent.owner_id,
       });
+    }
+    if (!converged) {
+      // No-subscriber, retryable failure, or a thrown lookup all
+      // record bounded backoff progress. A failed defer is loud in
+      // the failure count -- without it the same window would
+      // return, which must never pass silently.
+      try {
+        if (await deferPaymentFailedIntent(db, {
+          ownerId: intent.owner_id,
+          providerEventId: intent.provider_event_id,
+        })) {
+          outboxDeferred += 1;
+        }
+      } catch (deferError) {
+        failures += 1;
+        console.error("Payment-failed notification outbox defer failed", {
+          name: deferError?.name || "Error",
+          code: deferError?.code || null,
+          ownerId: intent.owner_id,
+        });
+      }
     }
   }
 
@@ -198,5 +231,6 @@ export async function repairIncompletePaymentFailedNotifications(db, {
     reconciled,
     outboxScanned: intents.length,
     outboxRecovered,
+    outboxDeferred,
   };
 }

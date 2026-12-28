@@ -146,6 +146,35 @@ function makeClient(
     return node;
   }
   async function rpc(name, params) {
+    if (name === "begin_notification_email_handoff") {
+      const row = state.notification_deliveries.find((entry) =>
+        entry.owner_id === params.p_owner_id && entry.id === params.p_delivery_id);
+      if (!row) {
+        return { data: { begun: false, reason: "not_found", delivery: null }, error: null };
+      }
+      const begun = row.channel === "email"
+        && ["queued", "failed"].includes(row.status)
+        && (row.attempts || 0) < 3
+        && row.claim_token === params.p_claim_token
+        && row.claim_expires_at
+        && new Date(row.claim_expires_at).getTime() > Date.now()
+        && row.provider_handoff_token !== params.p_claim_token;
+      if (!begun) {
+        const reason = row.status === "unknown" ? "outcome_unknown"
+          : row.status === "delivered" ? "already_delivered"
+          : row.status === "suppressed" ? "suppressed"
+          : (row.attempts || 0) >= 3 ? "capped" : "claim_lost";
+        return { data: { begun: false, reason, delivery: { ...row } }, error: null };
+      }
+      row.status = "unknown";
+      row.attempts = (row.attempts || 0) + 1;
+      row.attempted_at = new Date().toISOString();
+      row.provider_handoff_at = row.attempted_at;
+      row.provider_handoff_token = params.p_claim_token;
+      row.claim_expires_at = new Date(
+        Date.now() + params.p_ttl_seconds * 1000).toISOString();
+      return { data: { begun: true, reason: null, delivery: { ...row } }, error: null };
+    }
     if (name !== "claim_notification_email_delivery") {
       return { data: null, error: { code: "PGRST202" } };
     }
@@ -163,6 +192,10 @@ function makeClient(
       const reason = row.channel !== "email" ? "not_email"
         : row.status === "delivered" ? "already_delivered"
         : row.status === "suppressed" ? "suppressed"
+        : row.status === "unknown"
+          && (!row.claim_expires_at
+            || new Date(row.claim_expires_at).getTime() <= Date.now())
+          ? "outcome_unknown"
         : (row.attempts || 0) >= 3 ? "capped" : "claim_held";
       return { data: { claimed: false, reason, delivery: { ...row } }, error: null };
     }
@@ -570,6 +603,14 @@ describe("notifications slice 2 email API", () => {
         attempted_at: "2026-12-25T15:00:00Z", created_at: "2026-12-25T15:00:00Z",
       },
       {
+        owner_id: OWNER, id: "d_unknown", notification_id: "n_a", channel: "email",
+        status: "unknown", detail: "Handed to the email provider; outcome not confirmed.",
+        attempts: 1, attempted_at: "2026-12-25T15:00:00Z",
+        created_at: "2026-12-25T15:00:00Z",
+        provider_handoff_at: "2026-12-25T15:00:00Z",
+        provider_handoff_token: "token-old",
+      },
+      {
         owner_id: OWNER, id: "d_cap", notification_id: "n_a", channel: "email",
         status: "failed", detail: "Failed. Retry limit reached (3 attempts).",
         attempts: 3, attempted_at: "2026-12-25T15:00:00Z",
@@ -593,6 +634,11 @@ describe("notifications slice 2 email API", () => {
     expect(providerSend).not.toHaveBeenCalled();
 
     process.env.FORGE_NOTIFICATIONS_EMAIL_ENABLED = "true";
+    const unknown = await retryDelivery(request("POST"), params("d_unknown"));
+    expect(unknown.status).toBe(409);
+    expect((await unknown.json()).error).toContain("not confirmed");
+    expect(providerSend).not.toHaveBeenCalled();
+
     const capped = await retryDelivery(request("POST"), params("d_cap"));
     expect(capped.status).toBe(409);
     expect((await capped.json()).error).toContain("Retry limit reached (3 attempts)");

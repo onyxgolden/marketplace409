@@ -5,8 +5,10 @@
 // notification row exists for the sweep to start from.
 //
 // The db double implements the RPC contracts from
-// 20261228110000_forge_notifications_atomic_delivery.sql and
-// 20261228211000_forge_notifications_payment_failed_outbox.sql (the
+// 20261228110000_forge_notifications_atomic_delivery.sql,
+// 20261228211000_forge_notifications_payment_failed_outbox.sql, and
+// 20261228242000_forge_notifications_handoff_fairness_fix958.sql
+// (durable handoff + due/deferred intent rotation; the
 // SQL itself is proven against real PostgreSQL in
 // notifications.migration.test.js): exact-event intent recorded
 // first, one queue call creates the notification AND its
@@ -134,12 +136,46 @@ function makeDb(seed = {}, faults = {}) {
       const reason = row.channel !== "email" ? "not_email"
         : row.status === "delivered" ? "already_delivered"
         : row.status === "suppressed" ? "suppressed"
+        : row.status === "unknown"
+          && (!row.claim_expires_at
+            || new Date(row.claim_expires_at).getTime() <= Date.now())
+          ? "outcome_unknown"
         : (row.attempts || 0) >= 3 ? "capped" : "claim_held";
       return { data: { claimed: false, reason, delivery: { ...row } }, error: null };
     }
     row.claim_token = params.p_claim_token;
     row.claim_expires_at = new Date(nowMs + params.p_ttl_seconds * 1000).toISOString();
     return { data: { claimed: true, reason: null, delivery: { ...row } }, error: null };
+  }
+
+  // Contract double for begin_notification_email_handoff: fenced,
+  // unexpired-at-handoff, attempt counted, 'unknown' persisted.
+  function handoffRpc(params) {
+    const row = state.notification_deliveries.find((entry) =>
+      entry.owner_id === params.p_owner_id && entry.id === params.p_delivery_id);
+    if (!row) return { data: { begun: false, reason: "not_found", delivery: null }, error: null };
+    const begun = row.channel === "email"
+      && ["queued", "failed"].includes(row.status)
+      && (row.attempts || 0) < 3
+      && row.claim_token === params.p_claim_token
+      && row.claim_expires_at
+      && new Date(row.claim_expires_at).getTime() > Date.now()
+      && row.provider_handoff_token !== params.p_claim_token;
+    if (!begun) {
+      const reason = row.status === "unknown" ? "outcome_unknown"
+        : row.status === "delivered" ? "already_delivered"
+        : row.status === "suppressed" ? "suppressed"
+        : (row.attempts || 0) >= 3 ? "capped" : "claim_lost";
+      return { data: { begun: false, reason, delivery: { ...row } }, error: null };
+    }
+    row.status = "unknown";
+    row.attempts = (row.attempts || 0) + 1;
+    row.attempted_at = new Date().toISOString();
+    row.provider_handoff_at = row.attempted_at;
+    row.provider_handoff_token = params.p_claim_token;
+    row.claim_expires_at = new Date(
+      Date.now() + params.p_ttl_seconds * 1000).toISOString();
+    return { data: { begun: true, reason: null, delivery: { ...row } }, error: null };
   }
 
   function recordIntentRpc(params) {
@@ -255,11 +291,37 @@ function makeDb(seed = {}, faults = {}) {
     }
     if (name === "record_payment_failed_notification_intent") return recordIntentRpc(params);
     if (name === "list_pending_payment_failed_notification_outbox") {
+      // Due only, oldest due first (20261228242000): deferred rows
+      // rotate out of the window.
+      const dueMs = Date.now();
       return {
         data: state.payment_failed_notification_outbox
-          .filter((row) => row.status === "pending")
+          .filter((row) => row.status === "pending"
+            && (!row.next_attempt_at
+              || new Date(row.next_attempt_at).getTime() <= dueMs))
+          .sort((a, b) => {
+            const aKey = a.next_attempt_at || a.created_at;
+            const bKey = b.next_attempt_at || b.created_at;
+            return aKey < bKey ? -1 : aKey > bKey ? 1
+              : a.created_at < b.created_at ? -1 : 1;
+          })
           .slice(0, params.p_limit)
           .map((row) => ({ ...row })),
+        error: null,
+      };
+    }
+    if (name === "defer_payment_failed_notification_outbox") {
+      const row = state.payment_failed_notification_outbox.find((entry) =>
+        entry.owner_id === params.p_owner_id
+        && entry.provider_event_id === params.p_provider_event_id
+        && entry.status === "pending");
+      if (!row) return { data: { deferred: false }, error: null };
+      const delaySeconds = Math.min(3600, 60 * 2 ** Math.min(row.attempts || 0, 6));
+      row.attempts = (row.attempts || 0) + 1;
+      row.last_attempt_at = new Date().toISOString();
+      row.next_attempt_at = new Date(Date.now() + delaySeconds * 1000).toISOString();
+      return {
+        data: { deferred: true, attempts: row.attempts, next_attempt_at: row.next_attempt_at },
         error: null,
       };
     }
@@ -271,12 +333,14 @@ function makeDb(seed = {}, faults = {}) {
       if (row) {
         row.status = "completed";
         row.attempts += 1;
+        row.next_attempt_at = null;
         row.completed_at = NOW;
       }
       return { data: { completed: Boolean(row) }, error: null };
     }
     if (name === "reconcile_settled_payment_failed_events") return reconcileRpc(params);
     if (name === "claim_notification_email_delivery") return claimRpc(params);
+    if (name === "begin_notification_email_handoff") return handoffRpc(params);
     if (name === "queue_payment_failed_notification") return queueRpc(params);
     if (name === "list_incomplete_payment_failed_notifications") return listIncompleteRpc(params);
     return { data: null, error: { code: "PGRST202", message: `Could not find the function public.${name} in the schema cache` } };
@@ -580,6 +644,68 @@ describe("repairIncompletePaymentFailedNotifications sweep (durable recovery)", 
     expect(state.notification_deliveries.find((row) => row.channel === "email").status)
       .toBe("delivered");
     expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it("more than one batch of permanently ineligible old intents cannot starve a recoverable later one (#958)", async () => {
+    // Four old intents for an owner with NO subscriber (permanently
+    // ineligible until one is recorded) fill two full sweep batches
+    // at limit 2; a newer valid intent for OWNER sits behind them.
+    // Each sweep must defer what it could not converge (bounded
+    // backoff) so the window rotates and the later event recovers.
+    const oldIntent = (n) => ({
+      owner_id: "owner_no_subscribers",
+      provider_event_id: `evt_old_${n}`,
+      amount_cents: 10000, failure_code: "card_declined",
+      title: "Payment failed: $100.00", body: "A $100.00 payment failed.",
+      link_path: "/forge/rental", status: "pending", attempts: 0,
+      created_at: `2026-12-28T10:0${n}:00.000Z`,
+      updated_at: `2026-12-28T10:0${n}:00.000Z`, completed_at: null,
+      next_attempt_at: null, last_attempt_at: null,
+    });
+    const { db, state } = makeDb({
+      payment_failed_notification_outbox: [
+        oldIntent(1), oldIntent(2), oldIntent(3), oldIntent(4),
+        {
+          owner_id: OWNER, provider_event_id: "evt_later",
+          amount_cents: 160000, failure_code: "card_declined",
+          title: "Payment failed: $1600.00", body: "A $1600.00 payment failed.",
+          link_path: "/forge/rental", status: "pending", attempts: 0,
+          created_at: "2026-12-28T15:00:00.000Z",
+          updated_at: "2026-12-28T15:00:00.000Z", completed_at: null,
+          next_attempt_at: null, last_attempt_at: null,
+        },
+      ],
+    });
+    const send = vi.fn(async () => ({ messageId: "msg_later" }));
+    const sweep = () => repairIncompletePaymentFailedNotifications(db, {
+      provider: { send }, env: ENV_ON, nowIso: NOW, limit: 2,
+    });
+
+    const first = await sweep();
+    expect(first).toMatchObject({ outboxScanned: 2, outboxRecovered: 0, outboxDeferred: 2 });
+    expect(send).not.toHaveBeenCalled();
+    const second = await sweep();
+    expect(second).toMatchObject({ outboxScanned: 2, outboxRecovered: 0, outboxDeferred: 2 });
+    expect(send).not.toHaveBeenCalled();
+
+    // Third sweep: both old batches are deferred into the future,
+    // so the recoverable later intent finally enters the window.
+    const third = await sweep();
+    expect(third).toMatchObject({ outboxScanned: 1, outboxRecovered: 1, dispatched: 1 });
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(state.notifications).toHaveLength(1);
+    expect(state.notifications[0].dedupe_key).toBe("payment_failed:evt_later:sub_owner");
+    const later = state.payment_failed_notification_outbox
+      .find((row) => row.provider_event_id === "evt_later");
+    expect(later).toMatchObject({ status: "completed", next_attempt_at: null });
+    // The ineligible intents recorded bounded progress, not silence.
+    for (const row of state.payment_failed_notification_outbox
+      .filter((entry) => entry.owner_id === "owner_no_subscribers")) {
+      expect(row.status).toBe("pending");
+      expect(row.attempts).toBe(1);
+      expect(new Date(row.next_attempt_at).getTime()).toBeGreaterThan(Date.now());
+      expect(row.last_attempt_at).toBeTruthy();
+    }
   });
 
   it("gate off: sweep is a no-op, nothing scanned or sent", async () => {
