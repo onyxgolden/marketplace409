@@ -18,9 +18,12 @@ export function newsletterProvider(env = process.env) {
   }
 }
 
-// Admin responses never carry unsubscribe tokens.
+// Admin responses never carry unsubscribe tokens or claim tokens.
 export function publicDelivery(row) {
-  const { unsubscribe_token, unsubscribe_token_hash, ...rest } = row;
+  const {
+    unsubscribe_token, unsubscribe_token_hash,
+    claim_token, claimed_at, claim_expires_at, ...rest
+  } = row;
   return rest;
 }
 

@@ -1,6 +1,8 @@
 import { NextResponse } from "next/server";
 import { createAuthenticatedForgeApplication } from "@/lib/supabase/createAuthenticatedForgeApplication";
-import { canRetryDelivery } from "@/domains/publishing/newsletter";
+import {
+  canRetryDelivery, isDeliveryClaimed,
+} from "@/domains/publishing/newsletter";
 import { dispatchNewsletterSend } from "@/application/publishing/newsletterSend";
 import {
   isMissing, loadTable, notAppliedResponse,
@@ -28,11 +30,13 @@ export async function POST(request, { params }) {
     }
     if (!canRetryDelivery(delivery)) {
       return NextResponse.json({
-        error: delivery.status === "delivered"
-          ? "That email was already delivered."
-          : delivery.status === "suppressed"
-            ? "That member is suppressed or unsubscribed — the email will not be sent."
-            : "That email already failed 3 times — no more retries.",
+        error: isDeliveryClaimed(delivery)
+          ? "That email is already being sent by another dispatch — nothing was sent twice."
+          : delivery.status === "delivered"
+            ? "That email was already delivered."
+            : delivery.status === "suppressed"
+              ? "That member is suppressed or unsubscribed — the email will not be sent."
+              : "That email already failed 3 times — no more retries.",
       }, { status: 409 });
     }
     const result = await dispatchNewsletterSend({

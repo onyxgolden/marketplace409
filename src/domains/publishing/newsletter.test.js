@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   BUILT_IN_NEWSLETTER_TEMPLATE, PHYSICAL_ADDRESS_PLACEHOLDER,
   canRetryDelivery, deliveryCounts, ensureNewsletterFooter,
+  isDeliveryClaimed, staleRecipientRefusal,
   isNewsletterEmailGateEnabled, memberEmailBlock,
   newsletterDispatchRefusal, newsletterPostRefusal,
   renderNewsletterEmail, resolveNewsletterTemplate, selectRecipients,
@@ -149,5 +150,29 @@ describe("delivery counts + retry bound", () => {
     expect(canRetryDelivery({ status: "queued", attempts: 0 })).toBe(true);
     expect(canRetryDelivery({ status: "delivered", attempts: 1 })).toBe(false);
     expect(canRetryDelivery({ status: "suppressed", attempts: 0 })).toBe(false);
+  });
+  it("an unexpired claim blocks retry; an expired claim may be reclaimed", () => {
+    const now = new Date("2026-12-28T12:00:00Z");
+    const claimed = {
+      status: "queued", attempts: 0, claim_token: "tok",
+      claimed_at: "2026-12-28T11:55:00Z",
+      claim_expires_at: "2026-12-28T12:05:00Z",
+    };
+    expect(isDeliveryClaimed(claimed, now)).toBe(true);
+    expect(canRetryDelivery(claimed, now)).toBe(false);
+    const expired = { ...claimed, claim_expires_at: "2026-12-28T11:59:00Z" };
+    expect(isDeliveryClaimed(expired, now)).toBe(false);
+    expect(canRetryDelivery(expired, now)).toBe(true);
+    // Corrupt claim (token, no expiry) fails closed.
+    expect(isDeliveryClaimed({ claim_token: "tok" }, now)).toBe(true);
+    expect(isDeliveryClaimed({ status: "queued" }, now)).toBe(false);
+  });
+  it("stale recipient refusal fires only on an address change", () => {
+    const delivery = { email: "old@example.com" };
+    expect(staleRecipientRefusal(delivery, member({ email: "new@example.com" })))
+      .toMatch(/address changed/i);
+    expect(staleRecipientRefusal(delivery, member({ email: "OLD@example.com" })))
+      .toBeNull();
+    expect(staleRecipientRefusal(delivery, null)).toBeNull();
   });
 });
