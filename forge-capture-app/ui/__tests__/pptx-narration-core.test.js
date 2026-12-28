@@ -2,13 +2,17 @@
 import { describe, it, expect } from "vitest";
 import { createProjectManifest, slideIdForIndex } from "../pptx-project-core.js";
 import {
+  AUDIO_PROVENANCE,
   NARRATION_SOURCE,
   STEP_KIND,
   allStepsHaveText,
+  applyExternallyStagedAudio,
   applyGeneratedDraft,
   applySynthesisStarted,
   applySynthesizedAudio,
+  audioProvenance,
   buildInitialSteps,
+  canRestorePreviousAudio,
   canRevertStep,
   cleanSpeakerNotes,
   determineSlideNarrationSource,
@@ -21,6 +25,7 @@ import {
   markSynthesisFailed,
   requestRegenerate,
   requestSynthesis,
+  restorePreviousAudio,
   revertStepToOriginal,
   setInitialSteps,
   setStepText,
@@ -404,7 +409,7 @@ describe("applySynthesizedAudio", () => {
       audioSha256: "a".repeat(64),
       durationSec: 3.0,
     }, req1.requestToken);
-    const req2 = requestSynthesis(manifest, "step-slide-2", "tyler-welch");
+    const req2 = requestSynthesis(manifest, "step-slide-2", "tyler-welch", { confirmOverwrite: true });
     req2.manifest = applySynthesisStarted(req2.manifest, "step-slide-2", req2.requestToken, "att-2");
     manifest = applySynthesizedAudio(req2.manifest, "step-slide-2", {
       presenterId: "tyler-welch",
@@ -766,7 +771,7 @@ describe("markSynthesisFailed", () => {
       audioSha256: "a".repeat(64),
       durationSec: 3.0,
     }, req1.requestToken);
-    const req2 = requestSynthesis(manifest, "step-slide-2", "tyler-welch");
+    const req2 = requestSynthesis(manifest, "step-slide-2", "tyler-welch", { confirmOverwrite: true });
     manifest = markSynthesisFailed(req2.manifest, "step-slide-2", "consent_revoked", req2.requestToken);
     const step = findStep(manifest, "step-slide-2");
     expect(step.needsSynthesis).toBe(false);
@@ -797,7 +802,7 @@ describe("markSynthesisCancelled", () => {
       audioSha256: "a".repeat(64),
       durationSec: 3.0,
     }, req1.requestToken);
-    const req2 = requestSynthesis(manifest, "step-slide-2", "tyler-welch");
+    const req2 = requestSynthesis(manifest, "step-slide-2", "tyler-welch", { confirmOverwrite: true });
     manifest = markSynthesisCancelled(req2.manifest, "step-slide-2", req2.requestToken);
     const step = findStep(manifest, "step-slide-2");
     expect(step.needsSynthesis).toBe(false);
@@ -864,7 +869,164 @@ describe("isAudioStale", () => {
       audioSha256: "a".repeat(64),
       durationSec: 2.0,
     }, req.requestToken);
-    const req2 = requestSynthesis(manifest, "step-slide-2", "someone-else");
+    const req2 = requestSynthesis(manifest, "step-slide-2", "someone-else", { confirmOverwrite: true });
     expect(isAudioStale(findStep(req2.manifest, "step-slide-2"))).toBe(true);
+  });
+});
+
+describe("staged-audio overwrite guard (Dec 20: externally staged take replaced with no confirmation)", () => {
+  const STEP = "step-slide-2";
+  function baseManifest() {
+    return setInitialSteps(fourSlideManifest(), buildInitialSteps(fourSlideManifest()));
+  }
+  function stagedManifest() {
+    return applyExternallyStagedAudio(baseManifest(), STEP, {
+      attemptId: "att-staged-1",
+      audioPath: "staged-take.wav",
+      audioSha256: "c".repeat(64),
+      durationSec: 4.2,
+      presenterId: "tyler-welch",
+      synthesizedText: "Revenue is up.",
+    });
+  }
+  function synthesizeTake(manifest, attemptId, { confirmOverwrite = false } = {}) {
+    const req = requestSynthesis(manifest, STEP, "tyler-welch", { confirmOverwrite });
+    const started = applySynthesisStarted(req.manifest, STEP, req.requestToken, attemptId);
+    return applySynthesizedAudio(started, STEP, {
+      presenterId: "tyler-welch",
+      attemptId,
+      audioPath: `${attemptId}.wav`,
+      audioSha256: "d".repeat(64),
+      durationSec: 3.0,
+    }, req.requestToken);
+  }
+
+  it("stamps externally staged provenance and round-trips it through manifest JSON", () => {
+    const manifest = stagedManifest();
+    const step = findStep(manifest, STEP);
+    expect(step.audio.provenance).toBe(AUDIO_PROVENANCE.EXTERNALLY_STAGED);
+    expect(audioProvenance(step.audio)).toBe(AUDIO_PROVENANCE.EXTERNALLY_STAGED);
+    const roundTripped = JSON.parse(JSON.stringify(manifest));
+    const rtStep = findStep(roundTripped, STEP);
+    expect(rtStep.audio.provenance).toBe("externally_staged");
+    expect(rtStep.audio.attemptId).toBe("att-staged-1");
+    expect(rtStep.previousAudio).toBeNull();
+  });
+
+  it("refuses to regenerate over an externally staged take without explicit confirmation (no-op)", () => {
+    const manifest = stagedManifest();
+    expect(() => requestSynthesis(manifest, STEP, "tyler-welch")).toThrow(/externally staged/i);
+    expect(() => requestSynthesis(manifest, STEP, "tyler-welch", { confirmOverwrite: false })).toThrow(
+      /confirm/i,
+    );
+    const step = findStep(manifest, STEP);
+    expect(step.audio.attemptId).toBe("att-staged-1");
+    expect(step.synthesisRequestToken).toBeNull();
+    expect(step.needsSynthesis).toBe(false);
+  });
+
+  it("refuses to regenerate over a synthesized take without confirmation too", () => {
+    const manifest = synthesizeTake(baseManifest(), "att-1");
+    expect(findStep(manifest, STEP).audio.provenance).toBe(AUDIO_PROVENANCE.SYNTHESIZED);
+    expect(() => requestSynthesis(manifest, STEP, "tyler-welch")).toThrow(/already has narration audio/i);
+    expect(findStep(manifest, STEP).audio.attemptId).toBe("att-1");
+  });
+
+  it("treats a legacy unstamped take as unknown provenance and still requires confirmation", () => {
+    const manifest = baseManifest();
+    const step = findStep(manifest, STEP);
+    step.audio = {
+      presenterId: "tyler-welch",
+      attemptId: "att-legacy",
+      audioPath: "legacy.wav",
+      audioSha256: "e".repeat(64),
+      durationSec: 2.0,
+      synthesizedText: "Revenue is up.",
+    };
+    expect(audioProvenance(step.audio)).toBe(AUDIO_PROVENANCE.UNKNOWN);
+    expect(() => requestSynthesis(manifest, STEP, "tyler-welch")).toThrow(/source is not recorded/i);
+  });
+
+  it("confirmed regenerate replaces the staged take, preserves it as previousAudio, and one-click restore swaps back (and forth)", () => {
+    let manifest = synthesizeTake(stagedManifest(), "att-new", { confirmOverwrite: true });
+    let step = findStep(manifest, STEP);
+    expect(step.audio.attemptId).toBe("att-new");
+    expect(step.audio.provenance).toBe(AUDIO_PROVENANCE.SYNTHESIZED);
+    expect(step.previousAudio.attemptId).toBe("att-staged-1");
+    expect(step.previousAudio.provenance).toBe(AUDIO_PROVENANCE.EXTERNALLY_STAGED);
+    expect(step.audioHistory.map((a) => a.attemptId)).toContain("att-staged-1");
+    expect(canRestorePreviousAudio(step)).toBe(true);
+
+    manifest = restorePreviousAudio(manifest, STEP);
+    step = findStep(manifest, STEP);
+    expect(step.audio.attemptId).toBe("att-staged-1");
+    expect(step.previousAudio.attemptId).toBe("att-new");
+
+    manifest = restorePreviousAudio(manifest, STEP);
+    step = findStep(manifest, STEP);
+    expect(step.audio.attemptId).toBe("att-new");
+    expect(step.previousAudio.attemptId).toBe("att-staged-1");
+  });
+
+  it("restore with no previous take is a no-op returning the same manifest", () => {
+    const manifest = stagedManifest();
+    expect(canRestorePreviousAudio(findStep(manifest, STEP))).toBe(false);
+    expect(restorePreviousAudio(manifest, STEP)).toBe(manifest);
+  });
+
+  it("an unconfirmed regenerate attempt during flight leaves the in-flight token unchanged", () => {
+    const manifest = stagedManifest();
+    const req = requestSynthesis(manifest, STEP, "tyler-welch", { confirmOverwrite: true });
+    expect(() => requestSynthesis(req.manifest, STEP, "tyler-welch")).toThrow(/confirm/i);
+    expect(findStep(req.manifest, STEP).synthesisRequestToken).toBe(req.requestToken);
+  });
+
+  it("restore during flight is refused and leaves the in-flight token and audio unchanged", () => {
+    let manifest = synthesizeTake(stagedManifest(), "att-new", { confirmOverwrite: true });
+    const req = requestSynthesis(manifest, STEP, "tyler-welch", { confirmOverwrite: true });
+    manifest = req.manifest;
+    expect(() => restorePreviousAudio(manifest, STEP)).toThrow(/in flight|synthesizing/i);
+    const step = findStep(manifest, STEP);
+    expect(step.synthesisRequestToken).toBe(req.requestToken);
+    expect(step.audio.attemptId).toBe("att-new");
+    expect(step.previousAudio.attemptId).toBe("att-staged-1");
+  });
+
+  it("externally staged apply validates the take record and refuses during flight", () => {
+    const manifest = baseManifest();
+    for (const bad of [
+      { audioPath: "x.wav", audioSha256: "c".repeat(64), durationSec: 1 },
+      { attemptId: "a", audioSha256: "c".repeat(64), durationSec: 1 },
+      { attemptId: "a", audioPath: "x.wav", durationSec: 1 },
+      { attemptId: "a", audioPath: "x.wav", audioSha256: "c".repeat(64), durationSec: 0 },
+      { attemptId: "a", audioPath: "x.wav", audioSha256: "c".repeat(64), durationSec: NaN },
+    ]) {
+      expect(() => applyExternallyStagedAudio(manifest, STEP, bad)).toThrow(/staged/i);
+    }
+    expect(findStep(manifest, STEP).audio).toBeNull();
+
+    const req = requestSynthesis(stagedManifest(), STEP, "tyler-welch", { confirmOverwrite: true });
+    expect(() =>
+      applyExternallyStagedAudio(req.manifest, STEP, {
+        attemptId: "att-staged-2",
+        audioPath: "staged-2.wav",
+        audioSha256: "f".repeat(64),
+        durationSec: 1.5,
+      }),
+    ).toThrow(/in flight|synthesizing/i);
+    expect(findStep(req.manifest, STEP).synthesisRequestToken).toBe(req.requestToken);
+  });
+
+  it("staging over an existing take preserves the displaced take as previousAudio", () => {
+    const manifest = applyExternallyStagedAudio(synthesizeTake(baseManifest(), "att-1"), STEP, {
+      attemptId: "att-staged-9",
+      audioPath: "staged-9.wav",
+      audioSha256: "c".repeat(64),
+      durationSec: 2.2,
+    });
+    const step = findStep(manifest, STEP);
+    expect(step.audio.attemptId).toBe("att-staged-9");
+    expect(step.previousAudio.attemptId).toBe("att-1");
+    expect(step.previousAudio.provenance).toBe(AUDIO_PROVENANCE.SYNTHESIZED);
   });
 });

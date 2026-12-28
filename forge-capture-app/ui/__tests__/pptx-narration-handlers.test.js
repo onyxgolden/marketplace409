@@ -18,6 +18,7 @@ import { describe, it, expect } from "vitest";
 import { createPptxSynthesisHandler } from "../pptx-narration-handlers.js";
 import { createProjectManifest, slideIdForIndex } from "../pptx-project-core.js";
 import {
+  applyExternallyStagedAudio,
   buildInitialSteps,
   findStep,
   setInitialSteps,
@@ -134,8 +135,8 @@ function makeHarness() {
   };
 }
 
-function synthesizeDeferred(h, presenterId = PRESENTER) {
-  const promise = h.handler.synthesize(h.stepId, presenterId);
+function synthesizeDeferred(h, presenterId = PRESENTER, options) {
+  const promise = h.handler.synthesize(h.stepId, presenterId, options);
   const call = h.transport.invokeCalls.find((c) => c.cmd === "pptx_video_synthesize_step");
   const token = h.step().synthesisRequestToken;
   return { promise, call, token };
@@ -531,7 +532,9 @@ describe("createPptxSynthesisHandler", () => {
       at: new Date().toISOString(),
     };
     h.step().audio = priorAudio;
-    const { promise, token } = synthesizeDeferred(h);
+    // Regenerating over the prior take requires explicit confirmation
+    // (Dec 20 staged-audio guard); this test is the confirmed path.
+    const { promise, token } = synthesizeDeferred(h, PRESENTER, { confirmOverwrite: true });
     h.transport.emitStarted({
       projectId: PROJECT_ID,
       stepId: h.stepId,
@@ -1088,6 +1091,77 @@ describe("createPptxSynthesisHandler", () => {
     );
     await expect(h.handler.synthesize(h.stepId, "")).rejects.toThrow(/Choose a voice/);
     expect(h.transport.invokeCalls).toEqual([]);
+    h.handler.dispose();
+  });
+});
+
+describe("staged-audio overwrite guard (handler layer)", () => {
+  function stagedHarness() {
+    let manifest = fixtureManifest();
+    const stepId = manifest.steps.find((s) => s.kind === "slide").id;
+    manifest = applyExternallyStagedAudio(manifest, stepId, {
+      attemptId: "att-staged-1",
+      audioPath: "staged-take.wav",
+      audioSha256: "c".repeat(64),
+      durationSec: 4.2,
+      presenterId: PRESENTER,
+      synthesizedText: "Say hello warmly.",
+    });
+    const transport = makeTransport();
+    const published = [];
+    const handler = createPptxSynthesisHandler({
+      projectId: PROJECT_ID,
+      listen: transport.listen,
+      invoke: transport.invoke,
+      getManifest: () => manifest,
+      onManifest: (next) => {
+        published.push(next);
+        manifest = next;
+      },
+    });
+    return {
+      handler,
+      transport,
+      stepId,
+      published,
+      get manifest() {
+        return manifest;
+      },
+      step() {
+        return findStep(manifest, stepId);
+      },
+    };
+  }
+
+  it("synthesize over an externally staged take without confirmation rejects, never invokes, and publishes nothing", async () => {
+    const h = stagedHarness();
+    const before = h.manifest;
+    await expect(h.handler.synthesize(h.stepId, PRESENTER)).rejects.toThrow(/externally staged/i);
+    expect(h.transport.invokeCalls).toEqual([]);
+    expect(h.published).toEqual([]);
+    expect(h.manifest).toBe(before);
+    expect(h.step().audio.attemptId).toBe("att-staged-1");
+    expect(h.step().synthesisRequestToken).toBeNull();
+    h.handler.dispose();
+  });
+
+  it("synthesize with explicit confirmation replaces the staged take and keeps it as previousAudio", async () => {
+    const h = stagedHarness();
+    const promise = h.handler.synthesize(h.stepId, PRESENTER, { confirmOverwrite: true });
+    const token = h.step().synthesisRequestToken;
+    expect(token).toBeTruthy();
+    h.transport.emitStarted({
+      projectId: PROJECT_ID,
+      stepId: h.stepId,
+      attemptId: "att-new",
+      requestToken: token,
+    });
+    h.transport.deferred[0].resolve(okResult("att-new"));
+    await promise;
+    expect(h.step().audio.attemptId).toBe("att-new");
+    expect(h.step().audio.provenance).toBe("synthesized");
+    expect(h.step().previousAudio.attemptId).toBe("att-staged-1");
+    expect(h.step().previousAudio.provenance).toBe("externally_staged");
     h.handler.dispose();
   });
 });

@@ -17,6 +17,48 @@ export const NARRATION_SOURCE = {
   MANUAL: "manual",
 };
 
+/** Where a step's current audio take came from (Dec 20 staged-audio
+ * overwrite: a take staged outside the app was replaced by in-app
+ * synthesis with no confirmation, preservation pointer, or provenance).
+ * Every take this module applies is stamped: `applySynthesizedAudio`
+ * stamps SYNTHESIZED, `applyExternallyStagedAudio` stamps
+ * EXTERNALLY_STAGED. UNKNOWN is only for takes already sitting in a
+ * manifest with no stamp (written before this guard, or by external
+ * tooling that bypassed `applyExternallyStagedAudio`) — their source is
+ * honestly not recorded, and the overwrite guard treats them with the
+ * same caution as a staged take rather than assuming the app made
+ * them. */
+export const AUDIO_PROVENANCE = {
+  SYNTHESIZED: "synthesized",
+  EXTERNALLY_STAGED: "externally_staged",
+  UNKNOWN: "unknown",
+};
+
+/** The provenance of an audio record, or null when there is no take.
+ * Only an explicit stamp counts as known — a legacy record that merely
+ * LOOKS synthesized (presenterId/synthesizedText present) is UNKNOWN,
+ * because externally staged takes can carry those same fields. */
+export function audioProvenance(audio) {
+  if (!audio) return null;
+  if (audio.provenance === AUDIO_PROVENANCE.SYNTHESIZED) return AUDIO_PROVENANCE.SYNTHESIZED;
+  if (audio.provenance === AUDIO_PROVENANCE.EXTERNALLY_STAGED) return AUDIO_PROVENANCE.EXTERNALLY_STAGED;
+  return AUDIO_PROVENANCE.UNKNOWN;
+}
+
+/** Plain-words provenance for confirmations and the Play row. */
+export function audioProvenanceLabel(audio) {
+  switch (audioProvenance(audio)) {
+    case AUDIO_PROVENANCE.SYNTHESIZED:
+      return "Synthesized in app";
+    case AUDIO_PROVENANCE.EXTERNALLY_STAGED:
+      return "Externally staged";
+    case AUDIO_PROVENANCE.UNKNOWN:
+      return "Source not recorded";
+    default:
+      return "";
+  }
+}
+
 const DEFAULT_OUTRO_TEXT = "Thanks for watching.";
 
 /** Whitespace-only cleanup of speaker notes — brief §2.3: "cleaned only
@@ -84,6 +126,14 @@ function makeStep({ id, kind, slideId, title, sourceKind, currentText, needsGene
     // unrecoverable overwrite.
     audio: null,
     audioHistory: [],
+    // Dec 20 staged-audio guard: the take most recently displaced from
+    // `audio` (by a confirmed regenerate or a staged apply), kept as a
+    // one-click-restorable pointer mirroring `previousText`. It is the
+    // same full audio record (attemptId included), so restoring is a
+    // manifest pointer swap only — playback/export still resolve the
+    // attempt through the managed-outputs registry's existing
+    // COMMITTED-row authorization, unchanged.
+    previousAudio: null,
     needsSynthesis: false,
     synthesisVoicePresenterId: null,
     synthesisError: null,
@@ -345,10 +395,31 @@ function mintSynthesisRequestToken() {
  * manifest, since the caller needs the minted token to make that later
  * call — unlike every other function in this module, the caller cannot
  * re-derive this value by reading the step back out of the manifest. */
-export function requestSynthesis(manifest, stepId, presenterId) {
+export function requestSynthesis(manifest, stepId, presenterId, options = {}) {
   const step = findStep(manifest, stepId);
   if (!presenterId) {
     throw new Error(`Choose a voice for “${step.title}” before synthesizing.`);
+  }
+  // Dec 20 staged-audio overwrite guard: a step that ALREADY has a take
+  // may only be re-synthesized with explicit confirmation
+  // (`confirmOverwrite: true`, which the UI sets only after the user
+  // confirms a dialog naming the consequence). Without it this refuses
+  // BEFORE minting a token or touching the manifest, so an unconfirmed
+  // regenerate is a true no-op — including during flight, where the
+  // in-flight request's token is left exactly as it was. The displaced
+  // take is preserved as `previousAudio` when the confirmed result
+  // lands (see `applySynthesizedAudio`), never silently dropped.
+  if (step.audio && options?.confirmOverwrite !== true) {
+    const provenance = audioProvenance(step.audio);
+    const source =
+      provenance === AUDIO_PROVENANCE.EXTERNALLY_STAGED
+        ? " Its current take was externally staged (made outside this app), so regenerating replaces that staged take with in-app synthesis."
+        : provenance === AUDIO_PROVENANCE.UNKNOWN
+          ? " Its current take's source is not recorded — it may have been staged outside this app — so regenerating may replace an externally staged take with in-app synthesis."
+          : "";
+    throw new Error(
+      `“${step.title}” already has narration audio.${source} Confirm the overwrite before regenerating; the current take will be kept as the previous take and can be restored in one click.`,
+    );
   }
   const requestToken = mintSynthesisRequestToken();
   // Fix round 2 (P1.1 residual): snapshot the exact text this request is
@@ -566,11 +637,111 @@ export function applySynthesizedAudio(manifest, stepId, result, requestToken) {
       // synthesized from is the DISPATCH-TIME snapshot, never
       // `s.currentText` read now — see `requestSynthesis`.
       synthesizedText: snapshot.text,
+      // Dec 20 guard: provenance stamp — this take was synthesized in
+      // app, as opposed to externally staged (see AUDIO_PROVENANCE).
+      provenance: AUDIO_PROVENANCE.SYNTHESIZED,
       at: new Date().toISOString(),
     },
     audioHistory: s.audio ? [...s.audioHistory, s.audio] : s.audioHistory,
+    // Dec 20 guard: the displaced take stays one-click restorable.
+    // (`audioHistory` above remains the full audit archive; this is
+    // the single-level undo pointer, mirroring `previousText`.)
+    previousAudio: s.audio ? s.audio : (s.previousAudio ?? null),
   }));
   return touchManifest(next, "narration-audio-synthesized", `Synthesized narration audio for “${step.title}.”`);
+}
+
+/** Applies a take that was produced OUTSIDE the app and staged into
+ * this project (the Dec 20 case: narration synthesized externally,
+ * then placed on a step). This is the manifest-layer contract external
+ * staging tooling must go through so the take is stamped
+ * EXTERNALLY_STAGED — the stamp is what lets the UI label it beside
+ * Play and lets `requestSynthesis` warn specifically before an in-app
+ * regenerate replaces it. The record is held to the same identity
+ * contract as a synthesis result (attemptId/audioPath/audioSha256 and
+ * a finite positive durationSec — playback and export resolve the
+ * attempt through the managed-outputs registry, so a staged take
+ * without a registered attempt identity could never be served), and
+ * a displaced current take is preserved exactly as on a regenerate
+ * (`audioHistory` + one-click `previousAudio`). Refused while a
+ * synthesis is in flight for the step: the in-flight completion would
+ * land on top of the staged take, which is the Dec 20 overwrite in
+ * reverse. */
+export function applyExternallyStagedAudio(manifest, stepId, staged) {
+  const step = findStep(manifest, stepId);
+  if (step.synthesisRequestToken) {
+    throw new Error(
+      `“${step.title}” is synthesizing right now (a synthesis is in flight); wait for it to finish or cancel it before staging external audio.`,
+    );
+  }
+  const { attemptId, audioPath, audioSha256, durationSec, presenterId, synthesizedText } = staged || {};
+  const invalidReason =
+    typeof attemptId !== "string" || attemptId.length === 0
+      ? "the staged take is missing a valid attemptId"
+      : typeof audioPath !== "string" || audioPath.length === 0
+        ? "the staged take is missing a valid audioPath"
+        : typeof audioSha256 !== "string" || audioSha256.length === 0
+          ? "the staged take is missing a valid audioSha256"
+          : typeof durationSec !== "number" || !Number.isFinite(durationSec) || durationSec <= 0
+            ? "the staged take's durationSec is not a finite positive number"
+            : presenterId != null && typeof presenterId !== "string"
+              ? "the staged take's presenterId is not a string"
+              : synthesizedText != null && typeof synthesizedText !== "string"
+                ? "the staged take's synthesizedText is not a string"
+                : null;
+  if (invalidReason) {
+    throw new Error(`Externally staged audio rejected for “${step.title}”: ${invalidReason}.`);
+  }
+  const next = updateStep(manifest, stepId, (s) => ({
+    ...s,
+    synthesisError: null,
+    audio: {
+      presenterId: presenterId ?? null,
+      attemptId,
+      audioPath,
+      audioSha256,
+      durationSec,
+      realTimeFactor: null,
+      synthesizedText: synthesizedText ?? null,
+      provenance: AUDIO_PROVENANCE.EXTERNALLY_STAGED,
+      at: new Date().toISOString(),
+    },
+    audioHistory: s.audio ? [...(s.audioHistory || []), s.audio] : s.audioHistory || [],
+    previousAudio: s.audio ? s.audio : (s.previousAudio ?? null),
+  }));
+  return touchManifest(next, "narration-audio-staged", `Staged external narration audio for “${step.title}.”`);
+}
+
+/** True when the step has a displaced take waiting as `previousAudio`
+ * that the UI can offer to restore in one click. */
+export function canRestorePreviousAudio(step) {
+  return !!step?.previousAudio;
+}
+
+/** One-click restore of the take a confirmed regenerate (or a staged
+ * apply) displaced: swaps `audio` and `previousAudio`, so the restore
+ * itself is reversible in one click too — neither take is ever
+ * dropped, and both stay resolvable through the managed-outputs
+ * registry by their existing attemptIds (no registry or authorization
+ * change; this is a manifest pointer swap only). No previous take is
+ * a no-op returning the same manifest. Refused while a synthesis is
+ * in flight, whose completion would otherwise land on top of the
+ * just-restored take. */
+export function restorePreviousAudio(manifest, stepId) {
+  const step = findStep(manifest, stepId);
+  if (!step.previousAudio) return manifest;
+  if (step.synthesisRequestToken) {
+    throw new Error(
+      `“${step.title}” is synthesizing right now (a synthesis is in flight); wait for it to finish or cancel it before restoring the previous take.`,
+    );
+  }
+  const next = updateStep(manifest, stepId, (s) => ({
+    ...s,
+    audio: s.previousAudio,
+    previousAudio: s.audio ?? null,
+    synthesisError: null,
+  }));
+  return touchManifest(next, "narration-audio-restored", `Restored the previous narration take for “${step.title}.”`);
 }
 
 /** Records that synthesis failed (or was refused — a revoked/unavailable
