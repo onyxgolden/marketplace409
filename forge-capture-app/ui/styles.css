@@ -400,6 +400,24 @@ input[type="search"] {
 
 .transcript li.empty { color: var(--muted); font-size: 12px; }
 
+.meeting-summary {
+  margin-top: 12px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 10px 12px;
+  font-size: 13px;
+}
+.meeting-summary[hidden] { display: none; }
+.meeting-summary h3 { font-size: 13px; color: var(--muted); margin: 0 0 6px; font-weight: 600; }
+.meeting-summary h4 { font-size: 12px; color: var(--muted); margin: 10px 0 4px; font-weight: 600; }
+.meeting-summary ul { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; }
+.meeting-summary p { margin: 4px 0; }
+.meeting-summary p.empty { color: var(--muted); font-size: 12px; }
+.summary-provenance { color: var(--muted); font-size: 12px; }
+.summary-action-meta { color: var(--muted); font-size: 12px; }
+#meeting-copy-summary { margin-top: 10px; }
+
 /* ---- Process Training (PT-1C): consent/session preview shell ---- */
 
 .process-training .pt-disabled-banner {

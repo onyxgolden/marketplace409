@@ -15,6 +15,7 @@ import {
   MeetingSession,
   formatTimestamp,
   transcriptText,
+  summaryText,
   searchSegments,
   bindTestAudioResult,
   evaluateBoundPreflight,
@@ -73,9 +74,16 @@ export function renderMeetingControls(container, deps = {}) {
           <label class="field">Search
             <input id="meeting-search" type="search" placeholder="Search transcript…" autocomplete="off" />
           </label>
+          <button id="meeting-summarize" class="ghost-btn small" type="button">Summarize</button>
           <button id="meeting-copy" class="ghost-btn small" type="button">Copy text</button>
           <button id="meeting-save-forge" class="ghost-btn small" type="button" disabled title="${SAVE_FORGE_TITLE}">Save to FORGE</button>
         </div>
+        <section id="meeting-summary" class="meeting-summary" aria-label="Meeting summary" hidden>
+          <h3>Summary</h3>
+          <div id="meeting-summary-status" class="status" role="status"></div>
+          <div id="meeting-summary-body"></div>
+          <button id="meeting-copy-summary" class="ghost-btn small" type="button" hidden>Copy summary</button>
+        </section>
         <ol id="meeting-segments" class="transcript"></ol>
       </div>
     </div>`;
@@ -93,6 +101,11 @@ export function renderMeetingControls(container, deps = {}) {
   const transcriptNameEl = $("meeting-transcript-name");
   const searchInput = $("meeting-search");
   const segmentsEl = $("meeting-segments");
+  const summarizeBtn = $("meeting-summarize");
+  const summaryEl = $("meeting-summary");
+  const summaryStatusEl = $("meeting-summary-status");
+  const summaryBodyEl = $("meeting-summary-body");
+  const copySummaryBtn = $("meeting-copy-summary");
   const testAudioBtn = $("test-audio-btn");
   const testAudioStatusEl = $("test-audio-status");
   const testAudioCanvas = $("test-audio-wave");
@@ -138,6 +151,12 @@ export function renderMeetingControls(container, deps = {}) {
   // the component was disposed while the attempt's preflight was in
   // flight.
   let meetingGeneration = 0;
+  // #884 advisory: refreshDevices() is async (enumeration await);
+  // only the LATEST call may apply its result, and none may apply
+  // after dispose(). Without the post-await fence a slow stale
+  // enumeration could rebuild the picker (and invalidate a bound
+  // test result) after a newer refresh — or after teardown.
+  let refreshDevicesSeq = 0;
   // Chains selection-change / devicechange revalidations
   // (revalidateBindingAfterSelectionChange / onDeviceChange below) so
   // they settle in order rather than racing each other. PR #884 FR2:
@@ -223,7 +242,11 @@ export function renderMeetingControls(container, deps = {}) {
         if (session.fileName && rec.fileName !== session.fileName) {
           rec.fileName = session.fileName;
         }
-        if (evt.state === "imported") {
+        if (evt.kind === "summary") {
+          // Summary sub-state moved; the transcript on screen (and
+          // its search/scroll) stays exactly as it is.
+          if (key === currentTranscriptKey) renderSummary(rec);
+        } else if (evt.state === "imported") {
           rec.transcript = session.transcript;
           renderList();
           showTranscript(key);
@@ -358,6 +381,7 @@ export function renderMeetingControls(container, deps = {}) {
     transcriptNameEl.textContent = rec.fileName ? `— ${rec.fileName}` : "";
     searchInput.value = "";
     renderSegments(rec.transcript.segments, searchSegments(rec.transcript.segments, ""));
+    renderSummary(rec);
     transcriptEl.hidden = false;
     transcriptEl.scrollIntoView({ block: "nearest" });
   }
@@ -405,6 +429,117 @@ export function renderMeetingControls(container, deps = {}) {
     try {
       await navigator.clipboard.writeText(text);
       setStatus("Transcript copied to the clipboard.", "");
+    } catch {
+      setStatus("Could not copy: clipboard access was denied.", "error");
+    }
+  });
+
+  // --- summary (Slice 1) -------------------------------------------------------
+  // Local-model summary over the imported transcript, via the same
+  // spool as transcription. Rendered above the segments; every state
+  // (queued with no runner, processing, failed with the runner's
+  // reason, imported) is labeled honestly. Model text is rendered
+  // with textContent only — never innerHTML.
+
+  function renderSummary(rec) {
+    const session = rec && rec.session;
+    const segments = (rec && rec.transcript && rec.transcript.segments) || [];
+    const busy =
+      session && ["queued", "processing", "importing"].includes(session.summaryState);
+    summarizeBtn.disabled = !session || segments.length === 0 || !!busy;
+    summarizeBtn.title =
+      segments.length === 0
+        ? "Nothing to summarize: the transcript has no speech segments"
+        : "Summarize locally — the transcript stays on this machine";
+    summarizeBtn.textContent = busy ? "Summarizing…" : "Summarize";
+    if (!session || session.summaryState === "idle") {
+      summaryEl.hidden = true;
+      summaryStatusEl.textContent = "";
+      summaryBodyEl.innerHTML = "";
+      copySummaryBtn.hidden = true;
+      return;
+    }
+    summaryEl.hidden = false;
+    summaryStatusEl.textContent = session.summaryStatusText();
+    summaryStatusEl.className =
+      "status" + (session.summaryState === "failed" ? " error" : "");
+    summaryBodyEl.innerHTML = "";
+    copySummaryBtn.hidden = !(session.summaryState === "imported" && session.summary);
+    if (session.summaryState !== "imported" || !session.summary) return;
+    const summary = session.summary;
+    const provenance = document.createElement("p");
+    provenance.className = "summary-provenance";
+    provenance.textContent =
+      `Local model: ${summary.model}. Action-item owner/due are ` +
+      "model-extracted, not verified — nothing was auto-created from them.";
+    summaryBodyEl.appendChild(provenance);
+    const prose = document.createElement("p");
+    prose.className = "summary-text";
+    prose.textContent = summary.summary;
+    summaryBodyEl.appendChild(prose);
+    const decisionsHead = document.createElement("h4");
+    decisionsHead.textContent = "Decisions";
+    summaryBodyEl.appendChild(decisionsHead);
+    if (summary.decisions.length === 0) {
+      const none = document.createElement("p");
+      none.className = "empty";
+      none.textContent = "No decisions extracted.";
+      summaryBodyEl.appendChild(none);
+    } else {
+      const list = document.createElement("ul");
+      for (const decision of summary.decisions) {
+        const li = document.createElement("li");
+        li.textContent = decision;
+        list.appendChild(li);
+      }
+      summaryBodyEl.appendChild(list);
+    }
+    const actionsHead = document.createElement("h4");
+    actionsHead.textContent = "Action items";
+    summaryBodyEl.appendChild(actionsHead);
+    if (summary.actionItems.length === 0) {
+      const none = document.createElement("p");
+      none.className = "empty";
+      none.textContent = "No action items extracted.";
+      summaryBodyEl.appendChild(none);
+    } else {
+      const list = document.createElement("ul");
+      for (const item of summary.actionItems) {
+        const li = document.createElement("li");
+        li.textContent = item.text;
+        const extras = [];
+        if (item.owner) extras.push(`owner (model-extracted): ${item.owner}`);
+        if (item.due) extras.push(`due (model-extracted): ${item.due}`);
+        if (extras.length > 0) {
+          const meta = document.createElement("span");
+          meta.className = "summary-action-meta";
+          meta.textContent = ` (${extras.join("; ")})`;
+          li.appendChild(meta);
+        }
+        list.appendChild(li);
+      }
+      summaryBodyEl.appendChild(list);
+    }
+  }
+
+  summarizeBtn.addEventListener("click", async () => {
+    const rec = records.get(currentTranscriptKey);
+    if (!rec || !rec.session) return;
+    try {
+      await rec.session.summarize();
+    } catch {
+      // summarize() already moved the summary sub-state to failed
+      // with the backend's reason; renderSummary shows it verbatim.
+      renderSummary(rec);
+    }
+  });
+
+  copySummaryBtn.addEventListener("click", async () => {
+    const rec = records.get(currentTranscriptKey);
+    if (!rec || !rec.session || !rec.session.summary) return;
+    try {
+      await navigator.clipboard.writeText(summaryText(rec.session.summary));
+      setStatus("Summary copied to the clipboard.", "");
     } catch {
       setStatus("Could not copy: clipboard access was denied.", "error");
     }
@@ -700,10 +835,17 @@ export function renderMeetingControls(container, deps = {}) {
   // getUserMedia the list refreshes with real microphone names.
 
   async function refreshDevices(announce) {
+    const gen = meetingGeneration;
+    const seq = ++refreshDevicesSeq;
     try {
       const probe = newSession();
       const devices = await probe.listInputDevices();
       probe.dispose();
+      // Post-await fence: disposed, or a newer refreshDevices call
+      // has started since — this enumeration is stale; applying it
+      // would clobber the picker and could invalidate a bound test
+      // result based on out-of-date device evidence.
+      if (gen !== meetingGeneration || seq !== refreshDevicesSeq) return;
       const prev = deviceSel.value;
       deviceSel.innerHTML = "";
       const def = document.createElement("option");

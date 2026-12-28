@@ -5,6 +5,8 @@ import {
   MeetingSession,
   formatTimestamp,
   transcriptText,
+  summaryText,
+  normalizeSummaryResult,
   searchSegments,
   validateLanguageHint,
   pickAudioMime,
@@ -1236,6 +1238,174 @@ describe("MeetingSession polling + import", () => {
     session.cancel();
     expect(session.state).toBe("cancelled");
     expect(session.pollTimer).toBe(null);
+  });
+});
+
+
+describe("summaryText / normalizeSummaryResult (mirror core/src/meeting.rs)", () => {
+  it("labels owner/due model-extracted in copied text", () => {
+    const text = summaryText({
+      summary: "Budget reviewed.",
+      decisions: ["Ship Friday"],
+      actionItems: [
+        { text: "Send the quote", owner: "Jason", due: "Friday" },
+        { text: "Book the room", owner: null, due: null },
+      ],
+      model: "qwen3-30b local",
+    });
+    expect(text).toContain("Summary (local model: qwen3-30b local)");
+    expect(text).toContain("- Ship Friday");
+    expect(text).toContain("owner/due model-extracted, not verified");
+    expect(text).toContain("- Send the quote (owner: Jason; due: Friday)");
+    expect(text).toContain("- Book the room");
+  });
+
+  it("normalizes missing lists and owner/due to pinned defaults", () => {
+    expect(normalizeSummaryResult({ summary: "s", model: "m" })).toEqual({
+      summary: "s",
+      actionItems: [],
+      decisions: [],
+      model: "m",
+      summaryPath: null,
+    });
+    expect(
+      normalizeSummaryResult({
+        summary: "s",
+        model: "m",
+        actionItems: [{ text: "t" }],
+        decisions: ["d"],
+        summaryPath: "/lib/x.summary.json",
+      }).actionItems
+    ).toEqual([{ text: "t", owner: null, due: null }]);
+  });
+});
+
+describe("MeetingSession summary (Slice 1)", () => {
+  function sessionWithTranscript(invokeImpl) {
+    const { session, events } = makeSession({ invokeImpl });
+    session.state = "imported";
+    session.fileName = "meeting-x.webm";
+    session.transcript = {
+      segments: [{ start: 0, end: 2, text: "We ship Friday. Jason sends the quote." }],
+      durationSec: 2,
+      transcriptPath: "/lib/meeting-x.transcript.json",
+    };
+    return { session, events };
+  }
+
+  it("queues, polls to done, and imports without leaving the transcript state", async () => {
+    let polls = 0;
+    const invoke = vi.fn(async (cmd, args) => {
+      if (cmd === "meeting_summarize_submit") {
+        expect(args).toEqual({ audioFile: "meeting-x.webm" });
+        return { jobId: "sum-1" };
+      }
+      if (cmd === "meeting_summarize_poll")
+        return { jobId: args.jobId, status: ["queued", "processing", "done"][polls++] };
+      if (cmd === "meeting_summarize_import")
+        return {
+          summaryPath: "/lib/meeting-x.summary.json",
+          summary: "Ship Friday.",
+          actionItems: [{ text: "Send the quote", owner: "Jason" }],
+          decisions: ["Ship Friday"],
+          model: "qwen3-30b local",
+        };
+      throw new Error(`unexpected ${cmd}`);
+    });
+    const { session, events } = sessionWithTranscript(invoke);
+    await session.summarize();
+    expect(session.summaryState).toBe("queued");
+    await session.pollSummaryOnce();
+    expect(session.summaryState).toBe("queued");
+    await session.pollSummaryOnce();
+    expect(session.summaryState).toBe("processing");
+    await session.pollSummaryOnce();
+    expect(session.summaryState).toBe("imported");
+    expect(session.state).toBe("imported"); // transcript state untouched
+    expect(session.summary.actionItems[0].owner).toBe("Jason");
+    expect(session.summary.actionItems[0].due).toBe(null);
+    expect(events.filter((e) => e.kind === "summary").length).toBeGreaterThan(0);
+    session.dispose();
+  });
+
+  it("says the honest runner-missing truth after the hint timeout", async () => {
+    const invoke = vi.fn(async (cmd) => {
+      if (cmd === "meeting_summarize_submit") return { jobId: "sum-2" };
+      if (cmd === "meeting_summarize_poll") return { jobId: "sum-2", status: "queued" };
+      throw new Error(`unexpected ${cmd}`);
+    });
+    const { session } = sessionWithTranscript(invoke);
+    await session.summarize();
+    await session.pollSummaryOnce(session.summarySubmittedAt + 11_000);
+    expect(session.summaryRunnerHint).toBe(true);
+    expect(session.summaryStatusText()).toMatch(/no local summary runner/i);
+    session.dispose();
+  });
+
+  it("fails honestly with the runner's reason, and Summarize can run again", async () => {
+    let submits = 0;
+    const invoke = vi.fn(async (cmd) => {
+      if (cmd === "meeting_summarize_submit") return { jobId: `sum-${++submits}` };
+      if (cmd === "meeting_summarize_poll")
+        return { jobId: "sum-1", status: "failed", reason: "local model not loaded" };
+      throw new Error(`unexpected ${cmd}`);
+    });
+    const { session } = sessionWithTranscript(invoke);
+    await session.summarize();
+    await session.pollSummaryOnce();
+    expect(session.summaryState).toBe("failed");
+    expect(session.summaryStatusText()).toContain("local model not loaded");
+    await session.summarize(); // retry is allowed from failed
+    expect(session.summaryState).toBe("queued");
+    expect(session.summaryJobId).toBe("sum-2");
+    session.dispose();
+  });
+
+  it("refuses a second job while one is in progress, and refuses empty transcripts without invoking", async () => {
+    const invoke = vi.fn(async (cmd) => {
+      if (cmd === "meeting_summarize_submit") return { jobId: "sum-3" };
+      throw new Error(`unexpected ${cmd}`);
+    });
+    const { session } = sessionWithTranscript(invoke);
+    await session.summarize();
+    await expect(session.summarize()).rejects.toThrow(/already in progress/i);
+    session.dispose();
+
+    const invoke2 = vi.fn(async () => { throw new Error("must not invoke"); });
+    const empty = sessionWithTranscript(invoke2);
+    empty.session.transcript.segments = [];
+    await expect(empty.session.summarize()).rejects.toThrow(/no speech segments/i);
+    expect(invoke2).not.toHaveBeenCalled();
+  });
+
+  it("import validation failure lands in failed with the backend reason verbatim", async () => {
+    const invoke = vi.fn(async (cmd) => {
+      if (cmd === "meeting_summarize_submit") return { jobId: "sum-4" };
+      if (cmd === "meeting_summarize_poll") return { jobId: "sum-4", status: "done" };
+      if (cmd === "meeting_summarize_import")
+        throw new Error("summary job_id mismatch: expected sum-4, got sum-x");
+      throw new Error(`unexpected ${cmd}`);
+    });
+    const { session } = sessionWithTranscript(invoke);
+    await session.summarize();
+    await session.pollSummaryOnce();
+    expect(session.summaryState).toBe("failed");
+    expect(session.summaryReason).toMatch(/job_id mismatch/);
+    session.dispose();
+  });
+});
+
+describe("disposed guard at the top of startRecording (#884 advisory)", () => {
+  it("a disposed session refuses before touching the microphone", async () => {
+    const getUserMedia = vi.fn(async () => ({ getTracks: () => [] }));
+    const { session } = makeSession({
+      invokeImpl: vi.fn(async () => null),
+      mediaDevices: makeMediaDevices({ getUserMedia }),
+    });
+    session.dispose();
+    await expect(session.startRecording({})).rejects.toThrow(/disposed/i);
+    expect(getUserMedia).not.toHaveBeenCalled();
+    expect(session.state).toBe("idle");
   });
 });
 
