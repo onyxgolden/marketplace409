@@ -10,6 +10,7 @@ import { ALLOCATION_PROFILES, allocationProfileById } from "@/domains/retirement
 import RetirementTimelineChart from "@/components/forge/budget/RetirementTimelineChart";
 import IrmaaPlannerSection from "@/components/forge/budget/IrmaaPlannerSection";
 import RothConversionSection from "@/components/forge/budget/RothConversionSection";
+import ExpenseAuditSection from "@/components/forge/budget/ExpenseAuditSection";
 
 const STORAGE_KEY = "forge:retirement-card:v1";
 
@@ -770,6 +771,9 @@ export default function RetirementNumberCard({ budgetMonthlyExpenses }) {
 
       {/* Roth-conversion window (Slice E) */}
       <RothConversionSection />
+
+      {/* Expense renegotiation audit (Slice F) */}
+      <ExpenseAuditSection />
 
       {/* Sequencing checklist */}
       <div className="mt-5">
