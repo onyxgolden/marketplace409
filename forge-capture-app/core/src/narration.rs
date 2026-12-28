@@ -1256,6 +1256,251 @@ fn validate_revocable_asset(rel: &str, consent_artifact_path: &str) -> Result<St
     Ok(joined)
 }
 
+/// Verified filesystem identity of one file: (volume/device, file
+/// index/inode). Two names with the same identity are the same
+/// bytes — a case alias on a case-insensitive volume, or a hardlink
+/// (which the link count then exposes). Two names that merely
+/// case-fold to the same string are NOT thereby the same file: on a
+/// case-sensitive filesystem (or a Windows case-sensitive directory)
+/// `legacy/extra.bin` and `legacy/EXTRA.bin` are distinct objects
+/// with distinct bytes (#959 fix-forward).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileIdentity {
+    volume: u64,
+    file: u64,
+}
+
+/// Prove a path's filesystem identity and link count, or its
+/// absence. `Ok(None)` is proven absence. A present file whose
+/// identity/link count cannot be proven is an `Err` — callers fail
+/// closed (pending evidence retained, no receipt) rather than
+/// guessing, because an unprovable file may be a hardlink alias
+/// whose bytes survive deletion of the planned name (#959
+/// fix-forward: the Windows target previously had NO link-count or
+/// same-file check at all, so an NTFS hardlink to unlisted derived
+/// bytes — or to the protected consent artifact — passed plan and
+/// deletion validation and the receipt published over surviving
+/// bytes).
+///
+/// Unix reads dev+inode+nlink from metadata. Windows opens a handle
+/// with `FILE_READ_ATTRIBUTES` (share-all, open-reparse-point so a
+/// link's own identity is reported, backup semantics so directories
+/// open too) and queries `GetFileInformationByHandle` for the volume
+/// serial, file index, and `nNumberOfLinks` — the native NTFS
+/// identity/link count. Any other platform cannot prove identity
+/// for a present file and errors.
+fn file_identity_and_link_count(
+    path: &Path,
+) -> Result<Option<(FileIdentity, u64)>, String> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(format!(
+                "cannot inspect {} to prove file identity: {e}",
+                path.display()
+            ));
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = fs::symlink_metadata(path).map_err(|e| {
+            format!(
+                "cannot inspect {} to prove file identity/link count: {e}",
+                path.display()
+            )
+        })?;
+        Ok(Some((
+            FileIdentity {
+                volume: metadata.dev(),
+                file: metadata.ino(),
+            },
+            metadata.nlink(),
+        )))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::Storage::FileSystem::{
+            CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+            FILE_SHARE_WRITE, OPEN_EXISTING,
+        };
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: `wide` is a NUL-terminated UTF-16 path that lives
+        // for the call; the returned handle is closed below on every
+        // path. FILE_READ_ATTRIBUTES requests no data access — only
+        // the identity/link-count query that follows.
+        let handle = unsafe {
+            CreateFileW(
+                PCWSTR(wide.as_ptr()),
+                FILE_READ_ATTRIBUTES.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                None,
+            )
+        }
+        .map_err(|e| {
+            format!(
+                "cannot open {} to prove file identity/link count: {e}",
+                path.display()
+            )
+        })?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: `handle` is a live file handle from CreateFileW
+        // above and `info` is a valid out-parameter for the call.
+        let result = unsafe { GetFileInformationByHandle(handle, &mut info) };
+        // SAFETY: `handle` came from CreateFileW and is closed once.
+        let _ = unsafe { CloseHandle(handle) };
+        result.map_err(|e| {
+            format!(
+                "cannot query file identity/link count for {}: {e}",
+                path.display()
+            )
+        })?;
+        Ok(Some((
+            FileIdentity {
+                volume: u64::from(info.dwVolumeSerialNumber),
+                file: (u64::from(info.nFileIndexHigh) << 32)
+                    | u64::from(info.nFileIndexLow),
+            },
+            u64::from(info.nNumberOfLinks),
+        )))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        Err(format!(
+            "cannot prove file identity/link count for {} on this \
+             platform; refusing to claim deletion of bytes that may \
+             survive under another name",
+            path.display()
+        ))
+    }
+}
+
+/// The protected presenter records (plus the consent artifact when
+/// it has a contained relative path) as relative paths.
+fn protected_presenter_rels(consent_artifact_path: &str) -> Vec<String> {
+    let mut rels: Vec<String> = PROTECTED_PRESENTER_FILES
+        .iter()
+        .map(|name| name.to_string())
+        .collect();
+    let consent_artifact = consent_artifact_path.replace('\\', "/");
+    if validate_revocable_asset(&consent_artifact, "").is_ok() {
+        rels.push(consent_artifact);
+    }
+    rels
+}
+
+/// Is a validated plan candidate already in the plan? Only an exact
+/// same name, or a VERIFIED same filesystem identity (a case alias
+/// of the same file on a case-insensitive volume), collapses.
+/// Case-fold equality alone never collapses (#959 fix-forward):
+/// distinct case-variant files keep distinct plan entries so both
+/// names/bytes are deleted and receipted, and an absent
+/// case-variant name is retained as its own confirmed-absence
+/// entry rather than silently dropped.
+fn plan_entry_is_duplicate(
+    existing_names: &[String],
+    existing_identities: &[Option<FileIdentity>],
+    candidate: &str,
+    candidate_identity: Option<FileIdentity>,
+) -> bool {
+    existing_names
+        .iter()
+        .zip(existing_identities.iter())
+        .any(|(name, identity)| {
+            name == candidate
+                || (candidate_identity.is_some() && *identity == candidate_identity)
+        })
+}
+
+/// May a previously planned entry that the current enrollment no
+/// longer names, and that now fails validation, be dropped from the
+/// plan as an explicit correction? Only when it is PROVEN not to be
+/// unresolved derived bytes (#959 fix-forward):
+///
+/// - the name is absent (a falsely declared protected/alias name
+///   with no file behind it), or
+/// - the file behind the name is proven — by filesystem identity
+///   or canonical path — to BE a protected presenter record /
+///   consent artifact, whose bytes survive revocation by design
+///   (a hardlink or symlink alias of the protected record, or the
+///   protected name itself under a case/trailing-dot alias).
+///
+/// Anything else — a present distinct file (hardlinked derived
+/// bytes, a directory, a distinct case-variant of a protected
+/// name), an escaping/ADS shape, or an identity that cannot be
+/// proven — is unresolved evidence: the caller retains the pending
+/// plan and fails closed instead of silently abandoning the only
+/// durable record of those bytes merely because the corrected
+/// inventory stopped naming them.
+fn planned_entry_is_proven_protected_correction(
+    presenter_dir: &Path,
+    rel: &str,
+    consent_artifact_path: &str,
+) -> bool {
+    let normalized = rel.replace('\\', "/");
+    let parts: Vec<&str> = normalized.split('/').collect();
+    // Escaping and ADS/drive shapes can name bytes this proof
+    // cannot bound — never droppable. A trailing dot/space is
+    // allowed through to the identity proof: on Windows it names
+    // the stripped file (identity decides), on Unix a distinct
+    // trailing-dot file has a distinct identity and is retained.
+    if normalized.starts_with('/')
+        || parts
+            .iter()
+            .any(|p| matches!(*p, "" | "." | "..") || p.contains(':'))
+    {
+        return false;
+    }
+    let target = presenter_dir.join(&normalized);
+    match fs::symlink_metadata(&target) {
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => return true,
+        Err(_) => return false,
+    }
+    let Ok(Some((identity, _link_count))) = file_identity_and_link_count(&target)
+    else {
+        return false;
+    };
+    let canon_target = target.canonicalize().ok();
+    for protected_rel in protected_presenter_rels(consent_artifact_path) {
+        let protected_path = presenter_dir.join(&protected_rel);
+        if let Ok(Some((protected_identity, _))) =
+            file_identity_and_link_count(&protected_path)
+        {
+            if protected_identity == identity {
+                return true;
+            }
+        }
+        if let (Some(canon), Ok(protected_canon)) =
+            (&canon_target, protected_path.canonicalize())
+        {
+            // Exact canonical equality only (a symlink resolving to
+            // the protected record). Case-folded equality proves
+            // nothing here: a distinct CONSENT.JSON file on a
+            // case-sensitive volume canonicalizes to a path that
+            // case-folds onto consent.json while holding distinct
+            // derived bytes.
+            if canon == &protected_canon {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Prove a planned derived asset is a plain regular file (or absent)
 /// whose deletion deletes the actual derived bytes (#946
 /// fix-forward). Alias shapes fail closed: any symlink/reparse
@@ -1263,13 +1508,18 @@ fn validate_revocable_asset(rel: &str, consent_artifact_path: &str) -> Result<St
 /// refused, because unlinking a leaf link leaves the target bytes
 /// behind while the receipt claims deletion, and a parent alias
 /// can resolve onto a protected record (alias/consent.json) while
-/// passing a containment check. A hardlinked file is refused where
-/// the platform exposes the link count (Unix): the bytes survive
-/// under the other name. The resolved identity is also checked
-/// against every protected record (canonical path, case-insensitive,
-/// plus Unix dev+inode), catching aliases the lexical checks cannot
-/// see. Refusal retains the pending state instead of declaring
-/// absence. Mirrors `_validate_artifact_target` in the Python runner.
+/// passing a containment check. A hardlinked file is refused on
+/// every platform that can prove a link count — Unix metadata and
+/// the Windows handle query (#959 fix-forward) — and a present file
+/// whose identity/link count cannot be proven is refused too: the
+/// bytes may survive under another name. The resolved identity is
+/// also checked against every protected record (canonical path,
+/// case-insensitive, plus verified filesystem identity), catching
+/// aliases the lexical checks cannot see; a protected record whose
+/// identity cannot be proven fails closed rather than being
+/// assumed distinct. Refusal retains the pending state instead of
+/// declaring absence. Mirrors `_validate_artifact_target` in the
+/// Python runner.
 fn validate_revocable_asset_target(
     presenter_dir: &Path,
     rel: &str,
@@ -1314,16 +1564,29 @@ fn validate_revocable_asset_target(
             "derived asset {rel} is a directory, not a deletable file"
         ));
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if metadata.nlink() > 1 {
-            return Err(format!(
-                "derived asset {rel} is a hardlink alias (multiple names \
-                 for the same bytes); refusing to claim deletion while \
-                 another name keeps the bytes alive"
-            ));
-        }
+    // Native identity + link count (#959 fix-forward): an NTFS
+    // hardlink is neither a symlink nor a reparse point, so the
+    // component check above cannot see it — only the handle query
+    // (Windows) / metadata (Unix) can. Unprovable fails closed.
+    let (identity, link_count) = match file_identity_and_link_count(&target)? {
+        Some(proven) => proven,
+        // Vanished between the metadata read and the identity
+        // proof: the name is absent, which deletion confirms.
+        None => return Ok(()),
+    };
+    if link_count > 1 {
+        return Err(format!(
+            "derived asset {rel} is a hardlink alias (multiple names \
+             for the same bytes); refusing to claim deletion while \
+             another name keeps the bytes alive"
+        ));
+    }
+    if link_count == 0 {
+        return Err(format!(
+            "derived asset {rel} has an unprovable link count; \
+             refusing to claim deletion of bytes that may survive \
+             under another name"
+        ));
     }
     let canon_dir = presenter_dir
         .canonicalize()
@@ -1336,28 +1599,32 @@ fn validate_revocable_asset_target(
             "derived asset {rel} escapes the presenter directory"
         ));
     }
-    let consent_artifact = consent_artifact_path.replace('\\', "/");
-    let mut protected_rels: Vec<&str> = PROTECTED_PRESENTER_FILES.to_vec();
-    if validate_revocable_asset(&consent_artifact, "").is_ok() {
-        protected_rels.push(&consent_artifact);
-    }
-    for protected_rel in protected_rels {
-        let protected_path = presenter_dir.join(protected_rel);
-        let Ok(protected_canon) = protected_path.canonicalize() else {
-            continue;
+    for protected_rel in protected_presenter_rels(consent_artifact_path) {
+        let protected_path = presenter_dir.join(&protected_rel);
+        let protected_identity = match file_identity_and_link_count(&protected_path) {
+            Ok(Some((protected_identity, _))) => protected_identity,
+            // Proven absent: nothing to alias.
+            Ok(None) => continue,
+            Err(e) => {
+                return Err(format!(
+                    "cannot prove derived asset {rel} is distinct from \
+                     protected presenter record {protected_rel}: {e}"
+                ));
+            }
+        };
+        let protected_canon = match protected_path.canonicalize() {
+            Ok(canon) => canon,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(format!(
+                    "cannot prove derived asset {rel} is distinct from \
+                     protected presenter record {protected_rel}: {e}"
+                ));
+            }
         };
         let same_path = canon_target.to_string_lossy().to_lowercase()
             == protected_canon.to_string_lossy().to_lowercase();
-        #[cfg(unix)]
-        let same_file = {
-            use std::os::unix::fs::MetadataExt;
-            fs::metadata(&protected_path)
-                .map(|pm| pm.dev() == metadata.dev() && pm.ino() == metadata.ino())
-                .unwrap_or(false)
-        };
-        #[cfg(not(unix))]
-        let same_file = false;
-        if same_path || same_file {
+        if same_path || protected_identity == identity {
             return Err(format!(
                 "derived asset {rel} resolves to protected presenter \
                  record {protected_rel}, not a deletable derived asset"
@@ -1713,18 +1980,26 @@ pub fn execute_revocation(
             Err(e) => return Err(fail(&mut state, e)),
         }
         let mut normalized_plan: Vec<String> = Vec::new();
+        let mut normalized_identities: Vec<Option<FileIdentity>> = Vec::new();
         // An unconfirmed planned entry that fails validation AND is
-        // no longer named by the re-derived set is dropped, not
-        // wedged forever (#946): it could never be safely deleted
-        // (alias/protected), and the operator correcting the
-        // enrollment inventory is the explicit un-declaration. A
-        // valid planned entry is always kept, and an invalid entry
-        // the current enrollment still names fails closed.
+        // no longer named by the re-derived set may be dropped ONLY
+        // as a proven protected-path correction (#959 fix-forward,
+        // narrowing #946): the name is absent, or the bytes behind
+        // it are proven to be a protected record that survives by
+        // design. A previously planned true derived asset whose
+        // bytes are unresolved (e.g. hardlinked to an unlisted
+        // name) is never silently abandoned merely because the
+        // corrected inventory stopped naming it — the pending plan
+        // is retained and the transaction fails closed with no
+        // receipt. A valid planned entry is always kept, and an
+        // invalid entry the current enrollment still names (exact
+        // or case-variant) fails closed.
         let derived_folded: Vec<String> = derived.iter().map(|d| d.to_lowercase()).collect();
         for rel in state.planned_deleted_assets.iter().chain(derived.iter()) {
             if state.confirmed_deleted_assets.contains(rel) {
                 if !normalized_plan.contains(rel) {
                     normalized_plan.push(rel.clone());
+                    normalized_identities.push(None);
                 }
                 continue;
             }
@@ -1748,19 +2023,56 @@ pub fn execute_revocation(
             );
             match validated {
                 Ok(normalized) => {
-                    // Case-insensitive dedupe: REFERENCE.WAV is the
-                    // same planned asset as reference.wav on Windows.
-                    if !normalized_plan
-                        .iter()
-                        .any(|planned| planned.to_lowercase() == normalized.to_lowercase())
-                    {
+                    // Identity dedupe (#959 fix-forward): only an
+                    // exact name or a verified same filesystem
+                    // identity collapses. REFERENCE.WAV collapses
+                    // into reference.wav only when both names are
+                    // proven to be the same file (case-insensitive
+                    // volume); distinct case-variant files
+                    // (legacy/extra.bin vs legacy/EXTRA.bin) keep
+                    // distinct entries so both are deleted and
+                    // receipted. An identity that cannot be proven
+                    // fails closed with the pending plan retained.
+                    let identity = match file_identity_and_link_count(
+                        &presenter_dir.join(&normalized),
+                    ) {
+                        Ok(proven) => proven.map(|(identity, _)| identity),
+                        Err(e) => return Err(fail(&mut state, e)),
+                    };
+                    if !plan_entry_is_duplicate(
+                        &normalized_plan,
+                        &normalized_identities,
+                        &normalized,
+                        identity,
+                    ) {
                         normalized_plan.push(normalized);
+                        normalized_identities.push(identity);
                     }
                 }
                 Err(e) => {
-                    if still_declared {
-                        return Err(fail(&mut state, e));
+                    if still_declared
+                        || !planned_entry_is_proven_protected_correction(
+                            &presenter_dir,
+                            rel,
+                            &receipt.consent_artifact_path,
+                        )
+                    {
+                        let msg = if still_declared {
+                            e
+                        } else {
+                            format!(
+                                "{e}; removing {rel} from the enrollment \
+                                 inventory does not abandon a previously \
+                                 planned derived asset whose bytes are not \
+                                 proven deleted or protected — pending \
+                                 revocation evidence retained, no receipt"
+                            )
+                        };
+                        return Err(fail(&mut state, msg));
                     }
+                    // Proven protected-path correction: drop the
+                    // falsely declared entry; the protected bytes
+                    // (or the absent name) need no deletion.
                 }
             }
         }
@@ -2087,6 +2399,19 @@ pub fn execute_revocation(
                 return Err(fail(
                     &mut state,
                     format!("derived asset {name} remains after revocation"),
+                ));
+            }
+        }
+        // Every planned derived asset — including distinct
+        // case-variant names a case-fold dedupe would once have
+        // collapsed (#959 fix-forward) and entries confirmed on an
+        // earlier run — must be absent under its exact planned
+        // name before the receipt publishes.
+        for rel in state.planned_deleted_assets.clone() {
+            if fs::symlink_metadata(presenter_dir.join(&rel)).is_ok() {
+                return Err(fail(
+                    &mut state,
+                    format!("planned derived asset {rel} remains after revocation"),
                 ));
             }
         }
@@ -3561,7 +3886,9 @@ mod tests {
             .is_ok());
     }
 
-    #[cfg(unix)]
+    // Not cfg(unix): hard links are the Windows NTFS alias shape
+    // too (#959 fix-forward), and this test must run on the Windows
+    // target, not only where Unix metadata exposed the link count.
     #[test]
     fn revocation_refuses_hardlink_alias() {
         // Hardlink alias: deleting the declared name leaves the same
@@ -3594,6 +3921,378 @@ mod tests {
             std::fs::read(fx.presenter_dir.join("derived-blob.json")).unwrap(),
             b"derived bytes"
         );
+    }
+
+    // --- #959 fix-forward: native identity, case-variant files,
+    // corrected-inventory evidence retention ---
+
+    #[test]
+    fn file_identity_probe_reports_absence_identity_and_link_count() {
+        let dir = temp_dir();
+        assert_eq!(
+            file_identity_and_link_count(&dir.join("absent.bin")).unwrap(),
+            None
+        );
+        let one = dir.join("one.bin");
+        std::fs::write(&one, b"synthetic derived bytes").unwrap();
+        let (identity, link_count) =
+            file_identity_and_link_count(&one).unwrap().unwrap();
+        assert_eq!(link_count, 1);
+        let two = dir.join("two.bin");
+        std::fs::hard_link(&one, &two).unwrap();
+        let (identity_one, links_one) =
+            file_identity_and_link_count(&one).unwrap().unwrap();
+        let (identity_two, links_two) =
+            file_identity_and_link_count(&two).unwrap().unwrap();
+        assert_eq!(identity_one, identity);
+        assert_eq!(identity_two, identity);
+        assert_eq!(links_one, 2);
+        assert_eq!(links_two, 2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_ntfs_hardlink_to_unlisted_and_protected_refuses() {
+        // Real NTFS hardlinks on the Windows target (#959 P1-A):
+        // the handle identity/link-count proof must refuse both an
+        // unlisted derived blob and the protected consent artifact
+        // behind a listed name, retain pending, publish no receipt.
+        for protected in [false, true] {
+            let fx = revocation_alias_fixture(vec!["legacy.json".to_string()]);
+            let other = if protected {
+                std::fs::create_dir_all(fx.presenter_dir.join("consent")).unwrap();
+                let artifact = fx
+                    .presenter_dir
+                    .join("consent")
+                    .join("tyler-welch-consent.mp4");
+                std::fs::write(&artifact, b"consent video").unwrap();
+                artifact
+            } else {
+                let blob = fx.presenter_dir.join("derived-blob.json");
+                std::fs::write(&blob, b"derived bytes").unwrap();
+                blob
+            };
+            std::fs::hard_link(&other, fx.presenter_dir.join("legacy.json"))
+                .unwrap();
+            let (legacy_identity, legacy_links) = file_identity_and_link_count(
+                &fx.presenter_dir.join("legacy.json"),
+            )
+            .unwrap()
+            .unwrap();
+            let (other_identity, _) =
+                file_identity_and_link_count(&other).unwrap().unwrap();
+            assert_eq!(legacy_identity, other_identity);
+            assert_eq!(legacy_links, 2);
+            assert_alias_refusal(&fx, "alias");
+            assert!(other.is_file(), "bytes survive under the other name");
+        }
+    }
+
+    #[test]
+    fn plan_dedupe_is_identity_not_casefold() {
+        // Pure decision logic with synthetic identities: exact name
+        // and verified same identity collapse; distinct identities
+        // and absent case-variants never collapse on spelling.
+        let id_a = FileIdentity { volume: 1, file: 10 };
+        let id_b = FileIdentity { volume: 1, file: 11 };
+        let names = vec!["legacy/extra.bin".to_string()];
+        let identities = vec![Some(id_a)];
+        assert!(plan_entry_is_duplicate(
+            &names,
+            &identities,
+            "legacy/extra.bin",
+            Some(id_b)
+        ));
+        assert!(plan_entry_is_duplicate(
+            &names,
+            &identities,
+            "legacy/EXTRA.bin",
+            Some(id_a)
+        ));
+        assert!(!plan_entry_is_duplicate(
+            &names,
+            &identities,
+            "legacy/EXTRA.bin",
+            Some(id_b)
+        ));
+        assert!(!plan_entry_is_duplicate(
+            &names,
+            &identities,
+            "legacy/EXTRA.bin",
+            None
+        ));
+        assert!(!plan_entry_is_duplicate(
+            &["reference.wav".to_string()],
+            &[None],
+            "REFERENCE.WAV",
+            None
+        ));
+    }
+
+    #[test]
+    fn revocation_deletes_distinct_case_variant_files() {
+        // #959 P1-B: legacy/extra.bin and legacy/EXTRA.bin are
+        // distinct single-link files on a case-sensitive
+        // filesystem. Both must be planned, deleted, and receipted
+        // — a case-fold dedupe deleted one and receipted over the
+        // other. On a case-insensitive volume the second write
+        // names the same file; then exactly one entry is receipted
+        // and the file is gone under both spellings.
+        let fx = revocation_alias_fixture(vec![
+            "legacy/extra.bin".to_string(),
+            "legacy/EXTRA.bin".to_string(),
+        ]);
+        std::fs::create_dir_all(fx.presenter_dir.join("legacy")).unwrap();
+        std::fs::write(
+            fx.presenter_dir.join("legacy").join("extra.bin"),
+            b"lower derived bytes",
+        )
+        .unwrap();
+        std::fs::write(
+            fx.presenter_dir.join("legacy").join("EXTRA.bin"),
+            b"upper derived bytes",
+        )
+        .unwrap();
+        let lower_identity = file_identity_and_link_count(
+            &fx.presenter_dir.join("legacy").join("extra.bin"),
+        )
+        .unwrap()
+        .map(|(identity, _)| identity);
+        let upper_identity = file_identity_and_link_count(
+            &fx.presenter_dir.join("legacy").join("EXTRA.bin"),
+        )
+        .unwrap()
+        .map(|(identity, _)| identity);
+        let distinct = lower_identity != upper_identity;
+        if distinct {
+            assert_eq!(
+                std::fs::read(fx.presenter_dir.join("legacy").join("extra.bin"))
+                    .unwrap(),
+                b"lower derived bytes"
+            );
+            assert_eq!(
+                std::fs::read(fx.presenter_dir.join("legacy").join("EXTRA.bin"))
+                    .unwrap(),
+                b"upper derived bytes"
+            );
+        }
+        let receipt = execute_revocation(&fx.root, "tyler-welch", "Withdrawn.").unwrap();
+        assert!(!fx.presenter_dir.join("legacy").join("extra.bin").exists());
+        assert!(!fx.presenter_dir.join("legacy").join("EXTRA.bin").exists());
+        if distinct {
+            assert!(receipt
+                .deleted_assets
+                .contains(&"legacy/extra.bin".to_string()));
+            assert!(receipt
+                .deleted_assets
+                .contains(&"legacy/EXTRA.bin".to_string()));
+        } else {
+            let named = receipt
+                .deleted_assets
+                .iter()
+                .filter(|name| name.to_lowercase() == "legacy/extra.bin")
+                .count();
+            assert_eq!(named, 1, "same file receipted once: {:?}", receipt.deleted_assets);
+        }
+    }
+
+    #[test]
+    fn revocation_case_alias_collapses_only_when_same_file() {
+        // Insensitive-alias control: REFERENCE.WAV inventoried
+        // beside reference.wav. Same proven file -> one receipt
+        // entry. Distinct/absent name (case-sensitive volume) ->
+        // retained as its own confirmed-absence entry. Either way
+        // the reference bytes are gone and no receipt claims a
+        // deletion that did not happen.
+        let fx = revocation_alias_fixture(vec!["REFERENCE.WAV".to_string()]);
+        let alias_identity =
+            file_identity_and_link_count(&fx.presenter_dir.join("REFERENCE.WAV"))
+                .unwrap()
+                .map(|(identity, _)| identity);
+        let reference_identity =
+            file_identity_and_link_count(&fx.presenter_dir.join("reference.wav"))
+                .unwrap()
+                .map(|(identity, _)| identity);
+        let same_file = alias_identity.is_some() && alias_identity == reference_identity;
+        let receipt = execute_revocation(&fx.root, "tyler-welch", "Withdrawn.").unwrap();
+        assert!(!fx.presenter_dir.join("reference.wav").exists());
+        assert!(!fx.presenter_dir.join("REFERENCE.WAV").exists());
+        assert!(receipt.deleted_assets.contains(&"reference.wav".to_string()));
+        assert_eq!(
+            receipt.deleted_assets.contains(&"REFERENCE.WAV".to_string()),
+            !same_file,
+            "alias entry receipted iff it was a distinct name: {:?}",
+            receipt.deleted_assets
+        );
+    }
+
+    fn write_pending_plan(fx: &RevocationFixture, planned: Vec<String>) {
+        write_json(
+            &fx.presenter_dir.join(REVOCATION_PENDING_FILE),
+            &RevocationState {
+                version: 1,
+                presenter_id: "tyler-welch".to_string(),
+                revoked_at: "2026-12-28T12:00:00Z".to_string(),
+                reason: "Withdrawn.".to_string(),
+                planned_deleted_assets: planned,
+                planned_blocked_jobs: vec![fx.queued_job_id.clone()],
+                planned_unpublished_outputs: vec![fx.managed_job_id.clone()],
+                confirmed_deleted_assets: Vec::new(),
+                confirmed_blocked_jobs: Vec::new(),
+                confirmed_unpublished_outputs: Vec::new(),
+                processing_at_revocation: Vec::new(),
+                status: REVOCATION_STATE_PENDING.to_string(),
+                last_error: None,
+                receipt_published: false,
+                plan_ready: true,
+                confirmed_aborted_intents: Vec::new(),
+            },
+        );
+    }
+
+    fn revocation_receipt_files(fx: &RevocationFixture) -> Vec<String> {
+        std::fs::read_dir(&fx.presenter_dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| {
+                name.starts_with("revocation-") && name != REVOCATION_PENDING_FILE
+            })
+            .collect()
+    }
+
+    #[test]
+    fn revocation_corrected_inventory_does_not_abandon_hardlinked_asset() {
+        // #959 P1-B correction path: legacy.json was planned, is
+        // hardlinked to unlisted derived bytes, and the operator
+        // then removes it from the enrollment inventory. That must
+        // NOT drop the pending evidence and publish a receipt over
+        // surviving bytes.
+        let fx = revocation_alias_fixture(Vec::new());
+        std::fs::write(fx.presenter_dir.join("derived-blob.json"), b"derived bytes")
+            .unwrap();
+        std::fs::hard_link(
+            fx.presenter_dir.join("derived-blob.json"),
+            fx.presenter_dir.join("legacy.json"),
+        )
+        .unwrap();
+        write_pending_plan(
+            &fx,
+            vec![
+                "reference.wav".to_string(),
+                "conditionals.pt".to_string(),
+                "legacy.json".to_string(),
+            ],
+        );
+        let err = execute_revocation(&fx.root, "tyler-welch", "Withdrawn.").unwrap_err();
+        assert!(err.contains("does not abandon"), "error explains retention: {err}");
+        let pending = read_pending_state(&fx.presenter_dir);
+        assert!(
+            pending
+                .planned_deleted_assets
+                .contains(&"legacy.json".to_string()),
+            "pending evidence retained: {:?}",
+            pending.planned_deleted_assets
+        );
+        assert!(revocation_receipt_files(&fx).is_empty(), "no receipt published");
+        assert_eq!(
+            std::fs::read(fx.presenter_dir.join("derived-blob.json")).unwrap(),
+            b"derived bytes"
+        );
+        assert!(fx.presenter_dir.join("conditionals.pt").is_file());
+
+        // Resolution path: remove the other name so the planned
+        // name is the sole link, then the resume deletes it.
+        std::fs::remove_file(fx.presenter_dir.join("derived-blob.json")).unwrap();
+        let receipt = execute_revocation(&fx.root, "tyler-welch", "Withdrawn.").unwrap();
+        assert!(receipt.deleted_assets.contains(&"legacy.json".to_string()));
+        assert!(!fx.presenter_dir.join("legacy.json").exists());
+    }
+
+    #[test]
+    fn revocation_corrected_inventory_drops_proven_protected_declaration() {
+        // The sanctioned correction: planned entries proven to be
+        // protected records — a case alias of consent.json (absent
+        // distinct name here, same file on Windows) and a hardlink
+        // alias of the consent artifact — drop from the plan when
+        // the enrollment stops naming them. Protected bytes survive
+        // and are never receipted as deleted derived assets.
+        let fx = revocation_alias_fixture(Vec::new());
+        std::fs::create_dir_all(fx.presenter_dir.join("consent")).unwrap();
+        std::fs::write(
+            fx.presenter_dir.join("consent").join("tyler-welch-consent.mp4"),
+            b"consent video",
+        )
+        .unwrap();
+        std::fs::hard_link(
+            fx.presenter_dir.join("consent").join("tyler-welch-consent.mp4"),
+            fx.presenter_dir.join("legacy-consent-link.json"),
+        )
+        .unwrap();
+        write_pending_plan(
+            &fx,
+            vec![
+                "reference.wav".to_string(),
+                "conditionals.pt".to_string(),
+                "CONSENT.JSON".to_string(),
+                "legacy-consent-link.json".to_string(),
+            ],
+        );
+        let receipt = execute_revocation(&fx.root, "tyler-welch", "Withdrawn.").unwrap();
+        assert!(!receipt.deleted_assets.contains(&"CONSENT.JSON".to_string()));
+        assert!(!receipt
+            .deleted_assets
+            .contains(&"legacy-consent-link.json".to_string()));
+        assert_eq!(read_consent(&fx.presenter_dir).status, "revoked");
+        assert_eq!(
+            std::fs::read(
+                fx.presenter_dir.join("consent").join("tyler-welch-consent.mp4")
+            )
+            .unwrap(),
+            b"consent video"
+        );
+    }
+
+    #[test]
+    fn revocation_corrected_inventory_retains_distinct_protected_case_variant() {
+        // A DISTINCT file named CONSENT.JSON (case-sensitive
+        // volume) is unresolved derived bytes, not a falsely
+        // declared protected path: removing it from the inventory
+        // retains pending evidence and publishes no receipt. On a
+        // case-insensitive volume that name is consent.json itself
+        // and there is no distinct file to fixture.
+        let fx = revocation_alias_fixture(Vec::new());
+        if fx.presenter_dir.join("CONSENT.JSON").exists() {
+            return; // case-insensitive volume: covered above
+        }
+        std::fs::write(fx.presenter_dir.join("CONSENT.JSON"), b"derived bytes")
+            .unwrap();
+        write_pending_plan(
+            &fx,
+            vec![
+                "reference.wav".to_string(),
+                "conditionals.pt".to_string(),
+                "CONSENT.JSON".to_string(),
+            ],
+        );
+        let err = execute_revocation(&fx.root, "tyler-welch", "Withdrawn.").unwrap_err();
+        assert!(err.contains("does not abandon"), "error explains retention: {err}");
+        assert!(read_pending_state(&fx.presenter_dir)
+            .planned_deleted_assets
+            .contains(&"CONSENT.JSON".to_string()));
+        assert!(revocation_receipt_files(&fx).is_empty(), "no receipt published");
+        assert_eq!(
+            std::fs::read(fx.presenter_dir.join("CONSENT.JSON")).unwrap(),
+            b"derived bytes"
+        );
+        assert!(fx.presenter_dir.join("consent.json").is_file());
+
+        // Resolution: the operator removes the distinct bytes, the
+        // name is then a proven-absent protected alias and drops.
+        std::fs::remove_file(fx.presenter_dir.join("CONSENT.JSON")).unwrap();
+        let receipt = execute_revocation(&fx.root, "tyler-welch", "Withdrawn.").unwrap();
+        assert!(!receipt.deleted_assets.contains(&"CONSENT.JSON".to_string()));
+        assert_eq!(read_consent(&fx.presenter_dir).status, "revoked");
     }
 
     // --- presenter lock + revocation/concurrency (P1 fix round 2) ---

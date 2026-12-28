@@ -1768,6 +1768,120 @@ def test_enroll_presenter_refuses_hardlink_alias(tmp_path, monkeypatch):
     assert (pdir / "legacy.json").read_bytes() == b"derived bytes"
 
 
+def test_enroll_presenter_deletes_distinct_case_variant_legacy(
+        tmp_path, monkeypatch):
+    # #959 P1-B: legacy/extra.bin and legacy/EXTRA.bin are distinct
+    # single-link files on a case-sensitive filesystem. The prior
+    # inventory naming both must keep both entries through
+    # re-enrollment so both are deleted — a casefold dedupe dropped
+    # one and lost the only durable record of its bytes. On a
+    # case-insensitive volume the second write names the same file;
+    # then it is deleted once under either spelling.
+    root = tmp_path
+    pdir = _enroll_fixture_presenter(root)
+    (pdir / "legacy").mkdir()
+    (pdir / "legacy" / "extra.bin").write_bytes(b"lower derived bytes")
+    (pdir / "legacy" / "EXTRA.bin").write_bytes(b"upper derived bytes")
+    lower_id = runner._artifact_identity(pdir / "legacy" / "extra.bin")
+    upper_id = runner._artifact_identity(pdir / "legacy" / "EXTRA.bin")
+    distinct = lower_id != upper_id
+    if distinct:
+        assert (pdir / "legacy" / "extra.bin").read_bytes() == \
+            b"lower derived bytes"
+        assert (pdir / "legacy" / "EXTRA.bin").read_bytes() == \
+            b"upper derived bytes"
+    (pdir / "conditionals.pt").write_bytes(b"stale-conditionals")
+    (pdir / "enrollment.json").write_text(json.dumps({
+        "version": 1, "presenter_id": "tyler-welch", "status": "active",
+        "model_id": "openvoice-v2",
+        "speaker_embedding_path": "conditionals.pt",
+        "reference_clip_path": "reference.wav",
+        "revocable_artifacts": [
+            "reference.wav", "conditionals.pt",
+            "legacy/extra.bin", "legacy/EXTRA.bin"]}))
+    saved = {}
+    _fake_enroll_stack(monkeypatch, saved)
+
+    enrollment = runner.enroll_presenter(root, "tyler-welch",
+                                         tmp_path / "weights")
+    assert not (pdir / "legacy" / "extra.bin").exists()
+    assert not (pdir / "legacy" / "EXTRA.bin").exists()
+    assert (pdir / "reference.wav").read_bytes() == b"fake reference audio"
+    assert enrollment["revocable_artifacts"] == [
+        "reference.wav", "conditionals.pt"]
+
+
+def test_collect_inventory_case_alias_of_current_never_superseded(
+        tmp_path):
+    # Insensitive-alias control + distinct-name proof at the
+    # inventory seam: a prior REFERENCE.WAV entry is superseded
+    # (deleted after commit) only when it is a proven distinct file
+    # from the current reference.wav; when both names are the same
+    # proven file it collapses and is never superseded, so cleanup
+    # cannot delete the current reference under its alias.
+    pdir = _enroll_fixture_presenter(tmp_path)
+    (pdir / "conditionals.pt").write_bytes(b"stale-conditionals")
+    alias_path = pdir / "REFERENCE.WAV"
+    if not alias_path.exists():
+        # Case-sensitive volume: a distinct REFERENCE.WAV file.
+        alias_path.write_bytes(b"distinct upper reference bytes")
+    same_file = os.path.samefile(alias_path, pdir / "reference.wav")
+    existing = {
+        "revocable_artifacts": ["REFERENCE.WAV"],
+        "reference_clip_path": "reference.wav",
+    }
+    inventory, superseded = runner._collect_revocable_inventory(
+        pdir, existing, "reference.wav",
+        runner._protected_artifacts(
+            {"consent_artifact_path": "consent-artifact.mp4"}))
+    assert "reference.wav" in inventory
+    if same_file:
+        assert "REFERENCE.WAV" not in inventory
+        assert "REFERENCE.WAV" not in superseded
+        assert "reference.wav" not in superseded
+    else:
+        assert "REFERENCE.WAV" in inventory
+        assert "REFERENCE.WAV" in superseded
+        assert "reference.wav" not in superseded
+
+
+def test_collect_inventory_unprovable_case_variant_identity_refuses(
+        tmp_path, monkeypatch):
+    # Identity uncertainty fails closed (#959 P1-B): present
+    # case-variant files whose filesystem identity cannot be proven
+    # must not be collapsed (dropping evidence) or superseded
+    # (deleting a possible current asset under its alias). The
+    # monkeypatched probe simulates a filesystem with no usable
+    # inode/file index; the refusal is the logic under test.
+    pdir = _enroll_fixture_presenter(tmp_path)
+    (pdir / "conditionals.pt").write_bytes(b"stale-conditionals")
+    (pdir / "legacy").mkdir()
+    (pdir / "legacy" / "extra.bin").write_bytes(b"lower derived bytes")
+    (pdir / "legacy" / "EXTRA.bin").write_bytes(b"upper derived bytes")
+    if runner._artifact_identity(pdir / "legacy" / "extra.bin") == \
+            runner._artifact_identity(pdir / "legacy" / "EXTRA.bin"):
+        pytest.skip("case-insensitive volume: no distinct case variants")
+    real_identity = runner._artifact_identity
+
+    def unprovable(path):
+        if Path(path).name.casefold() == "extra.bin":
+            return False
+        return real_identity(path)
+
+    monkeypatch.setattr(runner, "_artifact_identity", unprovable)
+    existing = {
+        "revocable_artifacts": ["legacy/extra.bin", "legacy/EXTRA.bin"],
+    }
+    with pytest.raises(RuntimeError, match="identity"):
+        runner._collect_revocable_inventory(
+            pdir, existing, "reference.wav", frozenset())
+    # Nothing was deleted or collapsed: both files intact.
+    assert (pdir / "legacy" / "extra.bin").read_bytes() == \
+        b"lower derived bytes"
+    assert (pdir / "legacy" / "EXTRA.bin").read_bytes() == \
+        b"upper derived bytes"
+
+
 def test_enroll_presenter_reuse_heals_orphaned_legacy(tmp_path, monkeypatch):
     # Pre-fix migration already replaced the record: contract
     # enrollment + orphaned speaker_embedding.json. The reuse path

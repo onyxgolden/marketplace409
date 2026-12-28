@@ -729,9 +729,13 @@ fn rust_revocation_refuses_alias_inventory_then_revokes_regular_nested() {
     // enrollment inventory names a Windows case alias of the consent
     // record (and, on Unix, a leaf symlink to an unlisted contained
     // blob). Rust revocation must fail closed with the pending state
-    // retained and nothing deleted; once the inventory names a
-    // regular nested asset plus killed-loader staging instead, the
-    // same transaction revokes cleanly.
+    // retained and nothing deleted. #959 fix-forward narrows the
+    // correction path: removing the alias entries from the
+    // inventory drops only the proven protected declaration
+    // (CONSENT.JSON); the symlink's unresolved derived bytes keep
+    // their pending evidence and still refuse until the blob itself
+    // is named and the alias removed, after which the same
+    // transaction revokes cleanly.
     let parent = temp_dir("946-alias");
     let root = parent.join("narration");
     std::fs::create_dir_all(&root).unwrap();
@@ -773,6 +777,27 @@ fn rust_revocation_refuses_alias_inventory_then_revokes_regular_nested() {
     std::fs::write(pdir.join("legacy").join("embedding.json"), b"legacy").unwrap();
     std::fs::write(pdir.join(".conditionals-load-999-killed.pt"), b"staged").unwrap();
     write_enrollment(serde_json::json!(["legacy/embedding.json"]));
+    #[cfg(unix)]
+    {
+        // Corrected inventory alone does not abandon the planned
+        // symlink's derived bytes (#959): still refused, pending
+        // evidence retained, blob intact, nothing deleted.
+        let err = narration::execute_revocation(&root, "tyler-welch", "Withdrawn.").unwrap_err();
+        assert!(err.contains("does not abandon"), "retention named: {err}");
+        assert!(pdir.join("revocation-pending.json").is_file());
+        assert_eq!(
+            std::fs::read(pdir.join("derived-blob.json")).unwrap(),
+            b"derived bytes"
+        );
+        assert!(pdir.join("conditionals.pt").is_file());
+        // Resolution: name the blob itself and remove the alias;
+        // the absent planned alias then drops as proven-absent.
+        write_enrollment(serde_json::json!([
+            "legacy/embedding.json",
+            "derived-blob.json"
+        ]));
+        std::fs::remove_file(pdir.join("linked.json")).unwrap();
+    }
     let receipt = narration::execute_revocation(&root, "tyler-welch", "Withdrawn.")
         .expect("revocation of regular assets must succeed");
     for gone in [
