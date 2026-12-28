@@ -13,6 +13,16 @@ import { isMissingTableError } from "@/lib/supabase/isMissingTableError";
 // single transaction. There is no sequential insert/sync fallback:
 // until that migration is applied the save routes answer the
 // plain-words 503 instead of recreating the partial-write shape.
+//
+// Post list/editor open (#953 fix-forward): one publishing_list_posts
+// RPC (20261228245000) returns each post row -- updated_at version
+// included -- with its complete tag_ids/author_ids sets from a
+// single SQL statement (one snapshot). The old Promise.all of three
+// separate table SELECTs could assemble a fresh version with stale
+// assignment ids when an assignment-only save landed between the
+// reads, and the version guard then blessed overwriting the newer
+// links. No separate-read fallback: until that migration is applied
+// the list route answers the plain-words 503.
 
 export const UNIQUE_VIOLATION = "23505";
 export const FK_VIOLATION = "23503";
@@ -48,6 +58,34 @@ export async function loadTable(supabaseClient, ownerId, table) {
     throw error;
   }
   return data || [];
+}
+
+// Load the editor's post list as coherent snapshots (#953): one RPC,
+// one SQL statement, so every post's fields, updated_at version, and
+// both complete assignment sets come from the same instant. Returns
+// { posts } or { response } (503 not-applied / 403 forbidden); real
+// errors throw. A malformed (non-array) result fails loud rather
+// than handing the editor a form it cannot trust.
+export async function loadPostSnapshots(supabaseClient, ownerId) {
+  const { data, error } = await supabaseClient.rpc(
+    "publishing_list_posts", { p_owner_id: ownerId });
+  if (!error) {
+    if (!Array.isArray(data)) {
+      throw new Error("publishing_list_posts returned a non-array result");
+    }
+    return { posts: data };
+  }
+  if (isMissing(error)) return { response: notAppliedResponse() };
+  const message = String(error.message || "");
+  const at = message.indexOf("PUB_FORBIDDEN: ");
+  if (at >= 0) {
+    return {
+      response: NextResponse.json(
+        { error: message.slice(at + "PUB_FORBIDDEN: ".length) },
+        { status: 403 }),
+    };
+  }
+  throw error;
 }
 
 const PUB_RPC_ERRORS = [

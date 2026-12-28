@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   deriveExcerpt, readingTimeMinutes, renderMarkdown, slugify,
   validateAuthorInput, validatePostInput, validateTagInput,
-  withCounts, withPostAssignments,
+  withCounts, withReadingTime,
 } from "./publishing";
 
 describe("slugify", () => {
@@ -101,16 +101,18 @@ describe("renderMarkdown", () => {
 });
 
 describe("assignments + counts", () => {
-  it("joins tag/author ids in author order and counts posts", () => {
-    const posts = [{ id: "p1", body_markdown: "hello world" }];
+  it("keeps snapshot assignment ids verbatim, adds reading time, counts", () => {
+    // tag_ids/author_ids arrive inside the snapshot (#953); JS must
+    // not re-join them from separately fetched link rows.
+    const posts = [{
+      id: "p1", body_markdown: "hello world",
+      tag_ids: ["t1"], author_ids: ["a1", "a2"],
+    }];
     const postTags = [{ post_id: "p1", tag_id: "t1" }];
-    const postAuthors = [
-      { post_id: "p1", author_id: "a2", sort_order: 1 },
-      { post_id: "p1", author_id: "a1", sort_order: 0 },
-    ];
-    const [post] = withPostAssignments(posts, postTags, postAuthors);
+    const [post] = withReadingTime(posts);
     expect(post.tag_ids).toEqual(["t1"]);
     expect(post.author_ids).toEqual(["a1", "a2"]);
+    expect(post.reading_time_minutes).toBe(1);
     expect(withCounts([{ id: "t1" }, { id: "t2" }], postTags, "tag_id")
       .map((tag) => tag.post_count)).toEqual([1, 0]);
   });

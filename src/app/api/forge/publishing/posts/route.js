@@ -1,8 +1,8 @@
 import { NextResponse } from "next/server";
 import { createAuthenticatedForgeApplication } from "@/lib/supabase/createAuthenticatedForgeApplication";
-import { validatePostInput, withPostAssignments } from "@/domains/publishing/publishing";
+import { validatePostInput, withReadingTime } from "@/domains/publishing/publishing";
 import {
-  loadTable, notAppliedResponse, savePostAtomic,
+  loadPostSnapshots, savePostAtomic,
 } from "../publishingRouteShared";
 
 // FORGE Publishing slice 1 -- posts/pages. Slug unique per workspace
@@ -10,23 +10,27 @@ import {
 // is one atomic RPC (#909 fix-forward): the complete request,
 // tag/author ids included, validates before anything writes, so a
 // refused save never leaves a post behind.
+//
+// List/editor open is one snapshot RPC (#953 fix-forward): each
+// post's fields, updated_at version, and complete tag/author sets
+// come from a single SQL statement. The old Promise.all of separate
+// posts/tags/authors SELECTs could pair a fresh version with stale
+// assignment ids when an assignment-only save landed between the
+// reads; the editor then overwrote the newer links under a valid
+// version guard. No separate-read fallback (503 until the snapshot
+// migration is applied).
 
 export async function GET() {
   try {
     const authenticated = await createAuthenticatedForgeApplication();
     if (authenticated.response) return authenticated.response;
     const ownerId = authenticated.effectiveOwnerId;
-    const [posts, postTags, postAuthors] = await Promise.all([
-      loadTable(authenticated.supabaseClient, ownerId, "publishing_posts"),
-      loadTable(authenticated.supabaseClient, ownerId, "publishing_post_tags"),
-      loadTable(authenticated.supabaseClient, ownerId, "publishing_post_authors"),
-    ]);
-    if (!posts || !postTags || !postAuthors) return notAppliedResponse();
-    const sorted = [...posts].sort((a, b) =>
-      String(b.updated_at).localeCompare(String(a.updated_at)));
+    const loaded = await loadPostSnapshots(
+      authenticated.supabaseClient, ownerId);
+    if (loaded.response) return loaded.response;
     return NextResponse.json({
       success: true,
-      posts: withPostAssignments(sorted, postTags, postAuthors),
+      posts: withReadingTime(loaded.posts),
     });
   } catch (error) {
     console.error("Publishing post list error", error);

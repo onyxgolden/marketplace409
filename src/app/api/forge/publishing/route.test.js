@@ -22,6 +22,7 @@ import { PATCH as patchAuthor, DELETE as deleteAuthor } from "./authors/[authorI
 function makeClient(seed = {}, {
   missingTables = [], missingError = { code: "42P01" },
   missingRpcError = null, failSaveInsert = false,
+  beforeListSnapshot = null, afterListSnapshot = null,
 } = {}) {
   const directWrites = [];
   const rpcCalls = [];
@@ -132,6 +133,35 @@ function makeClient(seed = {}, {
   // mid-transaction: everything rolls back to the snapshot.
   async function rpc(name, params) {
     rpcCalls.push([name, params]);
+    if (name === "publishing_list_posts") {
+      if (missingRpcError) return { data: null, error: missingRpcError };
+      if (["publishing_posts", "publishing_post_tags",
+        "publishing_post_authors"].some((table) => missingTables.includes(table))) {
+        return { data: null, error: missingError };
+      }
+      // One statement = one instant: a concurrent save injected by a
+      // hook lands wholly before the capture (seen whole) or wholly
+      // after it (not seen at all) -- never between row and links.
+      if (beforeListSnapshot) await beforeListSnapshot();
+      const snapshot = state.publishing_posts
+        .filter((row) => row.owner_id === params.p_owner_id)
+        .sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at))
+          || String(a.id).localeCompare(String(b.id)))
+        .map((row) => ({
+          ...row,
+          tag_ids: state.publishing_post_tags
+            .filter((link) => link.owner_id === params.p_owner_id
+              && link.post_id === row.id)
+            .map((link) => link.tag_id),
+          author_ids: state.publishing_post_authors
+            .filter((link) => link.owner_id === params.p_owner_id
+              && link.post_id === row.id)
+            .sort((a, b) => (a.sort_order || 0) - (b.sort_order || 0))
+            .map((link) => link.author_id),
+        }));
+      if (afterListSnapshot) await afterListSnapshot();
+      return { data: snapshot, error: null };
+    }
     if (name !== "publishing_save_post") {
       return { data: null, error: { code: "42883", message: `function ${name} does not exist` } };
     }
@@ -550,6 +580,185 @@ describe("atomic post save (#909)", () => {
     expect(rpcParams.p_expected_updated_at).toBe(version);
     expect(rpcParams.p_columns).not.toHaveProperty("expectedUpdatedAt");
     expect(rpcParams.p_columns).not.toHaveProperty("expected_updated_at");
+  });
+});
+
+// #953 fix-forward: the editor's opened version must be bound to a
+// coherent snapshot. The old GET assembled the form from three
+// separate SELECTs (posts / post_tags / post_authors), so an
+// assignment-only save landing between the link reads and the post
+// read produced fresh version + stale assignment ids, and a
+// title-only save then overwrote the newer links under a valid
+// version guard. GET now takes row + version + both complete sets
+// from one publishing_list_posts statement: a concurrent save is
+// wholly before the snapshot or wholly after it.
+describe("editor snapshot (#953)", () => {
+  const seedTag2 = { owner_id: OWNER, id: "t2", name: "News", slug: "news", color: null };
+  const seedAuthor2 = {
+    owner_id: OWNER, id: "a2", display_name: "Brandy Morgan", slug: "brandy-morgan",
+  };
+  const seed = () => ({
+    publishing_posts: [{ ...seedPost }],
+    publishing_tags: [{ ...seedTag }, { ...seedTag2 }],
+    publishing_authors: [{ ...seedAuthor }, { ...seedAuthor2 }],
+    publishing_post_tags: [
+      { owner_id: OWNER, id: "l1", post_id: "p1", tag_id: "t1" }],
+    publishing_post_authors: [
+      { owner_id: OWNER, id: "l2", post_id: "p1", author_id: "a1", sort_order: 0 }],
+  });
+  // Editor B's assignment-only save: links change, version bumps.
+  const bAssignmentSave = async () => {
+    const response = await patchPost(req({
+      tagIds: ["t2"], authorIds: ["a2"],
+      expectedUpdatedAt: seedPost.updated_at,
+    }), params({ postId: "p1" }));
+    expect(response.status).toBe(200);
+    return (await response.json()).updatedAt;
+  };
+  const linkIds = (client) => ({
+    tagIds: client.state.publishing_post_tags.map((link) => link.tag_id),
+    authorIds: client.state.publishing_post_authors.map((link) => link.author_id),
+  });
+
+  it("NEGATIVE CONTROL: separate reads pair v2 with v1 links and overwrite B", async () => {
+    const client = makeClient(seed());
+    auth(client);
+    // The old GET shape, verdict interleaving: link SELECTs first...
+    const tagLinks = await client.from("publishing_post_tags")
+      .select("*").eq("owner_id", OWNER);
+    const authorLinks = await client.from("publishing_post_authors")
+      .select("*").eq("owner_id", OWNER);
+    // ...B's assignment-only save commits (v1 -> v2)...
+    const v2 = await bAssignmentSave();
+    expect(v2).not.toBe(seedPost.updated_at);
+    expect(linkIds(client)).toEqual({ tagIds: ["t2"], authorIds: ["a2"] });
+    // ...then the post SELECT lands and reads v2.
+    const postRows = await client.from("publishing_posts")
+      .select("*").eq("owner_id", OWNER);
+    const assembled = {
+      ...postRows.data[0],
+      tag_ids: tagLinks.data.map((link) => link.tag_id),
+      author_ids: authorLinks.data.map((link) => link.author_id),
+    };
+    // Incoherent form: fresh version blessing stale assignments.
+    expect(assembled.updated_at).toBe(v2);
+    expect(assembled.tag_ids).toEqual(["t1"]);
+    expect(assembled.author_ids).toEqual(["a1"]);
+    // A edits only the title and saves its full form: the guard
+    // accepts v2 and B's newer links are silently replaced.
+    const aSave = await patchPost(req({
+      title: "A title", tagIds: assembled.tag_ids,
+      authorIds: assembled.author_ids,
+      expectedUpdatedAt: assembled.updated_at,
+    }), params({ postId: "p1" }));
+    expect(aSave.status).toBe(200);
+    expect(linkIds(client)).toEqual({ tagIds: ["t1"], authorIds: ["a1"] });
+  });
+
+  it("B lands after the snapshot: A opens coherent v1, save conflicts, B intact", async () => {
+    let v2;
+    const client = makeClient(seed(), {
+      afterListSnapshot: async () => { v2 = await bAssignmentSave(); },
+    });
+    auth(client);
+    const body = await (await getPosts()).json();
+    expect(body.posts).toHaveLength(1);
+    const opened = body.posts[0];
+    // Every editor field from the one snapshot: v1 row + v1 links,
+    // even though B committed before A received the response.
+    expect(opened.updated_at).toBe(seedPost.updated_at);
+    expect(opened.title).toBe(seedPost.title);
+    expect(opened.body_markdown).toBe(seedPost.body_markdown);
+    expect(opened.tag_ids).toEqual(["t1"]);
+    expect(opened.author_ids).toEqual(["a1"]);
+    expect(client.state.publishing_posts[0].updated_at).toBe(v2);
+    expect(linkIds(client)).toEqual({ tagIds: ["t2"], authorIds: ["a2"] });
+    // A's title-only full-form save carries v1: plain-words 409,
+    // conflict flagged (form retained by the screen), B untouched.
+    const aSave = await patchPost(req({
+      title: "A title", tagIds: opened.tag_ids,
+      authorIds: opened.author_ids,
+      expectedUpdatedAt: opened.updated_at,
+    }), params({ postId: "p1" }));
+    expect(aSave.status).toBe(409);
+    expect((await aSave.json()).conflict).toBe(true);
+    expect(client.state.publishing_posts[0].title).toBe(seedPost.title);
+    expect(linkIds(client)).toEqual({ tagIds: ["t2"], authorIds: ["a2"] });
+    expect(client.directWrites).toEqual([]);
+  });
+
+  it("B lands before the snapshot: A opens coherent v2 and saves over it safely", async () => {
+    let v2;
+    const client = makeClient(seed(), {
+      beforeListSnapshot: async () => { v2 = await bAssignmentSave(); },
+    });
+    auth(client);
+    const body = await (await getPosts()).json();
+    const opened = body.posts[0];
+    expect(opened.updated_at).toBe(v2);
+    expect(opened.tag_ids).toEqual(["t2"]);
+    expect(opened.author_ids).toEqual(["a2"]);
+    const aSave = await patchPost(req({
+      title: "A title", tagIds: opened.tag_ids,
+      authorIds: opened.author_ids,
+      expectedUpdatedAt: opened.updated_at,
+    }), params({ postId: "p1" }));
+    expect(aSave.status).toBe(200);
+    expect(client.state.publishing_posts[0].title).toBe("A title");
+    // B's links survive A's title-only save.
+    expect(linkIds(client)).toEqual({ tagIds: ["t2"], authorIds: ["a2"] });
+    expect(client.directWrites).toEqual([]);
+  });
+
+  it("list is one snapshot RPC; empty sets are [], author order kept", async () => {
+    const client = makeClient({
+      publishing_posts: [
+        { ...seedPost },
+        { ...seedPost, id: "p2", slug: "bare", updated_at: "2026-12-25T00:00:00Z" },
+      ],
+      publishing_post_authors: [
+        { owner_id: OWNER, id: "l2", post_id: "p1", author_id: "a2", sort_order: 1 },
+        { owner_id: OWNER, id: "l3", post_id: "p1", author_id: "a1", sort_order: 0 },
+      ],
+    });
+    auth(client);
+    const body = await (await getPosts()).json();
+    expect(client.rpcCalls).toEqual([
+      ["publishing_list_posts", { p_owner_id: OWNER }]]);
+    expect(body.posts[0].author_ids).toEqual(["a1", "a2"]);
+    expect(body.posts[0].tag_ids).toEqual([]);
+    expect(body.posts[1].tag_ids).toEqual([]);
+    expect(body.posts[1].author_ids).toEqual([]);
+  });
+
+  it("missing snapshot RPC (both families) -> 503, no separate-read fallback", async () => {
+    for (const missingRpcError of [
+      { code: "PGRST202", message: "Could not find the function public.publishing_list_posts in the schema cache" },
+      { code: "42883", message: "function public.publishing_list_posts does not exist" },
+    ]) {
+      // Tables hold a post, so a fallback to separate SELECTs would
+      // visibly succeed here instead of degrading.
+      const client = makeClient(seed(), { missingRpcError });
+      auth(client);
+      const response = await getPosts();
+      expect(response.status).toBe(503);
+      expect((await response.json()).notApplied).toBe(true);
+      expect(client.rpcCalls).toEqual([
+        ["publishing_list_posts", { p_owner_id: OWNER }]]);
+    }
+  });
+
+  it("snapshot RPC forbidden -> 403 plain words, not masked as 503/500", async () => {
+    const client = makeClient(seed(), {
+      missingRpcError: {
+        code: "P0001",
+        message: "PUB_FORBIDDEN: You do not have access to this workspace.",
+      },
+    });
+    auth(client);
+    const response = await getPosts();
+    expect(response.status).toBe(403);
+    expect((await response.json()).error).toMatch(/do not have access/);
   });
 });
 
