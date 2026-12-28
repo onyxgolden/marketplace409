@@ -1,9 +1,12 @@
 // Timekeeper migration proof against real PostgreSQL (PGlite).
 // Applies the SHIPPED migration SQL from disk, slice 1 then the #919
-// payroll-integrity fix-forward and the #940 stale-split/export
+// payroll-integrity fix-forward, the #940 stale-split/export
 // fix-forward (rule edits recompute drafts under a job-rules fence,
 // approve/lock recompute, export is pending until the CSV file hash
-// finalizes it): authenticated is select-only (direct
+// finalizes it) and the #961 trusted-finalizer fix-forward
+// (finalize is service_role-only, bound to the pending export and
+// the actor who began it; a workspace client cannot manufacture a
+// finalized audit): authenticated is select-only (direct
 // REST/SQL bypass of locked sheets, status reset, parent cascade all
 // refused), writes go through RPCs that lock the workweek + sheet,
 // recompute ST/OT/DT in-transaction, roll back whole on failure, and
@@ -13,6 +16,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { createHash } from "node:crypto";
 import { PGlite } from "@electric-sql/pglite";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -22,6 +26,7 @@ const OTHER = "22222222-2222-4222-8222-222222222222";
 const SLICE1 = "20261227010000_forge_timekeeper_slice1.sql";
 const FIX919 = "20261228120000_forge_timekeeper_payroll_integrity.sql";
 const FIX940 = "20261228212000_forge_timekeeper_stale_split_export_fix940.sql";
+const FIX961 = "20261228241000_forge_timekeeper_export_finalize_trusted_fix961.sql";
 
 const PREREQ_SQL = `
   create role anon nologin;
@@ -77,6 +82,7 @@ beforeEach(async () => {
             '2026-12-21', '2026-12-27', 3, '${"f".repeat(64)}');
   `);
   await db.exec(migrationSql(FIX940));
+  await db.exec(migrationSql(FIX961));
 }, 60000);
 afterEach(async () => {
   await db.close();
@@ -92,6 +98,11 @@ async function asRole(role, uid, sql) {
 }
 const asOwner = (sql) => asRole("authenticated", OWNER, sql);
 const rpc = async (sql) => (await asOwner(sql)).rows[0].r;
+// Trusted finalizer path (#961): the export route's service-role
+// client, no auth.uid() of its own; the actor travels as a bound
+// argument and must match the pending row's generator.
+const asService = (sql) => asRole("service_role", "", sql);
+const serviceRpc = async (sql) => (await asService(sql)).rows[0].r;
 
 async function createSheet(day, hours = 12, crew = "Demo Crew A") {
   return rpc(`select tk_create_timesheet('${OWNER}',
@@ -337,9 +348,13 @@ describe("timekeeper migration (slice 1 + #919 + #940 fixes)", () => {
       file_sha256: null, snapshot_sha256: snapshot.snapshot_sha256,
       finalized_at: null,
     });
-    const fileHash = "a".repeat(64);
-    const finalize = (file, rowCount, snap) => rpc(
-      `select tk_finalize_export('${OWNER}', 'exp1', '${file}', ${rowCount}, '${snap}') as r`);
+    // Exact-byte round-trip (#961): the digest bound at finalize is
+    // the SHA-256 of the exact CSV bytes the route rendered.
+    const csvBytes = "employee_id,employee_name,work_date,earning_code,hours,cost_code,craft_code\n"
+      + "DEMO-0001,Demo Worker 01,2026-12-21,REG,8.00,AREA-10,PF\n";
+    const fileHash = createHash("sha256").update(csvBytes, "utf8").digest("hex");
+    const finalize = (file, rowCount, snap) => serviceRpc(
+      `select tk_finalize_export('${OWNER}', 'exp1', '${file}', ${rowCount}, '${snap}', '${OWNER}') as r`);
     // Wrong row count or wrong snapshot: refused, still pending.
     await expect(finalize(fileHash, 12, snapshot.snapshot_sha256))
       .rejects.toThrow(/TK_CONFLICT: Export stopped/);
@@ -360,6 +375,10 @@ describe("timekeeper migration (slice 1 + #919 + #940 fixes)", () => {
          from tk_exports where id = 'exp1'`)).rows;
     expect(rows[0].status).toBe("finalized");
     expect(rows[0].file_sha256).toBe(fileHash);
+    // One tampered byte is a different file: the stored digest
+    // attests these exact bytes, nothing else.
+    expect(createHash("sha256").update(csvBytes.replace("8.00", "9.00"), "utf8").digest("hex"))
+      .not.toBe(rows[0].file_sha256);
     expect(rows[0].finalized_at).not.toBeNull();
     expect(rows[0].finalized_by_user_id).toBe(OWNER);
     // Idempotent for the same file; a different file never overwrites.
@@ -379,6 +398,65 @@ describe("timekeeper migration (slice 1 + #919 + #940 fixes)", () => {
       '{"id":"exp2","job_id":"job1","format":"client_hours_csv","period_start":"2026-12-21","period_end":"2026-12-27"}') as r`);
     expect(client.row_count).toBe(1);
     expect(client.status).toBe("pending");
+  });
+
+  it60("workspace client cannot manufacture a finalized audit (#961 ACL)", async () => {
+    await transition("ts1", "approved");
+    await transition("ts1", "locked");
+    const snapshot = await rpc(`select tk_begin_export_snapshot('${OWNER}',
+      '{"id":"exp-acl","job_id":"job1","format":"adp_csv","period_start":"2026-12-21","period_end":"2026-12-27","actor_name":"Demo Timekeeper"}') as r`);
+    // The #961 attack: the begin RPC hands the workspace client the
+    // row count and snapshot digest; with an arbitrary well-shaped
+    // file digest it must NOT be able to finalize -- neither the
+    // dropped #940 signature nor the trusted one.
+    const forged = "d".repeat(64);
+    await expect(rpc(
+      `select tk_finalize_export('${OWNER}', 'exp-acl', '${forged}', ${snapshot.row_count}, '${snapshot.snapshot_sha256}') as r`))
+      .rejects.toThrow();
+    await expect(rpc(
+      `select tk_finalize_export('${OWNER}', 'exp-acl', '${forged}', ${snapshot.row_count}, '${snapshot.snapshot_sha256}', '${OWNER}') as r`))
+      .rejects.toThrow(/permission denied/);
+    await expect(asRole("anon", "",
+      `select tk_finalize_export('${OWNER}', 'exp-acl', '${forged}', ${snapshot.row_count}, '${snapshot.snapshot_sha256}', '${OWNER}')`))
+      .rejects.toThrow(/permission denied/);
+    // Trusted caller, wrong actor / no actor: refused, still pending
+    // (no finalization on refusal, attribution cannot be spoofed).
+    await expect(serviceRpc(
+      `select tk_finalize_export('${OWNER}', 'exp-acl', '${forged}', ${snapshot.row_count}, '${snapshot.snapshot_sha256}', '${OTHER}') as r`))
+      .rejects.toThrow(/TK_FORBIDDEN: This export can only be finalized for the user who started it/);
+    await expect(serviceRpc(
+      `select tk_finalize_export('${OWNER}', 'exp-acl', '${forged}', ${snapshot.row_count}, '${snapshot.snapshot_sha256}', null) as r`))
+      .rejects.toThrow(/TK_INVALID/);
+    let rows = (await db.query(
+      "select status, file_sha256, finalized_at, finalized_by_user_id from tk_exports where id = 'exp-acl'")).rows;
+    expect(rows[0]).toEqual({
+      status: "pending", file_sha256: null,
+      finalized_at: null, finalized_by_user_id: null,
+    });
+    // The verified route path: exact rendered bytes, bound actor.
+    const csvBytes = "employee_id,employee_name\nDEMO-0001,Demo Worker 01\n";
+    const fileHash = createHash("sha256").update(csvBytes, "utf8").digest("hex");
+    const done = await serviceRpc(
+      `select tk_finalize_export('${OWNER}', 'exp-acl', '${fileHash}', ${snapshot.row_count}, '${snapshot.snapshot_sha256}', '${OWNER}') as r`);
+    expect(done).toMatchObject({
+      status: "finalized", already_finalized: false, file_sha256: fileHash,
+    });
+    rows = (await db.query(
+      "select status, file_sha256, finalized_by_user_id from tk_exports where id = 'exp-acl'")).rows;
+    expect(rows[0]).toEqual({
+      status: "finalized", file_sha256: fileHash, finalized_by_user_id: OWNER,
+    });
+    // Idempotent for the same verified file + actor; a different
+    // file or actor never overwrites the finalized audit.
+    const again = await serviceRpc(
+      `select tk_finalize_export('${OWNER}', 'exp-acl', '${fileHash}', ${snapshot.row_count}, '${snapshot.snapshot_sha256}', '${OWNER}') as r`);
+    expect(again.already_finalized).toBe(true);
+    await expect(serviceRpc(
+      `select tk_finalize_export('${OWNER}', 'exp-acl', '${forged}', ${snapshot.row_count}, '${snapshot.snapshot_sha256}', '${OWNER}') as r`))
+      .rejects.toThrow(/TK_CONFLICT: This export is already finalized/);
+    await expect(serviceRpc(
+      `select tk_finalize_export('${OWNER}', 'exp-acl', '${fileHash}', ${snapshot.row_count}, '${snapshot.snapshot_sha256}', '${OTHER}') as r`))
+      .rejects.toThrow(/TK_FORBIDDEN/);
   });
 
   it60("draft rule edit recomputes splits; approve/lock/export use new rules", async () => {
@@ -488,6 +566,50 @@ describe("timekeeper migration (slice 1 + #919 + #940 fixes)", () => {
     await expect(asRole("authenticated", OTHER,
       `select tk_transition_timesheet('${OWNER}', 'ts1', 'approved', 'X')`))
       .rejects.toThrow(/TK_FORBIDDEN/);
+  });
+});
+
+describe("negative control: #940 alone let a client manufacture finalization (#961)", () => {
+  it60("authenticated finalizes an arbitrary digest with no rendering", async () => {
+    const bare = new PGlite();
+    try {
+      await bare.exec(PREREQ_SQL);
+      await bare.exec(migrationSql(SLICE1));
+      await bare.exec(`
+        insert into tk_jobs (owner_id, id, name, workweek_start)
+          values ('${OWNER}', 'job1', 'Demo Turnaround', '2026-12-21');
+        insert into tk_crafts (owner_id, id, job_id, code, name, rate_cents)
+          values ('${OWNER}', 'craft1', 'job1', 'PF', 'Pipefitter', 4800);
+        insert into tk_workers
+          (owner_id, id, job_id, craft_id, full_name, payroll_employee_id)
+          values ('${OWNER}', 'w1', 'job1', 'craft1', 'Demo Worker 01', 'DEMO-0001');
+      `);
+      await bare.exec(migrationSql(FIX919));
+      await bare.exec(migrationSql(FIX940));
+      await bare.exec(
+        `select set_config('app.test_uid', '${OWNER}', false); set role authenticated;`);
+      const bareRpc = async (sql) => (await bare.query(sql)).rows[0].r;
+      await bareRpc(`select tk_create_timesheet('${OWNER}',
+        '{"id":"ts1","job_id":"job1","work_date":"2026-12-21","crew_name":"Demo Crew A"}',
+        '[{"id":"e1","worker_id":"w1","craft_id":"craft1","cost_code":"AREA-10","hours":12}]') as r`);
+      await bareRpc(`select tk_transition_timesheet('${OWNER}', 'ts1', 'approved', 'Demo Foreman') as r`);
+      await bareRpc(`select tk_transition_timesheet('${OWNER}', 'ts1', 'locked', 'Demo Timekeeper') as r`);
+      const snapshot = await bareRpc(`select tk_begin_export_snapshot('${OWNER}',
+        '{"id":"exp1","job_id":"job1","format":"adp_csv","period_start":"2026-12-21","period_end":"2026-12-27"}') as r`);
+      // The defect (#961): no CSV was rendered or verified anywhere,
+      // yet the workspace client finalizes an arbitrary well-shaped
+      // digest using only the count + snapshot digest begin returned.
+      const forged = "d".repeat(64);
+      const done = await bareRpc(
+        `select tk_finalize_export('${OWNER}', 'exp1', '${forged}', ${snapshot.row_count}, '${snapshot.snapshot_sha256}') as r`);
+      await bare.exec("reset role;");
+      expect(done).toMatchObject({ status: "finalized", file_sha256: forged });
+      const { rows } = await bare.query(
+        "select status, file_sha256 from tk_exports where id = 'exp1'");
+      expect(rows[0]).toEqual({ status: "finalized", file_sha256: forged });
+    } finally {
+      await bare.close();
+    }
   });
 });
 

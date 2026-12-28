@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { NextResponse } from "next/server";
 import { createAuthenticatedForgeApplication } from "@/lib/supabase/createAuthenticatedForgeApplication";
+import { createTimekeeperExportServiceClient } from "@/lib/supabase/createTimekeeperExportServiceClient";
 import {
   buildAdpExportRows, buildClientHoursRows, isValidDateString, toCsv,
 } from "@/domains/timekeeper/timekeeper";
@@ -16,11 +17,21 @@ import { callTkRpc, newId } from "../timekeeperRouteShared";
 // entry's worker/craft reference and the CSV row count, formats the
 // CSV, hashes the exact CSV bytes, and only then phase 2
 // (tk_finalize_export) binds file_sha256 to those bytes and marks
-// the export finalized. A refusal at any verification step leaves a
-// pending row, never a completed export, and no CSV is returned.
-// Until the #940 migration is applied the new RPC names fail closed
-// with the plain-words 503 and record nothing. Re-exporting a
-// period is a new batch.
+// the export finalized. Finalization is trusted-only (#961): the
+// RPC is granted to service_role alone, never to authenticated, so
+// a workspace client cannot manufacture a finalized audit from the
+// begin RPC's returned count and snapshot digest. This route calls
+// it through the service client after verification, passing the
+// actor from the verified session (never the request body); the
+// database refuses unless that actor began the pending export. A
+// refusal at any verification step leaves a pending row, never a
+// completed export, and no CSV is returned. Without the service
+// key the route fails closed before any export row exists. Until
+// the #940/#961 migrations are applied the RPC names fail closed
+// with the plain-words 503 and finalize nothing. Finalized attests
+// the verified rendered bytes only -- it does not prove the
+// browser received or downloaded the file. Re-exporting a period
+// is a new batch.
 export async function POST(request) {
   try {
     const authenticated = await createAuthenticatedForgeApplication();
@@ -36,6 +47,21 @@ export async function POST(request) {
       || periodEnd < periodStart) {
       return NextResponse.json(
         { error: "Pick a real export period, start on or before end." }, { status: 400 });
+    }
+
+    // Trusted finalizer preflight (#961): without the service-role
+    // client (or a verified actor to attribute) there is no way to
+    // finalize, so refuse before a pending export row is created.
+    // The actor comes from the verified session only.
+    const actorUserId = authenticated.user?.id || null;
+    const serviceClient = createTimekeeperExportServiceClient();
+    if (!serviceClient || !actorUserId) {
+      console.error("Timekeeper export finalizer unavailable", {
+        serviceClient: Boolean(serviceClient), actor: Boolean(actorUserId),
+      });
+      return NextResponse.json({
+        error: "Export is not available yet — the trusted export finalizer is not configured, so nothing was exported. No completed export was recorded.",
+      }, { status: 503 });
     }
 
     const exportId = newId("tk_export");
@@ -99,19 +125,33 @@ export async function POST(request) {
     }
     const csv = toCsv(rows);
     // Phase 2: bind file_sha256 to the exact CSV bytes being
-    // returned. Success is reported only after finalization
-    // commits; a finalize refusal leaves the export pending.
+    // returned, through the trusted service-role finalizer (#961)
+    // -- never the authenticated client. Success is reported only
+    // after finalization commits; a finalize refusal leaves the
+    // export pending and no CSV is returned.
     const fileSha256 = createHash("sha256").update(csv, "utf8").digest("hex");
     const finalized = await callTkRpc(
-      authenticated.supabaseClient, "tk_finalize_export",
+      serviceClient, "tk_finalize_export",
       {
         p_owner_id: ownerId,
         p_export_id: data.export_id,
         p_file_sha256: fileSha256,
         p_row_count: data.row_count,
         p_snapshot_sha256: data.snapshot_sha256,
+        p_actor_user_id: actorUserId,
       });
     if (finalized.response) return finalized.response;
+    if (finalized.data?.status !== "finalized"
+      || finalized.data?.file_sha256 !== fileSha256
+      || finalized.data?.snapshot_sha256 !== data.snapshot_sha256
+      || finalized.data?.row_count !== data.row_count) {
+      console.error("Timekeeper export finalization mismatch", {
+        finalized: finalized.data,
+      });
+      return NextResponse.json({
+        error: "Export stopped: finalization did not confirm the verified file, so nothing was exported. No completed export was recorded. Try again.",
+      }, { status: 500 });
+    }
     return NextResponse.json({
       success: true, exportId: data.export_id, format,
       exportStatus: "finalized",
