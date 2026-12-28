@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
-  applyStripeEvent, centsToDollarsInput, dollarsToCents, formatTierPrice,
+  applyStripeEvent, centsToDollarsInput, checkoutExpiryTooSoon,
+  classifyCheckoutSessionSettlement, dollarsToCents, formatTierPrice,
   isPaidGateEnabled, memberHasPaidAccess, memberStatusForSubscription,
   projectStripeEvent, tierDeleteDecision, validateTierInput,
 } from "./paidTiers";
@@ -281,5 +282,52 @@ describe("tierDeleteDecision", () => {
     expect(del.action).toBe("delete");
     expect(del.message).toMatch(/Deleted tier "Supporter"\. 1 past subscription/);
     expect(tierDeleteDecision(tier, []).message).toMatch(/no subscribers/);
+  });
+});
+
+// Fix-forward #920: local expiry is NOT proof the prior session did
+// not pay (completion just before expiry + delayed webhook). Only an
+// authoritative provider read classifies settlement; anything else
+// stays unknown and must block a second payable link.
+describe("classifyCheckoutSessionSettlement (#920)", () => {
+  it("paid wins over every status; expired+unpaid is the only release", () => {
+    expect(classifyCheckoutSessionSettlement(
+      { status: "complete", payment_status: "paid" })).toBe("paid");
+    expect(classifyCheckoutSessionSettlement(
+      { status: "expired", payment_status: "paid" })).toBe("paid");
+    expect(classifyCheckoutSessionSettlement(
+      { status: "complete", payment_status: "no_payment_required" }))
+      .toBe("paid");
+    expect(classifyCheckoutSessionSettlement(
+      { status: "expired", payment_status: "unpaid" }))
+      .toBe("expired_unpaid");
+  });
+
+  it("open, complete-unpaid (async pending), and junk stay unreleased", () => {
+    expect(classifyCheckoutSessionSettlement(
+      { status: "open", payment_status: "unpaid" })).toBe("open");
+    expect(classifyCheckoutSessionSettlement(
+      { status: "complete", payment_status: "unpaid" })).toBe("unknown");
+    expect(classifyCheckoutSessionSettlement(
+      { status: "expired", payment_status: "no_payment_required" }))
+      .toBe("paid");
+    expect(classifyCheckoutSessionSettlement(null)).toBe("unknown");
+    expect(classifyCheckoutSessionSettlement({})).toBe("unknown");
+    expect(classifyCheckoutSessionSettlement(
+      { status: "weird", payment_status: "unpaid" })).toBe("unknown");
+  });
+});
+
+describe("checkoutExpiryTooSoon (#920 provider minimum)", () => {
+  it("refuses missing/invalid/past/near expiry, allows a fresh window", () => {
+    const now = new Date("2026-12-28T12:00:00Z");
+    expect(checkoutExpiryTooSoon(null, now)).toBe(true);
+    expect(checkoutExpiryTooSoon("not-a-date", now)).toBe(true);
+    expect(checkoutExpiryTooSoon("2026-12-28T11:59:00Z", now)).toBe(true);
+    // Stripe requires expires_at >= 30 minutes out; a late retry
+    // inside that window must not mint (ambiguous, not a new link).
+    expect(checkoutExpiryTooSoon("2026-12-28T12:10:00Z", now)).toBe(true);
+    expect(checkoutExpiryTooSoon("2026-12-28T12:30:00Z", now)).toBe(true);
+    expect(checkoutExpiryTooSoon("2026-12-29T12:00:00Z", now)).toBe(false);
   });
 });

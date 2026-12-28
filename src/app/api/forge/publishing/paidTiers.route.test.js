@@ -8,13 +8,19 @@ vi.mock("@supabase/supabase-js", () => ({ createClient: vi.fn() }));
 const stripeState = vi.hoisted(() => ({
   constructed: 0,
   checkoutCreate: vi.fn(),
+  checkoutRetrieve: vi.fn(),
+  subscriptionRetrieve: vi.fn(),
   constructEvent: vi.fn(),
 }));
 vi.mock("stripe", () => ({
   default: class FakeStripe {
     constructor() {
       stripeState.constructed += 1;
-      this.checkout = { sessions: { create: stripeState.checkoutCreate } };
+      this.checkout = { sessions: {
+        create: stripeState.checkoutCreate,
+        retrieve: stripeState.checkoutRetrieve,
+      } };
+      this.subscriptions = { retrieve: stripeState.subscriptionRetrieve };
       this.webhooks = { constructEvent: stripeState.constructEvent };
     }
   },
@@ -125,7 +131,7 @@ function makeClient(seed = {}, { missingTables = [] } = {}) {
           idempotency_key: `publishing-checkout-key-${args.p_member_id}`,
           checkout_url: null, stripe_session_id: null,
           tier_id: args.p_tier_id, billing_interval: args.p_interval,
-          expires_at: "2026-12-27T12:00:00Z",
+          expires_at: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
         };
         intents.set(args.p_member_id, intent);
         return { data: { outcome: "reserved", ...intent }, error: null };
@@ -172,6 +178,8 @@ function auth(client) {
 beforeEach(() => {
   stripeState.constructed = 0;
   stripeState.checkoutCreate.mockReset();
+  stripeState.checkoutRetrieve.mockReset();
+  stripeState.subscriptionRetrieve.mockReset();
   stripeState.constructEvent.mockReset();
   delete process.env.FORGE_PUBLISHING_PAID_ENABLED;
   delete process.env.FORGE_PUBLISHING_STRIPE_WEBHOOK_SECRET;
@@ -420,5 +428,264 @@ describe("stripe webhook", () => {
     const response = await postWebhook(webhookReq());
     expect(await response.json()).toEqual({ success: true, ignored: true });
     expect(service.rpcCalls).toHaveLength(0);
+  });
+});
+
+// Fix-forward #920 (ChatGPT post-merge NEEDS CHANGES Dec 28):
+// local expiry is not proof session A did not pay. Reserve parks an
+// expired intent in settlement_unknown; the route must reconcile
+// authoritatively with Stripe before any second link can mint.
+describe("checkout settlement_unknown (#920 duplicate-payment window)", () => {
+  const future = () => new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+  function settlementClient(reserveOutcomes) {
+    const client = makeClient({
+      publishing_tiers: [TIER], publishing_members: [MEMBER],
+    });
+    const queue = [...reserveOutcomes];
+    client.rpc.mockImplementation(async (name, args) => {
+      client.rpcCalls.push([name, args]);
+      if (name === "publishing_reserve_checkout_intent") {
+        return { data: queue.shift(), error: null };
+      }
+      if (name === "publishing_record_checkout_session") {
+        return {
+          data: { outcome: "recorded", checkout_url: args.p_checkout_url },
+          error: null,
+        };
+      }
+      return { data: { duplicate: false, applied: true }, error: null };
+    });
+    return client;
+  }
+  const unknownA = {
+    outcome: "settlement_unknown", intent_id: "intent-A",
+    stripe_session_id: "cs_A", checkout_url: "https://checkout.stripe.com/c/pay/cs_A",
+    tier_id: "tier-1", billing_interval: "monthly",
+    expires_at: "2026-12-28T12:00:00Z", reconciliation_outcome: null,
+  };
+  function serviceClient(reconcileData) {
+    const service = {
+      rpcCalls: [],
+      rpc: vi.fn(async (name, args) => {
+        service.rpcCalls.push([name, args]);
+        return { data: reconcileData, error: null };
+      }),
+    };
+    createClient.mockReturnValue(service);
+    return service;
+  }
+
+  it("delayed completion across expiry: A paid at Stripe, B never mints", async () => {
+    process.env.FORGE_PUBLISHING_PAID_ENABLED = "true";
+    auth(settlementClient([unknownA]));
+    const service = serviceClient({ outcome: "settlement_paid" });
+    stripeState.checkoutRetrieve.mockResolvedValue({
+      id: "cs_A", status: "complete", payment_status: "paid",
+      customer: "cus_A",
+      subscription: {
+        id: "sub_A", customer: "cus_A", status: "active",
+        current_period_end: Math.floor(Date.now() / 1000) + 30 * 86400,
+        cancel_at_period_end: false, canceled_at: null,
+      },
+      metadata: { forge_intent_id: "intent-A" },
+    });
+    const response = await postCheckout(req({ tierId: "tier-1", memberId: "m1" }));
+    const body = await response.json();
+    expect(response.status).toBe(409);
+    expect(body.settlementPaid).toBe(true);
+    expect(body.checkoutUrl).toBeUndefined();
+    expect(stripeState.checkoutCreate).not.toHaveBeenCalled();
+    expect(stripeState.checkoutRetrieve).toHaveBeenCalledWith("cs_A");
+    expect(service.rpcCalls).toHaveLength(1);
+    expect(service.rpcCalls[0][0]).toBe("publishing_reconcile_checkout_intent");
+    expect(service.rpcCalls[0][1]).toMatchObject({
+      p_owner_id: OWNER, p_intent_id: "intent-A", p_session_id: "cs_A",
+      p_outcome: "paid",
+    });
+    expect(service.rpcCalls[0][1].p_subscription.stripeSubscriptionId)
+      .toBe("sub_A");
+  });
+
+  it("authoritative expired+unpaid releases the slot, then B mints once", async () => {
+    process.env.FORGE_PUBLISHING_PAID_ENABLED = "true";
+    auth(settlementClient([unknownA, {
+      outcome: "reserved", intent_id: "intent-B",
+      idempotency_key: "key-B", checkout_url: null,
+      stripe_session_id: null, expires_at: future(),
+    }]));
+    const service = serviceClient({ outcome: "released" });
+    stripeState.checkoutRetrieve.mockResolvedValue({
+      id: "cs_A", status: "expired", payment_status: "unpaid",
+      customer: "cus_A", subscription: null,
+      metadata: { forge_intent_id: "intent-A" },
+    });
+    stripeState.checkoutCreate.mockResolvedValue({
+      id: "cs_B", url: "https://checkout.stripe.com/c/pay/cs_B",
+    });
+    const response = await postCheckout(req({ tierId: "tier-1", memberId: "m1" }));
+    const body = await response.json();
+    expect(response.status).toBe(200);
+    expect(body.checkoutUrl).toContain("cs_B");
+    expect(service.rpcCalls[0][1].p_outcome).toBe("expired_unpaid");
+    expect(stripeState.checkoutCreate).toHaveBeenCalledTimes(1);
+    expect(stripeState.checkoutCreate.mock.calls[0][1])
+      .toEqual({ idempotencyKey: "key-B" });
+  });
+
+  it("unknown settlement (no session / provider error / pending) never mints", async () => {
+    process.env.FORGE_PUBLISHING_PAID_ENABLED = "true";
+    const cases = [
+      { reserve: { ...unknownA, stripe_session_id: null }, retrieve: null },
+      { reserve: unknownA, retrieve: () => Promise.reject(new Error("stripe down")) },
+      { reserve: unknownA, retrieve: () => Promise.resolve({
+        id: "cs_A", status: "complete", payment_status: "unpaid",
+        metadata: { forge_intent_id: "intent-A" } }) },
+      { reserve: unknownA, retrieve: () => Promise.resolve({
+        id: "cs_A", status: "open", payment_status: "unpaid", url: null,
+        metadata: { forge_intent_id: "intent-A" } }) },
+      { reserve: unknownA, retrieve: () => Promise.resolve({
+        id: "cs_A", status: "expired", payment_status: "unpaid",
+        metadata: { forge_intent_id: "intent-OTHER" } }) },
+    ];
+    for (const testCase of cases) {
+      auth(settlementClient([testCase.reserve]));
+      serviceClient({ outcome: "released" });
+      if (testCase.retrieve) {
+        stripeState.checkoutRetrieve.mockImplementation(testCase.retrieve);
+      }
+      const response = await postCheckout(
+        req({ tierId: "tier-1", memberId: "m1" }));
+      const body = await response.json();
+      expect(response.status).toBe(409);
+      expect(body.settlementUnknown).toBe(true);
+      expect(body.checkoutUrl).toBeUndefined();
+      stripeState.checkoutRetrieve.mockReset();
+    }
+    expect(stripeState.checkoutCreate).not.toHaveBeenCalled();
+  });
+
+  it("still-open A returns the same link, no second mint, no reconcile", async () => {
+    process.env.FORGE_PUBLISHING_PAID_ENABLED = "true";
+    auth(settlementClient([unknownA]));
+    const service = serviceClient({ outcome: "released" });
+    stripeState.checkoutRetrieve.mockResolvedValue({
+      id: "cs_A", status: "open", payment_status: "unpaid",
+      url: "https://checkout.stripe.com/c/pay/cs_A",
+      metadata: { forge_intent_id: "intent-A" },
+    });
+    const response = await postCheckout(req({ tierId: "tier-1", memberId: "m1" }));
+    const body = await response.json();
+    expect(response.status).toBe(200);
+    expect(body.reused).toBe(true);
+    expect(body.checkoutUrl).toContain("cs_A");
+    expect(stripeState.checkoutCreate).not.toHaveBeenCalled();
+    expect(service.rpcCalls).toHaveLength(0);
+  });
+
+  it("record intent_closed/unknown_intent refuses session.url success", async () => {
+    process.env.FORGE_PUBLISHING_PAID_ENABLED = "true";
+    for (const outcome of ["intent_closed", "unknown_intent", "forbidden"]) {
+      const client = makeClient({
+        publishing_tiers: [TIER], publishing_members: [MEMBER],
+      });
+      const original = client.rpc.getMockImplementation();
+      client.rpc.mockImplementation(async (name, args) => {
+        if (name === "publishing_record_checkout_session") {
+          return { data: { outcome, status: "completed" }, error: null };
+        }
+        return original(name, args);
+      });
+      auth(client);
+      stripeState.checkoutCreate.mockResolvedValue({
+        id: "cs_B", url: "https://checkout.stripe.com/c/pay/cs_B",
+      });
+      const response = await postCheckout(
+        req({ tierId: "tier-1", memberId: "m1" }));
+      const body = await response.json();
+      expect(response.status).toBe(409);
+      expect(body.success).toBeUndefined();
+      expect(body.checkoutUrl).toBeUndefined();
+      expect(JSON.stringify(body)).not.toContain("cs_B");
+    }
+  });
+
+  it("record reuse returns the recorded URL only; reuse without URL refuses", async () => {
+    process.env.FORGE_PUBLISHING_PAID_ENABLED = "true";
+    const client = makeClient({
+      publishing_tiers: [TIER], publishing_members: [MEMBER],
+    });
+    const original = client.rpc.getMockImplementation();
+    let recordData = {
+      outcome: "reuse",
+      checkout_url: "https://checkout.stripe.com/c/pay/cs_first",
+      stripe_session_id: "cs_first",
+    };
+    client.rpc.mockImplementation(async (name, args) => {
+      if (name === "publishing_record_checkout_session") {
+        return { data: recordData, error: null };
+      }
+      return original(name, args);
+    });
+    auth(client);
+    stripeState.checkoutCreate.mockResolvedValue({
+      id: "cs_second", url: "https://checkout.stripe.com/c/pay/cs_second",
+    });
+    const first = await postCheckout(req({ tierId: "tier-1", memberId: "m1" }));
+    expect(first.status).toBe(200);
+    expect((await first.json()).checkoutUrl).toContain("cs_first");
+
+    const client2 = makeClient({
+      publishing_tiers: [TIER], publishing_members: [MEMBER],
+    });
+    const original2 = client2.rpc.getMockImplementation();
+    recordData = { outcome: "reuse", checkout_url: null };
+    client2.rpc.mockImplementation(async (name, args) => {
+      if (name === "publishing_record_checkout_session") {
+        return { data: recordData, error: null };
+      }
+      return original2(name, args);
+    });
+    auth(client2);
+    const second = await postCheckout(req({ tierId: "tier-1", memberId: "m1" }));
+    expect(second.status).toBe(409);
+    expect((await second.json()).checkoutUrl).toBeUndefined();
+  });
+
+  it("late retry below provider expiry minimum is ambiguous, never mints", async () => {
+    process.env.FORGE_PUBLISHING_PAID_ENABLED = "true";
+    stripeState.checkoutCreate.mockResolvedValue({
+      id: "cs_late", url: "https://checkout.stripe.com/c/pay/cs_late",
+    });
+    for (const expiresAt of [
+      new Date(Date.now() + 10 * 60 * 1000).toISOString(), null, "junk",
+    ]) {
+      const client = makeClient({
+        publishing_tiers: [TIER], publishing_members: [MEMBER],
+      });
+      client.intents.set("m1", {
+        intent_id: "intent-m1",
+        idempotency_key: "publishing-checkout-key-m1",
+        checkout_url: null, stripe_session_id: null,
+        tier_id: "tier-1", billing_interval: "monthly",
+        expires_at: expiresAt,
+      });
+      auth(client);
+      const response = await postCheckout(
+        req({ tierId: "tier-1", memberId: "m1" }));
+      const body = await response.json();
+      expect(response.status).toBe(409);
+      expect(body.ambiguousCheckout).toBe(true);
+      expect(body.checkoutUrl).toBeUndefined();
+    }
+    expect(stripeState.checkoutCreate).not.toHaveBeenCalled();
+  });
+
+  it("gate OFF: settlement path unreachable, zero Stripe construction", async () => {
+    auth(makeClient({ publishing_tiers: [TIER], publishing_members: [MEMBER] }));
+    const response = await postCheckout(req({ tierId: "tier-1", memberId: "m1" }));
+    expect(response.status).toBe(503);
+    expect(stripeState.constructed).toBe(0);
+    expect(stripeState.checkoutCreate).not.toHaveBeenCalled();
+    expect(stripeState.checkoutRetrieve).not.toHaveBeenCalled();
   });
 });
