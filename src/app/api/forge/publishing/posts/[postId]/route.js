@@ -2,11 +2,15 @@ import { NextResponse } from "next/server";
 import { createAuthenticatedForgeApplication } from "@/lib/supabase/createAuthenticatedForgeApplication";
 import { validatePostInput } from "@/domains/publishing/publishing";
 import {
-  UNIQUE_VIOLATION, isMissing, loadTable, notAppliedResponse, syncAssignments,
+  isMissing, loadTable, notAppliedResponse, savePostAtomic,
 } from "../../publishingRouteShared";
 
-// Edit + delete one post/page. Delete removes only its tag/author
-// assignments; the confirmation states both counts.
+// Edit + delete one post/page. Edit is one atomic RPC (#909
+// fix-forward) carrying the loaded updated_at as the version guard:
+// columns + both assignment sets validate completely, then commit
+// together or not at all; a concurrent save that landed first is a
+// plain-words 409. Delete removes only its tag/author assignments;
+// the confirmation states both counts.
 
 async function loadPost(supabaseClient, ownerId, postId) {
   const { data, error } = await supabaseClient
@@ -41,37 +45,24 @@ export async function PATCH(request, { params }) {
     if (Object.keys(columns).length === 0 && tagIds === undefined && authorIds === undefined) {
       return NextResponse.json({ error: "Nothing to update." }, { status: 400 });
     }
-    let title = loaded.post.title;
-    let status = loaded.post.status;
-    if (Object.keys(columns).length) {
-      const { data, error } = await authenticated.supabaseClient
-        .from("publishing_posts")
-        .update({ ...columns, updated_at: new Date().toISOString() })
-        .eq("id", postId)
-        .eq("owner_id", ownerId)
-        .select("id, title, status")
-        .maybeSingle();
-      if (error) {
-        if (error.code === UNIQUE_VIOLATION) {
-          return NextResponse.json(
-            { error: `The slug "${value.slug}" is already used. Pick another.` },
-            { status: 409 });
-        }
-        if (isMissing(error)) return notAppliedResponse();
-        throw error;
-      }
-      if (!data) return NextResponse.json({ error: "Post not found." }, { status: 404 });
-      title = data.title;
-      status = data.status;
-    }
-    for (const [kind, ids] of [["tag", tagIds], ["author", authorIds]]) {
-      const synced = await syncAssignments(
-        authenticated.supabaseClient, ownerId, postId, kind, ids);
-      if (synced.response) return synced.response;
-    }
+    const saved = await savePostAtomic(
+      authenticated.supabaseClient, ownerId, {
+        postId,
+        create: false,
+        // Verbatim version stamp from the loaded row (no Date
+        // round-trip, which would truncate microseconds).
+        expectedUpdatedAt: loaded.post.updated_at,
+        columns,
+        tagIds,
+        authorIds,
+        duplicateMessage: value.slug
+          ? `The slug "${value.slug}" is already used. Pick another.`
+          : undefined,
+      });
+    if (saved.response) return saved.response;
     return NextResponse.json({
       success: true,
-      message: `Saved "${title}" as ${status}.`,
+      message: `Saved "${saved.data.title}" as ${saved.data.status}.`,
     });
   } catch (error) {
     console.error("Publishing post update error", error);

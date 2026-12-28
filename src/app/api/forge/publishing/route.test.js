@@ -13,8 +13,18 @@ import { PATCH as patchAuthor, DELETE as deleteAuthor } from "./authors/[authorI
 // In-memory table double honoring eq/select/maybeSingle/insert/update/
 // delete across the five publishing tables, with simulated unique
 // constraints and FK cascades, so a route that forgot the owner filter
-// would visibly leak the other owner's rows here.
-function makeClient(seed = {}, { missingTables = [], missingError = { code: "42P01" } } = {}) {
+// would visibly leak the other owner's rows here. publishing_save_post
+// is modeled with the RPC's contract (validate complete, then commit
+// post + both link sets or nothing; version-guarded PATCH) -- the
+// real SQL is proven in atomicPostSave.migration.test.js. Direct
+// table writes and RPC calls are recorded so a route that regresses
+// to sequential writes fails here visibly.
+function makeClient(seed = {}, {
+  missingTables = [], missingError = { code: "42P01" },
+  missingRpcError = null, failSaveInsert = false,
+} = {}) {
+  const directWrites = [];
+  const rpcCalls = [];
   const state = {
     publishing_posts: [], publishing_tags: [], publishing_authors: [],
     publishing_post_tags: [], publishing_post_authors: [],
@@ -70,6 +80,7 @@ function makeClient(seed = {}, { missingTables = [], missingError = { code: "42P
       update(patch) { op = "update"; payload = patch; return builder; },
       delete() { op = "delete"; return builder; },
       async maybeSingle() {
+        if (op !== "select") directWrites.push(`${op}:${table}`);
         const error = missing();
         if (error) return { data: null, error };
         if (op === "update") {
@@ -91,6 +102,7 @@ function makeClient(seed = {}, { missingTables = [], missingError = { code: "42P
         return { data: row ? { ...row } : null, error: null };
       },
       then(resolve) {
+        if (op !== "select") directWrites.push(`${op}:${table}`);
         const error = missing();
         if (error) return resolve({ data: null, error });
         if (op === "insert") {
@@ -114,7 +126,100 @@ function makeClient(seed = {}, { missingTables = [], missingError = { code: "42P
     };
     return builder;
   }
-  return { from, state };
+  // Atomic save RPC double: synchronous validate-then-commit, so two
+  // concurrent PATCH handlers serialize exactly like the SQL row lock
+  // + version check. failSaveInsert simulates a link-insert failure
+  // mid-transaction: everything rolls back to the snapshot.
+  async function rpc(name, params) {
+    rpcCalls.push([name, params]);
+    if (name !== "publishing_save_post") {
+      return { data: null, error: { code: "42883", message: `function ${name} does not exist` } };
+    }
+    if (missingRpcError) return { data: null, error: missingRpcError };
+    if (missingTables.includes("publishing_posts")) {
+      return { data: null, error: missingError };
+    }
+    const ownerId = params.p_owner_id;
+    const existing = state.publishing_posts.find(
+      (row) => row.owner_id === ownerId && row.id === params.p_post_id);
+    if (!params.p_create) {
+      if (!existing) {
+        return { data: null, error: { code: "P0001", message: "PUB_NOT_FOUND: Post not found." } };
+      }
+      if (existing.updated_at !== params.p_expected_updated_at) {
+        return { data: null, error: { code: "P0001", message: "PUB_CONFLICT: This post was changed by someone else since it was opened. Nothing was saved. Reload and try again." } };
+      }
+    }
+    const merged = { ...(existing || {}), ...params.p_columns };
+    const slugClash = state.publishing_posts.some((row) =>
+      row.owner_id === ownerId && row.id !== params.p_post_id
+      && row.slug === merged.slug);
+    if (slugClash) return { data: null, error: { code: "23505" } };
+    for (const [ids, table, label] of [
+      [params.p_tag_ids, "publishing_tags", "tags"],
+      [params.p_author_ids, "publishing_authors", "authors"],
+    ]) {
+      if (ids && ids.some((id) => !state[table].some(
+        (row) => row.owner_id === ownerId && row.id === id))) {
+        return { data: null, error: { code: "P0001", message: `PUB_INVALID: One of those ${label} was not found.` } };
+      }
+    }
+    const snapshot = structuredClone(state);
+    const now = new Date(Math.max(
+      Date.now(),
+      existing ? Date.parse(existing.updated_at) + 1000 : 0)).toISOString();
+    let row;
+    if (params.p_create) {
+      row = {
+        excerpt: null, feature_image_url: null, meta_title: null,
+        meta_description: null, canonical_url: null, og_image_url: null,
+        ...params.p_columns,
+        owner_id: ownerId, id: params.p_post_id,
+        created_at: now, updated_at: now,
+      };
+      state.publishing_posts.push(row);
+    } else {
+      Object.assign(existing, params.p_columns, { updated_at: now });
+      row = existing;
+    }
+    if (params.p_tag_ids) {
+      state.publishing_post_tags = state.publishing_post_tags.filter(
+        (link) => !(link.owner_id === ownerId && link.post_id === row.id));
+      state.publishing_post_tags.push(...params.p_tag_ids.map((tagId) => ({
+        owner_id: ownerId, id: `link-${tagId}-${row.id}`,
+        post_id: row.id, tag_id: tagId, created_at: now,
+      })));
+    }
+    if (params.p_author_ids) {
+      state.publishing_post_authors = state.publishing_post_authors.filter(
+        (link) => !(link.owner_id === ownerId && link.post_id === row.id));
+      state.publishing_post_authors.push(
+        ...params.p_author_ids.map((authorId, index) => ({
+          owner_id: ownerId, id: `link-${authorId}-${row.id}`,
+          post_id: row.id, author_id: authorId,
+          sort_order: index, created_at: now,
+        })));
+    }
+    if (failSaveInsert) {
+      for (const table of Object.keys(state)) state[table] = snapshot[table];
+      return { data: null, error: { code: "XX000", message: "injected insert failure" } };
+    }
+    return {
+      data: {
+        id: row.id, kind: row.kind, title: row.title, slug: row.slug,
+        status: row.status, visibility: row.visibility,
+        updated_at: row.updated_at,
+        tag_ids: state.publishing_post_tags
+          .filter((link) => link.post_id === row.id).map((link) => link.tag_id),
+        author_ids: state.publishing_post_authors
+          .filter((link) => link.post_id === row.id)
+          .sort((a, b) => a.sort_order - b.sort_order)
+          .map((link) => link.author_id),
+      },
+      error: null,
+    };
+  }
+  return { from, rpc, state, directWrites, rpcCalls };
 }
 
 const OWNER = "owner-1";
@@ -175,6 +280,8 @@ describe("posts", () => {
     auth(client);
     expect((await postPost(req({ title: "Hello" }))).status).toBe(409);
     expect((await postPost(req({ title: "New", tagIds: ["nope"] }))).status).toBe(400);
+    // Neither refused save left a post behind (#909).
+    expect(client.state.publishing_posts).toHaveLength(1);
   });
 
   it("PATCH publishes, then draft clears published_at", async () => {
@@ -201,6 +308,137 @@ describe("posts", () => {
     expect(client.state.publishing_tags).toHaveLength(1);
     expect(client.state.publishing_authors).toHaveLength(1);
     expect(client.state.publishing_post_tags).toHaveLength(0);
+  });
+});
+
+// #909 fix-forward: post + tag/author assignments commit atomically.
+// The old sequence inserted/updated the post, synced tags, then
+// authors, deleting links before re-inserting -- every case below
+// left a public post or partial changes behind on a 400/500.
+describe("atomic post save (#909)", () => {
+  const seedTag2 = { owner_id: OWNER, id: "t2", name: "News", slug: "news", color: null };
+  const seedAuthor2 = {
+    owner_id: OWNER, id: "a2", display_name: "Brandy Morgan", slug: "brandy-morgan",
+  };
+  const seeded = (options) => makeClient({
+    publishing_posts: [{ ...seedPost }],
+    publishing_tags: [{ ...seedTag }, { ...seedTag2 }],
+    publishing_authors: [{ ...seedAuthor }, { ...seedAuthor2 }],
+    publishing_post_tags: [
+      { owner_id: OWNER, id: "l1", post_id: "p1", tag_id: "t1" }],
+    publishing_post_authors: [
+      { owner_id: OWNER, id: "l2", post_id: "p1", author_id: "a1", sort_order: 0 }],
+  }, options);
+
+  it("unknown author after valid tags: 400 and no public post exists", async () => {
+    const client = makeClient({
+      publishing_tags: [{ ...seedTag }], publishing_authors: [{ ...seedAuthor }],
+    });
+    auth(client);
+    const response = await postPost(req({
+      title: "Launch", status: "published", visibility: "public",
+      tagIds: ["t1"], authorIds: ["a1", "nope"],
+    }));
+    expect(response.status).toBe(400);
+    expect((await response.json()).error).toMatch(/authors was not found/);
+    expect(client.state.publishing_posts).toHaveLength(0);
+    expect(client.state.publishing_post_tags).toHaveLength(0);
+    expect(client.state.publishing_post_authors).toHaveLength(0);
+    expect(client.rpcCalls).toHaveLength(1);
+    expect(client.directWrites).toEqual([]);
+  });
+
+  it("PATCH valid title/status/tags + unknown author: 400, nothing changed", async () => {
+    const client = seeded();
+    auth(client);
+    const before = structuredClone(client.state);
+    const response = await patchPost(req({
+      title: "Renamed", status: "published",
+      tagIds: ["t2"], authorIds: ["nope"],
+    }), params({ postId: "p1" }));
+    expect(response.status).toBe(400);
+    expect(client.state).toEqual(before);
+    expect(client.directWrites).toEqual([]);
+  });
+
+  it("link insert failure rolls the whole save back (create + PATCH)", async () => {
+    const createClient = makeClient({
+      publishing_tags: [{ ...seedTag }], publishing_authors: [{ ...seedAuthor }],
+    }, { failSaveInsert: true });
+    auth(createClient);
+    expect((await postPost(req({
+      title: "Launch", tagIds: ["t1"], authorIds: ["a1"],
+    }))).status).toBe(500);
+    expect(createClient.state.publishing_posts).toHaveLength(0);
+    expect(createClient.state.publishing_post_tags).toHaveLength(0);
+
+    const patchClient = seeded({ failSaveInsert: true });
+    auth(patchClient);
+    const before = structuredClone(patchClient.state);
+    expect((await patchPost(req({
+      title: "Renamed", tagIds: ["t2"], authorIds: ["a2"],
+    }), params({ postId: "p1" }))).status).toBe(500);
+    // Existing assignments survive the failed replacement.
+    expect(patchClient.state).toEqual(before);
+  });
+
+  it("concurrent PATCHes: one whole save wins, the other is a 409", async () => {
+    const client = seeded();
+    auth(client);
+    const [first, second] = await Promise.all([
+      patchPost(req({ title: "First", tagIds: ["t2"], authorIds: ["a2"] }),
+        params({ postId: "p1" })),
+      patchPost(req({ title: "Second", tagIds: [], authorIds: [] }),
+        params({ postId: "p1" })),
+    ]);
+    expect([first.status, second.status].sort()).toEqual([200, 409]);
+    const loser = first.status === 409 ? first : second;
+    expect((await loser.json()).error).toMatch(/changed by someone else/);
+    const post = client.state.publishing_posts[0];
+    const tagIds = client.state.publishing_post_tags.map((link) => link.tag_id);
+    const authorIds = client.state.publishing_post_authors
+      .map((link) => link.author_id);
+    // Final state is exactly one editor's whole save, never a mix.
+    if (post.title === "First") {
+      expect(tagIds).toEqual(["t2"]);
+      expect(authorIds).toEqual(["a2"]);
+    } else {
+      expect(post.title).toBe("Second");
+      expect(tagIds).toEqual([]);
+      expect(authorIds).toEqual([]);
+    }
+    expect(client.directWrites).toEqual([]);
+  });
+
+  it("assignment-only PATCH bumps updated_at; [] clears, absent leaves", async () => {
+    const client = seeded();
+    auth(client);
+    expect((await patchPost(
+      req({ tagIds: [] }), params({ postId: "p1" }))).status).toBe(200);
+    expect(client.state.publishing_post_tags).toHaveLength(0);
+    expect(client.state.publishing_post_authors).toHaveLength(1);
+    expect(client.state.publishing_posts[0].updated_at)
+      .not.toBe(seedPost.updated_at);
+  });
+
+  it("missing save RPC (both error families) -> 503, nothing saved", async () => {
+    for (const missingRpcError of [
+      { code: "PGRST202", message: "Could not find the function public.publishing_save_post in the schema cache" },
+      { code: "42883", message: "function public.publishing_save_post does not exist" },
+    ]) {
+      const client = seeded({ missingRpcError });
+      auth(client);
+      const before = structuredClone(client.state);
+      const create = await postPost(req({ title: "New Post" }));
+      expect(create.status).toBe(503);
+      expect((await create.json()).notApplied).toBe(true);
+      const patch = await patchPost(
+        req({ title: "Renamed" }), params({ postId: "p1" }));
+      expect(patch.status).toBe(503);
+      expect((await patch.json()).notApplied).toBe(true);
+      expect(client.state).toEqual(before);
+      expect(client.directWrites).toEqual([]);
+    }
   });
 });
 

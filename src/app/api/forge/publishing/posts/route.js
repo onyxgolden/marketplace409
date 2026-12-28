@@ -2,11 +2,14 @@ import { NextResponse } from "next/server";
 import { createAuthenticatedForgeApplication } from "@/lib/supabase/createAuthenticatedForgeApplication";
 import { validatePostInput, withPostAssignments } from "@/domains/publishing/publishing";
 import {
-  UNIQUE_VIOLATION, isMissing, loadTable, notAppliedResponse, syncAssignments,
+  loadTable, notAppliedResponse, savePostAtomic,
 } from "../publishingRouteShared";
 
 // FORGE Publishing slice 1 -- posts/pages. Slug unique per workspace
-// across posts+pages; duplicate refused in plain words (409).
+// across posts+pages; duplicate refused in plain words (409). Create
+// is one atomic RPC (#909 fix-forward): the complete request,
+// tag/author ids included, validates before anything writes, so a
+// refused save never leaves a post behind.
 
 export async function GET() {
   try {
@@ -40,36 +43,25 @@ export async function POST(request) {
     const { ok, errors, value } = validatePostInput(body);
     if (!ok) return NextResponse.json({ error: Object.values(errors)[0], errors }, { status: 400 });
     const { tagIds, authorIds, ...columns } = value;
-    const now = new Date().toISOString();
-    const post = {
-      owner_id: ownerId,
-      id: `publishing_post_${crypto.randomUUID()}`,
-      excerpt: null, feature_image_url: null, meta_title: null,
-      meta_description: null, canonical_url: null, og_image_url: null,
-      ...columns,
-      created_at: now,
-      updated_at: now,
-    };
-    const { error } = await authenticated.supabaseClient
-      .from("publishing_posts").insert(post);
-    if (error) {
-      if (error.code === UNIQUE_VIOLATION) {
-        return NextResponse.json(
-          { error: `The slug "${value.slug}" is already used. Pick another.` },
-          { status: 409 });
-      }
-      if (isMissing(error)) return notAppliedResponse();
-      throw error;
-    }
-    for (const [kind, ids] of [["tag", tagIds], ["author", authorIds]]) {
-      const synced = await syncAssignments(
-        authenticated.supabaseClient, ownerId, post.id, kind, ids);
-      if (synced.response) return synced.response;
-    }
+    const saved = await savePostAtomic(
+      authenticated.supabaseClient, ownerId, {
+        postId: `publishing_post_${crypto.randomUUID()}`,
+        create: true,
+        columns: {
+          excerpt: null, feature_image_url: null, meta_title: null,
+          meta_description: null, canonical_url: null, og_image_url: null,
+          ...columns,
+        },
+        tagIds,
+        authorIds,
+        duplicateMessage:
+          `The slug "${value.slug}" is already used. Pick another.`,
+      });
+    if (saved.response) return saved.response;
     return NextResponse.json({
       success: true,
-      postId: post.id,
-      message: `Saved ${value.kind} "${value.title}" as ${value.status}.`,
+      postId: saved.data.id,
+      message: `Saved ${saved.data.kind} "${saved.data.title}" as ${saved.data.status}.`,
     });
   } catch (error) {
     console.error("Publishing post create error", error);
