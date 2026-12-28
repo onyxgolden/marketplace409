@@ -61,6 +61,7 @@ export async function POST(request) {
     return NextResponse.json({
       success: true,
       postId: saved.data.id,
+      updatedAt: saved.data.updated_at,
       message: `Saved ${saved.data.kind} "${saved.data.title}" as ${saved.data.status}.`,
     });
   } catch (error) {
