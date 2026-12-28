@@ -9,14 +9,20 @@ const BATCH_SIZE = 500;
 
 // Retention: each sync appends a full snapshot (~16MB of records), and nothing ever removed the
 // old ones -- by Dec 27, 2026 engineering_brain_records held 58 snapshots / 931MB and blew the
-// Supabase quota; it was trimmed by hand to the newest 2 runs. Keep that bound automatically:
-// after every sync, delete all but the newest BRAIN_RUN_RETENTION_KEEP runs. Deleting a run row
-// cascades to its records/excluded/bug-fix rows (on delete cascade in the persistence
-// migrations), so the prune only ever deletes from engineering_brain_runs -- it never touches
-// tenant, ledger, or any other table.
+// Supabase quota; it was trimmed by hand to the newest 2 runs. Keep that bound automatically,
+// but ONLY over complete snapshots (#927 fix-forward, Dec 28): the parent run row is inserted
+// before its child batches, so a parent's existence proves nothing about its children. A run
+// counts toward the keep window -- and may be pruned -- only after the publish RPC
+// (engineering_brain_publish_and_prune, migration 20261228150000) has verified its child counts
+// against the expected counts stamped on the parent and set completed_at, in the same
+// serialized transaction that selects and deletes older complete runs. Incomplete,
+// in-progress, and legacy-unverified runs are never counted and never deleted by the prune;
+// an exact retry of a partial run repairs its children instead of skipping, and prune runs
+// only after that repair publishes. Deleting a run row cascades to its
+// records/excluded/bug-fix rows (on delete cascade in the persistence migrations), so the
+// prune only ever deletes from engineering_brain_runs -- it never touches tenant, ledger, or
+// any other table.
 export const BRAIN_RUN_RETENTION_KEEP = 2;
-const PRUNE_LIST_PAGE_SIZE = 1000;
-const PRUNE_DELETE_BATCH_SIZE = 10;
 
 function chunk(array, size) {
   const chunks = [];
@@ -39,10 +45,11 @@ export function loadManifestFromDisk(manifestPath) {
   return JSON.parse(fs.readFileSync(manifestPath, "utf8"));
 }
 
-// Idempotent: re-syncing the same commit+index_content_hash is a safe no-op. The migration's unique
-// (commit_sha, index_content_hash) constraint is what actually enforces this at the database level;
-// this check just avoids a wasted round-trip preparing thousands of rows only to have Postgres
-// reject the insert.
+// Idempotent identity check: the migration's unique (commit_sha, index_content_hash) constraint
+// is what actually enforces one parent per exact manifest at the database level. NOTE: finding a
+// parent does NOT prove the snapshot is complete -- the parent is inserted before its children.
+// Callers that need completeness must use findExistingRunRecord and check completed_at (the
+// sync path does; verifySync independently re-counts children).
 export async function findExistingRun(supabaseClient, { commitSha, indexContentHash }) {
   const { data, error } = await supabaseClient
     .from("engineering_brain_runs")
@@ -54,7 +61,29 @@ export async function findExistingRun(supabaseClient, { commitSha, indexContentH
   return data?.id ?? null;
 }
 
-export function manifestToRunRow(manifest, runId) {
+// The existing parent row with its completion marker and expected child counts, or null.
+// completed_at null means partial / in-progress / legacy-unverified: the run must be repaired
+// and published before it may count toward retention or be skipped as already-synced.
+export async function findExistingRunRecord(supabaseClient, { commitSha, indexContentHash }) {
+  const { data, error } = await supabaseClient
+    .from("engineering_brain_runs")
+    .select("id, completed_at, expected_record_count, expected_excluded_count, expected_bug_fix_count")
+    .eq("commit_sha", commitSha)
+    .eq("index_content_hash", indexContentHash)
+    .maybeSingle();
+  if (error) throw new Error(`Failed to check for an existing run: ${error.message}`);
+  return data ?? null;
+}
+
+export function manifestToRunRow(manifest, runId, expectedCounts) {
+  if (
+    !expectedCounts
+    || !Number.isInteger(expectedCounts.recordCount) || expectedCounts.recordCount < 0
+    || !Number.isInteger(expectedCounts.excludedCount) || expectedCounts.excludedCount < 0
+    || !Number.isInteger(expectedCounts.bugFixCount) || expectedCounts.bugFixCount < 0
+  ) {
+    throw new Error("Refusing to insert a brain run without exact expected child counts: publication could never verify completeness.");
+  }
   return {
     id: runId,
     commit_sha: manifest.commit_sha,
@@ -63,6 +92,12 @@ export function manifestToRunRow(manifest, runId) {
     index_content_hash: manifest.index_content_hash,
     generated_at: manifest.generated_at,
     counts: manifest.counts,
+    // Durable completion marker starts null; only the publish RPC sets it, after verifying
+    // child counts against these expected counts in the same transaction as the prune.
+    completed_at: null,
+    expected_record_count: expectedCounts.recordCount,
+    expected_excluded_count: expectedCounts.excludedCount,
+    expected_bug_fix_count: expectedCounts.bugFixCount,
   };
 }
 
@@ -115,134 +150,205 @@ export function buildBugCatalogRecords(repositoryRoot) {
   return buildCatalog({ root: repositoryRoot }).records;
 }
 
-function runTimestamp(value) {
-  const parsed = typeof value === "string" ? Date.parse(value) : NaN;
-  return Number.isNaN(parsed) ? null : parsed;
-}
-
 /**
- * Pure selection of which runs a retention prune may delete. Fail-safe by construction:
- * - keepCount below 2 is refused outright, so a bad caller can never prune down to (or past)
- *   the newest run;
- * - the newest run (by generated_at, the same ordering fetchLatestRun reads with) is always
- *   kept, as is protectRunId (the run this sync just wrote or found) even if an out-of-order
- *   manifest ranks it below the keep window;
- * - any row with a missing/duplicate id or an unparseable generated_at aborts the whole
- *   selection (throws) rather than deleting based on data we cannot order reliably.
+ * Atomically publish a run and prune older complete runs beyond the newest keepCount.
+ * All of it happens inside the engineering_brain_publish_and_prune RPC (one transaction,
+ * advisory-lock serialized across concurrent syncs): child counts are verified against the
+ * expected counts stamped on the parent, completed_at is stamped, and only complete runs
+ * beyond the keep window are deleted (the just-published run is always protected;
+ * incomplete runs are neither counted nor deleted). A count mismatch raises in SQL, so a
+ * partial snapshot can never publish and no prune happens on that path. keepCount below 2
+ * is refused here and again in SQL.
  */
-export function selectRunsToPrune(runs, { keepCount = BRAIN_RUN_RETENTION_KEEP, protectRunId = null } = {}) {
+export async function publishAndPruneBrainRun(supabaseClient, { runId, keepCount = BRAIN_RUN_RETENTION_KEEP } = {}) {
   if (!Number.isInteger(keepCount) || keepCount < 2) {
-    throw new Error(`Refusing brain-sync retention prune with keepCount ${keepCount}: at least the newest 2 runs must be kept.`);
+    throw new Error(`Refusing brain-sync retention prune with keepCount ${keepCount}: at least the newest 2 complete runs must be kept.`);
   }
-  if (!Array.isArray(runs)) {
-    throw new Error("Refusing brain-sync retention prune: run list is not an array.");
+  if (typeof runId !== "string" || runId.length === 0) {
+    throw new Error("Refusing to publish a brain run without a run id.");
   }
-  const seenIds = new Set();
-  for (const run of runs) {
-    if (!run || typeof run.id !== "string" || run.id.length === 0) {
-      throw new Error("Refusing brain-sync retention prune: a run row has no id.");
-    }
-    if (seenIds.has(run.id)) {
-      throw new Error(`Refusing brain-sync retention prune: duplicate run id ${run.id} in run list.`);
-    }
-    seenIds.add(run.id);
-    if (runTimestamp(run.generated_at) === null) {
-      throw new Error(`Refusing brain-sync retention prune: run ${run.id} has an unparseable generated_at.`);
-    }
-  }
-  if (protectRunId !== null && !seenIds.has(protectRunId)) {
-    throw new Error(`Refusing brain-sync retention prune: protected run ${protectRunId} is not in the run list.`);
-  }
-
-  const newestFirst = [...runs].sort((a, b) => {
-    const byGenerated = runTimestamp(b.generated_at) - runTimestamp(a.generated_at);
-    if (byGenerated !== 0) return byGenerated;
-    const byCreated = (runTimestamp(b.created_at) ?? -Infinity) - (runTimestamp(a.created_at) ?? -Infinity);
-    if (byCreated !== 0) return byCreated;
-    return b.id.localeCompare(a.id);
+  const { data, error } = await supabaseClient.rpc("engineering_brain_publish_and_prune", {
+    p_run_id: runId,
+    p_keep_count: keepCount,
   });
-
-  const keepIds = new Set(newestFirst.slice(0, keepCount).map((run) => run.id));
-  if (newestFirst.length > 0) keepIds.add(newestFirst[0].id);
-  if (protectRunId !== null) keepIds.add(protectRunId);
-  return newestFirst.filter((run) => !keepIds.has(run.id)).map((run) => run.id);
+  if (error) throw new Error(`Failed to publish brain run ${runId} and prune old complete runs: ${error.message}`);
+  if (!data || !Array.isArray(data.pruned_run_ids) || !data.pruned_run_ids.every((id) => typeof id === "string")) {
+    throw new Error(`Failed to publish brain run ${runId}: publish RPC returned a malformed result.`);
+  }
+  return { prunedRunIds: data.pruned_run_ids, keptCompleteCount: data.kept_complete_count ?? null };
 }
 
-/**
- * Delete every engineering_brain_runs row beyond the newest keepCount (plus protectRunId).
- * Child rows go with it via on-delete-cascade; no other table is written. The run list is
- * paginated with .range() because PostgREST caps a response at its server-side row limit --
- * a single fetch would silently miss older runs once the table outgrew the cap.
- */
-export async function pruneOldBrainRuns(supabaseClient, { keepCount = BRAIN_RUN_RETENTION_KEEP, protectRunId = null, pageSize = PRUNE_LIST_PAGE_SIZE } = {}) {
-  const runs = [];
-  for (let from = 0; ; from += pageSize) {
-    const { data, error } = await supabaseClient
-      .from("engineering_brain_runs")
-      .select("id, generated_at, created_at")
-      .order("generated_at", { ascending: false })
-      .order("created_at", { ascending: false })
-      .order("id", { ascending: false })
-      .range(from, from + pageSize - 1);
-    if (error) throw new Error(`Failed to list runs for retention prune: ${error.message}`);
-    if (!Array.isArray(data)) throw new Error("Failed to list runs for retention prune: response was not a list.");
-    runs.push(...data);
-    if (data.length < pageSize) break;
-  }
+function isUniqueViolation(error) {
+  return error?.code === "23505" || /duplicate key|unique constraint/i.test(error?.message ?? "");
+}
 
-  const pruneIds = selectRunsToPrune(runs, { keepCount, protectRunId });
-  for (const batch of chunk(pruneIds, PRUNE_DELETE_BATCH_SIZE)) {
-    const { error } = await supabaseClient.from("engineering_brain_runs").delete().in("id", batch);
-    if (error) throw new Error(`Failed to prune old brain runs (${batch.join(", ")}): ${error.message}`);
+async function writeChildRows(supabaseClient, { runId, recordRows, excludedRows, bugRows, repair }) {
+  // Fresh runs insert (a duplicate child id would be a real bug and must throw). Repair of a
+  // partial run upserts every child row: deterministic ids make it idempotent, concurrent
+  // repairers write identical rows, and rows left by the interrupted attempt are overwritten
+  // with the manifest's exact content rather than trusted. Children are never deleted here,
+  // so a repair can only move a run toward completeness.
+  const tables = [
+    ["engineering_brain_records", recordRows, "records"],
+    ["engineering_brain_excluded", excludedRows, "excluded rows"],
+    ["engineering_brain_bug_fixes", bugRows, "bug-fix rows"],
+  ];
+  for (const [table, rows, label] of tables) {
+    for (const batch of chunk(rows, BATCH_SIZE)) {
+      let { error } = repair
+        ? await supabaseClient.from(table).upsert(batch, { onConflict: "run_id,id" })
+        : await supabaseClient.from(table).insert(batch);
+      if (error && !repair && isUniqueViolation(error)) {
+        // A concurrent sync of the exact same manifest adopted this run and is repairing it;
+        // its identical rows landed first. Upsert the same batch instead of failing -- the
+        // content is deterministic, and publication still verifies exact counts.
+        ({ error } = await supabaseClient.from(table).upsert(batch, { onConflict: "run_id,id" }));
+      }
+      if (error) throw new Error(`Failed to ${repair ? "repair" : "insert"} a batch of ${label} for run ${runId}: ${error.message}`);
+    }
+    if (repair) {
+      // Remove child rows the manifest does not contain (e.g. bug rows from a larger catalog
+      // on the interrupted attempt): upsert alone can never shrink an excess back to the
+      // expected count, and publication rightly refuses any count mismatch. Only rows of
+      // this unpublished run are touched; complete snapshots are never repaired.
+      const expectedIds = new Set(rows.map((row) => row.id));
+      const existingIds = [];
+      for (let from = 0; ; from += BATCH_SIZE) {
+        const { data, error } = await supabaseClient
+          .from(table)
+          .select("id")
+          .eq("run_id", runId)
+          .order("id", { ascending: true })
+          .range(from, from + BATCH_SIZE - 1);
+        if (error) throw new Error(`Failed to list ${label} while repairing run ${runId}: ${error.message}`);
+        if (!Array.isArray(data)) throw new Error(`Failed to list ${label} while repairing run ${runId}: response was not a list.`);
+        existingIds.push(...data.map((row) => row.id));
+        if (data.length < BATCH_SIZE) break;
+      }
+      const excessIds = existingIds.filter((id) => !expectedIds.has(id));
+      for (const batch of chunk(excessIds, BATCH_SIZE)) {
+        const { error } = await supabaseClient.from(table).delete().eq("run_id", runId).in("id", batch);
+        if (error) throw new Error(`Failed to remove excess ${label} while repairing run ${runId}: ${error.message}`);
+      }
+    }
   }
-  return { keptRunCount: runs.length - pruneIds.length, prunedRunIds: pruneIds };
 }
 
 export async function syncManifestToSupabase({ supabaseClient, manifest, repositoryRoot = process.cwd(), bugCatalogRecords = null }) {
-  const existingRunId = await findExistingRun(supabaseClient, {
+  // Build everything (including the bug catalog) before touching the database, so the parent
+  // row can be stamped with exact expected child counts and a catalog failure leaves no
+  // partial parent behind.
+  const bugRecords = bugCatalogRecords === null ? buildBugCatalogRecords(repositoryRoot) : bugCatalogRecords;
+  const recordRowsFor = (runId) => manifest.records.map((record, index) => manifestRecordToRow(record, runId, index));
+  const excludedRowsFor = (runId) => (manifest.excluded || []).map((excluded, index) => manifestExcludedToRow(excluded, runId, index));
+  const bugRowsFor = (runId) => bugRecords.map((record, index) => bugRecordToRow(record, runId, index));
+  const expectedCounts = {
+    recordCount: manifest.records.length,
+    excludedCount: (manifest.excluded || []).length,
+    bugFixCount: bugRecords.length,
+  };
+
+  const existing = await findExistingRunRecord(supabaseClient, {
     commitSha: manifest.commit_sha,
     indexContentHash: manifest.index_content_hash,
   });
-  if (existingRunId) {
-    // Still prune on the skipped path: if a previous sync inserted its run but its prune
-    // failed (or predates retention), a re-sync of the same commit must retry the prune
-    // instead of skipping past the backlog forever. The existing run is protected, so a
-    // skipped sync never deletes the run it just reported.
-    const prune = await pruneOldBrainRuns(supabaseClient, { protectRunId: existingRunId });
-    return { skipped: true, runId: existingRunId, reason: "This exact commit + index content hash is already synced.", prunedRunIds: prune.prunedRunIds };
-  }
+  if (existing) return finishExistingRun(supabaseClient, existing, { expectedCounts, recordRowsFor, excludedRowsFor, bugRowsFor });
 
   const runId = `engbrain_run_${manifest.commit_sha.slice(0, 12)}_${Date.now()}`;
-  const runRow = manifestToRunRow(manifest, runId);
+  const runRow = manifestToRunRow(manifest, runId, expectedCounts);
   const { error: runError } = await supabaseClient.from("engineering_brain_runs").insert(runRow);
-  if (runError) throw new Error(`Failed to insert run: ${runError.message}`);
-
-  const recordRows = manifest.records.map((record, index) => manifestRecordToRow(record, runId, index));
-  for (const batch of chunk(recordRows, BATCH_SIZE)) {
-    const { error } = await supabaseClient.from("engineering_brain_records").insert(batch);
-    if (error) throw new Error(`Failed to insert a batch of records: ${error.message}`);
+  if (runError) {
+    // A concurrent sync of the exact same manifest won the parent insert. Adopt its run and
+    // go through the same completion check instead of failing or double-writing.
+    if (isUniqueViolation(runError)) {
+      const raced = await findExistingRunRecord(supabaseClient, {
+        commitSha: manifest.commit_sha,
+        indexContentHash: manifest.index_content_hash,
+      });
+      if (raced) return finishExistingRun(supabaseClient, raced, { expectedCounts, recordRowsFor, excludedRowsFor, bugRowsFor });
+    }
+    throw new Error(`Failed to insert run: ${runError.message}`);
   }
 
-  const excludedRows = (manifest.excluded || []).map((excluded, index) => manifestExcludedToRow(excluded, runId, index));
-  for (const batch of chunk(excludedRows, BATCH_SIZE)) {
-    const { error } = await supabaseClient.from("engineering_brain_excluded").insert(batch);
-    if (error) throw new Error(`Failed to insert a batch of excluded rows: ${error.message}`);
+  await writeChildRows(supabaseClient, {
+    runId,
+    recordRows: recordRowsFor(runId),
+    excludedRows: excludedRowsFor(runId),
+    bugRows: bugRowsFor(runId),
+    repair: false,
+  });
+
+  // Publication + retention prune last, atomically in the RPC, only after every child batch
+  // succeeded -- and the RPC re-verifies counts before stamping completed_at or deleting
+  // anything. A failure here throws loudly; the run stays unpublished (completed_at null),
+  // so an exact retry repairs/publishes instead of skipping past it.
+  const prune = await publishAndPruneBrainRun(supabaseClient, { runId });
+
+  return {
+    skipped: false,
+    repaired: false,
+    runId,
+    recordCount: expectedCounts.recordCount,
+    excludedCount: expectedCounts.excludedCount,
+    bugFixCount: expectedCounts.bugFixCount,
+    prunedRunIds: prune.prunedRunIds,
+  };
+}
+
+async function finishExistingRun(supabaseClient, existing, { expectedCounts, recordRowsFor, excludedRowsFor, bugRowsFor }) {
+  if (existing.completed_at) {
+    // Verified complete at publication. Still publish+prune (idempotent in the RPC, which
+    // re-verifies counts first): if a previous sync published but its prune was interrupted
+    // by a later failure, or older complete runs accumulated, a re-sync retries the prune
+    // instead of skipping past the backlog forever. The existing run is protected inside
+    // the RPC, so a skipped sync never deletes the run it just reported.
+    const prune = await publishAndPruneBrainRun(supabaseClient, { runId: existing.id });
+    return { skipped: true, repaired: false, runId: existing.id, reason: "This exact commit + index content hash is already synced and published complete.", prunedRunIds: prune.prunedRunIds };
   }
 
-  const bugRecords = bugCatalogRecords === null ? buildBugCatalogRecords(repositoryRoot) : bugCatalogRecords;
-  const bugRows = bugRecords.map((record, index) => bugRecordToRow(record, runId, index));
-  for (const batch of chunk(bugRows, BATCH_SIZE)) {
-    const { error } = await supabaseClient.from("engineering_brain_bug_fixes").insert(batch);
-    if (error) throw new Error(`Failed to insert a batch of bug-fix rows: ${error.message}`);
+  // Partial / in-progress / legacy-unverified parent: NEVER skip and NEVER prune on its
+  // behalf until it is repaired and published. Stamp the expected counts from this exact
+  // manifest + catalog (records/excluded are pinned by the content hash; the bug catalog is
+  // rebuilt from the checkout), upsert every child row to the manifest's exact content,
+  // then publish. Only the publish RPC may prune, and only after counts verify -- so the
+  // older complete recovery snapshots survive every failure on this path.
+  const { data: stamped, error: stampError } = await supabaseClient
+    .from("engineering_brain_runs")
+    .update({
+      expected_record_count: expectedCounts.recordCount,
+      expected_excluded_count: expectedCounts.excludedCount,
+      expected_bug_fix_count: expectedCounts.bugFixCount,
+    })
+    .eq("id", existing.id)
+    .is("completed_at", null)
+    .select("id");
+  if (stampError) throw new Error(`Failed to stamp expected child counts on partial run ${existing.id}: ${stampError.message}`);
+  if (!Array.isArray(stamped) || stamped.length === 0) {
+    // A concurrent sync published this run between our check and the stamp (the update only
+    // matches unpublished rows). Do not touch its children now that it is complete; take the
+    // idempotent publish+prune path instead.
+    const prune = await publishAndPruneBrainRun(supabaseClient, { runId: existing.id });
+    return { skipped: true, repaired: false, runId: existing.id, reason: "This exact commit + index content hash was published complete by a concurrent sync.", prunedRunIds: prune.prunedRunIds };
   }
 
-  // Retention prune last, only after the new snapshot is fully written, and never deleting
-  // the run just synced. A prune failure throws loudly (the run itself is safely synced and
-  // a re-sync will skip the insert and retry the prune) rather than letting the table grow
-  // back into the quota silently.
-  const prune = await pruneOldBrainRuns(supabaseClient, { protectRunId: runId });
+  await writeChildRows(supabaseClient, {
+    runId: existing.id,
+    recordRows: recordRowsFor(existing.id),
+    excludedRows: excludedRowsFor(existing.id),
+    bugRows: bugRowsFor(existing.id),
+    repair: true,
+  });
 
-  return { skipped: false, runId, recordCount: recordRows.length, excludedCount: excludedRows.length, bugFixCount: bugRows.length, prunedRunIds: prune.prunedRunIds };
+  const prune = await publishAndPruneBrainRun(supabaseClient, { runId: existing.id });
+  return {
+    skipped: false,
+    repaired: true,
+    runId: existing.id,
+    recordCount: expectedCounts.recordCount,
+    excludedCount: expectedCounts.excludedCount,
+    bugFixCount: expectedCounts.bugFixCount,
+    prunedRunIds: prune.prunedRunIds,
+  };
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
@@ -253,11 +359,13 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     .then((result) => {
       if (result.skipped) {
         console.log(`Skipped: ${result.reason} (run ${result.runId})`);
+      } else if (result.repaired) {
+        console.log(`Repaired and published partial run ${result.runId}: ${result.recordCount} records, ${result.excludedCount} excluded, ${result.bugFixCount} bug fixes.`);
       } else {
         console.log(`Synced run ${result.runId}: ${result.recordCount} records, ${result.excludedCount} excluded, ${result.bugFixCount} bug fixes.`);
       }
       if (result.prunedRunIds?.length) {
-        console.log(`Retention prune: deleted ${result.prunedRunIds.length} old run(s) beyond the newest ${BRAIN_RUN_RETENTION_KEEP}: ${result.prunedRunIds.join(", ")}`);
+        console.log(`Retention prune: deleted ${result.prunedRunIds.length} old complete run(s) beyond the newest ${BRAIN_RUN_RETENTION_KEEP} complete: ${result.prunedRunIds.join(", ")}`);
       }
     })
     .catch((error) => {
