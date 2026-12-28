@@ -133,6 +133,40 @@ export async function POST(request) {
         alreadySubscribed: true,
       },
       { status: 409 });
+    // #956: a stored session association without verified
+    // provenance (e.g. recorded pre-migration through the old
+    // authenticated RPC) is unknown, however Stripe-hosted its
+    // URL looks. It may be handed out only after a provider
+    // reverify of the EXACT session id, positive metadata binding
+    // to this owner/member/tier/intent, and payable (open) state;
+    // the URL handed out is the provider's, never the stored one.
+    const reverifyStoredSession = async (sessionId, intentId) => {
+      if (!sessionId || !intentId) return null;
+      let providerSession = null;
+      try {
+        providerSession = await publishingStripeClient()
+          .checkout.sessions.retrieve(sessionId);
+      } catch {
+        return null;
+      }
+      if (!providerSession || providerSession.id !== sessionId
+        || classifyCheckoutSessionSettlement(providerSession) !== "open"
+        || !isStripeCheckoutUrl(providerSession.url)
+        || !providerMetadataBound(providerSession.metadata, {
+          ownerId, memberId: member.id,
+          tierId: tier.id, intentId,
+        })) {
+        return null;
+      }
+      return providerSession;
+    };
+    const reusedCheckoutResponse = (checkoutUrl) => NextResponse.json({
+      success: true,
+      reused: true,
+      checkoutUrl,
+      message: `Existing checkout link reused for ${member.email} `
+        + `(${tier.name}, ${interval}) — no second link was created.`,
+    });
 
     let { reserve, response: reserveResponse } = await reserveIntent();
     if (reserveResponse) return reserveResponse;
@@ -288,19 +322,52 @@ export async function POST(request) {
         { error: "Unable to reserve a checkout link. Try again." },
         { status: 502 });
     }
-    if (reserve.checkout_url && !isStripeCheckoutUrl(reserve.checkout_url)) {
-      // Stored URL without Stripe provenance (legacy/forged row):
-      // never hand it out.
-      return settlementUnknownResponse();
-    }
-    if (reserve.checkout_url) {
-      return NextResponse.json({
-        success: true,
-        reused: true,
-        checkoutUrl: reserve.checkout_url,
-        message: `Existing checkout link reused for ${member.email} `
-          + `(${tier.name}, ${interval}) — no second link was created.`,
-      });
+    if (reserve.checkout_url || reserve.stripe_session_id
+      || reserve.stored_checkout_unverified === true) {
+      // #956: verified provenance (stamped only by the service-role,
+      // metadata-bound record path) may reuse the stored link.
+      // Anything else -- including a pre-migration Stripe-hosted
+      // URL recorded through the old authenticated RPC, or a
+      // reserve response from before the provenance migration --
+      // must reverify at the provider first. Unknown associations
+      // quarantine: no stored link handed out, no replacement
+      // minted beside a session that may still be payable.
+      if (reserve.session_verified === true
+        && isStripeCheckoutUrl(reserve.checkout_url)) {
+        return reusedCheckoutResponse(reserve.checkout_url);
+      }
+      const providerSession = await reverifyStoredSession(
+        reserve.stripe_session_id, reserve.intent_id);
+      if (!providerSession) return settlementUnknownResponse();
+      // Stamp verified provenance through the trusted record path
+      // before handing anything out; only an exact recorded match
+      // for this provider session may report success.
+      const stampService = publishingServiceClient();
+      if (!stampService) return settlementUnknownResponse();
+      const { data: stamped, error: stampError } = await stampService
+        .rpc("publishing_record_checkout_session", {
+          p_owner_id: ownerId,
+          p_intent_id: reserve.intent_id,
+          p_member_id: member.id,
+          p_tier_id: tier.id,
+          p_session_id: providerSession.id,
+          p_checkout_url: providerSession.url,
+          p_session_metadata: providerSession.metadata,
+        });
+      if (stampError) {
+        if (isMissing(stampError)
+          || ["PGRST202", "42883"].includes(stampError.code)) {
+          return notAppliedResponse();
+        }
+        return settlementUnknownResponse();
+      }
+      if (!["recorded", "reuse"].includes(stamped?.outcome)
+        || stamped.checkout_url !== providerSession.url
+        || (stamped.stripe_session_id
+          && stamped.stripe_session_id !== providerSession.id)) {
+        return settlementUnknownResponse();
+      }
+      return reusedCheckoutResponse(providerSession.url);
     }
     // No recorded URL: minting needs the reservation expiry to stay
     // at/above Stripe's expires_at minimum. A late retry below it
@@ -379,8 +446,28 @@ export async function POST(request) {
     // report success -- never fall back to the unrecorded
     // session.url, which would hand out a link outside the durable
     // one-intent guard.
-    if (!["recorded", "reuse"].includes(recorded?.outcome)
-      || !isStripeCheckoutUrl(recorded.checkout_url)) {
+    // #956 reuse-on-record: a recorded URL that is not the exact
+    // session just created/verified above is an older association
+    // (pre-migration "reuse", or post-migration
+    // "unverified_association" with the stored URL withheld).
+    // Hand it out only with verified provenance, or after the same
+    // provider reverify (exact id + metadata + open) -- and then
+    // hand out the provider URL, never the stored string. Unknown
+    // associations quarantine; neither link is handed out.
+    let recordedUrl = null;
+    if (["recorded", "reuse"].includes(recorded?.outcome)
+      && isStripeCheckoutUrl(recorded.checkout_url)
+      && (recorded.checkout_url === session.url
+        || recorded.session_verified === true)) {
+      recordedUrl = recorded.checkout_url;
+    } else if (["reuse", "unverified_association"]
+      .includes(recorded?.outcome) && recorded.stripe_session_id) {
+      const providerSession = await reverifyStoredSession(
+        recorded.stripe_session_id, reserve.intent_id);
+      if (!providerSession) return settlementUnknownResponse();
+      recordedUrl = providerSession.url;
+    }
+    if (!recordedUrl) {
       return NextResponse.json(
         {
           error: `${member.email}'s checkout could not be recorded `
@@ -393,7 +480,7 @@ export async function POST(request) {
     return NextResponse.json({
       success: true,
       reused: reserve.outcome === "reuse" || recorded.outcome === "reuse",
-      checkoutUrl: recorded.checkout_url,
+      checkoutUrl: recordedUrl,
       message: `Checkout link created for ${member.email} `
         + `(${tier.name}, ${interval}). They are charged only if they `
         + "complete checkout.",
