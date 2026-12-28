@@ -75,7 +75,9 @@ export default function projectIrmaaImpact({
     medicareYear: born + 65,
   }));
 
-  const baseline = Number.isFinite(baseMagi) ? Math.max(0, baseMagi) : 0;
+  // Baseline may be negative (e.g. rental taxable loss after depreciation
+  // in Slice E) — it offsets event income in that year's MAGI.
+  const baseline = Number.isFinite(baseMagi) ? baseMagi : 0;
   const clean = (Array.isArray(events) ? events : []).filter(
     (event) => event && Number.isFinite(event.year) && Number.isFinite(event.magiImpact),
   );
