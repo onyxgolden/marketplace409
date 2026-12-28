@@ -141,6 +141,12 @@ export function validateMemberInput(body = {}, { partial = false, existing = nul
 // Public signup input. `website` is the honeypot: real people never see
 // or fill it, bots do. A filled honeypot is not an error the caller
 // shows -- the route pretends success and writes nothing.
+// Consent is explicit (#914): joining requires consent === true (the
+// form checkbox agreeing to member email). Joining does NOT verify
+// the inbox -- no verification email is sent by signup, and
+// members-only reading still requires a signed-in account whose
+// confirmed email matches. The form and the thanks message say so
+// in plain words before any mail exists.
 export function validateSignupInput(body = {}) {
   const honeypot = trimmed(body.website) !== "" || trimmed(body.company) !== "";
   const errors = {};
@@ -151,11 +157,14 @@ export function validateSignupInput(body = {}) {
   }
   const name = trimmed(body.name);
   if (name.length > 120) errors.name = "Name is too long (120 characters max).";
+  if (body.consent !== true) {
+    errors.consent = "Tick the box to agree to member email before joining.";
+  }
   return {
     ok: Object.keys(errors).length === 0,
     errors,
     honeypot,
-    value: { email, name: name || null },
+    value: { email, name: name || null, consent: body.consent === true },
   };
 }
 

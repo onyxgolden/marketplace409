@@ -5,7 +5,7 @@ const ON = {
   FORGE_PUBLISHING_PUBLIC_ENABLED: "true",
   FORGE_PUBLISHING_OWNER_ID: "owner-1",
   NEXT_PUBLIC_SUPABASE_URL: "https://example.supabase.co",
-  NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY: "publishable",
+  SUPABASE_SERVICE_ROLE_KEY: "service-key",
 };
 const past = new Date(Date.now() - 86400000).toISOString();
 const memberBundle = {
@@ -40,18 +40,47 @@ const memberBundle = {
   ],
   authors: [],
 };
-const clientReturning = (result) => () => ({ rpc: vi.fn(async () => result) });
+const MEMBER_UID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+const sessionAs = (user) => () => ({
+  auth: { getUser: vi.fn(async () => ({ data: { user }, error: null })) },
+});
+const memberFactories = (result, user = { id: MEMBER_UID }) => ({
+  sessionClientFactory: sessionAs(user),
+  serviceClientFactory: () => ({ rpc: vi.fn(async () => result) }),
+});
 
 describe("loadMemberBlog (fail-closed)", () => {
-  it("gate off never touches the database", async () => {
+  it("gate off never touches session or database", async () => {
     const factory = vi.fn(() => { throw new Error("must not be called"); });
-    expect(await loadMemberBlog({}, factory)).toBeNull();
+    expect(await loadMemberBlog({}, {
+      sessionClientFactory: factory, serviceClientFactory: factory,
+    })).toBeNull();
     expect(factory).not.toHaveBeenCalled();
   });
 
+  it("no verified session: service RPC is never called", async () => {
+    const serviceClientFactory = vi.fn(() => {
+      throw new Error("must not be called");
+    });
+    for (const user of [null, {}, { id: "not-a-uuid" }]) {
+      expect(await loadMemberBlog(ON, {
+        sessionClientFactory: sessionAs(user), serviceClientFactory,
+      })).toBeNull();
+    }
+    expect(serviceClientFactory).not.toHaveBeenCalled();
+  });
+
   it("proven member gets public+members; paid/draft and their tags drop", async () => {
-    const blog = await loadMemberBlog(
-      ON, clientReturning({ data: memberBundle, error: null }));
+    const rpc = vi.fn(async () => ({ data: memberBundle, error: null }));
+    const blog = await loadMemberBlog(ON, {
+      sessionClientFactory: sessionAs({ id: MEMBER_UID }),
+      serviceClientFactory: () => ({ rpc }),
+    });
+    // Pinned owner + server-verified session id only (#914): no
+    // caller-supplied owner or user id reaches the RPC.
+    expect(rpc).toHaveBeenCalledWith("publishing_member_bundle", {
+      p_owner_id: "owner-1", p_auth_user_id: MEMBER_UID,
+    });
     expect(blog.member).toEqual({ name: "Member Person", status: "free" });
     expect(blog.posts.map((post) => post.slug).sort())
       .toEqual(["members-post", "public"]);
@@ -65,7 +94,7 @@ describe("loadMemberBlog (fail-closed)", () => {
       member: { name: "Paid Person", status: "paid", has_paid_access: true },
     };
     const blog = await loadMemberBlog(
-      ON, clientReturning({ data: paidBundle, error: null }));
+      ON, memberFactories({ data: paidBundle, error: null }));
     expect(blog.posts.map((post) => post.slug).sort())
       .toEqual(["members-post", "paid", "public"]);
     const noFlag = {
@@ -73,37 +102,40 @@ describe("loadMemberBlog (fail-closed)", () => {
       member: { name: "Paid Person", status: "paid", has_paid_access: false },
     };
     const denied = await loadMemberBlog(
-      ON, clientReturning({ data: noFlag, error: null }));
+      ON, memberFactories({ data: noFlag, error: null }));
     expect(denied.posts.map((post) => post.slug)).not.toContain("paid");
     expect(JSON.stringify(denied)).not.toContain("SECRET PAID");
   });
 
   it("non-member bundle, RPC error, and throws all return null", async () => {
-    expect(await loadMemberBlog(ON, clientReturning({
+    expect(await loadMemberBlog(ON, memberFactories({
       data: { member: null, posts: [], tags: [], authors: [] }, error: null,
     }))).toBeNull();
-    expect(await loadMemberBlog(ON, clientReturning({
+    expect(await loadMemberBlog(ON, memberFactories({
       data: null, error: { code: "42501" },
     }))).toBeNull();
-    expect(await loadMemberBlog(ON, () => ({
-      rpc: async () => { throw new Error("boom"); },
-    }))).toBeNull();
+    expect(await loadMemberBlog(ON, {
+      sessionClientFactory: sessionAs({ id: MEMBER_UID }),
+      serviceClientFactory: () => ({
+        rpc: async () => { throw new Error("boom"); },
+      }),
+    })).toBeNull();
   });
 });
 
 describe("loadBlogForViewer", () => {
   it("falls back to the public bundle for non-members", async () => {
     const blog = await loadBlogForViewer(ON, {
-      memberClientFactory: clientReturning({
+      ...memberFactories({
         data: { member: null, posts: [], tags: [], authors: [] }, error: null,
       }),
-      publicClientFactory: clientReturning({
+      publicClientFactory: () => ({ rpc: vi.fn(async () => ({
         data: {
           posts: [memberBundle.posts[0], memberBundle.posts[1]],
           tags: memberBundle.tags, authors: [],
         },
         error: null,
-      }),
+      })) }),
     });
     // Public re-filter drops the members post even if it was handed one.
     expect(blog.posts.map((post) => post.slug)).toEqual(["public"]);
@@ -113,7 +145,7 @@ describe("loadBlogForViewer", () => {
   it("member bundle wins when membership is proven", async () => {
     const publicFactory = vi.fn(() => { throw new Error("must not be called"); });
     const blog = await loadBlogForViewer(ON, {
-      memberClientFactory: clientReturning({ data: memberBundle, error: null }),
+      ...memberFactories({ data: memberBundle, error: null }),
       publicClientFactory: publicFactory,
     });
     expect(blog.posts.map((post) => post.slug).sort())

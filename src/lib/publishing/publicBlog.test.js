@@ -5,7 +5,7 @@ const ON = {
   FORGE_PUBLISHING_PUBLIC_ENABLED: "true",
   FORGE_PUBLISHING_OWNER_ID: "owner-1",
   NEXT_PUBLIC_SUPABASE_URL: "https://example.supabase.co",
-  NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY: "publishable",
+  SUPABASE_SERVICE_ROLE_KEY: "service-key",
 };
 const past = new Date(Date.now() - 86400000).toISOString();
 const bundle = {
@@ -47,6 +47,12 @@ describe("publicBlogConfig (fail-closed)", () => {
     expect(publicBlogConfig({ ...ON, FORGE_PUBLISHING_OWNER_ID: "  " })).toBeNull();
     expect(publicBlogConfig({ ...ON, NEXT_PUBLIC_SUPABASE_URL: "" })).toBeNull();
     expect(publicBlogConfig(ON)?.ownerId).toBe("owner-1");
+    // #911: the publishable key alone is never enough -- the bundle
+    // RPC is service_role-only, so no service key means no blog.
+    const { SUPABASE_SERVICE_ROLE_KEY, ...noService } = ON;
+    expect(publicBlogConfig({
+      ...noService, NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY: "publishable",
+    })).toBeNull();
   });
 });
 
@@ -58,7 +64,12 @@ describe("loadPublicBlog", () => {
   });
 
   it("re-filters a regressed bundle: drafts/members and their tags/authors drop", async () => {
-    const blog = await loadPublicBlog(ON, clientReturning({ data: bundle, error: null }));
+    const rpc = vi.fn(async () => ({ data: bundle, error: null }));
+    const blog = await loadPublicBlog(ON, () => ({ rpc }));
+    // Pinned owner only: the loader never takes an owner from a caller.
+    expect(rpc).toHaveBeenCalledWith("publishing_public_bundle", {
+      p_owner_id: "owner-1",
+    });
     expect(blog.posts.map((post) => post.slug)).toEqual(["public"]);
     expect(blog.tags.map((tag) => tag.slug)).toEqual(["updates"]);
     expect(blog.authors.map((author) => author.slug)).toEqual(["jason"]);

@@ -3,6 +3,10 @@
 // FORGE Publishing slice 3 -- public signup form. Plain words, 360px,
 // 44px targets. The "website" field is a honeypot: hidden from people,
 // filled by bots; the route pretends success and writes nothing.
+// Consent is an explicit required checkbox (#914), and the copy says
+// plainly that joining does not verify the inbox and sends no email:
+// members-only reading needs a signed-in account whose confirmed
+// email matches.
 
 import { useState } from "react";
 
@@ -17,6 +21,7 @@ export default function JoinForm() {
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [website, setWebsite] = useState("");
+  const [consent, setConsent] = useState(false);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState(null);
 
@@ -28,13 +33,14 @@ export default function JoinForm() {
       const response = await fetch("/api/blog/join", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name, email, website }),
+        body: JSON.stringify({ name, email, website, consent }),
       });
       const body = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(body.error || "Something went wrong. Try again.");
       setNotice({ ok: true, text: body.message || "Thanks — you're on the list." });
       setName("");
       setEmail("");
+      setConsent(false);
     } catch (error) {
       setNotice({ ok: false, text: error.message });
     } finally {
@@ -63,8 +69,27 @@ export default function JoinForm() {
           onChange={(event) => setWebsite(event.target.value)}
         />
       </div>
+      <label
+        style={{
+          display: "flex", gap: 10, alignItems: "flex-start",
+          fontSize: 14, marginTop: 16, minHeight: 44,
+        }}
+        htmlFor="join-consent"
+      >
+        <input
+          id="join-consent" type="checkbox" checked={consent} required
+          style={{ width: 20, height: 20, marginTop: 2, flexShrink: 0 }}
+          onChange={(event) => setConsent(event.target.checked)}
+        />
+        <span>
+          Email me new posts and member updates. I understand joining
+          does not verify my inbox and no email is sent when I join —
+          to read members-only posts I sign in with a FORGE account
+          whose confirmed email matches this address.
+        </span>
+      </label>
       <button
-        type="submit" disabled={busy}
+        type="submit" disabled={busy || !consent}
         style={{
           minHeight: 44, padding: "8px 16px", borderRadius: 8, border: "none",
           background: "#1d4ed8", color: "#fff", cursor: "pointer",
