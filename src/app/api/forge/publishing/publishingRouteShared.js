@@ -6,18 +6,29 @@ import { isMissingTableError } from "@/lib/supabase/isMissingTableError";
 // effectiveOwnerId. No appKey gate yet (flagged, same as CRM/Cost):
 // auth + RLS is the gate. Public/member read paths are the slice 2/3
 // RPCs, never these routes.
+//
+// Post create/edit (#909 fix-forward): one publishing_save_post RPC
+// (20261228160000) validates the complete request -- columns plus
+// every tag/author id -- and commits post + both link sets in a
+// single transaction. There is no sequential insert/sync fallback:
+// until that migration is applied the save routes answer the
+// plain-words 503 instead of recreating the partial-write shape.
 
 export const UNIQUE_VIOLATION = "23505";
 export const FK_VIOLATION = "23503";
+export const CHECK_VIOLATION = "23514";
 
 // Migration not applied yet -> plain-words 503, never a 500. PostgREST
-// reports missing table/column through its schema cache (PGRST205/
-// PGRST204), not Postgres 42P01/42703 -- checking only the Postgres
-// codes turned not-applied degradations into production 500s (Dec 25
-// CRM/Cost). Both families count; real errors (42501 etc.) still 500.
+// reports missing table/column/function through its schema cache
+// (PGRST205/PGRST204/PGRST202), not Postgres 42P01/42703/42883 --
+// checking only the Postgres codes turned not-applied degradations
+// into production 500s (Dec 25 CRM/Cost). Both families count; real
+// errors (42501 etc.) still 500.
 export function isMissing(error) {
   return isMissingTableError(error)
-    || (Boolean(error) && (error.code === "42703" || error.code === "PGRST204"));
+    || (Boolean(error) && [
+      "42703", "PGRST204", "PGRST202", "42883",
+    ].includes(error.code));
 }
 
 export function notAppliedResponse() {
@@ -39,51 +50,60 @@ export async function loadTable(supabaseClient, ownerId, table) {
   return data || [];
 }
 
-// Replace a post's tag/author assignments. Unknown/other-owner ids are
-// refused before anything writes. Returns { ok } or { response }.
-export async function syncAssignments(supabaseClient, ownerId, postId, kind, ids) {
-  if (ids === undefined) return { ok: true };
-  const linkTable = kind === "tag" ? "publishing_post_tags" : "publishing_post_authors";
-  const targetTable = kind === "tag" ? "publishing_tags" : "publishing_authors";
-  const keyField = kind === "tag" ? "tag_id" : "author_id";
-  const label = kind === "tag" ? "tag" : "author";
-  if (ids.length) {
-    const knownRows = await loadTable(supabaseClient, ownerId, targetTable);
-    if (!knownRows) return { response: notAppliedResponse() };
-    const known = new Set(knownRows.map((row) => row.id));
-    if (ids.some((id) => !known.has(id))) {
+const PUB_RPC_ERRORS = [
+  ["PUB_CONFLICT: ", 409],
+  ["PUB_INVALID: ", 400],
+  ["PUB_NOT_FOUND: ", 404],
+  ["PUB_FORBIDDEN: ", 403],
+];
+
+// Save a post/page and its tag/author assignments atomically.
+// tagIds/authorIds undefined means "leave unchanged" (PATCH); an
+// empty list clears the set. expectedUpdatedAt is the updated_at the
+// editor loaded (PATCH only, passed through verbatim -- converting
+// through Date would truncate the version stamp): a concurrent save
+// that landed first makes this one a plain-words 409 with nothing
+// saved. Returns { data } or { response }.
+export async function savePostAtomic(supabaseClient, ownerId, {
+  postId, create, expectedUpdatedAt = null, columns,
+  tagIds, authorIds, duplicateMessage,
+}) {
+  const { data, error } = await supabaseClient.rpc("publishing_save_post", {
+    p_owner_id: ownerId,
+    p_post_id: postId,
+    p_create: create,
+    p_expected_updated_at: expectedUpdatedAt,
+    p_columns: columns,
+    p_tag_ids: tagIds === undefined ? null : tagIds,
+    p_author_ids: authorIds === undefined ? null : authorIds,
+  });
+  if (!error) return { data };
+  if (isMissing(error)) return { response: notAppliedResponse() };
+  const message = String(error.message || "");
+  for (const [prefix, status] of PUB_RPC_ERRORS) {
+    const at = message.indexOf(prefix);
+    if (at >= 0) {
       return {
         response: NextResponse.json(
-          { error: `One of those ${label}s was not found.` }, { status: 400 }),
+          { error: message.slice(at + prefix.length) }, { status }),
       };
     }
   }
-  const { error: deleteError } = await supabaseClient
-    .from(linkTable)
-    .delete()
-    .eq("owner_id", ownerId)
-    .eq("post_id", postId);
-  if (deleteError) {
-    if (isMissing(deleteError)) return { response: notAppliedResponse() };
-    throw deleteError;
+  if (error.code === UNIQUE_VIOLATION) {
+    return {
+      response: NextResponse.json(
+        { error: duplicateMessage || "That slug is already used. Pick another." },
+        { status: 409 }),
+    };
   }
-  if (ids.length) {
-    const now = new Date().toISOString();
-    const rows = ids.map((id, index) => ({
-      owner_id: ownerId,
-      id: `publishing_link_${crypto.randomUUID()}`,
-      post_id: postId,
-      [keyField]: id,
-      ...(kind === "author" ? { sort_order: index } : {}),
-      created_at: now,
-    }));
-    const { error: insertError } = await supabaseClient.from(linkTable).insert(rows);
-    if (insertError) {
-      if (isMissing(insertError)) return { response: notAppliedResponse() };
-      throw insertError;
-    }
+  if (error.code === FK_VIOLATION || error.code === CHECK_VIOLATION) {
+    return {
+      response: NextResponse.json(
+        { error: "That save does not fit the publishing rules. Nothing was saved." },
+        { status: 400 }),
+    };
   }
-  return { ok: true };
+  throw error;
 }
 
 // Slice 3 CRM contact link options. CRM is a cross-app read: if its
