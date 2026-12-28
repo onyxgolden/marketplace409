@@ -1096,6 +1096,7 @@ export default function PublishingScreen() {
                   <div style={{ color: "#475569" }}>
                     {send.status} · {send.counts.delivered} delivered ·{" "}
                     {send.counts.queued} queued · {send.counts.failed} failed ·{" "}
+                    {send.counts.unknown || 0} unknown ·{" "}
                     {send.counts.suppressed} suppressed
                     {send.detail ? ` — ${send.detail}` : ""}
                   </div>
@@ -1130,7 +1131,8 @@ export default function PublishingScreen() {
                     {row.detail ? ` · ${row.detail}` : ""}
                   </div>
                   <div style={{ ...styles.row, marginTop: 8 }}>
-                    {(row.status === "queued" || row.status === "failed")
+                    {(row.status === "queued" || row.status === "failed"
+                      || row.status === "unknown")
                       && row.attempts < 3 && (
                       <button
                         type="button" style={styles.button} disabled={busy}

@@ -22,7 +22,8 @@ export function newsletterProvider(env = process.env) {
 export function publicDelivery(row) {
   const {
     unsubscribe_token, unsubscribe_token_hash,
-    claim_token, claimed_at, claim_expires_at, ...rest
+    claim_token, claimed_at, claim_expires_at,
+    provider_handoff_token, ...rest
   } = row;
   return rest;
 }

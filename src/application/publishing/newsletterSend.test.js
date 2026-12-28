@@ -3,7 +3,7 @@ import {
   dispatchNewsletterSend, hashUnsubscribeToken, queueNewsletterSend,
 } from "./newsletterSend";
 
-function makeClient(seed = {}) {
+function makeClient(seed = {}, options = {}) {
   const state = {
     publishing_posts: [], publishing_members: [],
     publishing_newsletter_templates: [], publishing_newsletter_sends: [],
@@ -65,7 +65,58 @@ function makeClient(seed = {}) {
     };
     return builder;
   }
-  return { from, state };
+  // Faithful fake of the #938 claim RPCs: single-statement semantics,
+  // lease computed from the DATABASE clock (options.dbNow) at the
+  // per-row claim/renew/handoff instant, never dispatch start.
+  const rpcCalls = [];
+  async function rpc(name, args) {
+    rpcCalls.push({ name, args });
+    const nowMs = options.dbNow ? options.dbNow() : Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const expiresIso = new Date(nowMs + 600000).toISOString();
+    const row = state.publishing_newsletter_deliveries.find(
+      (r) => r.owner_id === args.p_owner_id && r.id === args.p_delivery_id);
+    let data = [];
+    if (row && name === "publishing_newsletter_claim_delivery") {
+      if (["queued", "failed", "unknown"].includes(row.status)
+        && (row.attempts || 0) === args.p_expected_attempts
+        && (row.attempts || 0) < 3
+        && (!row.claim_token
+          || new Date(row.claim_expires_at).getTime() <= nowMs)) {
+        Object.assign(row, {
+          claim_token: args.p_claim_token, claimed_at: nowIso,
+          claim_expires_at: expiresIso, updated_at: nowIso,
+        });
+        data = [{ ...row }];
+      }
+    } else if (row && name === "publishing_newsletter_renew_delivery_claim") {
+      if (row.claim_token === args.p_claim_token
+        && new Date(row.claim_expires_at).getTime() > nowMs) {
+        Object.assign(row, { claim_expires_at: expiresIso, updated_at: nowIso });
+        data = [{ ...row }];
+      }
+    } else if (row && name === "publishing_newsletter_handoff_delivery") {
+      if (row.claim_token === args.p_claim_token
+        && new Date(row.claim_expires_at).getTime() > nowMs
+        && ["queued", "failed", "unknown"].includes(row.status)
+        && (row.attempts || 0) < 3
+        && row.provider_handoff_token !== args.p_claim_token) {
+        Object.assign(row, {
+          status: "unknown", attempts: (row.attempts || 0) + 1,
+          provider_handoff_at: nowIso,
+          provider_handoff_token: args.p_claim_token,
+          claim_expires_at: expiresIso, updated_at: nowIso,
+          detail: "Handed to the mail provider — outcome not recorded yet.",
+        });
+        data = [{ ...row }];
+      }
+    } else {
+      return { data: null, error: new Error(`fake rpc: unknown ${name}`) };
+    }
+    if (options.afterRpc) options.afterRpc(name, args, state);
+    return { data, error: null };
+  }
+  return { from, state, rpc, rpcCalls };
 }
 
 const OWNER = "owner-1";
@@ -205,9 +256,14 @@ describe("dispatchNewsletterSend (gate on)", () => {
         client, ownerId: OWNER, sendId: send.id, provider, env: GATE_ON,
       });
       expect(result.providerCalls).toBe(1);
+      // #938: a provider error leaves the explicit unknown state
+      // under the held claim; the next attempt waits for lease expiry.
+      const held = client.state.publishing_newsletter_deliveries[0];
+      expect(held.status).toBe("unknown");
+      held.claim_expires_at = new Date(Date.now() - 1000).toISOString();
     }
     const row = client.state.publishing_newsletter_deliveries[0];
-    expect(row).toMatchObject({ status: "failed", attempts: 3 });
+    expect(row).toMatchObject({ status: "unknown", attempts: 3 });
     expect(row.detail).toMatch(/no more automatic retries/);
     const fourth = await dispatchNewsletterSend({
       client, ownerId: OWNER, sendId: send.id, provider, env: GATE_ON,
@@ -216,7 +272,7 @@ describe("dispatchNewsletterSend (gate on)", () => {
     expect(provider.send).toHaveBeenCalledTimes(3);
   });
 
-  it("a failed delivery can succeed on retry within the cap", async () => {
+  it("an unknown delivery can succeed on retry within the cap", async () => {
     const { client, send } = await setup({ members: [member("a")] });
     let calls = 0;
     const provider = {
@@ -229,6 +285,9 @@ describe("dispatchNewsletterSend (gate on)", () => {
     await dispatchNewsletterSend({
       client, ownerId: OWNER, sendId: send.id, provider, env: GATE_ON,
     });
+    // Unknown under the held claim until the lease expires (#938).
+    client.state.publishing_newsletter_deliveries[0].claim_expires_at =
+      new Date(Date.now() - 1000).toISOString();
     const retry = await dispatchNewsletterSend({
       client, ownerId: OWNER, sendId: send.id,
       deliveryId: client.state.publishing_newsletter_deliveries[0].id,

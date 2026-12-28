@@ -40,12 +40,26 @@
 //     (status queued/failed + attempts unchanged + no unexpired
 //     claim), so parallel dispatchers cannot both call the provider
 //     or write stale attempts. Outcome writes are conditional on
-//     the claim token. A provider error after acceptance leaves the
-//     outcome unknown: the row is failed under the claim and a retry
-//     re-presents the same provider idempotency id (the delivery
-//     id), so the provider dedupes instead of double-sending. If an
-//     outcome write itself fails, the claim is left to expire rather
-//     than inviting an immediate duplicate retry.
+//     the claim token.
+// #938 fix-forward (Dec 28 post-merge re-review): the lease is dated
+// from the per-row DB claim instant, never dispatch start.
+//   * Claim/renew/handoff are RPCs whose lease math uses the
+//     DATABASE clock at that row's claim instant -- a slow batch
+//     reaching a later row at T+11 gets a full TTL from T+11, so a
+//     competing dispatcher cannot immediately reclaim it.
+//   * Ownership is bound through handoff: immediately before the
+//     provider call, one conditional UPDATE (claim token still ours
+//     AND lease unexpired) counts the attempt, renews the lease, and
+//     persists status "unknown". Zero rows = ownership lost, and the
+//     provider is never called. The lease is renewed on a heartbeat
+//     while the provider call is in flight.
+//   * A provider error (or a failed outcome write) leaves the
+//     explicit "unknown" state under the held claim -- acceptance
+//     cannot be resolved, so it is never relabelled "failed". After
+//     the claim expires a retry re-presents the same provider
+//     idempotency id (the delivery id), so the provider dedupes
+//     instead of double-sending; at the attempt cap the row stays
+//     unknown for a human to check with the provider.
 
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
@@ -99,6 +113,22 @@ async function conditionalUpdate(client, ownerId, table, id, patch, refine) {
   const { data, error } = await query.select("*");
   if (error) throw error;
   return data || [];
+}
+
+// Claim RPCs (#938): the lease is computed from the database clock
+// inside the single conditional UPDATE, at the per-row claim / renew
+// / handoff instant. Returns the updated row, or null when the
+// conditional update matched zero rows (another dispatcher owns the
+// row, or ownership was lost). Database errors propagate -- a missing
+// RPC (migration not applied) surfaces as the routes' plain-words 503,
+// never a fallback to dispatch-start lease math.
+async function claimRpc(client, name, ownerId, deliveryId, extra = {}) {
+  const { data, error } = await client.rpc(name, {
+    p_owner_id: ownerId, p_delivery_id: deliveryId, ...extra,
+  });
+  if (error) throw error;
+  const rows = Array.isArray(data) ? data : (data ? [data] : []);
+  return rows[0] || null;
 }
 
 async function loadOne(client, ownerId, table, id) {
@@ -238,8 +268,13 @@ async function loadSenderIdentity(client, ownerId) {
 // plain-words summary; providerCalls counts real provider attempts.
 export async function dispatchNewsletterSend({
   client, ownerId, sendId, deliveryId = null, provider = null,
-  env = process.env, now = new Date(),
+  env = process.env, now = null, clock = () => new Date(),
+  claimRenewIntervalMs = Math.floor(NEWSLETTER_CLAIM_TTL_MS / 3),
 }) {
+  // `now` is only the dispatch-start instant for eligibility reads;
+  // every per-row lease/eligibility bound below is computed fresh at
+  // that row (DB clock inside the claim RPCs, `clock` elsewhere).
+  now = now || clock();
   const send = await loadOne(
     client, ownerId, "publishing_newsletter_sends", sendId);
   if (!send) {
@@ -254,9 +289,11 @@ export async function dispatchNewsletterSend({
   let deliveries = await loadDeliveries();
   const pending = deliveries.filter((row) => canRetryDelivery(row, now));
   const at = now.toISOString();
-  // Second precision: the claim OR-filter value stays unambiguous in
-  // PostgREST filter syntax.
-  const atSeconds = at.replace(/\.\d{3}Z$/, "Z");
+  // Per-row eligibility bound, computed when the row is reached --
+  // never the dispatch-start instant (#938). Second precision: the
+  // claim OR-filter value stays unambiguous in PostgREST syntax.
+  const rowAtSeconds = () => clock().toISOString()
+    .replace(/\.\d{3}Z$/, "Z");
 
   if (!isNewsletterEmailGateEnabled(env)) {
     const message = "Email sending is not turned on yet — "
@@ -287,8 +324,8 @@ export async function dispatchNewsletterSend({
   const snapshotProblem = snapshotRefusal(send);
   if (snapshotProblem) return refuseSend(snapshotProblem);
   if (!pending.length) {
-    const claimed = deliveries.some((row) => isDeliveryClaimed(row, now)
-      && ["queued", "failed"].includes(row.status));
+    const claimed = deliveries.some((row) => isDeliveryClaimed(row, clock())
+      && ["queued", "failed", "unknown"].includes(row.status));
     return {
       gateOff: false, providerCalls: 0,
       message: claimed
@@ -304,16 +341,23 @@ export async function dispatchNewsletterSend({
       ? "No active sender email settings for this workspace — set up Rental email settings, then Retry."
       : "The mail provider is not configured — nothing was sent.";
     for (const delivery of pending) {
+      // An unknown row was already handed to the provider; a missing
+      // identity now does not resolve that handoff -- never relabel
+      // it "failed" (#938). It stays unknown for idempotent retry.
+      if (delivery.status === "unknown") continue;
       // Conditional: never stomp a delivery another dispatcher claimed.
       await conditionalUpdate(
         client, ownerId, "publishing_newsletter_deliveries", delivery.id,
-        { status: "failed", detail, updated_at: at },
+        { status: "failed", detail, updated_at: clock().toISOString() },
         (query) => query.in("status", ["queued", "failed"])
-          .or(`claim_token.is.null,claim_expires_at.lt.${atSeconds}`));
+          .or(`claim_token.is.null,claim_expires_at.lt.${rowAtSeconds()}`));
     }
     deliveries = await loadDeliveries();
     await updateRow(client, ownerId, "publishing_newsletter_sends", sendId, {
-      status: "completed", detail, dispatched_at: at, updated_at: at,
+      status: deliveries.some((row) => row.status === "unknown"
+        && (row.attempts || 0) < MAX_NEWSLETTER_ATTEMPTS)
+        ? "queued" : "completed",
+      detail, dispatched_at: at, updated_at: at,
     });
     return {
       gateOff: false, providerCalls: 0, message: detail,
@@ -338,7 +382,7 @@ export async function dispatchNewsletterSend({
     // recipient at the same address. (Re-checked again after the
     // claim, immediately before the provider call.)
     const livePost = await loadOne(client, ownerId, "publishing_posts", send.post_id);
-    const postProblem = newsletterPostRefusal(livePost, now);
+    const postProblem = newsletterPostRefusal(livePost, clock());
     if (postProblem) {
       const message = `Not sent: ${postProblem} `
         + "The remaining emails stay queued — fix the post, then dispatch again, "
@@ -363,39 +407,36 @@ export async function dispatchNewsletterSend({
       // the claim holder's own post-claim re-read excludes them.
       await conditionalUpdate(
         client, ownerId, "publishing_newsletter_deliveries", delivery.id,
-        { status: "suppressed", detail: blockBeforeClaim, updated_at: at },
-        (query) => query.in("status", ["queued", "failed"])
+        {
+          status: "suppressed", detail: blockBeforeClaim,
+          updated_at: clock().toISOString(),
+        },
+        (query) => query.in("status", ["queued", "failed", "unknown"])
           .eq("attempts", delivery.attempts || 0)
-          .or(`claim_token.is.null,claim_expires_at.lt.${atSeconds}`));
+          .or(`claim_token.is.null,claim_expires_at.lt.${rowAtSeconds()}`));
       continue;
     }
 
-    // Atomic per-delivery claim: one conditional UPDATE. A parallel
-    // dispatcher either loses here (zero rows) or already moved
-    // attempts/status, which also fails the WHERE clause.
+    // Atomic per-delivery claim via RPC: one conditional UPDATE whose
+    // lease is dated from the DATABASE clock at this row's claim
+    // instant (#938), however long the batch took to reach it. A
+    // parallel dispatcher either loses here (zero rows) or already
+    // moved attempts/status, which also fails the WHERE clause.
     const claimToken = randomUUID();
-    const claimedRows = await conditionalUpdate(
-      client, ownerId, "publishing_newsletter_deliveries", delivery.id,
+    const claimed = await claimRpc(
+      client, "publishing_newsletter_claim_delivery", ownerId, delivery.id,
       {
-        claim_token: claimToken,
-        claimed_at: at,
-        claim_expires_at: new Date(now.getTime() + NEWSLETTER_CLAIM_TTL_MS)
-          .toISOString(),
-        updated_at: at,
-      },
-      (query) => query
-        .in("status", ["queued", "failed"])
-        .eq("attempts", delivery.attempts || 0)
-        .or(`claim_token.is.null,claim_expires_at.lt.${atSeconds}`));
-    if (!claimedRows.length) continue; // another dispatcher owns it
-    const claimed = claimedRows[0];
+        p_expected_attempts: delivery.attempts || 0,
+        p_claim_token: claimToken,
+      });
+    if (!claimed) continue; // another dispatcher owns it
     const releaseClaim = {
       claim_token: null, claimed_at: null, claim_expires_at: null,
     };
     const writeOutcome = async (patch) => {
       const rows = await conditionalUpdate(
         client, ownerId, "publishing_newsletter_deliveries", delivery.id,
-        { ...patch, ...releaseClaim, updated_at: at },
+        { ...patch, ...releaseClaim, updated_at: clock().toISOString() },
         (query) => query.eq("claim_token", claimToken));
       return rows.length > 0;
     };
@@ -414,7 +455,7 @@ export async function dispatchNewsletterSend({
     }
     const livePostNow = await loadOne(
       client, ownerId, "publishing_posts", send.post_id);
-    const postProblemNow = newsletterPostRefusal(livePostNow, now);
+    const postProblemNow = newsletterPostRefusal(livePostNow, clock());
     if (postProblemNow) {
       // Release the claim untouched; the send-level refusal below
       // (next loop turn's pre-claim check would also catch it) stops
@@ -442,6 +483,35 @@ export async function dispatchNewsletterSend({
       postUrl: `${siteUrl}/blog/${snapshotPost.slug}`,
       unsubscribeUrl: `${siteUrl}/api/blog/unsubscribe?token=${claimed.unsubscribe_token}`,
     });
+
+    // Bound handoff (#938): ONE conditional UPDATE that only lands
+    // while this dispatcher still owns an unexpired lease. It counts
+    // the attempt, renews the lease from the DB clock, and persists
+    // the explicit unknown state BEFORE the provider is called.
+    // Zero rows = ownership lost/expired during the post-claim reads;
+    // the provider is never called and no attempt is counted.
+    const handedOff = await claimRpc(
+      client, "publishing_newsletter_handoff_delivery", ownerId,
+      claimed.id, { p_claim_token: claimToken });
+    if (!handedOff) continue;
+    const attempts = handedOff.attempts;
+
+    // Renew ownership while the provider call is in flight, so a
+    // slow provider cannot let the lease lapse mid-call and invite a
+    // competing claimant. Renewal only extends an unexpired lease
+    // still held under our token; a lost lease is never resurrected
+    // (the outcome write below then fails its token check and the
+    // row stays unknown for an idempotent retry).
+    let renewTimer = null;
+    if (claimRenewIntervalMs > 0) {
+      renewTimer = setInterval(() => {
+        claimRpc(
+          client, "publishing_newsletter_renew_delivery_claim", ownerId,
+          claimed.id, { p_claim_token: claimToken },
+        ).catch(() => { /* outcome write remains token-bound */ });
+      }, claimRenewIntervalMs);
+      if (typeof renewTimer.unref === "function") renewTimer.unref();
+    }
     providerCalls += 1;
     let sent = null;
     let providerError = null;
@@ -460,30 +530,46 @@ export async function dispatchNewsletterSend({
       });
     } catch (error) {
       providerError = error;
+    } finally {
+      if (renewTimer) clearInterval(renewTimer);
     }
-    const attempts = (claimed.attempts || 0) + 1;
-    const patch = providerError
-      ? {
-        status: "failed",
-        attempts,
-        detail: attempts >= MAX_NEWSLETTER_ATTEMPTS
-          ? `Mail provider failed ${attempts} times — no more automatic retries. ${providerError.message}`
-          : `Mail provider failed (attempt ${attempts} of ${MAX_NEWSLETTER_ATTEMPTS}). ${providerError.message}`,
+
+    if (providerError) {
+      // Acceptance cannot be resolved (the error may have followed
+      // acceptance): preserve the explicit unknown state under the
+      // held claim, never relabel it "failed". After the lease
+      // expires a retry re-presents the same idempotency id; at the
+      // attempt cap it stays unknown for a human provider check.
+      unknownOutcomes += 1;
+      const detail = attempts >= MAX_NEWSLETTER_ATTEMPTS
+        ? `Outcome unknown after ${attempts} attempts — the mail provider may have accepted this email, so no more automatic retries. Check with the provider before resending. ${providerError.message}`
+        : `Outcome unknown (attempt ${attempts} of ${MAX_NEWSLETTER_ATTEMPTS}) — the mail provider may have accepted this email. It will be retried with the same idempotency id after the claim expires. ${providerError.message}`;
+      try {
+        await conditionalUpdate(
+          client, ownerId, "publishing_newsletter_deliveries", claimed.id,
+          { detail, updated_at: clock().toISOString() },
+          (query) => query.eq("claim_token", claimToken)
+            .eq("status", "unknown"));
+      } catch {
+        // Detail write failed; the unknown state + held claim from
+        // handoff already preserve the honest outcome.
       }
-      : {
+      continue;
+    }
+    try {
+      const written = await writeOutcome({
         status: "delivered",
         attempts,
         provider_message_id: sent.messageId,
         detail: null,
-        sent_at: at,
-      };
-    try {
-      const written = await writeOutcome(patch);
+        sent_at: clock().toISOString(),
+      });
       if (!written) unknownOutcomes += 1; // claim taken over mid-call
     } catch {
-      // Outcome unknown and unrecorded: leave the claim to expire
-      // instead of inviting an immediate duplicate retry. The stable
-      // idempotency id protects the eventual reclaim.
+      // Outcome unrecorded: the row stays in the explicit unknown
+      // state under the held claim instead of inviting an immediate
+      // duplicate retry. The stable idempotency id protects the
+      // eventual reclaim.
       unknownOutcomes += 1;
     }
   }
@@ -491,14 +577,21 @@ export async function dispatchNewsletterSend({
   deliveries = await loadDeliveries();
   const counts = deliveryCounts(deliveries);
   const stillQueued = counts.queued;
+  // Unknown rows are unresolved work, not completion: the send stays
+  // queued while any delivery is unknown under the attempt cap (an
+  // idempotent retry after claim expiry resolves it). Terminal
+  // unknowns at the cap are reported honestly in the message.
+  const retryableUnknown = deliveries.some((row) => row.status === "unknown"
+    && (row.attempts || 0) < MAX_NEWSLETTER_ATTEMPTS);
   const message = `Sent ${counts.delivered} of ${counts.total} `
     + `(${counts.suppressed} suppressed, ${counts.failed} failed`
+    + `${counts.unknown ? `, ${counts.unknown} unknown` : ""}`
     + `${stillQueued ? `, ${stillQueued} still queued` : ""})`
     + `${unknownOutcomes
-      ? `. ${unknownOutcomes} outcome${unknownOutcomes === 1 ? " is" : "s are"} unknown and will be retried safely after the claim expires`
+      ? `. ${unknownOutcomes} outcome${unknownOutcomes === 1 ? " is" : "s are"} unknown — the provider may have accepted ${unknownOutcomes === 1 ? "it" : "them"}; ${retryableUnknown ? "retried safely with the same idempotency id after the claim expires" : "check with the provider before resending"}`
       : ""}.`;
   await updateRow(client, ownerId, "publishing_newsletter_sends", sendId, {
-    status: stillQueued ? "queued" : "completed",
+    status: (stillQueued || retryableUnknown) ? "queued" : "completed",
     detail: message, dispatched_at: at, updated_at: at,
   });
   return { gateOff: false, providerCalls, message, counts };

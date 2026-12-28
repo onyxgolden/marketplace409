@@ -142,12 +142,19 @@ describe("delivery counts + retry bound", () => {
     expect(deliveryCounts([
       { status: "queued" }, { status: "delivered" },
       { status: "failed" }, { status: "suppressed" }, { status: "queued" },
-    ])).toEqual({ total: 5, queued: 2, delivered: 1, failed: 1, suppressed: 1 });
+    ])).toEqual({
+      total: 5, queued: 2, delivered: 1, failed: 1, suppressed: 1, unknown: 0,
+    });
+    expect(deliveryCounts([{ status: "unknown" }]).unknown).toBe(1);
   });
   it("retry stops at 3 attempts and never retries delivered/suppressed", () => {
     expect(canRetryDelivery({ status: "failed", attempts: 2 })).toBe(true);
     expect(canRetryDelivery({ status: "failed", attempts: 3 })).toBe(false);
     expect(canRetryDelivery({ status: "queued", attempts: 0 })).toBe(true);
+    // #938: unknown (handed off, acceptance unresolved) retries under
+    // the cap once unclaimed; at the cap it stays unknown.
+    expect(canRetryDelivery({ status: "unknown", attempts: 1 })).toBe(true);
+    expect(canRetryDelivery({ status: "unknown", attempts: 3 })).toBe(false);
     expect(canRetryDelivery({ status: "delivered", attempts: 1 })).toBe(false);
     expect(canRetryDelivery({ status: "suppressed", attempts: 0 })).toBe(false);
   });
