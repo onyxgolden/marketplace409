@@ -60,63 +60,52 @@ export async function fetchTagsAndLinks(supabaseClient, ownerId) {
   return { tags: tags || [], links: links || [] };
 }
 
-// Replace a record's tag assignments with tagIds (assign + unassign in
-// one save). Returns { ok: true } or { response } to return as-is.
-// Unknown/other-owner tag ids are refused before anything writes.
-export async function syncTagAssignments(
-  supabaseClient, ownerId, recordKind, recordId, tagIds,
+// Atomic record + tag save (#898 fix-forward): one RPC transaction
+// validates tags, writes the record, and replaces its tag links, so
+// an unknown tag / FK race / link-insert failure rolls back instead
+// of committing the record (POST) or losing the old tag set (PATCH).
+// Until the migration is applied the RPC is missing (PGRST202 /
+// 42883) and tag-bearing saves fail closed with the plain-words 503
+// rather than falling back to the partial-write path. Returns
+// { ok, data } / { response }.
+export async function saveRecordWithTags(
+  supabaseClient, ownerId, recordKind, recordId, isNew, value, tagIds,
 ) {
-  if (tagIds === undefined) return { ok: true };
-  const keyField = recordKind === "contact" ? "contact_id" : "company_id";
-  if (tagIds.length) {
-    const { data: tags, error } = await supabaseClient
-      .from("crm_tags")
-      .select("id")
-      .eq("owner_id", ownerId);
-    if (error) {
-      if (isMissing(error)) return { response: notAppliedResponse() };
-      throw error;
-    }
-    const known = new Set((tags || []).map((tag) => tag.id));
-    if (tagIds.some((id) => !known.has(id))) {
-      return {
-        response: NextResponse.json({ error: "One of those tags was not found." }, { status: 400 }),
-      };
-    }
+  const { data, error } = await supabaseClient.rpc(
+    "crm_save_record_with_tags",
+    {
+      p_owner_id: ownerId,
+      p_kind: recordKind,
+      p_record_id: recordId,
+      p_is_new: isNew,
+      p_record: value,
+      p_tag_ids: tagIds,
+    },
+  );
+  if (!error) return { ok: true, data };
+  const message = String(error.message || "");
+  if (error.code === "PGRST202" || error.code === "42883" || isMissing(error)) {
+    return { response: notAppliedResponse() };
   }
-  const { error: deleteError } = await supabaseClient
-    .from("crm_tag_links")
-    .delete()
-    .eq("owner_id", ownerId)
-    .eq(keyField, recordId);
-  if (deleteError) {
-    if (isMissing(deleteError)) {
-      // No tags table + nothing to assign = nothing to do; the record
-      // save itself already succeeded without slice 4 applied.
-      if (!tagIds.length) return { ok: true };
-      return { response: notAppliedResponse() };
-    }
-    throw deleteError;
+  if (message.includes("crm_tag_not_found")) {
+    return {
+      response: NextResponse.json({ error: "One of those tags was not found." }, { status: 400 }),
+    };
   }
-  if (tagIds.length) {
-    const now = new Date().toISOString();
-    const rows = tagIds.map((tagId) => ({
-      owner_id: ownerId,
-      id: `crm_tag_link_${crypto.randomUUID()}`,
-      tag_id: tagId,
-      contact_id: recordKind === "contact" ? recordId : null,
-      company_id: recordKind === "company" ? recordId : null,
-      created_at: now,
-    }));
-    const { error: insertError } = await supabaseClient
-      .from("crm_tag_links")
-      .insert(rows);
-    if (insertError) {
-      if (isMissing(insertError)) return { response: notAppliedResponse() };
-      throw insertError;
-    }
+  if (message.includes("crm_record_not_found")) {
+    return {
+      response: NextResponse.json(
+        { error: recordKind === "contact" ? "Contact not found." : "Company not found." },
+        { status: 404 }),
+    };
   }
-  return { ok: true };
+  if (error.code === FK_VIOLATION) {
+    return {
+      response: NextResponse.json(
+        { error: "That linked record was not found." }, { status: 400 }),
+    };
+  }
+  throw error;
 }
 
 const LINK_TABLES = {
