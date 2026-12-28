@@ -48,6 +48,22 @@ function chain(result = { data: null, error: null }) {
   return node;
 }
 
+// #942 fix-forward: discovery + allocation + titles arrive as ONE
+// snapshot RPC result (one database snapshot), with counts the service
+// validates against the arrays before computing any figure.
+function snapshotResult({ project = [], allocation = project, packages = [] } = {}) {
+  return {
+    data: {
+      projectAssignments: project,
+      allocationAssignments: allocation,
+      packages,
+      projectAssignmentCount: project.length,
+      allocationAssignmentCount: allocation.length,
+    },
+    error: null,
+  };
+}
+
 const OWNER = "owner_1";
 
 const BLOCKS = [
@@ -112,15 +128,14 @@ describe("getProjectCostReadThrough", () => {
     // pkg_mep: $1,000.00 current estimate + one $500.00 approved change order -> 150000.
     const db = mockDb(
       [
-        chain({ data: assignmentsRows, error: null }), // listProjectAssignments (discovery)
-        chain({ data: assignmentsRows, error: null }), // allocation domain: all links for these packages (#896/#908)
-        chain({ data: titleRows, error: null }), // package titles
-        chain({ data: { id: "pkg_struct", status: "in_progress" }, error: null }), // requirePackage(pkg_struct)
+        // Packages are summarized in sorted id order: pkg_mep, then pkg_struct.
         chain({ data: { id: "pkg_mep", status: "in_progress" }, error: null }), // requirePackage(pkg_mep)
+        chain({ data: { id: "pkg_struct", status: "in_progress" }, error: null }), // requirePackage(pkg_struct)
       ],
       [
-        { data: estimateSnapshot({ currentCents: 250001, approvedChangeOrderCents: null }), error: null },
+        snapshotResult({ project: assignmentsRows, packages: titleRows }),
         { data: estimateSnapshot({ currentCents: 100000, approvedChangeOrderCents: 50000 }), error: null },
+        { data: estimateSnapshot({ currentCents: 250001, approvedChangeOrderCents: null }), error: null },
       ],
     );
 
@@ -152,23 +167,27 @@ describe("getProjectCostReadThrough", () => {
     expect(response.result.incomplete).toBe(false);
   });
 
-  it("reports notApplied before the migration, with no rollup error", async () => {
-    const db = mockDb([chain({ data: null, error: { code: "42P01", message: "relation does not exist" } })], []);
+  it("reports notApplied before the snapshot migration, failing closed with no paginated fallback", async () => {
+    const db = mockDb([], [{
+      data: null,
+      error: { code: "PGRST202", message: "Could not find the function public.schedule_cost_readthrough_snapshot" },
+    }]);
     const response = await getProjectCostReadThrough(db, { ownerId: OWNER, blocks: BLOCKS, wbsNodes: WBS_NODES });
     expect(response.ok).toBe(true);
     expect(response.notApplied).toBe(true);
     expect(response.result.projectTotalCents).toBe(0);
+    // Fail closed: never fall back to the mixed-revision paginated reads.
+    expect(db.from).not.toHaveBeenCalled();
   });
 
   it("flags incomplete, never a fabricated total, when a linked package has no control estimate yet", async () => {
+    const row = { id: "a1", block_id: "blk_1", work_package_id: "pkg_struct", created_at: "t0", updated_at: "t0" };
     const db = mockDb(
+      [chain({ data: { id: "pkg_struct", status: "draft" }, error: null })],
       [
-        chain({ data: [{ id: "a1", block_id: "blk_1", work_package_id: "pkg_struct", created_at: "t0", updated_at: "t0" }], error: null }),
-        chain({ data: [{ id: "a1", block_id: "blk_1", work_package_id: "pkg_struct", created_at: "t0", updated_at: "t0" }], error: null }), // allocation domain (#896/#908)
-        chain({ data: [{ id: "pkg_struct", title: "Structural Package" }], error: null }),
-        chain({ data: { id: "pkg_struct", status: "draft" }, error: null }),
+        snapshotResult({ project: [row], packages: [{ id: "pkg_struct", title: "Structural Package" }] }),
+        { data: estimateSnapshot({ currentCents: null, approvedChangeOrderCents: null }), error: null },
       ],
-      [{ data: estimateSnapshot({ currentCents: null, approvedChangeOrderCents: null }), error: null }],
     );
     const response = await getProjectCostReadThrough(db, { ownerId: OWNER, blocks: BLOCKS, wbsNodes: WBS_NODES });
     expect(response.result.incomplete).toBe(true);
@@ -249,12 +268,11 @@ describe("cross-project package allocation (#896 fix-forward)", () => {
   // carries more than SERVER_ROW_CAP rows, range() windows are honored, and
   // count:"exact" reports the full filtered total before windowing/capping.
   const SERVER_ROW_CAP = 1000;
-  function filteringDb({ assignments, packages, snapshotCents, ignoreRange = false, onAssignmentsQuery = null }) {
+  function filteringDb({ assignments, packages, snapshotCents, ignoreRange = false, afterSnapshot = null, snapshotOverride = null }) {
     const tables = {
       schedule_work_package_assignments: assignments,
       forge_work_packages: packages,
     };
-    let assignmentsQueries = 0;
     return {
       from(table) {
         let rows = (tables[table] ?? []).map((row) => ({ ...row }));
@@ -277,19 +295,37 @@ describe("cross-project package allocation (#896 fix-forward)", () => {
             let page = window ? rows.slice(window[0], window[1] + 1) : rows;
             page = page.slice(0, SERVER_ROW_CAP);
             const result = { data: page, error: null, ...(wantCount ? { count: total } : {}) };
-            if (table === "schedule_work_package_assignments") {
-              assignmentsQueries += 1;
-              onAssignmentsQuery?.(assignmentsQueries);
-            }
             return resolve(result);
           },
         };
         return node;
       },
-      rpc: async () => ({
-        data: estimateSnapshot({ currentCents: snapshotCents, approvedChangeOrderCents: null }),
-        error: null,
-      }),
+      rpc: async (name, args) => {
+        if (name !== "schedule_cost_readthrough_snapshot") {
+          return {
+            data: estimateSnapshot({ currentCents: snapshotCents, approvedChangeOrderCents: null }),
+            error: null,
+          };
+        }
+        if (snapshotOverride) return snapshotOverride;
+        // ONE observation, computed from the tables as they stand at
+        // call time -- the real RPC does this in one SQL statement.
+        const project = assignments
+          .filter((r) => r.owner_id === args.p_owner_id && args.p_block_ids.includes(r.block_id))
+          .map((r) => ({ ...r }));
+        const packageIds = [...new Set(project.map((r) => r.work_package_id))];
+        const allocation = assignments
+          .filter((r) => r.owner_id === args.p_owner_id && packageIds.includes(r.work_package_id))
+          .map((r) => ({ ...r }));
+        const pkgs = packages
+          .filter((r) => r.owner_id === args.p_owner_id && packageIds.includes(r.id))
+          .map((r) => ({ id: r.id, title: r.title }));
+        const result = snapshotResult({ project, allocation, packages: pkgs });
+        // Concurrent writers land AFTER the snapshot is taken; they
+        // must not move this read's numerator or denominator.
+        afterSnapshot?.();
+        return result;
+      },
     };
   }
 
@@ -373,43 +409,141 @@ describe("cross-project package allocation (#896 fix-forward)", () => {
     expect(project.result.incomplete).toBe(false);
   });
 
-  // #908 explicit incomplete failure: if the server cannot prove the read is
-  // complete (here range() is ignored, so page 2 repeats page 1 while the
-  // exact count says 1,001), the service must throw, never compute a total
-  // from a truncated denominator.
-  it("throws an explicit incomplete-read error instead of overallocating when pages cannot prove completeness", async () => {
-    const assignments = Array.from({ length: 1001 }, (_, i) => ({
-      id: `a_${String(i).padStart(4, "0")}`, owner_id: OWNER,
-      block_id: i === 0 ? "blk_a0000" : `blk_b${String(i).padStart(4, "0")}`,
-      work_package_id: "pkg_shared", created_at: "t0", updated_at: "t0",
-    }));
-    const db = filteringDb({
-      assignments, packages: SHARED_PACKAGES, snapshotCents: 100100, ignoreRange: true,
-    });
-    await expect(getProjectCostReadThrough(db, {
-      ownerId: OWNER, blocks: projectBlocks("blk_a0000"), wbsNodes: [],
-    })).rejects.toMatchObject({ code: "COST_READTHROUGH_INCOMPLETE" });
-  });
-
-  // #908 concurrent mismatch: the project link is reassigned to another
-  // package between the discovery read and the owner-wide allocation read.
-  // Numerator and denominator no longer describe the same observation, so
-  // the service must fail explicitly rather than split mismatched reads.
-  it("throws an explicit incomplete-read error when a link changes between the two reads", async () => {
+  // #942: a link inserted / reassigned AFTER the snapshot is taken
+  // (the old code's between-pages / between-reads window) cannot
+  // shrink or shift this read: numerator and denominator both come
+  // from the one snapshot observation. $100.01 over the snapshot's
+  // 2 links, even though the live table now has 3 links and the
+  // project link points at another package.
+  it("concurrent insert + reassign after the snapshot cannot move the split", async () => {
     const assignments = [
       { id: "a_a", owner_id: OWNER, block_id: "blk_a1", work_package_id: "pkg_shared", created_at: "t0", updated_at: "t0" },
       { id: "a_b", owner_id: OWNER, block_id: "blk_b1", work_package_id: "pkg_shared", created_at: "t0", updated_at: "t0" },
     ];
     const db = filteringDb({
       assignments, packages: SHARED_PACKAGES, snapshotCents: 10001,
-      onAssignmentsQuery: (n) => {
-        // Query 1 is the project discovery read; mutate before the
-        // owner-wide allocation read observes the table.
-        if (n === 1) assignments[0].work_package_id = "pkg_other";
+      afterSnapshot: () => {
+        assignments[0].work_package_id = "pkg_other";
+        assignments.push({ id: "a_c", owner_id: OWNER, block_id: "blk_c1", work_package_id: "pkg_shared", created_at: "t0", updated_at: "t0" });
       },
+    });
+    const project = await getProjectCostReadThrough(db, {
+      ownerId: OWNER, blocks: projectBlocks("blk_a1"), wbsNodes: [],
+    });
+    expect(project.result.projectTotalCents).toBe(5001);
+    const allocation = project.result.packageAllocations.find((row) => row.workPackageId === "pkg_shared");
+    expect(allocation.linkedBlockCount).toBe(2);
+  });
+
+  // #942 snapshot integrity: a snapshot whose counts, project subset,
+  // or package set do not agree internally is refused explicitly --
+  // never split on a denominator the observation does not prove.
+  it.each([
+    ["count does not match the allocation array", (snap) => { snap.data.allocationAssignmentCount += 1; }],
+    ["count missing", (snap) => { delete snap.data.projectAssignmentCount; }],
+    ["allocation omits the project link", (snap) => {
+      snap.data.allocationAssignments = snap.data.allocationAssignments.filter((r) => r.block_id !== "blk_a1");
+      snap.data.allocationAssignmentCount = snap.data.allocationAssignments.length;
+    }],
+    ["allocation carries an undiscovered package", (snap) => {
+      snap.data.allocationAssignments.push({ id: "a_z", block_id: "blk_z1", work_package_id: "pkg_other", created_at: "t0", updated_at: "t0" });
+      snap.data.allocationAssignmentCount = snap.data.allocationAssignments.length;
+    }],
+    ["duplicate block in the allocation domain", (snap) => {
+      snap.data.allocationAssignments.push({ id: "a_dup", block_id: "blk_b1", work_package_id: "pkg_shared", created_at: "t0", updated_at: "t0" });
+      snap.data.allocationAssignmentCount = snap.data.allocationAssignments.length;
+    }],
+    ["project link outside the requested blocks", (snap) => {
+      snap.data.projectAssignments.push({ id: "a_out", block_id: "blk_outside", work_package_id: "pkg_shared", created_at: "t0", updated_at: "t0" });
+      snap.data.projectAssignmentCount = snap.data.projectAssignments.length;
+    }],
+  ])("throws an explicit incomplete-read error when the snapshot is inconsistent: %s", async (_label, corrupt) => {
+    const snap = snapshotResult({
+      project: [SHARED_ASSIGNMENTS[0]],
+      allocation: [SHARED_ASSIGNMENTS[0], SHARED_ASSIGNMENTS[1]],
+      packages: [{ id: "pkg_shared", title: "Shared Package" }],
+    });
+    corrupt(snap);
+    const db = filteringDb({
+      assignments: SHARED_ASSIGNMENTS, packages: SHARED_PACKAGES, snapshotCents: 10001,
+      snapshotOverride: snap,
     });
     await expect(getProjectCostReadThrough(db, {
       ownerId: OWNER, blocks: projectBlocks("blk_a1"), wbsNodes: [],
     })).rejects.toMatchObject({ code: "COST_READTHROUGH_INCOMPLETE" });
+  });
+});
+
+describe("paginated fallback completeness (#942: every page must prove itself)", () => {
+  // Scripted PostgREST pages for listAssignablePackages, the remaining
+  // offset-paginated read. Page size is 500.
+  function pagedDb(pages) {
+    return {
+      from: () => {
+        let start = 0;
+        const node = {
+          select: () => node, eq: () => node, order: () => node, in: () => node,
+          range: (from) => { start = from; return node; },
+          then: (resolve) => resolve(pages[start / 500] ?? { data: [], error: null, count: pages[0].count }),
+        };
+        return node;
+      },
+      rpc: async () => { throw new Error("rpc not expected"); },
+    };
+  }
+  const pkgRows = (from, to) => Array.from({ length: to - from }, (_, i) => ({
+    id: `pkg_${String(from + i).padStart(4, "0")}`, code: `WP-${from + i}`, title: `Package ${from + i}`,
+  }));
+
+  it("static 1,001 rows across three pages still list completely", async () => {
+    const db = pagedDb([
+      { data: pkgRows(0, 500), error: null, count: 1001 },
+      { data: pkgRows(500, 1000), error: null, count: 1001 },
+      { data: pkgRows(1000, 1001), error: null, count: 1001 },
+    ]);
+    const result = await listAssignablePackages(db, { ownerId: OWNER });
+    expect(result.packages).toHaveLength(1001);
+  });
+
+  // ChatGPT's probe shape: first page count 1000, a concurrent insert
+  // makes the second page report 1001 -- the old code returned the
+  // first 1,000 rows with no exception.
+  it("rejects a count that changes between pages (concurrent insert)", async () => {
+    const db = pagedDb([
+      { data: pkgRows(0, 500), error: null, count: 1000 },
+      { data: pkgRows(500, 1000), error: null, count: 1001 },
+    ]);
+    await expect(listAssignablePackages(db, { ownerId: OWNER }))
+      .rejects.toMatchObject({ code: "COST_READTHROUGH_INCOMPLETE" });
+  });
+
+  it("rejects a missing count on a later page", async () => {
+    const db = pagedDb([
+      { data: pkgRows(0, 500), error: null, count: 1001 },
+      { data: pkgRows(500, 1000), error: null },
+      { data: pkgRows(1000, 1001), error: null, count: 1001 },
+    ]);
+    await expect(listAssignablePackages(db, { ownerId: OWNER }))
+      .rejects.toMatchObject({ code: "COST_READTHROUGH_INCOMPLETE" });
+  });
+
+  it("rejects a short intermediate page", async () => {
+    const db = pagedDb([
+      { data: pkgRows(0, 400), error: null, count: 1000 },
+      { data: pkgRows(500, 1000), error: null, count: 1000 },
+    ]);
+    await expect(listAssignablePackages(db, { ownerId: OWNER }))
+      .rejects.toMatchObject({ code: "COST_READTHROUGH_INCOMPLETE" });
+  });
+
+  // Same-count insert+delete across the cursor shifts the offset
+  // window so a row repeats -- duplicates must refuse, not dedupe.
+  it("rejects same-count churn that repeats a row across pages", async () => {
+    const db = pagedDb([
+      { data: pkgRows(0, 500), error: null, count: 1000 },
+      { data: pkgRows(499, 999), error: null, count: 1000 },
+    ]);
+    await expect(listAssignablePackages(db, { ownerId: OWNER }))
+      .rejects.toMatchObject({ code: "COST_READTHROUGH_INCOMPLETE" });
   });
 });
