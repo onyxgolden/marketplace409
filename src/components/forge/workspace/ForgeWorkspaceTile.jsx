@@ -1,13 +1,22 @@
 import Link from "next/link";
 import { ArrowRight } from "lucide-react";
 
-// Simple name card for the application chooser: just the application name,
-// tappable to open it. No preview surfaces, no expandable content.
-export default function ForgeWorkspaceTile({ title, href }) {
+// Name + one-line detail card for the application chooser, tappable to open
+// it. No preview surfaces, no expandable content. The detail line is what
+// tells look-alike cards apart (Financial Position vs Property Portfolio),
+// so it must render -- modules already pass it (Jason, Dec 27 2026).
+export default function ForgeWorkspaceTile({ title, detail, href }) {
   const card = (
     <span className="flex items-center justify-between gap-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm transition hover:-translate-y-0.5 hover:border-amber-400 hover:shadow-lg dark:border-slate-700 dark:bg-slate-900">
-      <span className="text-xl font-black text-slate-950 dark:text-white">
-        {title}
+      <span className="min-w-0">
+        <span className="block text-xl font-black text-slate-950 dark:text-white">
+          {title}
+        </span>
+        {detail ? (
+          <span className="mt-1 block text-sm leading-5 text-slate-500 dark:text-slate-400">
+            {detail}
+          </span>
+        ) : null}
       </span>
       {href ? (
         <ArrowRight

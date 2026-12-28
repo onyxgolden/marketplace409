@@ -87,7 +87,6 @@ describe("createWorkspaceRegistry", () => {
       "health",
       "transaction-review",
       "property-portfolio",
-      "forge-operating-system",
     ]);
   });
 
@@ -148,5 +147,12 @@ describe("createWorkspaceRegistry", () => {
       registry.get("health")?.isVisible({ isHealthWorkspaceMember: false }),
     ).toBe(false);
     expect(registry.get("health")?.isVisible({})).toBe(false);
+  });
+});
+
+describe("chooser dead-end guard", () => {
+  it("does not register the href-less FORGE OS card (Jason Dec 27: blank, no arrow)", () => {
+    const registry = createWorkspaceRegistry();
+    expect(registry.has("forge-operating-system")).toBe(false);
   });
 });

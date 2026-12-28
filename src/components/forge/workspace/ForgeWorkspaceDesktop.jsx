@@ -54,15 +54,15 @@ export default function ForgeWorkspaceDesktop({
         <div className="flex flex-col gap-5 lg:flex-row lg:items-center lg:justify-between">
           <div>
             <div className="text-xs font-black uppercase tracking-[0.3em] text-amber-400">
-              FORGE Workspace
+              FORGE
             </div>
 
             <h1 className="mt-2 text-3xl font-black tracking-tight">
-              Choose an application
+              Forge applications
             </h1>
 
             <p className="mt-3 max-w-3xl text-sm leading-6 text-slate-300 lg:text-base">
-              Review current operating signals, then open the application that owns the work.
+              The applications inside Forge. Use Applications (top) to switch workspaces -- Rentals, Scheduling, Cost, and the rest.
             </p>
           </div>
 
