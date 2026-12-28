@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 
 vi.stubGlobal("fetch", vi.fn());
-import BrainHealthDashboard, { HandoffDraftBuilder, TriageQueueView } from "./BrainHealthDashboard";
+import BrainHealthDashboard, { HandoffDraftBuilder, TriageQueueView, WatchdogBanner } from "./BrainHealthDashboard";
 
 const FINDINGS = [
   {
@@ -77,5 +77,50 @@ describe("TriageQueueView", () => {
       <TriageQueueView triage={[triageItem]} packets={{}} regressionExposureEvaluated={true} />,
     );
     expect(markup).not.toContain("not evaluated (no changed-paths context)");
+  });
+});
+
+describe("WatchdogBanner (renders health.watchdog.state/detail, never hard-coded)", () => {
+  it("confirmed -> active with last evaluation and capability count", () => {
+    const markup = renderToStaticMarkup(
+      <WatchdogBanner watchdog={{ state: "confirmed", enabled: true, active: true, detail: "Watchdog is actively monitoring: last evaluation 2026-12-28T12:07:00.000Z, 20 capabilities evaluated.", lastEvaluatedAt: "2026-12-28T12:07:00.000Z", capabilitiesEvaluated: 20 }} />,
+    );
+    expect(markup).toContain("Watchdog: active");
+    expect(markup).toContain("2026-12-28T12:07:00.000Z");
+    expect(markup).toContain("20 capabilities evaluated");
+    expect(markup).not.toContain("not enabled");
+  });
+
+  it("stale -> stale/liveness unknown, not active, not disabled", () => {
+    const markup = renderToStaticMarkup(
+      <WatchdogBanner watchdog={{ state: "stale", enabled: true, active: null, detail: "Liveness is unknown.", lastEvaluatedAt: "2026-12-28T06:00:00.000Z", capabilitiesEvaluated: 20 }} />,
+    );
+    expect(markup).toContain("Watchdog: stale");
+    expect(markup).not.toContain("Watchdog: active");
+    expect(markup).not.toContain("not enabled");
+  });
+
+  it("unavailable -> evidence unavailable, never 'not enabled'", () => {
+    const markup = renderToStaticMarkup(
+      <WatchdogBanner watchdog={{ state: "unavailable", enabled: null, active: null, detail: "Watchdog liveness is unknown.", lastEvaluatedAt: null, capabilitiesEvaluated: null }} />,
+    );
+    expect(markup).toContain("evidence unavailable");
+    expect(markup).not.toContain("not enabled");
+    expect(markup).not.toContain("Watchdog: active");
+  });
+
+  it("not-enabled only when the payload state says so", () => {
+    const markup = renderToStaticMarkup(
+      <WatchdogBanner watchdog={{ state: "not-enabled", enabled: false, active: false, detail: "Disabled by configuration. It is not actively monitoring.", lastEvaluatedAt: null, capabilitiesEvaluated: null }} />,
+    );
+    expect(markup).toContain("Watchdog: not enabled");
+  });
+
+  it("missing watchdog section -> evidence unavailable (older payload), never 'not enabled'", () => {
+    for (const watchdog of [undefined, null, {}]) {
+      const markup = renderToStaticMarkup(<WatchdogBanner watchdog={watchdog} />);
+      expect(markup).toContain("evidence unavailable");
+      expect(markup).not.toContain("not enabled");
+    }
   });
 });
