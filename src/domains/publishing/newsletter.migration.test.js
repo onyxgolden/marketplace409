@@ -75,6 +75,8 @@ describe("publishing newsletter migration (shipped slice 4)", () => {
     await db.exec(migrationSql("20261226210000_forge_publishing_newsletter.sql"));
     await db.exec(migrationSql(
       "20261228100000_forge_publishing_newsletter_stale_claim_fix916.sql"));
+    await db.exec(migrationSql(
+      "20261228230000_forge_publishing_newsletter_claim_lease_fix938.sql"));
     await db.exec(`
       insert into publishing_posts
         (owner_id, id, kind, title, slug, body_markdown, status, visibility, published_at) values
@@ -226,6 +228,90 @@ describe("publishing newsletter migration (shipped slice 4)", () => {
     const stamped = await db.query(
       "select unsubscribed_at from publishing_members where id = 'm1'");
     expect(stamped.rows[0].unsubscribed_at).not.toBeNull();
+  });
+
+  it60("#938: claim lease dates from DB claim instant; competitor and stale token lose", async () => {
+    const claim = await asRole(db, "authenticated",
+      `select claimed_at, claim_expires_at, status, attempts
+         from public.publishing_newsletter_claim_delivery(
+           '${OWNER}', 'd1', 0, 'tok-first')`, OWNER);
+    expect(claim.rows).toHaveLength(1);
+    const leaseMs = new Date(claim.rows[0].claim_expires_at).getTime()
+      - new Date(claim.rows[0].claimed_at).getTime();
+    expect(leaseMs).toBe(600000);
+    expect(new Date(claim.rows[0].claim_expires_at).getTime())
+      .toBeGreaterThan(Date.now());
+    // Competing claimant while the lease is unexpired: zero rows.
+    const competitor = await asRole(db, "authenticated",
+      `select * from public.publishing_newsletter_claim_delivery(
+         '${OWNER}', 'd1', 0, 'tok-second')`, OWNER);
+    expect(competitor.rows).toHaveLength(0);
+    // Renew/handoff under a wrong token: zero rows, nothing counted.
+    const badRenew = await asRole(db, "authenticated",
+      `select * from public.publishing_newsletter_renew_delivery_claim(
+         '${OWNER}', 'd1', 'tok-second')`, OWNER);
+    expect(badRenew.rows).toHaveLength(0);
+    const badHandoff = await asRole(db, "authenticated",
+      `select * from public.publishing_newsletter_handoff_delivery(
+         '${OWNER}', 'd1', 'tok-second')`, OWNER);
+    expect(badHandoff.rows).toHaveLength(0);
+    // Handoff under the owning token: unknown + attempt counted +
+    // lease renewed, exactly once per claim token.
+    const handoff = await asRole(db, "authenticated",
+      `select status, attempts, provider_handoff_at
+         from public.publishing_newsletter_handoff_delivery(
+           '${OWNER}', 'd1', 'tok-first')`, OWNER);
+    expect(handoff.rows).toHaveLength(1);
+    expect(handoff.rows[0].status).toBe("unknown");
+    expect(handoff.rows[0].attempts).toBe(1);
+    expect(handoff.rows[0].provider_handoff_at).not.toBeNull();
+    const again = await asRole(db, "authenticated",
+      `select * from public.publishing_newsletter_handoff_delivery(
+         '${OWNER}', 'd1', 'tok-first')`, OWNER);
+    expect(again.rows).toHaveLength(0);
+    // Unknown under an unexpired claim cannot be reclaimed; after
+    // expiry it can (idempotent retry), and the stale token is dead.
+    const held = await asRole(db, "authenticated",
+      `select * from public.publishing_newsletter_claim_delivery(
+         '${OWNER}', 'd1', 1, 'tok-second')`, OWNER);
+    expect(held.rows).toHaveLength(0);
+    await db.query(
+      `update publishing_newsletter_deliveries
+         set claim_expires_at = now() - interval '1 minute' where id = 'd1'`);
+    const staleRenew = await asRole(db, "authenticated",
+      `select * from public.publishing_newsletter_renew_delivery_claim(
+         '${OWNER}', 'd1', 'tok-first')`, OWNER);
+    expect(staleRenew.rows).toHaveLength(0);
+    const reclaim = await asRole(db, "authenticated",
+      `select status, attempts
+         from public.publishing_newsletter_claim_delivery(
+           '${OWNER}', 'd1', 1, 'tok-second')`, OWNER);
+    expect(reclaim.rows).toHaveLength(1);
+    expect(reclaim.rows[0].status).toBe("unknown");
+    const staleHandoff = await asRole(db, "authenticated",
+      `select * from public.publishing_newsletter_handoff_delivery(
+         '${OWNER}', 'd1', 'tok-first')`, OWNER);
+    expect(staleHandoff.rows).toHaveLength(0);
+    const rehandoff = await asRole(db, "authenticated",
+      `select attempts from public.publishing_newsletter_handoff_delivery(
+         '${OWNER}', 'd1', 'tok-second')`, OWNER);
+    expect(rehandoff.rows[0].attempts).toBe(2);
+  });
+
+  it60("#938: claim RPCs are authenticated owner-only; unknown shape enforced", async () => {
+    await expect(asRole(db, "anon",
+      `select * from public.publishing_newsletter_claim_delivery(
+         '${OWNER}', 'd1', 0, 'tok')`))
+      .rejects.toThrow(/permission denied/);
+    await expect(asRole(db, "authenticated",
+      `select * from public.publishing_newsletter_claim_delivery(
+         '${OWNER}', 'd1', 0, 'tok')`, OTHER))
+      .rejects.toThrow(/PUB_FORBIDDEN/);
+    // Unknown without a counted handoff is rejected by constraint.
+    await expect(db.query(
+      `update publishing_newsletter_deliveries
+         set status = 'unknown' where id = 'd1'`))
+      .rejects.toThrow(/check/);
   });
 
   it60("deleting post/member keeps the log; deleting send cascades", async () => {

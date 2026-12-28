@@ -25,16 +25,29 @@
 
 export const MAX_NEWSLETTER_ATTEMPTS = 3;
 // A claimed delivery is owned by one dispatcher until this long after
-// the claim; after that a crashed dispatcher's claim may be reclaimed.
-// The provider idempotency key is the delivery id, so a reclaim after
-// an unknown outcome re-presents the same key, never a fresh send.
+// the PER-ROW claim instant (the database clock at claim time, #938 --
+// never dispatch start, so a slow batch cannot install an
+// already-expired lease on a later row). Ownership is renewed at the
+// provider handoff and while the provider call is in flight; after
+// expiry a crashed dispatcher's claim may be reclaimed. The provider
+// idempotency key is the delivery id, so a reclaim after an unknown
+// outcome re-presents the same key, never a fresh send.
 export const NEWSLETTER_CLAIM_TTL_MS = 10 * 60 * 1000;
-export const DELIVERY_STATUSES = ["queued", "delivered", "failed", "suppressed"];
+// "unknown": handed to the provider (attempt counted at handoff) but
+// acceptance could not be resolved -- provider error after possible
+// acceptance, or the outcome write never landed. It is NOT "failed":
+// a retry after the claim expires re-presents the same idempotency id
+// to resolve it, and at the attempt cap it stays unknown for a human
+// to check with the provider rather than claiming a definite failure.
+export const DELIVERY_STATUSES = [
+  "queued", "delivered", "failed", "suppressed", "unknown",
+];
 export const DELIVERY_STATUS_LABELS = {
   queued: "Queued — not sent yet",
   delivered: "Delivered to the mail provider",
   failed: "Failed — see the note",
   suppressed: "Suppressed — not emailed",
+  unknown: "Unknown — handed to the mail provider, outcome not confirmed",
 };
 export const SEND_STATUSES = ["queued", "sending", "completed"];
 export const PHYSICAL_ADDRESS_PLACEHOLDER =
@@ -219,7 +232,10 @@ export function newsletterDispatchRefusal({ physicalAddress } = {}) {
 
 export function deliveryCounts(deliveries) {
   const rows = deliveries || [];
-  const counts = { total: rows.length, queued: 0, delivered: 0, failed: 0, suppressed: 0 };
+  const counts = {
+    total: rows.length, queued: 0, delivered: 0, failed: 0,
+    suppressed: 0, unknown: 0,
+  };
   for (const row of rows) {
     if (row.status in counts) counts[row.status] += 1;
   }
@@ -236,7 +252,7 @@ export function isDeliveryClaimed(delivery, now = new Date()) {
 
 export function canRetryDelivery(delivery, now = new Date()) {
   return Boolean(delivery)
-    && ["queued", "failed"].includes(delivery.status)
+    && ["queued", "failed", "unknown"].includes(delivery.status)
     && (delivery.attempts || 0) < MAX_NEWSLETTER_ATTEMPTS
     && !isDeliveryClaimed(delivery, now);
 }

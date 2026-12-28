@@ -50,7 +50,7 @@ import {
   dispatchNewsletterSend, queueNewsletterSend,
 } from "./newsletterSend";
 
-function makeClient(seed = {}) {
+function makeClient(seed = {}, options = {}) {
   const state = {
     publishing_posts: [], publishing_members: [],
     publishing_newsletter_templates: [], publishing_newsletter_sends: [],
@@ -112,7 +112,58 @@ function makeClient(seed = {}) {
     };
     return builder;
   }
-  return { from, state };
+  // Faithful fake of the #938 claim RPCs: single-statement semantics,
+  // lease computed from the DATABASE clock (options.dbNow) at the
+  // per-row claim/renew/handoff instant, never dispatch start.
+  const rpcCalls = [];
+  async function rpc(name, args) {
+    rpcCalls.push({ name, args });
+    const nowMs = options.dbNow ? options.dbNow() : Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const expiresIso = new Date(nowMs + 600000).toISOString();
+    const row = state.publishing_newsletter_deliveries.find(
+      (r) => r.owner_id === args.p_owner_id && r.id === args.p_delivery_id);
+    let data = [];
+    if (row && name === "publishing_newsletter_claim_delivery") {
+      if (["queued", "failed", "unknown"].includes(row.status)
+        && (row.attempts || 0) === args.p_expected_attempts
+        && (row.attempts || 0) < 3
+        && (!row.claim_token
+          || new Date(row.claim_expires_at).getTime() <= nowMs)) {
+        Object.assign(row, {
+          claim_token: args.p_claim_token, claimed_at: nowIso,
+          claim_expires_at: expiresIso, updated_at: nowIso,
+        });
+        data = [{ ...row }];
+      }
+    } else if (row && name === "publishing_newsletter_renew_delivery_claim") {
+      if (row.claim_token === args.p_claim_token
+        && new Date(row.claim_expires_at).getTime() > nowMs) {
+        Object.assign(row, { claim_expires_at: expiresIso, updated_at: nowIso });
+        data = [{ ...row }];
+      }
+    } else if (row && name === "publishing_newsletter_handoff_delivery") {
+      if (row.claim_token === args.p_claim_token
+        && new Date(row.claim_expires_at).getTime() > nowMs
+        && ["queued", "failed", "unknown"].includes(row.status)
+        && (row.attempts || 0) < 3
+        && row.provider_handoff_token !== args.p_claim_token) {
+        Object.assign(row, {
+          status: "unknown", attempts: (row.attempts || 0) + 1,
+          provider_handoff_at: nowIso,
+          provider_handoff_token: args.p_claim_token,
+          claim_expires_at: expiresIso, updated_at: nowIso,
+          detail: "Handed to the mail provider — outcome not recorded yet.",
+        });
+        data = [{ ...row }];
+      }
+    } else {
+      return { data: null, error: new Error(`fake rpc: unknown ${name}`) };
+    }
+    if (options.afterRpc) options.afterRpc(name, args, state);
+    return { data, error: null };
+  }
+  return { from, state, rpc, rpcCalls };
 }
 
 const OWNER = "owner-1";
@@ -408,7 +459,10 @@ describe("shipped dispatcher closes the #916 hazards", () => {
     const first = await dispatchNewsletterSend({
       client, ownerId: OWNER, sendId: send.id, provider, env: GATE_ON,
     });
-    expect(first.counts).toMatchObject({ failed: 1 });
+    // #938: explicit unknown (not failed) under the held claim.
+    expect(first.counts).toMatchObject({ unknown: 1, failed: 0 });
+    client.state.publishing_newsletter_deliveries[0].claim_expires_at =
+      new Date(Date.now() - 1000).toISOString();
     const retry = await dispatchNewsletterSend({
       client, ownerId: OWNER, sendId: send.id, provider, env: GATE_ON,
     });
@@ -453,5 +507,220 @@ describe("shipped dispatcher closes the #916 hazards", () => {
     expect(result.providerCalls).toBe(1);
     expect(row).toMatchObject({ status: "delivered", attempts: 1 });
     expect(row.claim_token).toBeNull();
+  });
+});
+
+// ---- #938 fix-forward hazards (Dec 28 post-merge re-review) ------------
+//
+// Hazard F: the per-delivery lease is dated from DISPATCH START. A slow
+// batch reaching a later row at T+11 installs an already-expired claim
+// (expiry T+10); a competing dispatcher immediately reclaims it while
+// the first is in its post-claim reads / provider call. Both call the
+// provider. The shipped dispatcher must date the lease from the per-row
+// DB claim instant, renew/bind ownership through the provider handoff,
+// and persist an explicit unknown state at handoff.
+
+describe("negative control: #938 dispatch-start lease hazard", () => {
+  it("hazard F: slow batch installs an expired lease; competitor also sends", async () => {
+    const provider = { send: vi.fn(async () => ({ messageId: "m1" })) };
+    const T0 = Date.parse("2026-12-28T12:00:00Z");
+    const row = {
+      email: "b@example.com", status: "queued", attempts: 0,
+      claim_token: null, claim_expires_at: null,
+    };
+    // Naive first dispatcher: lease from dispatch start (T0 + 10m),
+    // but the slow batch only reaches this row at T0 + 11m.
+    row.claim_token = "first";
+    row.claim_expires_at = new Date(T0 + 600000).toISOString();
+    const claimInstant = T0 + 11 * 60000;
+    // Competing dispatcher at the claim instant sees an expired lease
+    // and reclaims with unchanged attempts.
+    if (new Date(row.claim_expires_at).getTime() <= claimInstant) {
+      row.claim_token = "second";
+      await provider.send({ recipient: row.email });
+    }
+    // First dispatcher never re-verifies ownership before sending.
+    await provider.send({ recipient: row.email });
+    expect(provider.send).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("shipped dispatcher closes the #938 hazard", () => {
+  const GATE_ON = { FORGE_PUBLISHING_EMAIL_ENABLED: "true" };
+  const SETTINGS = [{
+    owner_id: OWNER, provider: "resend", sender_name: "FORGE",
+    sender_email: "news@example.com", status: "active",
+  }];
+
+  it("slow batch: later row lease dates from its claim instant; competing claimant gets zero calls", async () => {
+    const T0 = Date.parse("2026-12-28T12:00:00Z");
+    let dbNowMs = T0;
+    const members = [member("a"), member("b")];
+    const client = makeClient({
+      publishing_posts: [POST], publishing_members: members,
+      rental_email_settings: SETTINGS,
+    }, { dbNow: () => dbNowMs });
+    const { send } = await queuedSend(client, members);
+    const clock = () => new Date(dbNowMs);
+    let competitor = null;
+    let bClaim = null;
+    const competitorProvider = {
+      send: vi.fn(async () => ({ messageId: "competitor" })),
+    };
+    const provider = {
+      send: vi.fn(async (message) => {
+        if (message.recipient === "a@example.com") {
+          // Slow batch: 11 minutes pass before row b is reached.
+          dbNowMs = T0 + 11 * 60000;
+        }
+        if (message.recipient === "b@example.com") {
+          const rowB = client.state.publishing_newsletter_deliveries
+            .find((row) => row.member_id === "b");
+          bClaim = {
+            claimed_at: rowB.claimed_at,
+            claim_expires_at: rowB.claim_expires_at,
+            status: rowB.status, attempts: rowB.attempts,
+          };
+          // Competing claimant fires while the first dispatcher is
+          // inside the provider call for row b.
+          competitor = await dispatchNewsletterSend({
+            client, ownerId: OWNER, sendId: send.id,
+            provider: competitorProvider, env: GATE_ON,
+            now: new Date(dbNowMs), clock,
+          });
+        }
+        return { messageId: "m1" };
+      }),
+    };
+    const result = await dispatchNewsletterSend({
+      client, ownerId: OWNER, sendId: send.id, provider, env: GATE_ON,
+      now: new Date(T0), clock,
+    });
+    // Exactly one authorized call per delivery; competitor got none.
+    expect(provider.send).toHaveBeenCalledTimes(2);
+    expect(provider.send.mock.calls
+      .filter((call) => call[0].recipient === "b@example.com")).toHaveLength(1);
+    expect(competitorProvider.send).not.toHaveBeenCalled();
+    expect(competitor.providerCalls).toBe(0);
+    // Lease dated from the per-row claim instant (T+11), full TTL ahead.
+    expect(Date.parse(bClaim.claimed_at)).toBe(T0 + 11 * 60000);
+    expect(Date.parse(bClaim.claim_expires_at)
+      - Date.parse(bClaim.claimed_at)).toBe(600000);
+    // Handoff persisted the explicit unknown state + counted attempt
+    // BEFORE the provider call.
+    expect(bClaim.status).toBe("unknown");
+    expect(bClaim.attempts).toBe(1);
+    expect(result.counts).toMatchObject({ delivered: 2, unknown: 0, queued: 0 });
+    expect(result.providerCalls).toBe(2);
+  });
+
+  it("provider error: explicit unknown state, claim held, idempotent retry after expiry resolves it", async () => {
+    const T0 = Date.parse("2026-12-28T12:00:00Z");
+    let dbNowMs = T0;
+    const members = [member("a")];
+    const client = makeClient({
+      publishing_posts: [POST], publishing_members: members,
+      rental_email_settings: SETTINGS,
+    }, { dbNow: () => dbNowMs });
+    const { send } = await queuedSend(client, members);
+    const clock = () => new Date(dbNowMs);
+    const accepted = new Map();
+    let firstCall = true;
+    const provider = {
+      send: vi.fn(async (message) => {
+        if (!accepted.has(message.id)) {
+          accepted.set(message.id, "msg-accepted");
+          if (firstCall) {
+            firstCall = false;
+            throw new Error("connection lost after acceptance");
+          }
+        }
+        return { messageId: accepted.get(message.id) };
+      }),
+    };
+    const first = await dispatchNewsletterSend({
+      client, ownerId: OWNER, sendId: send.id, provider, env: GATE_ON,
+      now: new Date(T0), clock,
+    });
+    const row = client.state.publishing_newsletter_deliveries[0];
+    // Not "failed": acceptance cannot be resolved, so unknown, with
+    // the attempt counted at handoff and the claim still held.
+    expect(row.status).toBe("unknown");
+    expect(row.attempts).toBe(1);
+    expect(row.claim_token).toBeTruthy();
+    expect(first.counts).toMatchObject({ unknown: 1, delivered: 0, failed: 0 });
+    expect(first.message).toMatch(/unknown/i);
+    // Immediate competing retry: claim held, zero provider calls.
+    const immediate = await dispatchNewsletterSend({
+      client, ownerId: OWNER, sendId: send.id, provider, env: GATE_ON,
+      now: new Date(dbNowMs), clock,
+    });
+    expect(immediate.providerCalls).toBe(0);
+    expect(provider.send).toHaveBeenCalledTimes(1);
+    // After the lease expires, retry re-presents the same idempotency
+    // id and resolves the unknown to delivered, one acceptance total.
+    dbNowMs = T0 + 11 * 60000;
+    const retry = await dispatchNewsletterSend({
+      client, ownerId: OWNER, sendId: send.id, provider, env: GATE_ON,
+      now: new Date(dbNowMs), clock,
+    });
+    expect(retry.counts).toMatchObject({ delivered: 1, unknown: 0 });
+    expect(accepted.size).toBe(1);
+    expect(new Set(provider.send.mock.calls.map((call) => call[0].id)).size)
+      .toBe(1);
+    expect(row).toMatchObject({
+      status: "delivered", attempts: 2, provider_message_id: "msg-accepted",
+    });
+    expect(row.claim_token).toBeNull();
+  });
+
+  it("ownership stolen between claim and handoff: zero provider calls, attempt not counted", async () => {
+    const members = [member("a")];
+    const client = makeClient({
+      publishing_posts: [POST], publishing_members: members,
+      rental_email_settings: SETTINGS,
+    }, {
+      afterRpc: (name, _args, state) => {
+        if (name === "publishing_newsletter_claim_delivery") {
+          const row = state.publishing_newsletter_deliveries[0];
+          row.claim_token = "thief";
+          row.claim_expires_at = new Date(Date.now() + 600000).toISOString();
+        }
+      },
+    });
+    const { send } = await queuedSend(client, members);
+    const provider = { send: vi.fn(async () => ({ messageId: "m1" })) };
+    const result = await dispatchNewsletterSend({
+      client, ownerId: OWNER, sendId: send.id, provider, env: GATE_ON,
+    });
+    expect(provider.send).not.toHaveBeenCalled();
+    expect(result.providerCalls).toBe(0);
+    const row = client.state.publishing_newsletter_deliveries[0];
+    expect(row.status).toBe("queued");
+    expect(row.attempts).toBe(0);
+    expect(row.claim_token).toBe("thief");
+  });
+
+  it("claim is renewed while the provider call is in flight", async () => {
+    const members = [member("a")];
+    const client = makeClient({
+      publishing_posts: [POST], publishing_members: members,
+      rental_email_settings: SETTINGS,
+    });
+    const { send } = await queuedSend(client, members);
+    const provider = {
+      send: vi.fn(async () => {
+        await new Promise((resolve) => { setTimeout(resolve, 40); });
+        return { messageId: "m1" };
+      }),
+    };
+    const result = await dispatchNewsletterSend({
+      client, ownerId: OWNER, sendId: send.id, provider, env: GATE_ON,
+      claimRenewIntervalMs: 5,
+    });
+    expect(result.counts).toMatchObject({ delivered: 1 });
+    const renewals = client.rpcCalls.filter(
+      (call) => call.name === "publishing_newsletter_renew_delivery_claim");
+    expect(renewals.length).toBeGreaterThan(0);
   });
 });
