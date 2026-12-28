@@ -7,6 +7,7 @@ import { createAuthenticatedForgeApplication } from "@/lib/supabase/createAuthen
 import { splitWeekHours, weekStartFor } from "@/domains/timekeeper/timekeeper";
 import { GET as getBundle } from "./route";
 import { POST as postJob } from "./jobs/route";
+import { PATCH as patchJob } from "./jobs/[jobId]/route";
 import { POST as postCraft } from "./crafts/route";
 import { POST as postWorker } from "./workers/route";
 import { POST as postTimesheet } from "./timesheets/route";
@@ -24,7 +25,7 @@ const TABLES = [
   "tk_time_entries", "tk_revisions", "tk_exports",
 ];
 
-// In-memory double honoring the post-#919 contract: reads are
+// In-memory double honoring the post-#919/#940 contract: reads are
 // eq/order/range/count selects; ALL writes go through rpc() with the
 // same outcomes/messages as the SQL functions, applied atomically
 // (state snapshot restored on error). The SQL itself is proven
@@ -131,6 +132,44 @@ function makeClient({ missingTables = [], missingRpc = false } = {}) {
       state.tk_jobs.push({ owner_id: OWNER, is_demo: false, ...p_job });
       return { outcome: "ok", job_id: p_job.id };
     },
+    tk_update_job({ p_job_id, p_job }) {
+      const job = state.tk_jobs.find((row) => row.id === p_job_id);
+      if (!job) throw tkError("TK_NOT_FOUND: That job was not found.");
+      const ruleFields = [
+        "ot_preset", "daily_st_cap", "daily_dt_after", "weekly_st_cap",
+        "seventh_day_dt", "per_diem_rule", "per_diem_rate_cents",
+        "workweek_start",
+      ];
+      const rulesChanged = ruleFields.some(
+        (field) => (p_job[field] ?? job[field]) !== job[field]);
+      const hasFinal = state.tk_time_entries.some((entry) => {
+        const sheet = state.tk_timesheets.find((row) => row.id === entry.timesheet_id);
+        return entry.job_id === p_job_id
+          && (sheet.status === "approved" || sheet.status === "locked");
+      });
+      if (rulesChanged && hasFinal) {
+        throw tkError("TK_CONFLICT: Overtime and per-diem rules cannot change after crew sheets are approved or locked on this job. Nothing was saved.");
+      }
+      Object.assign(job, p_job);
+      let recomputed = 0;
+      if (rulesChanged) {
+        // #940: recompute every affected editable worker week under
+        // the new rules/anchor in the same operation.
+        const pairs = new Map();
+        for (const entry of state.tk_time_entries) {
+          const sheet = state.tk_timesheets.find((row) => row.id === entry.timesheet_id);
+          if (entry.job_id !== p_job_id || sheet.status !== "draft") continue;
+          const weekStart = weekStartFor(entry.work_date, job.workweek_start);
+          pairs.set(`${entry.worker_id}|${weekStart}`,
+            { workerId: entry.worker_id, weekStart });
+        }
+        for (const { workerId, weekStart } of pairs.values()) {
+          recompute(p_job_id, [workerId], weekStart);
+          recomputed += 1;
+        }
+      }
+      return { outcome: "ok", job_id: p_job_id, recomputed_worker_weeks: recomputed };
+    },
     tk_create_craft({ p_craft }) {
       if (!state.tk_jobs.some((j) => j.id === p_craft.job_id)) {
         throw tkError("TK_NOT_FOUND: That job was not found.");
@@ -209,6 +248,13 @@ function makeClient({ missingTables = [], missingRpc = false } = {}) {
           ? "TK_CONFLICT: This day is locked. Corrections are recorded as revisions, never silent edits."
           : `TK_CONFLICT: A ${sheet.status} crew sheet cannot move straight to ${p_status}.`);
       }
+      if (p_status === "approved" || p_status === "locked") {
+        // #940: locked recompute at approval/lock.
+        recompute(sheet.job_id,
+          state.tk_time_entries.filter((e) => e.timesheet_id === sheet.id)
+            .map((e) => e.worker_id),
+          sheet.work_date);
+      }
       sheet.status = p_status;
       if (p_status === "approved") {
         sheet.approved_by = p_actor_name; sheet.approved_at = "now";
@@ -263,7 +309,7 @@ function makeClient({ missingTables = [], missingRpc = false } = {}) {
         crew_name: sheet.crew_name, work_date: sheet.work_date,
       };
     },
-    tk_export_snapshot({ p_export }) {
+    tk_begin_export_snapshot({ p_export }) {
       const job = state.tk_jobs.find((j) => j.id === p_export.job_id);
       if (!job) throw tkError("TK_NOT_FOUND: That job was not found.");
       const sheets = state.tk_timesheets
@@ -300,15 +346,54 @@ function makeClient({ missingTables = [], missingRpc = false } = {}) {
         },
       };
       const hash = createHash("sha256").update(JSON.stringify(snapshot)).digest("hex");
+      // #940 phase 1: pending, snapshot hash only, no file hash yet.
       state.tk_exports.push({
         owner_id: OWNER, id: p_export.id, job_id: job.id, format: p_export.format,
         period_start: p_export.period_start, period_end: p_export.period_end,
-        row_count: rowCount, file_sha256: hash,
+        row_count: rowCount, file_sha256: null, snapshot_sha256: hash,
+        status: "pending", finalized_at: null, finalized_by_user_id: null,
         generated_by: p_export.actor_name, generated_by_user_id: OWNER,
       });
       return {
         ...snapshot, outcome: "ok", export_id: p_export.id,
-        format: p_export.format, row_count: rowCount, file_sha256: hash,
+        format: p_export.format, row_count: rowCount, status: "pending",
+        snapshot_sha256: hash, file_sha256: null,
+      };
+    },
+    tk_finalize_export({
+      p_export_id, p_file_sha256, p_row_count, p_snapshot_sha256,
+    }) {
+      const row = state.tk_exports.find((entry) => entry.id === p_export_id);
+      if (!row) throw tkError("TK_NOT_FOUND: That export was not found.");
+      if (!/^[0-9a-f]{64}$/.test(p_file_sha256 || "")
+        || !/^[0-9a-f]{64}$/.test(p_snapshot_sha256 || "")) {
+        throw tkError("TK_INVALID: Export finalization needs the CSV file hash, the snapshot hash, and the verified row count.");
+      }
+      if (row.status === "finalized") {
+        if (row.file_sha256 === p_file_sha256
+          && row.snapshot_sha256 === p_snapshot_sha256
+          && row.row_count === p_row_count) {
+          return {
+            outcome: "ok", export_id: p_export_id, status: "finalized",
+            already_finalized: true, file_sha256: row.file_sha256,
+            snapshot_sha256: row.snapshot_sha256, row_count: row.row_count,
+          };
+        }
+        throw tkError("TK_CONFLICT: This export is already finalized with a different file. Re-export the period as a new batch instead; nothing was changed.");
+      }
+      if (row.status !== "pending"
+        || row.snapshot_sha256 !== p_snapshot_sha256
+        || row.row_count !== p_row_count) {
+        throw tkError("TK_CONFLICT: Export stopped: the verified file does not match the pending snapshot, so nothing was finalized.");
+      }
+      row.status = "finalized";
+      row.file_sha256 = p_file_sha256;
+      row.finalized_at = "now";
+      row.finalized_by_user_id = OWNER;
+      return {
+        outcome: "ok", export_id: p_export_id, status: "finalized",
+        already_finalized: false, file_sha256: p_file_sha256,
+        snapshot_sha256: p_snapshot_sha256, row_count: p_row_count,
       };
     },
     tk_seed_demo({ p_seed }) {
@@ -529,8 +614,19 @@ describe("timekeeper routes", () => {
     expect(exported.body.csv).toContain("PD,1.00");
     expect(exported.body.completeness).toMatchObject({ sheets: 1, entries: 1 });
     expect(client.state.tk_exports).toHaveLength(1);
-    expect(client.state.tk_exports[0].file_sha256).toHaveLength(64);
-    expect(client.state.tk_exports[0].generated_by_user_id).toBe(OWNER);
+    const record = client.state.tk_exports[0];
+    expect(record.status).toBe("finalized");
+    // file_sha256 binds the exact CSV bytes returned; the snapshot
+    // digest is a distinct field binding the snapshot JSON.
+    expect(record.file_sha256)
+      .toBe(createHash("sha256").update(exported.body.csv, "utf8").digest("hex"));
+    expect(record.snapshot_sha256).toHaveLength(64);
+    expect(record.snapshot_sha256).not.toBe(record.file_sha256);
+    expect(exported.body.fileSha256).toBe(record.file_sha256);
+    expect(exported.body.snapshotSha256).toBe(record.snapshot_sha256);
+    expect(exported.body.exportStatus).toBe("finalized");
+    expect(record.finalized_by_user_id).toBe(OWNER);
+    expect(record.generated_by_user_id).toBe(OWNER);
   });
 
   it("export never reports success on an incomplete snapshot", async () => {
@@ -548,6 +644,47 @@ describe("timekeeper routes", () => {
     expect(exported.status).toBe(500);
     expect(exported.body.success).toBeUndefined();
     expect(exported.body.error).toMatch(/incomplete/);
+    // #940: the refusal leaves an explicitly pending record with no
+    // file hash -- never a completed export.
+    expect(client.state.tk_exports).toHaveLength(1);
+    expect(client.state.tk_exports[0].status).toBe("pending");
+    expect(client.state.tk_exports[0].file_sha256).toBeNull();
+    expect(client.state.tk_exports[0].snapshot_sha256).toHaveLength(64);
+  });
+
+  it("draft rule edit recomputes splits before approve/lock/export", async () => {
+    const { jobId, workerId } = await seedJobCraftWorker();
+    const created = await json(await postTimesheet(request({
+      jobId, workDate: "2026-12-21", crewName: "Crew A",
+      entries: [{ workerId, costCode: "AREA-10", hours: 10 }],
+    })));
+    // Saved under daily cap 8: 8 ST / 2 OT.
+    expect(client.state.tk_time_entries[0]).toMatchObject({
+      st_hundredths: 800, ot_hundredths: 200,
+    });
+    // Rule edit to four_tens (daily cap 10) with only drafts: the
+    // stored split recomputes in the same operation.
+    const patched = await json(await patchJob(
+      request({ otPreset: "four_tens" }), { params: { jobId } }));
+    expect(patched.status).toBe(200);
+    expect(client.state.tk_time_entries[0]).toMatchObject({
+      st_hundredths: 1000, ot_hundredths: 0,
+    });
+    await patchTimesheet(request({ status: "approved" }),
+      { params: { timesheetId: created.body.timesheetId } });
+    await patchTimesheet(request({ status: "locked" }),
+      { params: { timesheetId: created.body.timesheetId } });
+    const exported = await json(await postExport(request({
+      jobId, format: "adp_csv", periodStart: "2026-12-21", periodEnd: "2026-12-27",
+    })));
+    expect(exported.status).toBe(200);
+    expect(exported.body.csv).toContain("REG,10.00");
+    expect(exported.body.csv).not.toContain(",OT,");
+    // Rule edits freeze once final hours exist.
+    const frozen = await json(await patchJob(
+      request({ otPreset: "turnaround_7x12" }), { params: { jobId } }));
+    expect(frozen.status).toBe(409);
+    expect(frozen.body.error).toMatch(/cannot change after/);
   });
 
   it("roster CSV import works and duplicate payroll ID is refused", async () => {

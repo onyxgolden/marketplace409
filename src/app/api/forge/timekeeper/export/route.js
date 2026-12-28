@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { NextResponse } from "next/server";
 import { createAuthenticatedForgeApplication } from "@/lib/supabase/createAuthenticatedForgeApplication";
 import {
@@ -7,12 +8,19 @@ import { callTkRpc, newId } from "../timekeeperRouteShared";
 
 // ADP-shaped payroll CSV (REG/OT/DT/PD earning codes) or client T&M
 // hours CSV for a period. Only approved/locked crew sheets export --
-// draft hours never reach payroll. The read + batch record is one
-// transactional snapshot RPC with deterministic ordering and verified
-// completeness counts (#919); this route re-verifies every entry's
-// worker/craft reference and the CSV row count against the database
-// count before reporting success, so a partial export can never be
-// labeled successful. Re-exporting a period is a new batch.
+// draft hours never reach payroll. Two-phase export (#940): phase 1
+// (tk_begin_export_snapshot) is one transactional snapshot read with
+// deterministic ordering and verified completeness counts that
+// records a PENDING export whose snapshot_sha256 binds the snapshot
+// JSON only -- file_sha256 stays null. This route re-verifies every
+// entry's worker/craft reference and the CSV row count, formats the
+// CSV, hashes the exact CSV bytes, and only then phase 2
+// (tk_finalize_export) binds file_sha256 to those bytes and marks
+// the export finalized. A refusal at any verification step leaves a
+// pending row, never a completed export, and no CSV is returned.
+// Until the #940 migration is applied the new RPC names fail closed
+// with the plain-words 503 and record nothing. Re-exporting a
+// period is a new batch.
 export async function POST(request) {
   try {
     const authenticated = await createAuthenticatedForgeApplication();
@@ -32,7 +40,7 @@ export async function POST(request) {
 
     const exportId = newId("tk_export");
     const { data, response } = await callTkRpc(
-      authenticated.supabaseClient, "tk_export_snapshot",
+      authenticated.supabaseClient, "tk_begin_export_snapshot",
       {
         p_owner_id: ownerId,
         p_export: {
@@ -54,12 +62,13 @@ export async function POST(request) {
       && new Set(entries.map((entry) => entry.craft_id)).size === counts.referenced_crafts
       && entries.every((entry) => workerIds.has(entry.worker_id)
         && craftById.has(entry.craft_id) && sheetIds.has(entry.timesheet_id));
-    if (!complete) {
+    if (!complete || data.status !== "pending" || !data.snapshot_sha256) {
       console.error("Timekeeper export completeness check failed", {
         counts, entries: entries.length, timesheets: timesheets.length,
+        status: data.status,
       });
       return NextResponse.json({
-        error: "Export stopped: the payroll data read back incomplete, so nothing was exported. Try again.",
+        error: "Export stopped: the payroll data read back incomplete, so nothing was exported. No completed export was recorded. Try again.",
       }, { status: 500 });
     }
 
@@ -85,12 +94,28 @@ export async function POST(request) {
         csvRows: rows.length - 1, databaseRows: data.row_count,
       });
       return NextResponse.json({
-        error: "Export stopped: the export rows did not reconcile with the database count, so nothing was exported. Try again.",
+        error: "Export stopped: the export rows did not reconcile with the database count, so nothing was exported. No completed export was recorded. Try again.",
       }, { status: 500 });
     }
     const csv = toCsv(rows);
+    // Phase 2: bind file_sha256 to the exact CSV bytes being
+    // returned. Success is reported only after finalization
+    // commits; a finalize refusal leaves the export pending.
+    const fileSha256 = createHash("sha256").update(csv, "utf8").digest("hex");
+    const finalized = await callTkRpc(
+      authenticated.supabaseClient, "tk_finalize_export",
+      {
+        p_owner_id: ownerId,
+        p_export_id: data.export_id,
+        p_file_sha256: fileSha256,
+        p_row_count: data.row_count,
+        p_snapshot_sha256: data.snapshot_sha256,
+      });
+    if (finalized.response) return finalized.response;
     return NextResponse.json({
       success: true, exportId: data.export_id, format,
+      exportStatus: "finalized",
+      fileSha256, snapshotSha256: data.snapshot_sha256,
       filename: `timekeeper-${format === "adp_csv" ? "adp" : "client-hours"}-${periodStart}-to-${periodEnd}.csv`,
       csv, rowCount: data.row_count,
       completeness: counts,

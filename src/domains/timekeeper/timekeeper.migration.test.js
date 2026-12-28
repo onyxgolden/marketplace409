@@ -1,6 +1,9 @@
 // Timekeeper migration proof against real PostgreSQL (PGlite).
 // Applies the SHIPPED migration SQL from disk, slice 1 then the #919
-// payroll-integrity fix-forward: authenticated is select-only (direct
+// payroll-integrity fix-forward and the #940 stale-split/export
+// fix-forward (rule edits recompute drafts under a job-rules fence,
+// approve/lock recompute, export is pending until the CSV file hash
+// finalizes it): authenticated is select-only (direct
 // REST/SQL bypass of locked sheets, status reset, parent cascade all
 // refused), writes go through RPCs that lock the workweek + sheet,
 // recompute ST/OT/DT in-transaction, roll back whole on failure, and
@@ -18,6 +21,7 @@ const OWNER = "11111111-1111-4111-8111-111111111111";
 const OTHER = "22222222-2222-4222-8222-222222222222";
 const SLICE1 = "20261227010000_forge_timekeeper_slice1.sql";
 const FIX919 = "20261228120000_forge_timekeeper_payroll_integrity.sql";
+const FIX940 = "20261228212000_forge_timekeeper_stale_split_export_fix940.sql";
 
 const PREREQ_SQL = `
   create role anon nologin;
@@ -64,6 +68,15 @@ beforeEach(async () => {
             12, 800, 400, 0);
   `);
   await db.exec(migrationSql(FIX919));
+  // Export recorded BEFORE the #940 migration: must come out legacy,
+  // its hash neither relabeled as snapshot nor as file.
+  await db.exec(`
+    insert into tk_exports
+      (owner_id, id, job_id, format, period_start, period_end, row_count, file_sha256)
+    values ('${OWNER}', 'exp-legacy', 'job1', 'adp_csv',
+            '2026-12-21', '2026-12-27', 3, '${"f".repeat(64)}');
+  `);
+  await db.exec(migrationSql(FIX940));
 }, 60000);
 afterEach(async () => {
   await db.close();
@@ -94,7 +107,7 @@ async function splits() {
   return rows;
 }
 
-describe("timekeeper migration (slice 1 + #919 fix)", () => {
+describe("timekeeper migration (slice 1 + #919 + #940 fixes)", () => {
   it60("fix migration backfills entry job_id from the sheet", async () => {
     const { rows } = await db.query("select job_id from tk_time_entries where id = 'e1'");
     expect(rows[0].job_id).toBe("job1");
@@ -292,32 +305,146 @@ describe("timekeeper migration (slice 1 + #919 fix)", () => {
       .toEqual([4000, 3200, 1200]);
   });
 
-  it60("export snapshot is complete, ordered, counted and batch-recorded", async () => {
+  it60("export is pending until the verified CSV hash finalizes it", async () => {
     for (const day of [22, 23, 24, 25, 26, 27]) await createSheet(day);
-    await expect(rpc(`select tk_export_snapshot('${OWNER}',
+    await expect(rpc(`select tk_begin_export_snapshot('${OWNER}',
       '{"id":"exp0","job_id":"job1","format":"adp_csv","period_start":"2026-12-21","period_end":"2026-12-27"}') as r`))
       .rejects.toThrow(/nothing to export/);
     for (const sheetId of ["ts1", "ts22", "ts23", "ts24", "ts25", "ts26", "ts27"]) {
       await transition(sheetId, "approved");
       await transition(sheetId, "locked");
     }
-    const snapshot = await rpc(`select tk_export_snapshot('${OWNER}',
+    const snapshot = await rpc(`select tk_begin_export_snapshot('${OWNER}',
       '{"id":"exp1","job_id":"job1","format":"adp_csv","period_start":"2026-12-21","period_end":"2026-12-27","actor_name":"Demo Timekeeper"}') as r`);
     expect(snapshot.counts).toEqual({
       sheets: 7, entries: 7, referenced_workers: 1, referenced_crafts: 1,
       row_count: 13,
     });
     expect(snapshot.row_count).toBe(13);
-    expect(snapshot.file_sha256).toHaveLength(64);
+    // #940: snapshot digest binds the snapshot JSON; no file exists
+    // yet, so the record is explicitly pending with file hash null.
+    expect(snapshot.status).toBe("pending");
+    expect(snapshot.snapshot_sha256).toHaveLength(64);
+    expect(snapshot.file_sha256).toBeNull();
     expect(snapshot.entries.map((entry) => entry.work_date))
       .toEqual([...snapshot.entries.map((entry) => entry.work_date)].sort());
-    const { rows } = await db.query(
-      "select row_count, generated_by_user_id from tk_exports where id = 'exp1'");
-    expect(rows[0].row_count).toBe(13);
-    expect(rows[0].generated_by_user_id).toBe(OWNER);
-    const client = await rpc(`select tk_export_snapshot('${OWNER}',
+    let rows = (await db.query(
+      `select row_count, generated_by_user_id, status, file_sha256,
+              snapshot_sha256, finalized_at
+         from tk_exports where id = 'exp1'`)).rows;
+    expect(rows[0]).toMatchObject({
+      row_count: 13, generated_by_user_id: OWNER, status: "pending",
+      file_sha256: null, snapshot_sha256: snapshot.snapshot_sha256,
+      finalized_at: null,
+    });
+    const fileHash = "a".repeat(64);
+    const finalize = (file, rowCount, snap) => rpc(
+      `select tk_finalize_export('${OWNER}', 'exp1', '${file}', ${rowCount}, '${snap}') as r`);
+    // Wrong row count or wrong snapshot: refused, still pending.
+    await expect(finalize(fileHash, 12, snapshot.snapshot_sha256))
+      .rejects.toThrow(/TK_CONFLICT: Export stopped/);
+    await expect(finalize(fileHash, 13, "b".repeat(64)))
+      .rejects.toThrow(/TK_CONFLICT: Export stopped/);
+    await expect(finalize("not-a-hash", 13, snapshot.snapshot_sha256))
+      .rejects.toThrow(/TK_INVALID/);
+    rows = (await db.query(
+      "select status, file_sha256 from tk_exports where id = 'exp1'")).rows;
+    expect(rows[0]).toEqual({ status: "pending", file_sha256: null });
+    // Verified finalization binds the CSV file hash, distinct field.
+    const done = await finalize(fileHash, 13, snapshot.snapshot_sha256);
+    expect(done).toMatchObject({
+      status: "finalized", already_finalized: false, file_sha256: fileHash,
+    });
+    rows = (await db.query(
+      `select status, file_sha256, finalized_at, finalized_by_user_id
+         from tk_exports where id = 'exp1'`)).rows;
+    expect(rows[0].status).toBe("finalized");
+    expect(rows[0].file_sha256).toBe(fileHash);
+    expect(rows[0].finalized_at).not.toBeNull();
+    expect(rows[0].finalized_by_user_id).toBe(OWNER);
+    // Idempotent for the same file; a different file never overwrites.
+    const again = await finalize(fileHash, 13, snapshot.snapshot_sha256);
+    expect(again.already_finalized).toBe(true);
+    await expect(finalize("c".repeat(64), 13, snapshot.snapshot_sha256))
+      .rejects.toThrow(/TK_CONFLICT: This export is already finalized/);
+    // The pre-#940 snapshot RPC is closed to authenticated callers.
+    await expect(rpc(`select tk_export_snapshot('${OWNER}',
+      '{"id":"exp-old","job_id":"job1","format":"adp_csv","period_start":"2026-12-21","period_end":"2026-12-27"}') as r`))
+      .rejects.toThrow(/permission denied/);
+    // Pre-#940 export rows are legacy, hash not relabeled.
+    rows = (await db.query(
+      "select status, snapshot_sha256 from tk_exports where id = 'exp-legacy'")).rows;
+    expect(rows[0]).toEqual({ status: "legacy", snapshot_sha256: null });
+    const client = await rpc(`select tk_begin_export_snapshot('${OWNER}',
       '{"id":"exp2","job_id":"job1","format":"client_hours_csv","period_start":"2026-12-21","period_end":"2026-12-27"}') as r`);
     expect(client.row_count).toBe(1);
+    expect(client.status).toBe("pending");
+  });
+
+  it60("draft rule edit recomputes splits; approve/lock/export use new rules", async () => {
+    // Verdict example: draft 10-hour day under daily ST cap 8 = 8/2.
+    await createSheet(22, 10);
+    let rows = await splits();
+    expect(rows.find((row) => row.id === "e22"))
+      .toMatchObject({ st_hundredths: 800, ot_hundredths: 200 });
+    const updated = await rpc(`select tk_update_job('${OWNER}', 'job1',
+      '{"name":"Demo Turnaround","ot_preset":"four_tens","daily_st_cap":10,"daily_dt_after":12,"weekly_st_cap":40,"seventh_day_dt":false,"per_diem_rule":"worked_day","per_diem_rate_cents":0,"workweek_start":"2026-12-21"}') as r`);
+    expect(updated.recomputed_worker_weeks).toBe(1);
+    rows = await splits();
+    // Same transaction: 10 ST / 0 OT now, before any approval.
+    expect(rows.find((row) => row.id === "e22"))
+      .toMatchObject({ st_hundredths: 1000, ot_hundredths: 0, dt_hundredths: 0 });
+    expect(rows.find((row) => row.id === "e1"))
+      .toMatchObject({ st_hundredths: 1000, ot_hundredths: 200 });
+    await transition("ts22", "approved");
+    await transition("ts22", "locked");
+    const snapshot = await rpc(`select tk_begin_export_snapshot('${OWNER}',
+      '{"id":"exp-rule","job_id":"job1","format":"adp_csv","period_start":"2026-12-21","period_end":"2026-12-27"}') as r`);
+    expect(snapshot.entries).toHaveLength(1);
+    expect(snapshot.entries[0]).toMatchObject({
+      st_hundredths: 1000, ot_hundredths: 0,
+    });
+  });
+
+  it60("workweek anchor edit recomputes every affected draft week", async () => {
+    for (const day of [22, 23, 24, 25, 26, 27]) await createSheet(day);
+    let rows = await splits();
+    const sum = (key) => rows.reduce((total, row) => total + row[key], 0);
+    expect([sum("st_hundredths"), sum("ot_hundredths"), sum("dt_hundredths")])
+      .toEqual([4000, 3200, 1200]);
+    // Anchor Mon Dec 21 -> Tue Dec 22: day 21 becomes the 7th day
+    // of the Dec 15 week (all DT), days 22-27 a six-day week
+    // (weekly cap binds day 27, no DT). Stale splits would keep
+    // day 21 at 8/4 and day 27 all-DT; totals coincide, the
+    // per-day distribution is the proof.
+    const updated = await rpc(`select tk_update_job('${OWNER}', 'job1',
+      '{"name":"Demo Turnaround","ot_preset":"turnaround_7x12","daily_st_cap":8,"daily_dt_after":12,"weekly_st_cap":40,"seventh_day_dt":true,"per_diem_rule":"worked_day","per_diem_rate_cents":0,"workweek_start":"2026-12-22"}') as r`);
+    expect(updated.recomputed_worker_weeks).toBe(2);
+    rows = await splits();
+    expect(rows.find((row) => row.id === "e1"))
+      .toMatchObject({ st_hundredths: 0, ot_hundredths: 0, dt_hundredths: 1200 });
+    expect(rows.find((row) => row.id === "e27"))
+      .toMatchObject({ st_hundredths: 0, ot_hundredths: 1200, dt_hundredths: 0 });
+    await transition("ts27", "approved");
+    await transition("ts27", "locked");
+    rows = await splits();
+    expect(rows.find((row) => row.id === "e27"))
+      .toMatchObject({ st_hundredths: 0, ot_hundredths: 1200, dt_hundredths: 0 });
+  });
+
+  it60("approve recomputes a stale stored split before stamping", async () => {
+    // Simulate a split saved under older rules / predating #940:
+    // 12-hour day stored as 10 ST / 2 OT while the cap is 8.
+    await db.exec(
+      "update tk_time_entries set st_hundredths = 1000, ot_hundredths = 200 where id = 'e1'");
+    await transition("ts1", "approved");
+    expect((await splits())[0])
+      .toMatchObject({ st_hundredths: 800, ot_hundredths: 400, dt_hundredths: 0 });
+    await db.exec(
+      "update tk_time_entries set st_hundredths = 1000, ot_hundredths = 200 where id = 'e1'");
+    await transition("ts1", "locked");
+    expect((await splits())[0])
+      .toMatchObject({ st_hundredths: 800, ot_hundredths: 400, dt_hundredths: 0 });
   });
 
   it60("rule-bearing edits freeze once approved/locked hours exist", async () => {
@@ -361,6 +488,53 @@ describe("timekeeper migration (slice 1 + #919 fix)", () => {
     await expect(asRole("authenticated", OTHER,
       `select tk_transition_timesheet('${OWNER}', 'ts1', 'approved', 'X')`))
       .rejects.toThrow(/TK_FORBIDDEN/);
+  });
+});
+
+describe("negative control: #919 alone kept stale splits + pre-verified export", () => {
+  it60("rule edit -> approve -> export ships stale 8/2 and a committed record", async () => {
+    const bare = new PGlite();
+    try {
+      await bare.exec(PREREQ_SQL);
+      await bare.exec(migrationSql(SLICE1));
+      await bare.exec(`
+        insert into tk_jobs (owner_id, id, name, workweek_start)
+          values ('${OWNER}', 'job1', 'Demo Turnaround', '2026-12-21');
+        insert into tk_crafts (owner_id, id, job_id, code, name, rate_cents)
+          values ('${OWNER}', 'craft1', 'job1', 'PF', 'Pipefitter', 4800);
+        insert into tk_workers
+          (owner_id, id, job_id, craft_id, full_name, payroll_employee_id)
+          values ('${OWNER}', 'w1', 'job1', 'craft1', 'Demo Worker 01', 'DEMO-0001');
+      `);
+      await bare.exec(migrationSql(FIX919));
+      await bare.exec(
+        `select set_config('app.test_uid', '${OWNER}', false); set role authenticated;`);
+      const bareRpc = async (sql) => (await bare.query(sql)).rows[0].r;
+      await bareRpc(`select tk_create_timesheet('${OWNER}',
+        '{"id":"ts1","job_id":"job1","work_date":"2026-12-21","crew_name":"Demo Crew A"}',
+        '[{"id":"e1","worker_id":"w1","craft_id":"craft1","cost_code":"AREA-10","hours":10}]') as r`);
+      await bareRpc(`select tk_update_job('${OWNER}', 'job1',
+        '{"name":"Demo Turnaround","ot_preset":"four_tens","daily_st_cap":10,"daily_dt_after":12,"weekly_st_cap":40,"seventh_day_dt":false,"per_diem_rule":"worked_day","per_diem_rate_cents":0,"workweek_start":"2026-12-21"}') as r`);
+      await bareRpc(`select tk_transition_timesheet('${OWNER}', 'ts1', 'approved', 'Demo Foreman') as r`);
+      await bareRpc(`select tk_transition_timesheet('${OWNER}', 'ts1', 'locked', 'Demo Timekeeper') as r`);
+      const snapshot = await bareRpc(`select tk_export_snapshot('${OWNER}',
+        '{"id":"exp1","job_id":"job1","format":"adp_csv","period_start":"2026-12-21","period_end":"2026-12-27"}') as r`);
+      await bare.exec("reset role;");
+      // The defect: cap is 10 but the locked/exported split is the
+      // stale 8 ST / 2 OT, and the export record already committed
+      // with file_sha256 holding the snapshot hash -- before any
+      // route CSV verification could refuse it.
+      expect(snapshot.entries[0]).toMatchObject({
+        st_hundredths: 800, ot_hundredths: 200,
+      });
+      const { rows } = await bare.query(
+        "select file_sha256 from tk_exports where id = 'exp1'");
+      expect(rows).toHaveLength(1);
+      expect(rows[0].file_sha256).toBe(snapshot.file_sha256);
+      expect(rows[0].file_sha256).toHaveLength(64);
+    } finally {
+      await bare.close();
+    }
   });
 });
 
