@@ -1,10 +1,11 @@
 // Slice 2 email dispatch + payment_failed trigger, against an
 // in-memory table double that honors eq filters and the atomic
-// queue/outbox/claim RPC contracts (20261228110000 create-or-repair
-// by exact owner + dedupe_key; 20261228211000 exact-event intent +
-// delivery claim; the SQL itself is proven in
-// notifications.migration.test.js). Provider is a double -- no test
-// sends to a real person.
+// queue/outbox/claim/handoff RPC contracts (20261228110000
+// create-or-repair by exact owner + dedupe_key; 20261228211000
+// exact-event intent + delivery claim; 20261228242000 durable
+// fenced handoff -> 'unknown', never auto-resent; the SQL itself is
+// proven in notifications.migration.test.js). Provider is a double
+// -- no test sends to a real person.
 import { describe, expect, it, vi } from "vitest";
 import {
   attemptEmailDelivery,
@@ -83,6 +84,10 @@ function makeDb(seed = {}) {
         const reason = row.channel !== "email" ? "not_email"
           : row.status === "delivered" ? "already_delivered"
           : row.status === "suppressed" ? "suppressed"
+          : row.status === "unknown"
+          && (!row.claim_expires_at
+            || new Date(row.claim_expires_at).getTime() <= Date.now())
+          ? "outcome_unknown"
           : (row.attempts || 0) >= 3 ? "capped" : "claim_held";
         return { data: { claimed: false, reason, delivery: { ...row } }, error: null };
       }
@@ -90,6 +95,37 @@ function makeDb(seed = {}) {
       row.claim_expires_at = new Date(
         Date.now() + params.p_ttl_seconds * 1000).toISOString();
       return { data: { claimed: true, reason: null, delivery: { ...row } }, error: null };
+    }
+    if (name === "begin_notification_email_handoff") {
+      // Atomic conditional update, mirroring the SQL: token match +
+      // unexpired lease at this instant, attempt counted, 'unknown'
+      // persisted, one handoff per claim token.
+      const row = state.notification_deliveries.find((entry) =>
+        entry.owner_id === params.p_owner_id && entry.id === params.p_delivery_id);
+      if (!row) return { data: { begun: false, reason: "not_found", delivery: null }, error: null };
+      const begun = row.channel === "email"
+        && ["queued", "failed"].includes(row.status)
+        && (row.attempts || 0) < 3
+        && row.claim_token === params.p_claim_token
+        && row.claim_expires_at
+        && new Date(row.claim_expires_at).getTime() > Date.now()
+        && row.provider_handoff_token !== params.p_claim_token;
+      if (!begun) {
+        const reason = row.status === "unknown" ? "outcome_unknown"
+          : row.status === "delivered" ? "already_delivered"
+          : row.status === "suppressed" ? "suppressed"
+          : (row.attempts || 0) >= 3 ? "capped" : "claim_lost";
+        return { data: { begun: false, reason, delivery: { ...row } }, error: null };
+      }
+      row.status = "unknown";
+      row.attempts = (row.attempts || 0) + 1;
+      row.attempted_at = new Date().toISOString();
+      row.provider_handoff_at = row.attempted_at;
+      row.provider_handoff_token = params.p_claim_token;
+      row.claim_expires_at = new Date(
+        Date.now() + params.p_ttl_seconds * 1000).toISOString();
+      row.detail = "Handed to the email provider; the outcome is not confirmed yet.";
+      return { data: { begun: true, reason: null, delivery: { ...row } }, error: null };
     }
     if (name === "record_payment_failed_notification_intent") {
       let row = state.payment_failed_notification_outbox.find((entry) =>
@@ -223,27 +259,49 @@ describe("attemptEmailDelivery", () => {
     expect(state.notification_deliveries[0].detail).toContain("Nothing was sent");
   });
 
-  it("provider failure logs failed with detail and counts the attempt", async () => {
+  it("provider error after handoff stays unknown (acceptance not disproved), attempt counted at handoff, never auto-resent (#958)", async () => {
     const { db, state } = makeDb({ notification_deliveries: [emailRow()] });
-    const send = vi.fn(async () => { throw new Error("Resend rejected email delivery (422)."); });
+    let atProviderCall = null;
+    const send = vi.fn(async () => {
+      // The durable handoff must already be persisted BEFORE the
+      // provider is invoked.
+      atProviderCall = { ...state.notification_deliveries[0] };
+      throw new Error("Resend rejected email delivery (422).");
+    });
     const outcome = await attemptEmailDelivery(db, {
       ownerId: OWNER, notification, subscriber,
       delivery: emailRow(), provider: { send }, sender: SENDER,
     });
-    expect(outcome.status).toBe("failed");
-    expect(state.notification_deliveries[0]).toMatchObject({ status: "failed", attempts: 1 });
-    expect(state.notification_deliveries[0].detail).toContain("422");
-  });
-
-  it("retry bound: the third failure caps the row and a fourth attempt never sends", async () => {
-    const { db, state } = makeDb({
-      notification_deliveries: [emailRow({ status: "failed", attempts: 2 })],
+    expect(atProviderCall).toMatchObject({ status: "unknown", attempts: 1 });
+    expect(atProviderCall.provider_handoff_at).toBeTruthy();
+    expect(outcome.status).toBe("unknown");
+    expect(state.notification_deliveries[0]).toMatchObject({
+      status: "unknown", attempts: 1, claim_token: null, claim_expires_at: null,
     });
-    const send = vi.fn(async () => { throw new Error("Resend rejected email delivery (500)."); });
-    const third = await attemptEmailDelivery(db, {
+    expect(state.notification_deliveries[0].detail).toContain("422");
+    expect(state.notification_deliveries[0].detail).toContain("not be sent again automatically");
+
+    // Expiry/reclaim must not repeat the handoff.
+    const again = await attemptEmailDelivery(db, {
       ownerId: OWNER, notification, subscriber,
       delivery: { ...state.notification_deliveries[0] },
       provider: { send }, sender: SENDER,
+    });
+    expect(again).toMatchObject({ status: "skipped", reason: "outcome_unknown", attempts: 1 });
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it("retry bound: known pre-handoff failures cap at 3 and a fourth attempt never sends", async () => {
+    const { db, state } = makeDb({
+      notification_deliveries: [emailRow({ status: "failed", attempts: 2 })],
+    });
+    const send = vi.fn(async () => ({ messageId: "msg_x" }));
+    // No sender is a KNOWN not-sent failure: counted, retryable
+    // until the cap, provider never called.
+    const third = await attemptEmailDelivery(db, {
+      ownerId: OWNER, notification, subscriber,
+      delivery: { ...state.notification_deliveries[0] },
+      provider: { send }, sender: null,
     });
     expect(third).toMatchObject({ status: "failed", attempts: 3 });
     expect(third.detail).toContain("Retry limit reached (3 attempts)");
@@ -254,6 +312,26 @@ describe("attemptEmailDelivery", () => {
       provider: { send }, sender: SENDER,
     });
     expect(fourth).toMatchObject({ status: "failed", capped: true, attempts: 3 });
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("handoff at the cap edge: attempt 3 handed off once, unknown, never repeated (#958)", async () => {
+    const { db, state } = makeDb({
+      notification_deliveries: [emailRow({ status: "failed", attempts: 2 })],
+    });
+    const send = vi.fn(async () => { throw new Error("connection reset"); });
+    const third = await attemptEmailDelivery(db, {
+      ownerId: OWNER, notification, subscriber,
+      delivery: { ...state.notification_deliveries[0] },
+      provider: { send }, sender: SENDER,
+    });
+    expect(third).toMatchObject({ status: "unknown", attempts: 3 });
+    const fourth = await attemptEmailDelivery(db, {
+      ownerId: OWNER, notification, subscriber,
+      delivery: { ...state.notification_deliveries[0] },
+      provider: { send }, sender: SENDER,
+    });
+    expect(fourth).toMatchObject({ status: "skipped", reason: "outcome_unknown", attempts: 3 });
     expect(send).toHaveBeenCalledTimes(1);
   });
 
@@ -332,9 +410,68 @@ describe("attemptEmailDelivery", () => {
       ownerId: OWNER, notification, subscriber,
       delivery: emailRow(), provider: { send }, sender: SENDER,
     })).rejects.toMatchObject({ code: "claim_lost" });
-    // The new holder's claim is untouched; no outcome was recorded.
+    // The new holder's claim is untouched and no delivered outcome
+    // was recorded -- but the handoff was already durable: counted
+    // attempt, 'unknown', so expiry/reclaim can never resend it
+    // even though the provider accepted and the write was lost.
     expect(state.notification_deliveries[0]).toMatchObject({
-      status: "queued", attempts: 0, claim_token: "new-holder",
+      status: "unknown", attempts: 1, claim_token: "new-holder",
+    });
+    state.notification_deliveries[0].claim_expires_at =
+      new Date(Date.now() - 1000).toISOString();
+    const reclaim = await attemptEmailDelivery(db, {
+      ownerId: OWNER, notification, subscriber,
+      delivery: { ...state.notification_deliveries[0] },
+      provider: { send }, sender: SENDER,
+    });
+    expect(reclaim).toMatchObject({ status: "skipped", reason: "outcome_unknown" });
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it("stale owner before handoff: lease lapsed during reads, provider never called (#958)", async () => {
+    const { db, state } = makeDb({ notification_deliveries: [emailRow()] });
+    const send = vi.fn(async () => ({ messageId: "msg_x" }));
+    // Expire the claim between claim and handoff (slow sender read /
+    // resumed worker): the last-moment handoff check must refuse.
+    const staleDb = {
+      from: db.from,
+      rpc: async (name, params) => {
+        if (name === "begin_notification_email_handoff") {
+          state.notification_deliveries[0].claim_expires_at =
+            new Date(Date.now() - 1000).toISOString();
+        }
+        return db.rpc(name, params);
+      },
+    };
+    const outcome = await attemptEmailDelivery(staleDb, {
+      ownerId: OWNER, notification, subscriber,
+      delivery: emailRow(), provider: { send }, sender: SENDER,
+    });
+    expect(outcome).toMatchObject({ status: "skipped", reason: "claim_lost", attempts: 0 });
+    expect(send).not.toHaveBeenCalled();
+    expect(state.notification_deliveries[0]).toMatchObject({
+      status: "queued", attempts: 0,
+    });
+    expect(state.notification_deliveries[0].provider_handoff_at).toBeFalsy();
+  });
+
+  it("pre-handoff-migration (handoff RPC missing) fails closed: claim released, provider never called (#958)", async () => {
+    const { db, state } = makeDb({ notification_deliveries: [emailRow()] });
+    const noHandoffDb = {
+      from: db.from,
+      rpc: async (name, params) => (name === "begin_notification_email_handoff"
+        ? { data: null, error: { code: "PGRST202" } }
+        : db.rpc(name, params)),
+    };
+    const send = vi.fn(async () => ({ messageId: "msg_x" }));
+    const outcome = await attemptEmailDelivery(noHandoffDb, {
+      ownerId: OWNER, notification, subscriber,
+      delivery: emailRow(), provider: { send }, sender: SENDER,
+    });
+    expect(outcome).toMatchObject({ status: "skipped", reason: "not_applied", attempts: 0 });
+    expect(send).not.toHaveBeenCalled();
+    expect(state.notification_deliveries[0]).toMatchObject({
+      status: "queued", attempts: 0, claim_token: null, claim_expires_at: null,
     });
   });
 

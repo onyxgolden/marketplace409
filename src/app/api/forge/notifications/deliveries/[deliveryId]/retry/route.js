@@ -53,6 +53,12 @@ export async function POST(request, { params }) {
         { status: 409 },
       );
     }
+    if (delivery.status === "unknown") {
+      return NextResponse.json(
+        { error: "This email was already handed to the provider and its outcome is not confirmed. It will not be sent again -- check with the provider, then resolve it as delivered or confirmed not sent." },
+        { status: 409 },
+      );
+    }
     if (!canRetryDelivery(delivery)) {
       return NextResponse.json(
         { error: `Retry limit reached (${MAX_EMAIL_ATTEMPTS} attempts). This email will not be retried again.` },

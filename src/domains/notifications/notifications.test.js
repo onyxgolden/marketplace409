@@ -260,6 +260,8 @@ describe("slice 2 email domain", () => {
     expect(canRetryDelivery({ channel: "email", status: "failed", attempts: 2 })).toBe(true);
     expect(canRetryDelivery({ channel: "email", status: "failed", attempts: 3 })).toBe(false);
     expect(canRetryDelivery({ channel: "email", status: "delivered", attempts: 1 })).toBe(false);
+    // Handed off, outcome unconfirmed (#958): never retryable.
+    expect(canRetryDelivery({ channel: "email", status: "unknown", attempts: 1 })).toBe(false);
     expect(canRetryDelivery({ channel: "sms", status: "failed", attempts: 0 })).toBe(false);
     expect(canRetryDelivery(null)).toBe(false);
   });

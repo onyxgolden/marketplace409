@@ -92,6 +92,14 @@ function outboxMigrationSql() {
   );
 }
 
+function handoffFairnessMigrationSql() {
+  return readFileSync(
+    join(HERE, "..", "..", "..", "supabase", "migrations",
+      "20261228242000_forge_notifications_handoff_fairness_fix958.sql"),
+    "utf8",
+  );
+}
+
 let db;
 beforeEach(async () => {
   db = new PGlite();
@@ -100,6 +108,7 @@ beforeEach(async () => {
   await db.exec(slice2MigrationSql());
   await db.exec(atomicMigrationSql());
   await db.exec(outboxMigrationSql());
+  await db.exec(handoffFairnessMigrationSql());
 }, 60000);
 afterEach(async () => {
   await db.close();
@@ -744,5 +753,271 @@ describe("payment_failed outbox + delivery claim (#939 fix-forward)", () => {
     expect(after.rows[0].result.map((row) => row.dedupe_key))
       .toEqual(["payment_failed:evt_1:sub_a"]);
     expect(after.rows[0].result[0].email_queued_unattempted).toBe(true);
+  });
+});
+
+describe("durable handoff + intent fairness (#958 fix-forward)", () => {
+  async function asService(sql) {
+    await db.exec("set role service_role;");
+    try {
+      return await db.query(sql);
+    } finally {
+      await db.exec("reset role;");
+    }
+  }
+  const seedOwnerSubscriber = async () => {
+    await asUser(OWNER_A, insertSubscriber(OWNER_A, "sub_a", "Jason", "owner"));
+  };
+  const queueSql = (owner, subscriberId, dedupeKey) =>
+    `select queue_payment_failed_notification(
+       '${owner}', '${subscriberId}', '${dedupeKey}',
+       'Payment failed: $1600.00', 'A $1600.00 payment failed.',
+       '/forge/rental', '2026-12-28T16:00:00Z'::timestamptz) as result`;
+  const intentSql = (owner, eventId) =>
+    `select record_payment_failed_notification_intent(
+       '${owner}', '${eventId}', 160000, 'card_declined',
+       'Payment failed: $1600.00', 'A $1600.00 payment failed.',
+       '/forge/rental') as result`;
+
+  it60("handoff counts the attempt and persists unknown before the provider call; expiry never reclaims it", async () => {
+    await seedOwnerSubscriber();
+    const queued = await asService(queueSql(OWNER_A, "sub_a", "payment_failed:evt_1:sub_a"));
+    const email = queued.rows[0].result.deliveries.find((row) => row.channel === "email");
+    const claimSql = (token) =>
+      `select claim_notification_email_delivery(
+         '${OWNER_A}', '${email.id}', '${token}', 600) as result`;
+    const handoffSql = (token) =>
+      `select begin_notification_email_handoff(
+         '${OWNER_A}', '${email.id}', '${token}', 600) as result`;
+
+    // No claim yet: a handoff without the fenced token is refused.
+    expect((await asService(handoffSql("token-1"))).rows[0].result)
+      .toMatchObject({ begun: false, reason: "claim_lost" });
+
+    expect((await asService(claimSql("token-1"))).rows[0].result.claimed).toBe(true);
+    // Wrong token (stale/other owner) cannot hand off.
+    expect((await asService(handoffSql("token-2"))).rows[0].result)
+      .toMatchObject({ begun: false, reason: "claim_lost" });
+
+    const begun = await asService(handoffSql("token-1"));
+    expect(begun.rows[0].result.begun).toBe(true);
+    expect(begun.rows[0].result.delivery).toMatchObject({
+      status: "unknown", attempts: 1, provider_handoff_token: "token-1",
+    });
+    expect(begun.rows[0].result.delivery.provider_handoff_at).toBeTruthy();
+
+    // One handoff per claim: a repeat under the same token cannot
+    // double-count the attempt.
+    expect((await asService(handoffSql("token-1"))).rows[0].result)
+      .toMatchObject({ begun: false, reason: "outcome_unknown" });
+
+    // Crash/lost outcome write + lease expiry: reclaim is refused,
+    // the provider handoff is never repeated automatically.
+    await db.query(
+      `update notification_deliveries
+       set claim_expires_at = now() - interval '1 minute' where id = '${email.id}'`);
+    expect((await asService(claimSql("token-3"))).rows[0].result)
+      .toMatchObject({ claimed: false, reason: "outcome_unknown" });
+    const { rows } = await asUser(OWNER_A,
+      `select status, attempts from notification_deliveries where id = '${email.id}'`);
+    expect(rows).toEqual([{ status: "unknown", attempts: 1 }]);
+  });
+
+  it60("stale owner before handoff: expired lease at the last moment refuses, attempt untouched", async () => {
+    await seedOwnerSubscriber();
+    const queued = await asService(queueSql(OWNER_A, "sub_a", "payment_failed:evt_1:sub_a"));
+    const email = queued.rows[0].result.deliveries.find((row) => row.channel === "email");
+    await asService(
+      `select claim_notification_email_delivery(
+         '${OWNER_A}', '${email.id}', 'token-1', 600) as result`);
+    // Worker resumes after its lease lapsed (reads took too long).
+    await db.query(
+      `update notification_deliveries
+       set claim_expires_at = now() - interval '1 second' where id = '${email.id}'`);
+    const refused = await asService(
+      `select begin_notification_email_handoff(
+         '${OWNER_A}', '${email.id}', 'token-1', 600) as result`);
+    expect(refused.rows[0].result).toMatchObject({ begun: false, reason: "claim_lost" });
+    const { rows } = await asUser(OWNER_A,
+      `select status, attempts, provider_handoff_at
+       from notification_deliveries where id = '${email.id}'`);
+    expect(rows).toEqual([{ status: "queued", attempts: 0, provider_handoff_at: null }]);
+  });
+
+  it60("unknown shape is enforced and manual resolution settles without resending", async () => {
+    await seedOwnerSubscriber();
+    const queued = await asService(queueSql(OWNER_A, "sub_a", "payment_failed:evt_1:sub_a"));
+    const email = queued.rows[0].result.deliveries.find((row) => row.channel === "email");
+    // Unknown without a counted handoff is refused by the check.
+    await expect(db.query(
+      `update notification_deliveries set status = 'unknown' where id = '${email.id}'`))
+      .rejects.toThrow();
+
+    await asService(
+      `select claim_notification_email_delivery(
+         '${OWNER_A}', '${email.id}', 'token-1', 600) as result`);
+    await asService(
+      `select begin_notification_email_handoff(
+         '${OWNER_A}', '${email.id}', 'token-1', 600) as result`);
+    const resolveSql = (resolution) =>
+      `select resolve_notification_email_outcome_unknown(
+         '${OWNER_A}', '${email.id}', '${resolution}', 'msg_checked') as result`;
+    // Live lease: the holder may yet record the real outcome.
+    expect((await asService(resolveSql("delivered"))).rows[0].result)
+      .toMatchObject({ resolved: false, reason: "claim_held" });
+    await db.query(
+      `update notification_deliveries
+       set claim_expires_at = now() - interval '1 minute' where id = '${email.id}'`);
+    const resolved = await asService(resolveSql("delivered"));
+    expect(resolved.rows[0].result.resolved).toBe(true);
+    expect(resolved.rows[0].result.delivery).toMatchObject({
+      status: "delivered", attempts: 1, provider_message_id: "msg_checked",
+      claim_token: null, claim_expires_at: null,
+    });
+    // Resolving a settled row is an honest no-op refusal.
+    expect((await asService(resolveSql("not_sent"))).rows[0].result)
+      .toMatchObject({ resolved: false, reason: "not_unknown" });
+
+    // Confirmed-not-sent resolution re-enables the bounded retry,
+    // attempt still counted.
+    const queued2 = await asService(queueSql(OWNER_A, "sub_a", "payment_failed:evt_2:sub_a"));
+    const email2 = queued2.rows[0].result.deliveries.find((row) => row.channel === "email");
+    await asService(
+      `select claim_notification_email_delivery(
+         '${OWNER_A}', '${email2.id}', 'token-9', 600) as result`);
+    await asService(
+      `select begin_notification_email_handoff(
+         '${OWNER_A}', '${email2.id}', 'token-9', 600) as result`);
+    await db.query(
+      `update notification_deliveries
+       set claim_token = null, claim_expires_at = null where id = '${email2.id}'`);
+    const notSent = await asService(
+      `select resolve_notification_email_outcome_unknown(
+         '${OWNER_A}', '${email2.id}', 'not_sent', null) as result`);
+    expect(notSent.rows[0].result.delivery).toMatchObject({
+      status: "failed", attempts: 1,
+    });
+    expect((await asService(
+      `select claim_notification_email_delivery(
+         '${OWNER_A}', '${email2.id}', 'token-10', 600) as result`)).rows[0].result.claimed)
+      .toBe(true);
+  });
+
+  it60("handoff/resolve: owner may, stranger and anon refused; defer is service_role only", async () => {
+    await seedOwnerSubscriber();
+    const queued = await asService(queueSql(OWNER_A, "sub_a", "payment_failed:evt_1:sub_a"));
+    const email = queued.rows[0].result.deliveries.find((row) => row.channel === "email");
+    await expect(asUser(OWNER_B,
+      `select begin_notification_email_handoff(
+         '${OWNER_A}', '${email.id}', 'evil', 600) as result`)).rejects.toThrow();
+    await expect(asUser(OWNER_B,
+      `select resolve_notification_email_outcome_unknown(
+         '${OWNER_A}', '${email.id}', 'delivered', null) as result`)).rejects.toThrow();
+    await asService(intentSql(OWNER_A, "evt_1"));
+    await expect(asUser(OWNER_A,
+      `select defer_payment_failed_notification_outbox(
+         '${OWNER_A}', 'evt_1') as result`)).rejects.toThrow();
+    await db.exec("set role anon;");
+    try {
+      await expect(db.query(
+        `select begin_notification_email_handoff(
+           '${OWNER_A}', '${email.id}', 'anon', 600)`)).rejects.toThrow();
+      await expect(db.query(
+        `select defer_payment_failed_notification_outbox(
+           '${OWNER_A}', 'evt_1')`)).rejects.toThrow();
+    } finally {
+      await db.exec("reset role;");
+    }
+  });
+
+  it60("deferred intents rotate out of the window: >1 batch ineligible cannot starve a later intent", async () => {
+    for (const eventId of ["evt_old_1", "evt_old_2", "evt_old_3", "evt_old_4"]) {
+      await asService(intentSql(OWNER_B, eventId));
+    }
+    await asService(intentSql(OWNER_A, "evt_later"));
+    // Age the old intents so they fill the oldest window first.
+    await db.query(
+      `update payment_failed_notification_outbox
+       set created_at = created_at - interval '1 day'
+       where owner_id = '${OWNER_B}'`);
+    const listSql =
+      "select list_pending_payment_failed_notification_outbox(2) as result";
+    const deferSql = (owner, eventId) =>
+      `select defer_payment_failed_notification_outbox(
+         '${owner}', '${eventId}') as result`;
+
+    const first = (await asService(listSql)).rows[0].result;
+    expect(first).toHaveLength(2);
+    expect(first.every((row) => row.owner_id === OWNER_B)).toBe(true);
+    for (const row of first) {
+      const deferred = (await asService(
+        deferSql(row.owner_id, row.provider_event_id))).rows[0].result;
+      expect(deferred.deferred).toBe(true);
+      expect(deferred.attempts).toBe(1);
+      expect(new Date(deferred.next_attempt_at).getTime()).toBeGreaterThan(Date.now());
+    }
+
+    const second = (await asService(listSql)).rows[0].result;
+    expect(second).toHaveLength(2);
+    expect(second.every((row) => row.owner_id === OWNER_B)).toBe(true);
+    expect(second.map((row) => row.provider_event_id))
+      .not.toEqual(first.map((row) => row.provider_event_id));
+    for (const row of second) {
+      await asService(deferSql(row.owner_id, row.provider_event_id));
+    }
+
+    // Both old batches deferred into the future: the later valid
+    // intent finally enters the window.
+    const third = (await asService(listSql)).rows[0].result;
+    expect(third.map((row) => row.provider_event_id)).toEqual(["evt_later"]);
+
+    // Backoff is bounded and grows: a due-again intent defers
+    // further (attempts 1 -> ~120s), never past the 1-hour cap.
+    await db.query(
+      `update payment_failed_notification_outbox
+       set next_attempt_at = now() - interval '1 second', attempts = 10
+       where provider_event_id = 'evt_old_1'`);
+    const capped = (await asService(deferSql(OWNER_B, "evt_old_1"))).rows[0].result;
+    const delayMs = new Date(capped.next_attempt_at).getTime() - Date.now();
+    expect(delayMs).toBeGreaterThan(59 * 60 * 1000);
+    expect(delayMs).toBeLessThanOrEqual(60 * 60 * 1000 + 5000);
+
+    // Completion clears the schedule.
+    await asService(
+      `select complete_payment_failed_notification_outbox(
+         '${OWNER_A}', 'evt_later') as result`);
+    const { rows } = await db.query(
+      `select status, next_attempt_at from payment_failed_notification_outbox
+       where provider_event_id = 'evt_later'`);
+    expect(rows).toEqual([{ status: "completed", next_attempt_at: null }]);
+  });
+
+  it60("reconcile delimitation: payment later succeeded = superseded, not reconstructed", async () => {
+    await db.exec(`
+      create table payment_webhook_events (
+        id text primary key, provider text not null, provider_mode text,
+        provider_event_id text not null, event_type text not null,
+        object_id text, status text not null, processed_at timestamptz
+      );
+      create table rental_payments (
+        owner_id text not null, id text not null, provider text not null,
+        provider_mode text, provider_payment_id text,
+        amount_cents bigint not null, failure_code text, status text not null
+      );
+      insert into payment_webhook_events values
+        ('e1', 'stripe', 'live', 'evt_superseded', 'payment_intent.payment_failed', 'pi_1', 'processed', '2026-12-28T15:00:00Z');
+      insert into rental_payments values
+        ('${OWNER_A}', 'rental_payment_1', 'stripe', 'live', 'pi_1', 160000, 'card_declined', 'succeeded');
+    `);
+    // The intent write failed, then the payment succeeded before the
+    // sweep: the backstop deliberately does not recreate the
+    // historical failure notice (supersession disposition).
+    const done = await asService(
+      `select reconcile_settled_payment_failed_events(
+         100, '2026-12-21T16:00:00Z'::timestamptz, false) as result`);
+    expect(done.rows[0].result).toEqual({ reconciled: 0, would_reconcile: 0 });
+    const pending = await asService(
+      "select list_pending_payment_failed_notification_outbox(100) as result");
+    expect(pending.rows[0].result).toEqual([]);
   });
 });

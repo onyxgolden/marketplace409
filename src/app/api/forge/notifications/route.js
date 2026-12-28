@@ -151,7 +151,7 @@ export async function POST(request) {
         emailRow.detail = outcome.detail;
       } catch (error) {
         console.error("Notification email dispatch error", error);
-        emailRow.detail = "Queued for email delivery. The send attempt could not be recorded; check the delivery log.";
+        emailRow.detail = "The send attempt outcome could not be recorded and may be unconfirmed; check the delivery log before sending again.";
       }
     }
 
@@ -160,6 +160,7 @@ export async function POST(request) {
       if (row.status === "delivered") return `${label} delivered`;
       if (row.status === "suppressed") return `${label} suppressed by preferences`;
       if (row.status === "failed") return `${label} failed — see the delivery log`;
+      if (row.status === "unknown") return `${label} handed to the provider, outcome not confirmed — see the delivery log, do not resend`;
       if (row.channel === "email") {
         return emailEnabled
           ? `${label} queued for delivery`
