@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import RothConversionSection from "./RothConversionSection.jsx";
+import { setCacheIdentity } from "@/hooks/swrCache.js";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -11,6 +12,7 @@ let root;
 
 beforeEach(() => {
   window.localStorage.clear();
+  setCacheIdentity("user-a");
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
@@ -18,6 +20,7 @@ beforeEach(() => {
 
 afterEach(() => {
   act(() => root.unmount());
+  setCacheIdentity(null);
   container.remove();
 });
 
@@ -27,7 +30,7 @@ function render() {
 
 function seed(patch) {
   window.localStorage.setItem(
-    "forge:retirement-roth:v1",
+    "forge:retirement-roth:v1:user:user-a",
     JSON.stringify({
       birthYearText: "1963",
       spouseBirthYearText: "",
@@ -66,6 +69,35 @@ describe("RothConversionSection", () => {
   it("empty state asks for inputs, invents nothing", () => {
     render();
     expect(container.textContent).toContain("Enter a birth year, pre-tax balance, and work-stop age");
+    expect(container.textContent).not.toContain("Window: ages");
+  });
+
+  it("older spouse: no-increase row shows while primary is under 63, wording is spouse-truthful", () => {
+    seed({
+      birthYearText: "1970",
+      spouseBirthYearText: "1960",
+      preTaxBalanceText: "2000000",
+      targetRateText: "12",
+      workStopAgeText: "55",
+      rentalTaxableText: "0",
+    });
+    render();
+    const text = container.textContent;
+    expect(text).toContain("Spouse timing: spouse Medicare starts at 65 in 2025");
+    // Age 55 conversion sets 2027 premiums; spouse enrolled, tier unchanged.
+    expect(text).toContain("Sets 2027 Medicare premiums at IRMAA tier 0 — no tier increase");
+    expect(text).toContain("can include an older spouse even in years before you turn 63");
+    expect(text).not.toContain("Conversions before age 63 set premiums for a year before Medicare starts");
+  });
+
+  it("two accounts same browser: switching identity drops A's scenario", () => {
+    seed({});
+    render();
+    expect(container.textContent).toContain("Window: ages 62–69");
+    act(() => setCacheIdentity("user-b"));
+    expect(container.textContent).toContain("Enter a birth year, pre-tax balance, and work-stop age");
+    expect(container.textContent).not.toContain("Window: ages");
+    act(() => setCacheIdentity(null));
     expect(container.textContent).not.toContain("Window: ages");
   });
 });

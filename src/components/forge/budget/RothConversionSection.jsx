@@ -1,12 +1,13 @@
 "use client";
-import { useEffect, useMemo, useState } from "react";
+import { useMemo } from "react";
 import planRothConversions, {
   TAX_BRACKETS_2026,
   TAX_TABLE_YEAR,
 } from "@/domains/retirement/planRothConversions";
 import { IRMAA_TABLE_YEAR } from "@/domains/retirement/projectIrmaaImpact";
 
-const STORAGE_KEY = "forge:retirement-roth:v1";
+import { useIdentityBoundPersistedState } from "@/hooks/useIdentityBoundPersistedState";
+import { RETIREMENT_ROTH_KEY } from "@/lib/retirement/retirementStorage.js";
 
 const wholeDollars = new Intl.NumberFormat("en-US", {
   style: "currency",
@@ -31,14 +32,9 @@ const DEFAULTS = {
   otherIncomeText: "",
 };
 
-function loadPersisted() {
-  try {
-    const raw = typeof window === "undefined" ? null : window.localStorage.getItem(STORAGE_KEY);
-    if (!raw) return { ...DEFAULTS };
-    return { ...DEFAULTS, ...JSON.parse(raw) };
-  } catch {
-    return { ...DEFAULTS };
-  }
+function sanitizePersisted(parsed) {
+  if (!parsed || typeof parsed !== "object") return { ...DEFAULTS };
+  return { ...DEFAULTS, ...parsed };
 }
 
 function parseNumber(text) {
@@ -59,16 +55,9 @@ function Field({ label, hint, children }) {
 }
 
 export default function RothConversionSection() {
-  const [persisted, setPersisted] = useState(loadPersisted);
-  const update = (patch) => setPersisted((previous) => ({ ...previous, ...patch }));
-
-  useEffect(() => {
-    try {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(persisted));
-    } catch {
-      // localStorage unavailable — the planner still works, it just won't remember.
-    }
-  }, [persisted]);
+  // Identity-bound persistence: inputs are stored only under the signed-in
+  // user's key, never loaded before auth, and dropped on account switch.
+  const [persisted, update] = useIdentityBoundPersistedState(RETIREMENT_ROTH_KEY, sanitizePersisted);
 
   const result = useMemo(
     () =>
@@ -112,6 +101,15 @@ export default function RothConversionSection() {
         and other income is the most that can convert at or below that rate. Figures use the {TAX_TABLE_YEAR}{" "}
         federal brackets and standard deduction as an estimate, held flat every year.
       </p>
+
+      {parseNumber(persisted.spouseBirthYearText) != null ? (
+        <p className="mt-2 text-xs leading-relaxed text-slate-600 dark:text-slate-400">
+          Spouse timing: spouse Medicare starts at 65 in {parseNumber(persisted.spouseBirthYearText) + 65}, set by
+          income from {parseNumber(persisted.spouseBirthYearText) + 63} (spouse age 63) onward. An older spouse can
+          be on Medicare before you turn 63, so conversions in those years can raise the spouse&apos;s premiums
+          two years later — the per-year Medicare notes below count whoever will actually be enrolled.
+        </p>
+      ) : null}
 
       <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
         {numberField("Your birth year", "birthYearText", { inputMode: "numeric", placeholder: "e.g. 1963" })}
@@ -216,7 +214,7 @@ export default function RothConversionSection() {
                     {row.irmaa.personsOnMedicare === 1 ? "person" : "people"} on Medicare ({IRMAA_TABLE_YEAR} table
                     estimate). A Roth conversion does not qualify for an SSA-44 appeal.
                   </span>
-                ) : row.age >= 63 && row.irmaa && row.irmaa.personsOnMedicare > 0 ? (
+                ) : row.irmaa && row.irmaa.personsOnMedicare > 0 ? (
                   <span className="mt-1 block text-xs font-medium text-slate-500 dark:text-slate-400">
                     Sets {row.irmaa.premiumYear} Medicare premiums at IRMAA tier {row.irmaa.tierIndex} — no tier
                     increase from this conversion ({IRMAA_TABLE_YEAR} table estimate).
@@ -229,10 +227,11 @@ export default function RothConversionSection() {
       )}
 
       <p className="mt-3 text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
-        Estimate only: {TAX_TABLE_YEAR} federal brackets held flat, no balance growth, no state tax, no extra
-        65+ or senior deductions, and rental/other income held flat. Conversions before age 63 set premiums for a
-        year before Medicare starts; conversions at 63 or later are flagged above. Facts and dates only, not
-        advice.
+        Estimate only: {TAX_TABLE_YEAR} federal brackets and the {IRMAA_TABLE_YEAR} IRMAA table held flat, no
+        balance growth, no state tax, no extra 65+ or senior deductions, and rental/other income held flat every
+        year. A conversion sets Medicare premiums two years later for whoever is on Medicare that premium year —
+        that can include an older spouse even in years before you turn 63; only conversions whose premium year
+        has nobody enrolled raise no premiums. Facts and dates only, not advice.
       </p>
     </div>
   );
