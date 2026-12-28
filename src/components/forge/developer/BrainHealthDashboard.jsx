@@ -291,6 +291,61 @@ export function TriageQueueView({ triage, packets, regressionExposureEvaluated }
   );
 }
 
+// Watchdog honesty banner: rendered entirely from health.watchdog
+// state/detail as derived server-side from evidence/config. Never
+// hard-code a state here — the previous constant "not enabled" banner
+// contradicted a running watchdog (Part A verification FAIL, Dec 28).
+// A missing watchdog section (older payload) is evidence-unavailable,
+// never "not enabled".
+const WATCHDOG_BANNER = {
+  confirmed: {
+    label: "active",
+    className: "border-emerald-300 bg-emerald-50 text-emerald-900 dark:border-emerald-800 dark:bg-emerald-950/30 dark:text-emerald-200",
+  },
+  stale: {
+    label: "stale — liveness unknown",
+    className: "border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-200",
+  },
+  suspected: {
+    label: "configuration/evidence conflict — needs review",
+    className: "border-rose-300 bg-rose-50 text-rose-900 dark:border-rose-800 dark:bg-rose-950/30 dark:text-rose-200",
+  },
+  unavailable: {
+    label: "evidence unavailable — liveness unknown",
+    className: "border-slate-300 bg-slate-100 text-slate-700 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-300",
+  },
+  "not-enabled": {
+    label: "not enabled",
+    className: "border-slate-300 bg-slate-100 text-slate-700 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-300",
+  },
+};
+
+export function WatchdogBanner({ watchdog }) {
+  const state = watchdog && typeof watchdog.state === "string" ? watchdog.state : "unavailable";
+  const banner = WATCHDOG_BANNER[state] || WATCHDOG_BANNER.unavailable;
+  const detail =
+    watchdog && typeof watchdog.detail === "string" && watchdog.detail
+      ? watchdog.detail
+      : "No watchdog evidence was included in this health snapshot. Watchdog liveness is unknown — neither confirmed active nor confirmed disabled.";
+  return (
+    <div className={`rounded-xl border p-4 text-sm ${banner.className}`}>
+      <p className="font-black">Watchdog: {banner.label}</p>
+      <p className="mt-1 text-xs font-semibold">
+        {detail} Coverage states below come from the static registry and indexed
+        evidence{state === "confirmed" ? ", plus the watchdog evaluation above" : " — not from live monitoring"}.
+      </p>
+      {watchdog && watchdog.lastEvaluatedAt ? (
+        <p className="mt-1 font-mono text-xs">
+          Last evaluation: {watchdog.lastEvaluatedAt}
+          {typeof watchdog.capabilitiesEvaluated === "number"
+            ? ` · ${watchdog.capabilitiesEvaluated} capabilities evaluated`
+            : ""}
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
 export default function BrainHealthDashboard() {
   const { data, error, isLoading, refresh } = useStaleWhileRevalidate(
     "engineering-brain:health",
@@ -325,14 +380,8 @@ export default function BrainHealthDashboard() {
 
   return (
     <div className="mt-5 flex flex-col gap-4">
-      {/* Watchdog honesty banner — always visible */}
-      <div className="rounded-xl border border-slate-300 bg-slate-100 p-4 text-sm text-slate-700 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-300">
-        <p className="font-black">Watchdog: not enabled</p>
-        <p className="mt-1 text-xs font-semibold">
-          {health.watchdog.detail} Coverage states below come from the static registry and indexed
-          evidence — not from live monitoring.
-        </p>
-      </div>
+      {/* Watchdog honesty banner — always visible, derived from payload */}
+      <WatchdogBanner watchdog={health.watchdog} />
 
       <SectionCard title={`Runtime coverage — ${coverage.totalCapabilities} capabilities`}>
         <div className="flex flex-wrap gap-2">

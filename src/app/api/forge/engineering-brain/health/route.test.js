@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({ createClient: vi.fn() }));
 vi.mock("@/lib/supabase/server", () => ({ createClient: mocks.createClient }));
@@ -34,6 +34,12 @@ const bugRows = [
 
 function fakeSupabaseClient({ authorized = true, run = runRow, bugs = bugRows, bugCount = 1 } = {}) {
   return {
+    // ProgrammerAuthorizationApplication authorizes via the
+    // forge_is_programmer() RPC (stable user-ID grant), not email.
+    rpc: (fn) => {
+      if (fn !== "forge_is_programmer") throw new Error(`Unexpected rpc: ${fn}`);
+      return Promise.resolve({ data: authorized, error: null });
+    },
     auth: {
       getUser: () => Promise.resolve({
         data: { user: authorized ? { email: PROGRAMMER_EMAIL } : { email: "intruder@example.com" } },
@@ -59,7 +65,17 @@ function fakeSupabaseClient({ authorized = true, run = runRow, bugs = bugRows, b
 }
 
 describe("GET /api/forge/engineering-brain/health", () => {
-  beforeEach(() => vi.clearAllMocks());
+  const ENV_KEY = "ENGINEERING_BRAIN_WATCHDOG_ENABLED";
+  let savedEnv;
+  beforeEach(() => {
+    vi.clearAllMocks();
+    savedEnv = process.env[ENV_KEY];
+    delete process.env[ENV_KEY];
+  });
+  afterEach(() => {
+    if (savedEnv === undefined) delete process.env[ENV_KEY];
+    else process.env[ENV_KEY] = savedEnv;
+  });
 
   it("returns 404 for an unauthorized caller", async () => {
     mocks.createClient.mockResolvedValue(fakeSupabaseClient({ authorized: false }));
@@ -80,12 +96,44 @@ describe("GET /api/forge/engineering-brain/health", () => {
     expect(Array.isArray(body.findings)).toBe(true);
   });
 
-  it("never reports the watchdog as actively monitoring", async () => {
+  it("watchdog: config unset -> unavailable/enabled:null, never disabled-by-default, never active", async () => {
+    mocks.createClient.mockResolvedValue(fakeSupabaseClient());
+    const response = await GET();
+    const body = await response.json();
+    expect(body.health.watchdog.state).toBe("unavailable");
+    expect(body.health.watchdog.enabled).toBeNull();
+    expect(body.health.watchdog.active).toBeNull();
+    expect(body.health.watchdog.detail).not.toMatch(/is disabled|actively monitoring/i);
+  });
+
+  it("watchdog: config enabled but no readable last-run evidence -> unavailable, liveness not fabricated", async () => {
+    process.env[ENV_KEY] = "true";
+    mocks.createClient.mockResolvedValue(fakeSupabaseClient());
+    const response = await GET();
+    const body = await response.json();
+    expect(body.health.watchdog.state).toBe("unavailable");
+    expect(body.health.watchdog.enabled).toBe(true);
+    expect(body.health.watchdog.active).toBeNull();
+    expect(body.health.watchdog.lastEvaluatedAt).toBeNull();
+  });
+
+  it("watchdog: config explicitly disabled -> not-enabled/enabled:false", async () => {
+    process.env[ENV_KEY] = "false";
     mocks.createClient.mockResolvedValue(fakeSupabaseClient());
     const response = await GET();
     const body = await response.json();
     expect(body.health.watchdog.state).toBe("not-enabled");
     expect(body.health.watchdog.enabled).toBe(false);
+    expect(body.health.watchdog.active).toBe(false);
+  });
+
+  it("watchdog: garbage config value -> unknown (unavailable/enabled:null), not false", async () => {
+    process.env[ENV_KEY] = "yes-please";
+    mocks.createClient.mockResolvedValue(fakeSupabaseClient());
+    const response = await GET();
+    const body = await response.json();
+    expect(body.health.watchdog.state).toBe("unavailable");
+    expect(body.health.watchdog.enabled).toBeNull();
   });
 
   it("fails closed to unavailable when no run exists", async () => {

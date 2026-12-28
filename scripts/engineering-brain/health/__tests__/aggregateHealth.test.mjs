@@ -40,12 +40,13 @@ describe("aggregateHealth", () => {
     expect(h.bugCatalog.state).toBe("unavailable");
   });
 
-  it("never reports the watchdog as actively monitoring", () => {
+  it("reports watchdog evidence-unavailable (never disabled-by-default) with no evidence input", () => {
     const h = aggregateHealth({ capabilities: caps, latestRun: freshRun, bugFixCount: 1, now: NOW });
-    expect(h.watchdog.state).toBe("not-enabled");
-    expect(h.watchdog.enabled).toBe(false);
-    expect(h.watchdog.detail).toMatch(/not actively monitoring/i);
-    expect(h.watchdog.detail).not.toMatch(/monitoring.*active/i);
+    expect(h.watchdog.state).toBe("unavailable");
+    expect(h.watchdog.enabled).toBeNull();
+    expect(h.watchdog.active).toBeNull();
+    expect(h.watchdog.detail).toMatch(/unknown/i);
+    expect(h.watchdog.detail).not.toMatch(/is disabled/i);
   });
 
   it("handles empty capabilities without fabricating", () => {
@@ -117,5 +118,111 @@ describe("aggregateHealth", () => {
     const h = aggregateHealth({ capabilities: caps, latestRun: freshRun, bugFixCount: 3, now: NOW });
     expect(h.bugCatalog.state).toBe("confirmed");
     expect(h.bugCatalog.rowsOk).toBe(true);
+  });
+});
+
+describe("aggregateHealth watchdog state derivation (Part A honesty fix)", () => {
+  const base = { capabilities: caps, latestRun: freshRun, bugFixCount: 1, now: NOW };
+  const evidence = (overrides = {}) => ({
+    configuredEnabled: true,
+    lastEvaluatedAt: "2026-10-08T11:30:00.000Z", // 30 min before NOW
+    capabilitiesEvaluated: 20,
+    source: "test:persisted-watchdog-evidence",
+    ...overrides,
+  });
+
+  it("config-disabled -> not-enabled / enabled:false", () => {
+    const h = aggregateHealth({ ...base, watchdogEvidence: evidence({ configuredEnabled: false, lastEvaluatedAt: null, capabilitiesEvaluated: null }) });
+    expect(h.watchdog.state).toBe("not-enabled");
+    expect(h.watchdog.enabled).toBe(false);
+    expect(h.watchdog.active).toBe(false);
+    expect(h.watchdog.detail).toMatch(/not actively monitoring/i);
+  });
+
+  it("enabled + fresh evidence (<=90 min) -> confirmed/active with last-run payload", () => {
+    const h = aggregateHealth({ ...base, watchdogEvidence: evidence() });
+    expect(h.watchdog.state).toBe("confirmed");
+    expect(h.watchdog.enabled).toBe(true);
+    expect(h.watchdog.active).toBe(true);
+    expect(h.watchdog.lastEvaluatedAt).toBe("2026-10-08T11:30:00.000Z");
+    expect(h.watchdog.capabilitiesEvaluated).toBe(20);
+    expect(h.watchdog.provenance).toMatch(/test:persisted-watchdog-evidence/);
+  });
+
+  it("enabled + evidence exactly 90 min old is still fresh; 90 min + 1s is stale", () => {
+    const at90 = aggregateHealth({ ...base, watchdogEvidence: evidence({ lastEvaluatedAt: "2026-10-08T10:30:00.000Z" }) });
+    expect(at90.watchdog.state).toBe("confirmed");
+    const past90 = aggregateHealth({ ...base, watchdogEvidence: evidence({ lastEvaluatedAt: "2026-10-08T10:29:59.000Z" }) });
+    expect(past90.watchdog.state).toBe("stale");
+    expect(past90.watchdog.active).toBeNull();
+  });
+
+  it("enabled + stale evidence -> stale (configured, liveness unknown, not disabled)", () => {
+    const h = aggregateHealth({ ...base, watchdogEvidence: evidence({ lastEvaluatedAt: "2026-10-08T06:00:00.000Z" }) });
+    expect(h.watchdog.state).toBe("stale");
+    expect(h.watchdog.enabled).toBe(true);
+    expect(h.watchdog.lastEvaluatedAt).toBe("2026-10-08T06:00:00.000Z");
+    expect(h.watchdog.detail).toMatch(/liveness.*unknown|unknown.*liveness/i);
+    expect(h.watchdog.detail).not.toMatch(/is disabled/i);
+  });
+
+  it("enabled + missing last-run evidence -> unavailable, never disabled, never active", () => {
+    const h = aggregateHealth({ ...base, watchdogEvidence: evidence({ lastEvaluatedAt: null, capabilitiesEvaluated: null }) });
+    expect(h.watchdog.state).toBe("unavailable");
+    expect(h.watchdog.enabled).toBe(true); // configuration is known; liveness is not
+    expect(h.watchdog.configuredEnabled).toBe(true);
+    expect(h.watchdog.active).toBeNull();
+    expect(h.watchdog.detail).not.toMatch(/is disabled|actively monitoring/i);
+  });
+
+  it("missing/unreadable evidence object -> unavailable / enabled:null (never false-by-default)", () => {
+    for (const watchdogEvidence of [null, undefined, "garbage", 42, []]) {
+      const h = aggregateHealth({ ...base, watchdogEvidence });
+      expect(h.watchdog.state).toBe("unavailable");
+      expect(h.watchdog.enabled).toBeNull();
+      expect(h.watchdog.active).toBeNull();
+    }
+  });
+
+  it("unknown configuration + no last-run evidence -> unavailable / enabled:null", () => {
+    const h = aggregateHealth({ ...base, watchdogEvidence: evidence({ configuredEnabled: null, lastEvaluatedAt: null, capabilitiesEvaluated: null }) });
+    expect(h.watchdog.state).toBe("unavailable");
+    expect(h.watchdog.enabled).toBeNull();
+  });
+
+  it("enabled + invalid timestamp -> unavailable (never confirmed)", () => {
+    const h = aggregateHealth({ ...base, watchdogEvidence: evidence({ lastEvaluatedAt: "not-a-timestamp" }) });
+    expect(h.watchdog.state).toBe("unavailable");
+    expect(h.watchdog.active).toBeNull();
+    expect(h.watchdog.detail).toMatch(/invalid/i);
+  });
+
+  it("enabled + future-dated evidence -> not confirmed (untrustworthy clock claim)", () => {
+    const h = aggregateHealth({ ...base, watchdogEvidence: evidence({ lastEvaluatedAt: "2026-10-08T13:00:00.000Z" }) });
+    expect(h.watchdog.state).not.toBe("confirmed");
+    expect(h.watchdog.state).toBe("unavailable");
+    expect(h.watchdog.active).toBeNull();
+    expect(h.watchdog.detail).toMatch(/future/i);
+  });
+
+  it("enabled + fresh timestamp but zero capabilities evaluated -> unavailable (aborted run is not monitoring)", () => {
+    const h = aggregateHealth({ ...base, watchdogEvidence: evidence({ capabilitiesEvaluated: 0 }) });
+    expect(h.watchdog.state).toBe("unavailable");
+    expect(h.watchdog.active).toBeNull();
+  });
+
+  it("config-disabled contradicted by fresh run evidence -> suspected conflict, never silently not-enabled", () => {
+    const h = aggregateHealth({ ...base, watchdogEvidence: evidence({ configuredEnabled: false }) });
+    expect(h.watchdog.state).toBe("suspected");
+    expect(h.watchdog.enabled).toBe(false);
+    expect(h.watchdog.active).toBeNull();
+    expect(h.watchdog.detail).toMatch(/conflict|contradict/i);
+  });
+
+  it("unknown configuration + fresh run evidence -> confirmed from evidence, configuredEnabled stays null", () => {
+    const h = aggregateHealth({ ...base, watchdogEvidence: evidence({ configuredEnabled: null }) });
+    expect(h.watchdog.state).toBe("confirmed");
+    expect(h.watchdog.enabled).toBe(true);
+    expect(h.watchdog.configuredEnabled).toBeNull();
   });
 });
