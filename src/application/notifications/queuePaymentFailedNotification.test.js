@@ -130,22 +130,26 @@ function makeDb(seed = {}, faults = {}) {
     const nowMs = Date.now();
     const claimable = row.channel === "email"
       && ["queued", "failed"].includes(row.status)
+      && !row.provider_handoff_at
       && (row.attempts || 0) < 3
       && (!row.claim_expires_at || new Date(row.claim_expires_at).getTime() <= nowMs);
     if (!claimable) {
       const reason = row.channel !== "email" ? "not_email"
         : row.status === "delivered" ? "already_delivered"
         : row.status === "suppressed" ? "suppressed"
+        : row.status === "not_sent"
+          || (row.status === "failed" && row.provider_handoff_at)
+          ? "not_sent_terminal"
         : row.status === "unknown"
           && (!row.claim_expires_at
             || new Date(row.claim_expires_at).getTime() <= Date.now())
           ? "outcome_unknown"
         : (row.attempts || 0) >= 3 ? "capped" : "claim_held";
-      return { data: { claimed: false, reason, delivery: { ...row } }, error: null };
+      return { data: { claimed: false, reason, boundary_version: 2, delivery: { ...row } }, error: null };
     }
     row.claim_token = params.p_claim_token;
     row.claim_expires_at = new Date(nowMs + params.p_ttl_seconds * 1000).toISOString();
-    return { data: { claimed: true, reason: null, delivery: { ...row } }, error: null };
+    return { data: { claimed: true, reason: null, boundary_version: 2, delivery: { ...row } }, error: null };
   }
 
   // Contract double for begin_notification_email_handoff: fenced,
@@ -176,6 +180,59 @@ function makeDb(seed = {}, faults = {}) {
     row.claim_expires_at = new Date(
       Date.now() + params.p_ttl_seconds * 1000).toISOString();
     return { data: { begun: true, reason: null, delivery: { ...row } }, error: null };
+  }
+
+
+  function confirmRpc(params) {
+    const row = state.notification_deliveries.find((entry) =>
+      entry.owner_id === params.p_owner_id && entry.id === params.p_delivery_id);
+    if (!row) return { data: { confirmed: false, reason: "not_found", delivery: null }, error: null };
+    const confirmed = row.channel === "email" && row.status === "unknown"
+      && row.claim_token === params.p_claim_token
+      && row.provider_handoff_token === params.p_claim_token
+      && row.claim_expires_at
+      && new Date(row.claim_expires_at).getTime() > Date.now();
+    if (!confirmed) {
+      const reason = row.status === "not_sent"
+        || (row.status === "failed" && row.provider_handoff_at)
+        ? "not_sent_terminal"
+        : row.status === "unknown" && row.claim_token !== params.p_claim_token
+          ? "outcome_unknown" : "claim_lost";
+      return { data: { confirmed: false, reason, delivery: { ...row } }, error: null };
+    }
+    return { data: { confirmed: true, reason: null, delivery: { ...row } }, error: null };
+  }
+
+  function outcomeRpc(params) {
+    const row = state.notification_deliveries.find((entry) =>
+      entry.owner_id === params.p_owner_id && entry.id === params.p_delivery_id);
+    if (!row) return { data: { recorded: false, reason: "not_found", delivery: null }, error: null };
+    const preHandoff = ["queued", "failed"].includes(row.status)
+      && !row.provider_handoff_at && !params.p_provider_message_id
+      && ((params.p_status === "suppressed" && params.p_attempts === (row.attempts || 0))
+        || (params.p_status === "failed" && params.p_attempts === (row.attempts || 0) + 1
+          && params.p_attempts <= 3)
+        || (params.p_status === row.status && params.p_attempts === (row.attempts || 0)));
+    const postHandoff = row.status === "unknown"
+      && row.provider_handoff_token === params.p_claim_token
+      && params.p_attempts === (row.attempts || 0)
+      && (params.p_status === "delivered"
+        || (params.p_status === "unknown" && !params.p_provider_message_id));
+    if (row.claim_token !== params.p_claim_token || !(preHandoff || postHandoff)) {
+      const reason = row.status === "not_sent"
+        || (row.status === "failed" && row.provider_handoff_at)
+        ? "not_sent_terminal"
+        : row.claim_token !== params.p_claim_token ? "claim_lost" : "invalid_transition";
+      return { data: { recorded: false, reason, delivery: { ...row } }, error: null };
+    }
+    row.status = params.p_status;
+    row.detail = params.p_detail;
+    row.attempts = params.p_attempts;
+    if (params.p_status === "delivered") row.provider_message_id = params.p_provider_message_id;
+    row.attempted_at = params.p_attempted_at;
+    row.claim_token = null;
+    row.claim_expires_at = null;
+    return { data: { recorded: true, reason: null, delivery: { ...row } }, error: null };
   }
 
   function recordIntentRpc(params) {
@@ -341,6 +398,8 @@ function makeDb(seed = {}, faults = {}) {
     if (name === "reconcile_settled_payment_failed_events") return reconcileRpc(params);
     if (name === "claim_notification_email_delivery") return claimRpc(params);
     if (name === "begin_notification_email_handoff") return handoffRpc(params);
+    if (name === "confirm_notification_email_handoff") return confirmRpc(params);
+    if (name === "record_notification_email_outcome") return outcomeRpc(params);
     if (name === "queue_payment_failed_notification") return queueRpc(params);
     if (name === "list_incomplete_payment_failed_notifications") return listIncompleteRpc(params);
     return { data: null, error: { code: "PGRST202", message: `Could not find the function public.${name} in the schema cache` } };

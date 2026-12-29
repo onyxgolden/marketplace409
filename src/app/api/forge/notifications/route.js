@@ -16,6 +16,7 @@ import {
   notAppliedResponse,
 } from "./notificationsRouteShared";
 import { dispatchEmailDelivery } from "@/application/notifications/deliverNotificationEmail";
+import { createRentalWebhookClient } from "@/lib/supabase/createRentalWebhookClient";
 import { createResendRentalEmailProvider } from "@/infrastructure/notifications/ResendRentalEmailProvider";
 
 // FORGE Notifications -- inbox (route /forge/notifications).
@@ -136,12 +137,15 @@ export async function POST(request) {
     }
 
     // Slice 2: attempt the queued email row now when sending is on.
+    // Dispatch runs on the SERVER client (#966 boundary): delivery
+    // transitions are service-only RPCs a workspace session cannot
+    // drive; authorization above already fixed the effective owner.
     // The outcome lands on the delivery row; the response reports it
     // in plain words either way.
     const emailRow = deliveryRows.find((row) => row.channel === "email");
     if (emailEnabled && emailRow && emailRow.status === "queued") {
       try {
-        const outcome = await dispatchEmailDelivery(authenticated.supabaseClient, {
+        const outcome = await dispatchEmailDelivery(createRentalWebhookClient(), {
           ownerId: authenticated.effectiveOwnerId,
           delivery: emailRow,
           provider: createResendRentalEmailProvider(),
@@ -161,6 +165,7 @@ export async function POST(request) {
       if (row.status === "suppressed") return `${label} suppressed by preferences`;
       if (row.status === "failed") return `${label} failed — see the delivery log`;
       if (row.status === "unknown") return `${label} handed to the provider, outcome not confirmed — see the delivery log, do not resend`;
+      if (row.status === "not_sent") return `${label} confirmed not sent and closed — see the delivery log, do not resend`;
       if (row.channel === "email") {
         return emailEnabled
           ? `${label} queued for delivery`

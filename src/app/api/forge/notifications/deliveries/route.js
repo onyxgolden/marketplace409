@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { createAuthenticatedForgeApplication } from "@/lib/supabase/createAuthenticatedForgeApplication";
 import {
+  DELIVERY_READ_COLUMNS,
   sortDeliveries,
   withNotificationTitles,
 } from "@/domains/notifications/notifications";
@@ -18,7 +19,9 @@ export async function GET(request) {
 
     const { data: deliveries, error } = await authenticated.supabaseClient
       .from("notification_deliveries")
-      .select("*")
+      // Safe columns only (#966): claim/handoff tokens are server
+      // secrets not granted to authenticated; select("*") is refused.
+      .select(DELIVERY_READ_COLUMNS)
       .eq("owner_id", authenticated.effectiveOwnerId);
     if (error) {
       if (isMissing(error)) return notAppliedResponse();

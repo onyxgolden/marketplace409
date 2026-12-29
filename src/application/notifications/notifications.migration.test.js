@@ -92,6 +92,14 @@ function outboxMigrationSql() {
   );
 }
 
+function boundaryMigrationSql() {
+  return readFileSync(
+    join(HERE, "..", "..", "..", "supabase", "migrations",
+      "20261228251000_forge_notifications_unknown_boundary_fix966.sql"),
+    "utf8",
+  );
+}
+
 function handoffFairnessMigrationSql() {
   return readFileSync(
     join(HERE, "..", "..", "..", "supabase", "migrations",
@@ -109,6 +117,7 @@ beforeEach(async () => {
   await db.exec(atomicMigrationSql());
   await db.exec(outboxMigrationSql());
   await db.exec(handoffFairnessMigrationSql());
+  await db.exec(boundaryMigrationSql());
 }, 60000);
 afterEach(async () => {
   await db.close();
@@ -323,11 +332,17 @@ describe("notifications inbox migration", () => {
     const rows = await asUser(OWNER_A,
       "select attempts, provider_message_id from notification_deliveries where id = 'd_a'");
     expect(rows.rows).toEqual([{ attempts: 0, provider_message_id: null }]);
-    await asUser(OWNER_A,
+    // #966 boundary: the owner cannot write transitions directly;
+    // only the server records outcomes (validated RPC in production).
+    await expect(asUser(OWNER_A,
+      `update notification_deliveries
+       set status = 'delivered', attempts = 1, provider_message_id = 'msg_1'
+       where id = 'd_a'`)).rejects.toThrow();
+    await db.query(
       `update notification_deliveries
        set status = 'delivered', attempts = 1, provider_message_id = 'msg_1'
        where id = 'd_a'`);
-    await expect(asUser(OWNER_A,
+    await expect(db.query(
       "update notification_deliveries set attempts = -1 where id = 'd_a'"))
       .rejects.toThrow();
   });
@@ -700,7 +715,7 @@ describe("payment_failed outbox + delivery claim (#939 fix-forward)", () => {
       .toMatchObject({ claimed: false, reason: "not_found" });
   });
 
-  it60("claim: owner/co-owner may claim own workspace, stranger and anon refused; half-claim refused", async () => {
+  it60("claim: transition RPCs are server-only; owner/co-owner/stranger/anon refused", async () => {
     await seedOwnerSubscriber();
     const queued = await asService(queueSql(OWNER_A, "sub_a", "payment_failed:evt_1:sub_a"));
     const email = queued.rows[0].result.deliveries.find((row) => row.channel === "email");
@@ -708,14 +723,14 @@ describe("payment_failed outbox + delivery claim (#939 fix-forward)", () => {
       `select claim_notification_email_delivery(
          '${owner}', '${email.id}', '${token}', 600) as result`;
 
+    // #966 boundary: a workspace session cannot drive transitions at
+    // all -- not the owner, not the co-owner, not a stranger.
+    await expect(asUser(OWNER_A, claimSql(OWNER_A, "owner-token"))).rejects.toThrow();
+    await expect(asUser(CO_OWNER, claimSql(OWNER_A, "co-token"))).rejects.toThrow();
     await expect(asUser(OWNER_B, claimSql(OWNER_A, "evil"))).rejects.toThrow();
-    const own = await asUser(OWNER_A, claimSql(OWNER_A, "owner-token"));
-    expect(own.rows[0].result.claimed).toBe(true);
-    await db.query(
-      `update notification_deliveries
-       set claim_token = null, claim_expires_at = null where id = '${email.id}'`);
-    const coOwner = await asUser(CO_OWNER, claimSql(OWNER_A, "co-token"));
-    expect(coOwner.rows[0].result.claimed).toBe(true);
+    const won = await asService(claimSql(OWNER_A, "server-token"));
+    expect(won.rows[0].result.claimed).toBe(true);
+    expect(won.rows[0].result.boundary_version).toBe(2);
 
     await db.exec("set role anon;");
     try {
@@ -844,7 +859,7 @@ describe("durable handoff + intent fairness (#958 fix-forward)", () => {
     expect(rows).toEqual([{ status: "queued", attempts: 0, provider_handoff_at: null }]);
   });
 
-  it60("unknown shape is enforced and manual resolution settles without resending", async () => {
+  it60("unknown shape enforced; resolution needs evidence, not_sent is terminal (#966)", async () => {
     await seedOwnerSubscriber();
     const queued = await asService(queueSql(OWNER_A, "sub_a", "payment_failed:evt_1:sub_a"));
     const email = queued.rows[0].result.deliveries.find((row) => row.channel === "email");
@@ -859,27 +874,34 @@ describe("durable handoff + intent fairness (#958 fix-forward)", () => {
     await asService(
       `select begin_notification_email_handoff(
          '${OWNER_A}', '${email.id}', 'token-1', 600) as result`);
-    const resolveSql = (resolution) =>
+    const resolveSql = (resolution, evidence = "Provider dashboard checked 2026-12-28: message msg_checked accepted.") =>
       `select resolve_notification_email_outcome_unknown(
-         '${OWNER_A}', '${email.id}', '${resolution}', 'msg_checked') as result`;
+         '${OWNER_A}', '${email.id}', '${resolution}', 'msg_checked',
+         '${evidence}') as result`;
     // Live lease: the holder may yet record the real outcome.
     expect((await asService(resolveSql("delivered"))).rows[0].result)
       .toMatchObject({ resolved: false, reason: "claim_held" });
     await db.query(
       `update notification_deliveries
        set claim_expires_at = now() - interval '1 minute' where id = '${email.id}'`);
+    // No evidence, no resolution: a bare assertion cannot settle it.
+    await expect(asService(resolveSql("delivered", "  "))).rejects.toThrow();
     const resolved = await asService(resolveSql("delivered"));
     expect(resolved.rows[0].result.resolved).toBe(true);
     expect(resolved.rows[0].result.delivery).toMatchObject({
       status: "delivered", attempts: 1, provider_message_id: "msg_checked",
-      claim_token: null, claim_expires_at: null,
+      resolved_by: "service_role",
+      resolution_evidence: "Provider dashboard checked 2026-12-28: message msg_checked accepted.",
     });
+    expect(resolved.rows[0].result.delivery.resolved_at).toBeTruthy();
+    expect(resolved.rows[0].result.delivery.claim_token).toBeNull();
     // Resolving a settled row is an honest no-op refusal.
     expect((await asService(resolveSql("not_sent"))).rows[0].result)
       .toMatchObject({ resolved: false, reason: "not_unknown" });
 
-    // Confirmed-not-sent resolution re-enables the bounded retry,
-    // attempt still counted.
+    // Confirmed-not-sent is TERMINAL/quarantined (#966): lease expiry
+    // is not proof the handed-off worker cannot resume, so not_sent
+    // never re-enables a claim on this row. Attempt stays counted.
     const queued2 = await asService(queueSql(OWNER_A, "sub_a", "payment_failed:evt_2:sub_a"));
     const email2 = queued2.rows[0].result.deliveries.find((row) => row.channel === "email");
     await asService(
@@ -890,29 +912,41 @@ describe("durable handoff + intent fairness (#958 fix-forward)", () => {
          '${OWNER_A}', '${email2.id}', 'token-9', 600) as result`);
     await db.query(
       `update notification_deliveries
-       set claim_token = null, claim_expires_at = null where id = '${email2.id}'`);
+       set claim_expires_at = now() - interval '1 minute' where id = '${email2.id}'`);
     const notSent = await asService(
       `select resolve_notification_email_outcome_unknown(
-         '${OWNER_A}', '${email2.id}', 'not_sent', null) as result`);
+         '${OWNER_A}', '${email2.id}', 'not_sent', null,
+         'Provider lookup 2026-12-28: no message with this idempotency key.') as result`);
     expect(notSent.rows[0].result.delivery).toMatchObject({
-      status: "failed", attempts: 1,
+      status: "not_sent", attempts: 1,
     });
+    expect(notSent.rows[0].result.delivery.detail).toContain("will not be sent again");
     expect((await asService(
       `select claim_notification_email_delivery(
-         '${OWNER_A}', '${email2.id}', 'token-10', 600) as result`)).rows[0].result.claimed)
-      .toBe(true);
+         '${OWNER_A}', '${email2.id}', 'token-10', 600) as result`)).rows[0].result)
+      .toMatchObject({ claimed: false, reason: "not_sent_terminal" });
   });
 
-  it60("handoff/resolve: owner may, stranger and anon refused; defer is service_role only", async () => {
+  it60("handoff/resolve/outcome/confirm: server-only; owner, stranger, anon refused", async () => {
     await seedOwnerSubscriber();
     const queued = await asService(queueSql(OWNER_A, "sub_a", "payment_failed:evt_1:sub_a"));
     const email = queued.rows[0].result.deliveries.find((row) => row.channel === "email");
-    await expect(asUser(OWNER_B,
-      `select begin_notification_email_handoff(
-         '${OWNER_A}', '${email.id}', 'evil', 600) as result`)).rejects.toThrow();
-    await expect(asUser(OWNER_B,
-      `select resolve_notification_email_outcome_unknown(
-         '${OWNER_A}', '${email.id}', 'delivered', null) as result`)).rejects.toThrow();
+    for (const uid of [OWNER_A, CO_OWNER, OWNER_B]) {
+      await expect(asUser(uid,
+        `select begin_notification_email_handoff(
+           '${OWNER_A}', '${email.id}', 'evil', 600) as result`)).rejects.toThrow();
+      await expect(asUser(uid,
+        `select resolve_notification_email_outcome_unknown(
+           '${OWNER_A}', '${email.id}', 'delivered', null,
+           'Provider dashboard checked.') as result`)).rejects.toThrow();
+      await expect(asUser(uid,
+        `select confirm_notification_email_handoff(
+           '${OWNER_A}', '${email.id}', 'evil') as result`)).rejects.toThrow();
+      await expect(asUser(uid,
+        `select record_notification_email_outcome(
+           '${OWNER_A}', '${email.id}', 'evil', 'delivered', 'x', 1,
+           'msg_x', now()) as result`)).rejects.toThrow();
+    }
     await asService(intentSql(OWNER_A, "evt_1"));
     await expect(asUser(OWNER_A,
       `select defer_payment_failed_notification_outbox(
@@ -1019,5 +1053,208 @@ describe("durable handoff + intent fairness (#958 fix-forward)", () => {
     const pending = await asService(
       "select list_pending_payment_failed_notification_outbox(100) as result");
     expect(pending.rows[0].result).toEqual([]);
+  });
+});
+
+describe("unknown trust boundary + rendezvous (#966 fix-forward)", () => {
+  async function asService(sql) {
+    await db.exec("set role service_role;");
+    try {
+      return await db.query(sql);
+    } finally {
+      await db.exec("reset role;");
+    }
+  }
+  const seedOwnerSubscriber = async () => {
+    await asUser(OWNER_A, insertSubscriber(OWNER_A, "sub_a", "Jason", "owner"));
+  };
+  const queueSql = (dedupeKey) =>
+    `select queue_payment_failed_notification(
+       '${OWNER_A}', 'sub_a', '${dedupeKey}',
+       'Payment failed: $1600.00', 'A $1600.00 payment failed.',
+       '/forge/rental', '2026-12-28T16:00:00Z'::timestamptz) as result`;
+  async function handedOffEmail(dedupeKey, token) {
+    const queued = await asService(queueSql(dedupeKey));
+    const email = queued.rows[0].result.deliveries.find((row) => row.channel === "email");
+    await asService(
+      `select claim_notification_email_delivery(
+         '${OWNER_A}', '${email.id}', '${token}', 600) as result`);
+    const begun = await asService(
+      `select begin_notification_email_handoff(
+         '${OWNER_A}', '${email.id}', '${token}', 600) as result`);
+    expect(begun.rows[0].result.begun).toBe(true);
+    return email;
+  }
+
+  it60("authenticated workspace client cannot bypass unknown by direct update/delete/insert", async () => {
+    await seedOwnerSubscriber();
+    const email = await handedOffEmail("payment_failed:evt_1:sub_a", "token-1");
+    // The exact #966 bypass: owner session rewrites unknown -> failed
+    // and clears the claim, then retries. Every leg must refuse.
+    for (const uid of [OWNER_A, CO_OWNER]) {
+      await expect(asUser(uid,
+        `update notification_deliveries
+         set status = 'failed', claim_token = null, claim_expires_at = null
+         where id = '${email.id}'`)).rejects.toThrow();
+      await expect(asUser(uid,
+        `update notification_deliveries
+         set status = 'delivered', provider_message_id = 'msg_forged'
+         where id = '${email.id}'`)).rejects.toThrow();
+      await expect(asUser(uid,
+        `delete from notification_deliveries where id = '${email.id}'`))
+        .rejects.toThrow();
+      // Claim/handoff tokens are not readable by a workspace session.
+      await expect(asUser(uid,
+        `select claim_token from notification_deliveries where id = '${email.id}'`))
+        .rejects.toThrow();
+      await expect(asUser(uid,
+        `select provider_handoff_token from notification_deliveries
+         where id = '${email.id}'`)).rejects.toThrow();
+      await expect(asUser(uid,
+        `select * from notification_deliveries where id = '${email.id}'`))
+        .rejects.toThrow();
+    }
+    // Fabricated plan rows: only honest plan shapes may be inserted.
+    const { rows: notif } = await asUser(OWNER_A, "select id from notifications");
+    await expect(asUser(OWNER_A,
+      insertDelivery(OWNER_A, "d_forged", notif[0].id, "sms", "delivered")))
+      .rejects.toThrow();
+    await expect(asUser(OWNER_A,
+      `insert into notification_deliveries
+         (owner_id, id, notification_id, channel, status, attempts)
+       values ('${OWNER_A}', 'd_forged2', '${notif[0].id}', 'sms', 'queued', 0)`))
+      .rejects.toThrow();
+    // Owner read (explicit safe columns) and plan creation still work.
+    const read = await asUser(OWNER_A,
+      `select id, channel, status, attempts, detail
+       from notification_deliveries where id = '${email.id}'`);
+    expect(read.rows).toEqual([expect.objectContaining({
+      id: email.id, channel: "email", status: "unknown", attempts: 1,
+    })]);
+    await asUser(OWNER_A, insertNotification(OWNER_A, "n_plan", "sub_a"));
+    await asUser(OWNER_A, insertDelivery(OWNER_A, "d_plan_inbox", "n_plan", "in_app", "delivered"));
+    await asUser(OWNER_A, insertDelivery(OWNER_A, "d_plan_email", "n_plan", "email", "queued"));
+    await asUser(OWNER_A, insertDelivery(OWNER_A, "d_plan_sms", "n_plan", "sms", "suppressed"));
+    // And the retry leg after the refused update: still unknown,
+    // still unclaimable even after the lease expires.
+    await db.query(
+      `update notification_deliveries
+       set claim_expires_at = now() - interval '1 minute' where id = '${email.id}'`);
+    expect((await asService(
+      `select claim_notification_email_delivery(
+         '${OWNER_A}', '${email.id}', 'token-2', 600) as result`)).rows[0].result)
+      .toMatchObject({ claimed: false, reason: "outcome_unknown" });
+    // Deleting the notification still cascades its delivery log.
+    await asUser(OWNER_A, "delete from notifications where id = 'n_plan'");
+    const left = await asUser(OWNER_A,
+      "select count(*)::int as n from notification_deliveries where notification_id = 'n_plan'");
+    expect(left.rows[0].n).toBe(0);
+  });
+
+  it60("rendezvous: held after handoff, lease expires, not_sent resolved, old worker cannot confirm/record/reclaim", async () => {
+    await seedOwnerSubscriber();
+    // Worker wins claim + durable handoff, then is held BEFORE the
+    // provider call (the exact #966 rendezvous).
+    const email = await handedOffEmail("payment_failed:evt_r:sub_a", "token-held");
+    // Its renewed lease expires while held: expiry is not quiescence.
+    await db.query(
+      `update notification_deliveries
+       set claim_expires_at = now() - interval '1 second' where id = '${email.id}'`);
+    // Provider reports no send (worker has not called yet); a person
+    // resolves not_sent with evidence. Terminal/quarantined.
+    const resolved = await asService(
+      `select resolve_notification_email_outcome_unknown(
+         '${OWNER_A}', '${email.id}', 'not_sent', null,
+         'Provider lookup 2026-12-28: no message for this delivery.') as result`);
+    expect(resolved.rows[0].result.delivery.status).toBe("not_sent");
+    // No new attempt may be claimed on this row, ever.
+    expect((await asService(
+      `select claim_notification_email_delivery(
+         '${OWNER_A}', '${email.id}', 'token-new', 600) as result`)).rows[0].result)
+      .toMatchObject({ claimed: false, reason: "not_sent_terminal" });
+    // The held worker resumes: its pre-call confirmation refuses, so
+    // it must not invoke the provider; its outcome write cannot
+    // reopen or overwrite the terminal row either.
+    expect((await asService(
+      `select confirm_notification_email_handoff(
+         '${OWNER_A}', '${email.id}', 'token-held') as result`)).rows[0].result)
+      .toMatchObject({ confirmed: false, reason: "not_sent_terminal" });
+    expect((await asService(
+      `select record_notification_email_outcome(
+         '${OWNER_A}', '${email.id}', 'token-held', 'delivered',
+         'Delivered by email.', 1, 'msg_late', now()) as result`)).rows[0].result)
+      .toMatchObject({ recorded: false, reason: "not_sent_terminal" });
+    const { rows } = await asUser(OWNER_A,
+      `select status, attempts, provider_message_id
+       from notification_deliveries where id = '${email.id}'`);
+    expect(rows).toEqual([{ status: "not_sent", attempts: 1, provider_message_id: null }]);
+  });
+
+  it60("legacy failed row with a handoff stamp is quarantined, never claimable", async () => {
+    await seedOwnerSubscriber();
+    const email = await handedOffEmail("payment_failed:evt_legacy:sub_a", "token-1");
+    // Shape the pre-#966 resolve('not_sent') produced: failed with
+    // the handoff stamp intact. It must not become claimable again.
+    await db.query(
+      `update notification_deliveries
+       set status = 'failed', claim_token = null, claim_expires_at = null
+       where id = '${email.id}'`);
+    expect((await asService(
+      `select claim_notification_email_delivery(
+         '${OWNER_A}', '${email.id}', 'token-2', 600) as result`)).rows[0].result)
+      .toMatchObject({ claimed: false, reason: "not_sent_terminal" });
+  });
+
+  it60("validated outcome RPC: only fenced state-machine transitions record", async () => {
+    await seedOwnerSubscriber();
+    const queued = await asService(queueSql("payment_failed:evt_o:sub_a"));
+    const email = queued.rows[0].result.deliveries.find((row) => row.channel === "email");
+    const outcomeSql = (token, status, attempts, messageId = "null") =>
+      `select record_notification_email_outcome(
+         '${OWNER_A}', '${email.id}', '${token}', '${status}',
+         'Outcome detail.', ${attempts}, ${messageId}, now()) as result`;
+    await asService(
+      `select claim_notification_email_delivery(
+         '${OWNER_A}', '${email.id}', 'token-1', 600) as result`);
+    // Pre-handoff: delivered/unknown cannot be fabricated, attempts
+    // cannot be tampered, wrong token records nothing.
+    expect((await asService(outcomeSql("token-1", "delivered", 1, "'msg_x'"))).rows[0].result)
+      .toMatchObject({ recorded: false, reason: "invalid_transition" });
+    expect((await asService(outcomeSql("token-1", "unknown", 1))).rows[0].result)
+      .toMatchObject({ recorded: false, reason: "invalid_transition" });
+    expect((await asService(outcomeSql("token-1", "failed", 3))).rows[0].result)
+      .toMatchObject({ recorded: false, reason: "invalid_transition" });
+    expect((await asService(outcomeSql("token-wrong", "failed", 1))).rows[0].result)
+      .toMatchObject({ recorded: false, reason: "claim_lost" });
+    expect((await asService(outcomeSql("token-1", "not_sent", 1))).rows[0].result)
+      .toMatchObject({ recorded: false, reason: "invalid_transition" });
+    // Confirm before handoff refuses (nothing handed off yet).
+    expect((await asService(
+      `select confirm_notification_email_handoff(
+         '${OWNER_A}', '${email.id}', 'token-1') as result`)).rows[0].result)
+      .toMatchObject({ confirmed: false, reason: "claim_lost" });
+    // Hand off, confirm while lease live, then record delivered.
+    await asService(
+      `select begin_notification_email_handoff(
+         '${OWNER_A}', '${email.id}', 'token-1', 600) as result`);
+    expect((await asService(
+      `select confirm_notification_email_handoff(
+         '${OWNER_A}', '${email.id}', 'token-1') as result`)).rows[0].result)
+      .toMatchObject({ confirmed: true, reason: null });
+    // Post-handoff: failed (retryable) can never be recorded, and
+    // the counted attempt cannot be rewritten.
+    expect((await asService(outcomeSql("token-1", "failed", 1))).rows[0].result)
+      .toMatchObject({ recorded: false, reason: "invalid_transition" });
+    expect((await asService(outcomeSql("token-1", "delivered", 2, "'msg_1'"))).rows[0].result)
+      .toMatchObject({ recorded: false, reason: "invalid_transition" });
+    const recorded = await asService(outcomeSql("token-1", "delivered", 1, "'msg_1'"));
+    expect(recorded.rows[0].result.recorded).toBe(true);
+    expect(recorded.rows[0].result.delivery).toMatchObject({
+      status: "delivered", attempts: 1, provider_message_id: "msg_1",
+    });
+    expect(recorded.rows[0].result.delivery.claim_token).toBeNull();
+    // A second outcome write under the spent token records nothing.
+    expect((await asService(outcomeSql("token-1", "unknown", 1))).rows[0].result)
+      .toMatchObject({ recorded: false });
   });
 });

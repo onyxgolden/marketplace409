@@ -262,6 +262,13 @@ describe("slice 2 email domain", () => {
     expect(canRetryDelivery({ channel: "email", status: "delivered", attempts: 1 })).toBe(false);
     // Handed off, outcome unconfirmed (#958): never retryable.
     expect(canRetryDelivery({ channel: "email", status: "unknown", attempts: 1 })).toBe(false);
+    // Terminal/quarantined (#966): not_sent and legacy failed-with-
+    // handoff rows never retry.
+    expect(canRetryDelivery({ channel: "email", status: "not_sent", attempts: 1 })).toBe(false);
+    expect(canRetryDelivery({
+      channel: "email", status: "failed", attempts: 1,
+      provider_handoff_at: "2026-12-28T16:00:00Z",
+    })).toBe(false);
     expect(canRetryDelivery({ channel: "sms", status: "failed", attempts: 0 })).toBe(false);
     expect(canRetryDelivery(null)).toBe(false);
   });
