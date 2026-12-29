@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::path::Path;
 
 /// Spool subdirectory for narration jobs.
@@ -1665,6 +1665,25 @@ fn scan_conditionals_staging(presenter_dir: &Path) -> Result<Vec<String>, String
     Ok(found)
 }
 
+/// Final-sweep absence proof for one derived asset (#968
+/// fix-forward): ONLY `ErrorKind::NotFound` proves absence. A
+/// present path fails as remaining, and every other probe failure
+/// — PermissionDenied, I/O error, a parent replaced by a regular
+/// file — fails as unproven: inspection failure is never absence,
+/// or a writer outside the protocol could hide surviving bytes
+/// behind an unsearchable parent while the receipt claims
+/// completeness. Callers fail the transaction through `fail`, so
+/// the pending evidence is retained and no receipt publishes.
+fn verify_derived_asset_absent<T>(probe: io::Result<T>, label: &str) -> Result<(), String> {
+    match probe {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Ok(_) => Err(format!("{label} remains after revocation")),
+        Err(e) => Err(format!(
+            "cannot verify absence of {label} after revocation: {e}"
+        )),
+    }
+}
+
 /// Execute a consent revocation as a fail-closed, restartable
 /// transaction (scope brief: "Revocation is a transaction, not a note").
 ///
@@ -1702,8 +1721,11 @@ fn scan_conditionals_staging(presenter_dir: &Path) -> Result<Vec<String>, String
 ///    planned status change verified.
 /// 8. Final verification sweep, still under the lock: the jobs spool
 ///    and managed-outputs index are re-read and must show no queued
-///    job and no active managed output for this presenter. A
-///    violation fails closed — the receipt is never published.
+///    job and no active managed output for this presenter, and
+///    every conventional/planned derived asset must probe absent
+///    with ONLY `ErrorKind::NotFound` counting as absence. A
+///    violation — or an unprovable absence — fails closed with the
+///    pending state retained; the receipt is never published.
 /// 9. The final receipt — built from CONFIRMED effects only, never the
 ///    plan — is written, and the audit event appended.
 /// 10. Only then is the pending-state file removed and the receipt
@@ -2157,11 +2179,25 @@ pub fn execute_revocation(
                 ));
             }
         }
-        if fs::symlink_metadata(job_dir.join(".queued")).is_ok() {
-            return Err(fail(
-                &mut state,
-                format!(".queued marker for job {job_id} still exists after removal"),
-            ));
+        // Only NotFound proves the marker gone (#968 fix-forward,
+        // same absence rule as the final sweep): a non-NotFound
+        // probe failure is unproven removal, not absence.
+        match fs::symlink_metadata(job_dir.join(".queued")) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Ok(_) => {
+                return Err(fail(
+                    &mut state,
+                    format!(".queued marker for job {job_id} still exists after removal"),
+                ));
+            }
+            Err(e) => {
+                return Err(fail(
+                    &mut state,
+                    format!(
+                        "cannot verify removal of .queued marker for job {job_id}: {e}"
+                    ),
+                ));
+            }
         }
         let manifest_bytes = match fs::read(job_dir.join("job.json")) {
             Ok(b) => b,
@@ -2391,15 +2427,19 @@ pub fn execute_revocation(
                 ),
             ));
         }
+        // Absence means ONLY ErrorKind::NotFound (#968 fix-forward):
+        // a non-NotFound probe failure (PermissionDenied, I/O, ...)
+        // is unproven absence and fails through `fail`, retaining
+        // the pending evidence instead of publishing the receipt.
         for name in [
             crate::managed_output_store::ENROLLMENT_ARTIFACT_NAME,
             crate::managed_output_store::LEGACY_ENROLLMENT_ARTIFACT_NAME,
         ] {
-            if fs::symlink_metadata(presenter_dir.join(name)).is_ok() {
-                return Err(fail(
-                    &mut state,
-                    format!("derived asset {name} remains after revocation"),
-                ));
+            if let Err(e) = verify_derived_asset_absent(
+                fs::symlink_metadata(presenter_dir.join(name)),
+                &format!("derived asset {name}"),
+            ) {
+                return Err(fail(&mut state, e));
             }
         }
         // Every planned derived asset — including distinct
@@ -2408,11 +2448,11 @@ pub fn execute_revocation(
         // earlier run — must be absent under its exact planned
         // name before the receipt publishes.
         for rel in state.planned_deleted_assets.clone() {
-            if fs::symlink_metadata(presenter_dir.join(&rel)).is_ok() {
-                return Err(fail(
-                    &mut state,
-                    format!("planned derived asset {rel} remains after revocation"),
-                ));
+            if let Err(e) = verify_derived_asset_absent(
+                fs::symlink_metadata(presenter_dir.join(&rel)),
+                &format!("planned derived asset {rel}"),
+            ) {
+                return Err(fail(&mut state, e));
             }
         }
         // The consent record must still exist (#946): an alias
@@ -4127,6 +4167,14 @@ mod tests {
     }
 
     fn write_pending_plan(fx: &RevocationFixture, planned: Vec<String>) {
+        write_pending_plan_confirmed(fx, planned, Vec::new());
+    }
+
+    fn write_pending_plan_confirmed(
+        fx: &RevocationFixture,
+        planned: Vec<String>,
+        confirmed_deleted_assets: Vec<String>,
+    ) {
         write_json(
             &fx.presenter_dir.join(REVOCATION_PENDING_FILE),
             &RevocationState {
@@ -4137,7 +4185,7 @@ mod tests {
                 planned_deleted_assets: planned,
                 planned_blocked_jobs: vec![fx.queued_job_id.clone()],
                 planned_unpublished_outputs: vec![fx.managed_job_id.clone()],
-                confirmed_deleted_assets: Vec::new(),
+                confirmed_deleted_assets,
                 confirmed_blocked_jobs: Vec::new(),
                 confirmed_unpublished_outputs: Vec::new(),
                 processing_at_revocation: Vec::new(),
@@ -4293,6 +4341,138 @@ mod tests {
         let receipt = execute_revocation(&fx.root, "tyler-welch", "Withdrawn.").unwrap();
         assert!(!receipt.deleted_assets.contains(&"CONSENT.JSON".to_string()));
         assert_eq!(read_consent(&fx.presenter_dir).status, "revoked");
+    }
+
+    #[test]
+    fn final_sweep_absence_proof_accepts_only_not_found() {
+        // #968 fix-forward classification: NotFound is the only
+        // absence proof; PermissionDenied / I/O-class failures and
+        // a present path all refuse. Synthetic probe results cover
+        // the kinds a real filesystem cannot be made to produce on
+        // demand (e.g. PermissionDenied under root); the resume
+        // fixture below covers the real path.
+        let label = "planned derived asset legacy/extra.bin";
+        assert!(verify_derived_asset_absent::<()>(
+            Err(std::io::Error::from(ErrorKind::NotFound)),
+            label,
+        )
+        .is_ok());
+        for kind in [
+            ErrorKind::PermissionDenied,
+            ErrorKind::Interrupted,
+            ErrorKind::Other,
+        ] {
+            let err = verify_derived_asset_absent::<()>(
+                Err(std::io::Error::from(kind)),
+                label,
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("cannot verify absence") && err.contains("legacy/extra.bin"),
+                "{kind:?} must not prove absence: {err}"
+            );
+        }
+        let dir = temp_dir();
+        let present = dir.join("extra.bin");
+        std::fs::write(&present, b"derived bytes").unwrap();
+        let err = verify_derived_asset_absent(
+            std::fs::symlink_metadata(&present),
+            label,
+        )
+        .unwrap_err();
+        assert!(err.contains("remains after revocation"), "{err}");
+        // Real NotFound positive control through the same helper.
+        assert!(verify_derived_asset_absent(
+            std::fs::symlink_metadata(dir.join("absent.bin")),
+            label,
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn revocation_resume_final_sweep_non_notfound_probe_retains_pending() {
+        // #968 fix-forward P1: legacy/extra.bin was confirmed
+        // deleted on a previous pass, so the resume skips it in
+        // (c2)/(d) without revalidating. An external writer then
+        // replaces the legacy parent with a regular file, so the
+        // final sweep's metadata probe of legacy/extra.bin fails
+        // with a non-NotFound error (ENOTDIR here; PermissionDenied
+        // / I/O failure is the same class). Inspection failure is
+        // NOT absence proof: the sweep must fail, retain the
+        // pending evidence, and publish no receipt. (A chmod-based
+        // unsearchable parent cannot fixture this where tests run
+        // as root, which bypasses permission checks.)
+        let fx = revocation_alias_fixture(vec!["legacy/extra.bin".to_string()]);
+        write_pending_plan_confirmed(
+            &fx,
+            vec![
+                "reference.wav".to_string(),
+                "conditionals.pt".to_string(),
+                "legacy/extra.bin".to_string(),
+            ],
+            vec!["legacy/extra.bin".to_string()],
+        );
+        std::fs::write(fx.presenter_dir.join("legacy"), b"recreated derived bytes")
+            .unwrap();
+        let probe = std::fs::symlink_metadata(
+            fx.presenter_dir.join("legacy").join("extra.bin"),
+        )
+        .unwrap_err();
+        assert_ne!(
+            probe.kind(),
+            ErrorKind::NotFound,
+            "fixture must produce a non-NotFound metadata failure, got {probe}"
+        );
+        let err = execute_revocation(&fx.root, "tyler-welch", "Withdrawn.").unwrap_err();
+        assert!(
+            err.contains("cannot verify absence") && err.contains("legacy/extra.bin"),
+            "error names the unproven absence: {err}"
+        );
+        let pending = read_pending_state(&fx.presenter_dir);
+        assert!(
+            pending
+                .planned_deleted_assets
+                .contains(&"legacy/extra.bin".to_string()),
+            "pending plan retained: {:?}",
+            pending.planned_deleted_assets
+        );
+        assert!(
+            pending
+                .confirmed_deleted_assets
+                .contains(&"legacy/extra.bin".to_string()),
+            "confirmed evidence retained: {:?}",
+            pending.confirmed_deleted_assets
+        );
+        assert!(
+            pending
+                .last_error
+                .as_ref()
+                .is_some_and(|e| e.contains("cannot verify absence")),
+            "pending records the failure: {:?}",
+            pending.last_error
+        );
+        assert!(revocation_receipt_files(&fx).is_empty(), "no receipt published");
+        assert_eq!(
+            std::fs::read(fx.presenter_dir.join("legacy")).unwrap(),
+            b"recreated derived bytes",
+            "surviving bytes untouched"
+        );
+        assert!(fx.presenter_dir.join("consent.json").is_file());
+
+        // Positive NotFound control on the same resume: remove the
+        // obstructing parent so the probe of the exact planned
+        // path returns NotFound, and the transaction completes.
+        std::fs::remove_file(fx.presenter_dir.join("legacy")).unwrap();
+        std::fs::create_dir(fx.presenter_dir.join("legacy")).unwrap();
+        let probe = std::fs::symlink_metadata(
+            fx.presenter_dir.join("legacy").join("extra.bin"),
+        )
+        .unwrap_err();
+        assert_eq!(probe.kind(), ErrorKind::NotFound);
+        let receipt = execute_revocation(&fx.root, "tyler-welch", "Withdrawn.").unwrap();
+        assert!(receipt.deleted_assets.contains(&"legacy/extra.bin".to_string()));
+        assert!(!fx.presenter_dir.join(REVOCATION_PENDING_FILE).exists());
+        assert_eq!(revocation_receipt_files(&fx).len(), 1, "receipt published once");
     }
 
     // --- presenter lock + revocation/concurrency (P1 fix round 2) ---
