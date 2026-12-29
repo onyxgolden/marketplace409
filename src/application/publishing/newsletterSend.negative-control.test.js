@@ -919,3 +919,215 @@ describe("shipped dispatcher closes the #955 hazard", () => {
     expect(row.no_further_attempt_reason).toBeFalsy();
   });
 });
+
+// ---- #963 fix-forward hazard (Dec 28 post-merge re-review) -------------
+//
+// Hazard H: single-delivery retry filters the delivery set to the one
+// retried row and reuses that filtered set for the FINAL send-level
+// counts/status. Retrying A (unknown, newly opted out -> terminal
+// closed unknown, zero provider calls) while sibling B is still
+// queued writes the PARENT send "completed" with detail "Sent 0 of
+// 1", even though B remains outstanding. Work selection (which rows
+// this dispatch may touch) must be separate from authoritative
+// whole-send aggregation (counts/detail/completion).
+
+describe("negative control: #963 filtered-retry false-completion hazard", () => {
+  it("hazard H: aggregating the filtered retry subset completes the parent while a sibling is queued", () => {
+    const all = [
+      { id: "a", status: "unknown", no_further_attempt_reason: "opted out" },
+      { id: "b", status: "queued" },
+    ];
+    const filtered = all.filter((row) => row.id === "a"); // retry subset
+    const queued = filtered.filter((row) => row.status === "queued").length;
+    const retryableUnknown = filtered.some((row) => row.status === "unknown"
+      && !row.no_further_attempt_reason);
+    const parentStatus = (queued || retryableUnknown) ? "queued" : "completed";
+    expect(parentStatus).toBe("completed"); // false: b is still queued
+    expect(all.find((row) => row.id === "b").status).toBe("queued");
+  });
+});
+
+describe("shipped dispatcher closes the #963 hazard", () => {
+  const GATE_ON = { FORGE_PUBLISHING_EMAIL_ENABLED: "true" };
+  const SETTINGS = [{
+    owner_id: OWNER, provider: "resend", sender_name: "FORGE",
+    sender_email: "news@example.com", status: "active",
+  }];
+
+  async function twoMemberSend(settings = SETTINGS) {
+    const members = [member("a"), member("b")];
+    const client = makeClient({
+      publishing_posts: [POST], publishing_members: members,
+      rental_email_settings: settings,
+    });
+    const { send } = await queuedSend(client, members);
+    const byMember = () => Object.fromEntries(client.state
+      .publishing_newsletter_deliveries.map((row) => [row.member_id, row]));
+    return { client, send, byMember };
+  }
+
+  // Exact verdict seed: A unknown under the cap, expired lease, newly
+  // opted out -- retrying A closes it terminal with zero provider
+  // calls. Whatever state B is in decides parent completion.
+  function makeAUnknownOptedOut(client, byMember) {
+    const a = byMember().a;
+    Object.assign(a, {
+      status: "unknown", attempts: 1,
+      claim_token: "crashed-dispatcher",
+      claimed_at: "2026-12-28T00:00:00Z",
+      claim_expires_at: new Date(Date.now() - 1000).toISOString(),
+    });
+    client.state.publishing_members.find((row) => row.id === "a")
+      .unsubscribed_at = "2026-12-28T13:00:00Z";
+    return a;
+  }
+
+  it("retry A (unknown, opted out) with B queued: parent NOT completed, full counts/detail, B untouched", async () => {
+    const { client, send, byMember } = await twoMemberSend();
+    const a = makeAUnknownOptedOut(client, byMember);
+    const provider = { send: vi.fn(async () => ({ messageId: "m1" })) };
+    const result = await dispatchNewsletterSend({
+      client, ownerId: OWNER, sendId: send.id, deliveryId: a.id,
+      provider, env: GATE_ON,
+    });
+    expect(provider.send).not.toHaveBeenCalled();
+    expect(result.providerCalls).toBe(0);
+    // A closed terminal unknown (#955 preserved); B never dispatched.
+    expect(byMember().a.status).toBe("unknown");
+    expect(byMember().a.no_further_attempt_reason).toMatch(/Unsubscribed/);
+    expect(byMember().b).toMatchObject({ status: "queued", attempts: 0 });
+    // Whole-send aggregation: B outstanding keeps the parent open.
+    expect(result.counts).toMatchObject({
+      total: 2, delivered: 0, queued: 1, unknown: 1, unknownClosed: 1,
+    });
+    expect(result.message).toMatch(/Sent 0 of 2/);
+    expect(result.message).toMatch(/1 still queued/);
+    const sendRow = client.state.publishing_newsletter_sends[0];
+    expect(sendRow.status).not.toBe("completed");
+    expect(sendRow.status).toBe("queued");
+    expect(sendRow.detail).toMatch(/Sent 0 of 2/);
+    expect(sendRow.detail).toMatch(/1 still queued/);
+  });
+
+  it("retry A (unknown, opted out) with B retryable unknown: parent NOT completed, B not dispatched", async () => {
+    const { client, send, byMember } = await twoMemberSend();
+    const a = makeAUnknownOptedOut(client, byMember);
+    Object.assign(byMember().b, {
+      status: "unknown", attempts: 1,
+      claim_token: "crashed-dispatcher",
+      claimed_at: "2026-12-28T00:00:00Z",
+      claim_expires_at: new Date(Date.now() - 1000).toISOString(),
+    });
+    const provider = { send: vi.fn(async () => ({ messageId: "m1" })) };
+    const result = await dispatchNewsletterSend({
+      client, ownerId: OWNER, sendId: send.id, deliveryId: a.id,
+      provider, env: GATE_ON,
+    });
+    expect(provider.send).not.toHaveBeenCalled();
+    expect(byMember().b).toMatchObject({ status: "unknown", attempts: 1 });
+    expect(byMember().b.no_further_attempt_reason).toBeFalsy();
+    expect(result.counts).toMatchObject({
+      total: 2, queued: 0, unknown: 2, unknownClosed: 1,
+    });
+    expect(result.message).toMatch(/Sent 0 of 2/);
+    expect(client.state.publishing_newsletter_sends[0].status).toBe("queued");
+  });
+
+  it("positive control: retry A with every sibling terminal completes the parent with full counts", async () => {
+    const { client, send, byMember } = await twoMemberSend();
+    const a = makeAUnknownOptedOut(client, byMember);
+    Object.assign(byMember().b, {
+      status: "delivered", attempts: 1, provider_message_id: "msg-b",
+    });
+    const provider = { send: vi.fn(async () => ({ messageId: "m1" })) };
+    const result = await dispatchNewsletterSend({
+      client, ownerId: OWNER, sendId: send.id, deliveryId: a.id,
+      provider, env: GATE_ON,
+    });
+    expect(provider.send).not.toHaveBeenCalled();
+    expect(result.counts).toMatchObject({
+      total: 2, delivered: 1, queued: 0, unknown: 1, unknownClosed: 1,
+    });
+    expect(result.message).toMatch(/Sent 1 of 2/);
+    const sendRow = client.state.publishing_newsletter_sends[0];
+    expect(sendRow.status).toBe("completed");
+    expect(sendRow.detail).toMatch(/Sent 1 of 2/);
+  });
+
+  it("single retry success dispatches only that delivery; queued sibling keeps parent open", async () => {
+    const { client, send, byMember } = await twoMemberSend();
+    Object.assign(byMember().a, { status: "failed", attempts: 1 });
+    const provider = { send: vi.fn(async () => ({ messageId: "msg-a" })) };
+    const result = await dispatchNewsletterSend({
+      client, ownerId: OWNER, sendId: send.id,
+      deliveryId: byMember().a.id, provider, env: GATE_ON,
+    });
+    expect(provider.send).toHaveBeenCalledTimes(1);
+    expect(provider.send.mock.calls[0][0].recipient).toBe("a@example.com");
+    expect(byMember().a.status).toBe("delivered");
+    expect(byMember().b).toMatchObject({ status: "queued", attempts: 0 });
+    expect(result.counts).toMatchObject({
+      total: 2, delivered: 1, queued: 1,
+    });
+    expect(result.message).toMatch(/Sent 1 of 2/);
+    expect(result.message).toMatch(/1 still queued/);
+    expect(client.state.publishing_newsletter_sends[0].status).toBe("queued");
+  });
+
+  it("missing sender on single retry: only retried row fails, queued sibling keeps parent open", async () => {
+    const { client, send, byMember } = await twoMemberSend([]);
+    const provider = { send: vi.fn(async () => ({ messageId: "m1" })) };
+    const result = await dispatchNewsletterSend({
+      client, ownerId: OWNER, sendId: send.id,
+      deliveryId: byMember().a.id, provider, env: GATE_ON,
+    });
+    expect(provider.send).not.toHaveBeenCalled();
+    expect(result.message).toMatch(/No active sender/);
+    expect(byMember().a.status).toBe("failed");
+    expect(byMember().b).toMatchObject({ status: "queued", attempts: 0 });
+    expect(result.counts).toMatchObject({
+      total: 2, failed: 1, queued: 1,
+    });
+    expect(client.state.publishing_newsletter_sends[0].status).toBe("queued");
+  });
+
+  it("missing sender positive control: all siblings terminal completes with full counts", async () => {
+    const { client, send, byMember } = await twoMemberSend([]);
+    Object.assign(byMember().b, {
+      status: "delivered", attempts: 1, provider_message_id: "msg-b",
+    });
+    const provider = { send: vi.fn(async () => ({ messageId: "m1" })) };
+    const result = await dispatchNewsletterSend({
+      client, ownerId: OWNER, sendId: send.id,
+      deliveryId: byMember().a.id, provider, env: GATE_ON,
+    });
+    expect(byMember().a.status).toBe("failed");
+    expect(result.counts).toMatchObject({
+      total: 2, delivered: 1, failed: 1, queued: 0,
+    });
+    expect(client.state.publishing_newsletter_sends[0].status)
+      .toBe("completed");
+  });
+
+  it("actively claimed sibling preserves claim truth: parent not completed over an in-flight delivery", async () => {
+    const { client, send, byMember } = await twoMemberSend();
+    const a = makeAUnknownOptedOut(client, byMember);
+    Object.assign(byMember().b, {
+      status: "failed", attempts: 1,
+      claim_token: "other-dispatcher",
+      claimed_at: new Date().toISOString(),
+      claim_expires_at: new Date(Date.now() + 600000).toISOString(),
+    });
+    const provider = { send: vi.fn(async () => ({ messageId: "m1" })) };
+    const result = await dispatchNewsletterSend({
+      client, ownerId: OWNER, sendId: send.id, deliveryId: a.id,
+      provider, env: GATE_ON,
+    });
+    expect(provider.send).not.toHaveBeenCalled();
+    expect(byMember().b.claim_token).toBe("other-dispatcher");
+    expect(result.counts).toMatchObject({
+      total: 2, failed: 1, unknown: 1, unknownClosed: 1,
+    });
+    expect(client.state.publishing_newsletter_sends[0].status).toBe("queued");
+  });
+});
