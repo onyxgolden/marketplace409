@@ -1430,8 +1430,19 @@ fn plan_entry_is_duplicate(
 /// plan as an explicit correction? Only when it is PROVEN not to be
 /// unresolved derived bytes (#959 fix-forward):
 ///
-/// - the name is absent (a falsely declared protected/alias name
-///   with no file behind it), or
+/// - the name is proven absent, parent components included (a
+///   falsely declared protected/alias name with no file behind
+///   it). A leaf `NotFound` alone never proves this (#969
+///   fix-forward): on Windows probing `legacy/extra.bin` when
+///   `legacy` has been replaced by a regular file returns
+///   `NotFound`, and absence through a symlink/junction parent
+///   proves nothing about the planned path either — the same
+///   parent-component proof as the final sweep
+///   ([`verify_planned_derived_asset_absent`]) must pass before
+///   absence is accepted, or the corrected-inventory branch
+///   would drop the sole pending evidence and the final sweep
+///   of the shortened plan could never detect the surviving
+///   bytes. Ambiguous parent inspection retains the entry, or
 /// - the file behind the name is proven — by filesystem identity
 ///   or canonical path — to BE a protected presenter record /
 ///   consent artifact, whose bytes survive revocation by design
@@ -1467,7 +1478,23 @@ fn planned_entry_is_proven_protected_correction(
     let target = presenter_dir.join(&normalized);
     match fs::symlink_metadata(&target) {
         Ok(_) => {}
-        Err(e) if e.kind() == ErrorKind::NotFound => return true,
+        // Leaf NotFound is not proven absence (#969 fix-forward):
+        // a parent replaced by a regular file probes NotFound on
+        // Windows, and an alias parent can hide the planned path
+        // entirely. Accept absence only when the same
+        // parent-component proof the final sweep uses passes —
+        // every present parent still a real directory, a missing
+        // parent only under verified directory ancestors. The
+        // protected-identity proof below is unaffected: it runs
+        // only for a present leaf.
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return verify_planned_derived_asset_absent(
+                presenter_dir,
+                &normalized,
+                &format!("planned derived asset {rel}"),
+            )
+            .is_ok();
+        }
         Err(_) => return false,
     }
     let Ok(Some((identity, _link_count))) = file_identity_and_link_count(&target)
@@ -4436,6 +4463,227 @@ mod tests {
         let receipt = execute_revocation(&fx.root, "tyler-welch", "Withdrawn.").unwrap();
         assert!(!receipt.deleted_assets.contains(&"CONSENT.JSON".to_string()));
         assert_eq!(read_consent(&fx.presenter_dir).status, "revoked");
+    }
+
+    #[test]
+    fn revocation_corrected_inventory_parent_replaced_by_file_retains_pending() {
+        // #969 fix-forward P1: an UNCONFIRMED pending entry the
+        // corrected enrollment no longer declares
+        // (legacy/extra.bin) whose parent directory has been
+        // replaced by an ordinary file carrying the retained
+        // bytes. Parent validation correctly refuses it, but the
+        // correction helper must not override that refusal by
+        // probing only the leaf: on Windows that probe returns
+        // ERROR_PATH_NOT_FOUND -> ErrorKind::NotFound, which the
+        // leaf-only proof accepted as proven absence, dropping
+        // the sole pending path evidence so the final sweep of
+        // the shortened plan could never detect the surviving
+        // bytes. (No assertion on the leaf probe kind: Unix
+        // returns ENOTDIR instead, which is exactly why this
+        // regression must run on Windows.) The resume must fail
+        // closed, retain the pending evidence, and publish no
+        // receipt.
+        let fx = revocation_alias_fixture(Vec::new());
+        write_pending_plan(
+            &fx,
+            vec![
+                "reference.wav".to_string(),
+                "conditionals.pt".to_string(),
+                "legacy/extra.bin".to_string(),
+            ],
+        );
+        std::fs::write(fx.presenter_dir.join("legacy"), b"retained derived bytes")
+            .unwrap();
+        assert!(
+            fx.presenter_dir.join("legacy").is_file(),
+            "fixture parent component is a regular file, not a directory"
+        );
+        let err = execute_revocation(&fx.root, "tyler-welch", "Withdrawn.").unwrap_err();
+        assert!(
+            err.contains("parent component legacy is not a directory")
+                && err.contains("does not abandon"),
+            "error names the replaced parent and the retention: {err}"
+        );
+        let pending = read_pending_state(&fx.presenter_dir);
+        assert!(
+            pending
+                .planned_deleted_assets
+                .contains(&"legacy/extra.bin".to_string()),
+            "pending plan retained: {:?}",
+            pending.planned_deleted_assets
+        );
+        assert!(
+            !pending
+                .confirmed_deleted_assets
+                .contains(&"legacy/extra.bin".to_string()),
+            "unconfirmed entry never confirmed: {:?}",
+            pending.confirmed_deleted_assets
+        );
+        assert!(
+            pending
+                .last_error
+                .as_ref()
+                .is_some_and(|e| e.contains("does not abandon")),
+            "pending records the failure: {:?}",
+            pending.last_error
+        );
+        assert!(revocation_receipt_files(&fx).is_empty(), "no receipt published");
+        assert_eq!(
+            std::fs::read(fx.presenter_dir.join("legacy")).unwrap(),
+            b"retained derived bytes",
+            "surviving bytes untouched"
+        );
+        assert!(fx.presenter_dir.join("consent.json").is_file());
+        assert!(fx.presenter_dir.join("reference.wav").is_file());
+        assert!(fx.presenter_dir.join("conditionals.pt").is_file());
+
+        // Genuinely-absent control on the same resume: remove the
+        // obstructing parent file and restore a real directory,
+        // so the exact planned path probes NotFound under a
+        // verified directory parent and the transaction
+        // completes with the entry confirmed-absent.
+        std::fs::remove_file(fx.presenter_dir.join("legacy")).unwrap();
+        std::fs::create_dir(fx.presenter_dir.join("legacy")).unwrap();
+        let probe = std::fs::symlink_metadata(
+            fx.presenter_dir.join("legacy").join("extra.bin"),
+        )
+        .unwrap_err();
+        assert_eq!(probe.kind(), ErrorKind::NotFound);
+        let receipt = execute_revocation(&fx.root, "tyler-welch", "Withdrawn.").unwrap();
+        assert!(receipt.deleted_assets.contains(&"legacy/extra.bin".to_string()));
+        assert!(!fx.presenter_dir.join(REVOCATION_PENDING_FILE).exists());
+        assert_eq!(revocation_receipt_files(&fx).len(), 1, "receipt published once");
+    }
+
+    #[test]
+    fn revocation_corrected_inventory_absent_and_protected_nested_controls() {
+        // Controls for the #969 correction-absence proof: the
+        // parent-component proof must not break the sanctioned
+        // corrections. A nested protected alias drops either as
+        // genuinely absent (case-sensitive volume: the CONSENT
+        // parent does not exist) or as proven protected identity
+        // (case-insensitive volume: it names the consent
+        // artifact itself), and a nested hardlink alias of the
+        // consent artifact under a real directory parent drops
+        // by protected identity. Protected bytes survive and are
+        // never receipted as deleted derived assets.
+        let fx = revocation_alias_fixture(Vec::new());
+        std::fs::create_dir_all(fx.presenter_dir.join("consent")).unwrap();
+        std::fs::write(
+            fx.presenter_dir.join("consent").join("tyler-welch-consent.mp4"),
+            b"consent video",
+        )
+        .unwrap();
+        std::fs::create_dir(fx.presenter_dir.join("legacy")).unwrap();
+        std::fs::hard_link(
+            fx.presenter_dir.join("consent").join("tyler-welch-consent.mp4"),
+            fx.presenter_dir.join("legacy").join("consent-link.json"),
+        )
+        .unwrap();
+        write_pending_plan(
+            &fx,
+            vec![
+                "reference.wav".to_string(),
+                "conditionals.pt".to_string(),
+                "CONSENT/tyler-welch-consent.mp4".to_string(),
+                "legacy/consent-link.json".to_string(),
+            ],
+        );
+        let receipt = execute_revocation(&fx.root, "tyler-welch", "Withdrawn.").unwrap();
+        assert!(!receipt
+            .deleted_assets
+            .contains(&"CONSENT/tyler-welch-consent.mp4".to_string()));
+        assert!(!receipt
+            .deleted_assets
+            .contains(&"legacy/consent-link.json".to_string()));
+        assert_eq!(
+            std::fs::read(
+                fx.presenter_dir.join("consent").join("tyler-welch-consent.mp4")
+            )
+            .unwrap(),
+            b"consent video"
+        );
+        assert_eq!(
+            std::fs::read(fx.presenter_dir.join("legacy").join("consent-link.json"))
+                .unwrap(),
+            b"consent video"
+        );
+        assert_eq!(read_consent(&fx.presenter_dir).status, "revoked");
+
+        // Genuinely absent ordinary nested entry the corrected
+        // inventory no longer declares: a real empty directory
+        // parent, and a missing parent under the presenter
+        // directory, both prove absence and complete as
+        // confirmed-absent.
+        for create_parent in [true, false] {
+            let fx = revocation_alias_fixture(Vec::new());
+            if create_parent {
+                std::fs::create_dir(fx.presenter_dir.join("legacy")).unwrap();
+            }
+            write_pending_plan(
+                &fx,
+                vec![
+                    "reference.wav".to_string(),
+                    "conditionals.pt".to_string(),
+                    "legacy/extra.bin".to_string(),
+                ],
+            );
+            let receipt =
+                execute_revocation(&fx.root, "tyler-welch", "Withdrawn.").unwrap();
+            assert!(
+                receipt.deleted_assets.contains(&"legacy/extra.bin".to_string()),
+                "create_parent={create_parent}: {:?}",
+                receipt.deleted_assets
+            );
+            assert!(!fx.presenter_dir.join(REVOCATION_PENDING_FILE).exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn revocation_corrected_inventory_symlink_parent_absence_retains_pending() {
+        // Same absence invariant through an alias parent: the
+        // leaf probe through a symlink parent to an empty
+        // directory returns NotFound on Unix too, so this is the
+        // locally failing form of the Windows parent-file case
+        // above. Absence through an alias parent proves nothing
+        // about the planned path, so the correction helper must
+        // retain the pending evidence instead of dropping it.
+        let fx = revocation_alias_fixture(Vec::new());
+        std::fs::create_dir(fx.presenter_dir.join("real-empty")).unwrap();
+        std::os::unix::fs::symlink(
+            fx.presenter_dir.join("real-empty"),
+            fx.presenter_dir.join("legacy"),
+        )
+        .unwrap();
+        write_pending_plan(
+            &fx,
+            vec![
+                "reference.wav".to_string(),
+                "conditionals.pt".to_string(),
+                "legacy/extra.bin".to_string(),
+            ],
+        );
+        let err = execute_revocation(&fx.root, "tyler-welch", "Withdrawn.").unwrap_err();
+        assert!(err.contains("does not abandon"), "error explains retention: {err}");
+        assert!(read_pending_state(&fx.presenter_dir)
+            .planned_deleted_assets
+            .contains(&"legacy/extra.bin".to_string()));
+        assert!(revocation_receipt_files(&fx).is_empty(), "no receipt published");
+        assert!(fx
+            .presenter_dir
+            .join("legacy")
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        // Resolution: replace the alias with a real directory;
+        // the genuinely absent leaf then completes.
+        std::fs::remove_file(fx.presenter_dir.join("legacy")).unwrap();
+        std::fs::create_dir(fx.presenter_dir.join("legacy")).unwrap();
+        let receipt = execute_revocation(&fx.root, "tyler-welch", "Withdrawn.").unwrap();
+        assert!(receipt.deleted_assets.contains(&"legacy/extra.bin".to_string()));
     }
 
     #[test]
