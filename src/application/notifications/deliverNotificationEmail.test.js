@@ -93,12 +93,12 @@ function makeDb(seed = {}) {
             || new Date(row.claim_expires_at).getTime() <= Date.now())
           ? "outcome_unknown"
           : (row.attempts || 0) >= 3 ? "capped" : "claim_held";
-        return { data: { claimed: false, reason, boundary_version: 2, delivery: { ...row } }, error: null };
+        return { data: { claimed: false, reason, boundary_version: 3, delivery: { ...row } }, error: null };
       }
       row.claim_token = params.p_claim_token;
       row.claim_expires_at = new Date(
         Date.now() + params.p_ttl_seconds * 1000).toISOString();
-      return { data: { claimed: true, reason: null, boundary_version: 2, delivery: { ...row } }, error: null };
+      return { data: { claimed: true, reason: null, boundary_version: 3, delivery: { ...row } }, error: null };
     }
     if (name === "begin_notification_email_handoff") {
       // Atomic conditional update, mirroring the SQL: token match +
@@ -735,6 +735,8 @@ describe("rendezvous: held after handoff (#966)", () => {
       provider: { send: secondSend }, sender: SENDER,
     });
     expect(second).toMatchObject({ status: "skipped", reason: "not_sent_terminal" });
+    expect(second.detail).toMatch(/quarantin/i);
+    expect(second.detail).not.toMatch(/create a new notification/i);
     expect(secondSend).not.toHaveBeenCalled();
     // The held worker resumes: pre-call confirmation refuses, so it
     // never invokes the provider either. Zero provider calls total.
@@ -747,7 +749,7 @@ describe("rendezvous: held after handoff (#966)", () => {
     });
   });
 
-  it("claim without boundary_version 2 fails closed before handoff/provider", async () => {
+  it("claim without boundary_version 3 fails closed before handoff/provider", async () => {
     const { db, state } = makeDb({ notification_deliveries: [emailRow()] });
     const send = vi.fn(async () => ({ messageId: "msg_x" }));
     const legacyDb = {
@@ -771,5 +773,75 @@ describe("rendezvous: held after handoff (#966)", () => {
       status: "queued", attempts: 0,
     });
     expect(state.notification_deliveries[0].provider_handoff_at).toBeFalsy();
+  });
+});
+
+describe("post-confirm rendezvous (#971 P1-B)", () => {
+  it("held after successful confirm: not_sent resolution does not prove no-send, no replacement is advised or dispatched, original invocation may still complete", async () => {
+    const { db, state } = makeDb({ notification_deliveries: [emailRow()] });
+    const send = vi.fn(async () => ({ messageId: "msg_original" }));
+    // Hold the worker AFTER the final confirm succeeds, before the
+    // provider call -- the check-then-call interval #971 names.
+    let releaseHold;
+    let signalHeld;
+    const held = new Promise((resolve) => { signalHeld = resolve; });
+    const gate = new Promise((resolve) => { releaseHold = resolve; });
+    const heldDb = {
+      from: db.from,
+      rpc: async (name, params) => {
+        const result = await db.rpc(name, params);
+        if (name === "confirm_notification_email_handoff" && result.data?.confirmed) {
+          signalHeld();
+          await gate;
+        }
+        return result;
+      },
+    };
+    const attempt = attemptEmailDelivery(heldDb, {
+      ownerId: OWNER, notification, subscriber,
+      delivery: emailRow(), provider: { send }, sender: SENDER,
+    });
+    await held;
+    expect(state.notification_deliveries[0]).toMatchObject({
+      status: "unknown", attempts: 1,
+    });
+    expect(send).not.toHaveBeenCalled();
+    // Lease expires while held after confirm; provider has seen
+    // nothing yet; a person resolves not_sent with evidence.
+    state.notification_deliveries[0].claim_expires_at =
+      new Date(Date.now() - 1000).toISOString();
+    const resolved = await db.rpc("resolve_notification_email_outcome_unknown", {
+      p_owner_id: OWNER, p_delivery_id: "d_1", p_resolution: "not_sent",
+      p_provider_message_id: null,
+      p_evidence: "Provider lookup: no record at check time.",
+    });
+    expect(resolved.data.resolved).toBe(true);
+    // A proposed replacement/retry is refused with quarantine
+    // wording -- never "create a new notification" advice, because
+    // the held original may still invoke the provider.
+    const replacementSend = vi.fn(async () => ({ messageId: "msg_replacement" }));
+    const replacement = await attemptEmailDelivery(db, {
+      ownerId: OWNER, notification, subscriber,
+      delivery: { ...state.notification_deliveries[0] },
+      provider: { send: replacementSend }, sender: SENDER,
+    });
+    expect(replacement).toMatchObject({ status: "skipped", reason: "not_sent_terminal" });
+    expect(replacement.detail).toMatch(/quarantin/i);
+    expect(replacement.detail).toMatch(/may still complete|unresolved/i);
+    expect(replacement.detail).not.toMatch(/create a new notification/i);
+    expect(replacement.detail).not.toMatch(/confirmed not sent/i);
+    expect(replacementSend).not.toHaveBeenCalled();
+    // Release the held worker: the original invocation completes
+    // (proving the not_sent check was not definitive no-send), its
+    // outcome write cannot reopen the terminal row, and exactly one
+    // provider call happened in total -- the original, never a
+    // replacement dispatched on unsafe advice.
+    releaseHold();
+    await expect(attempt).rejects.toMatchObject({ code: "not_sent_terminal" });
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(replacementSend).not.toHaveBeenCalled();
+    expect(state.notification_deliveries[0]).toMatchObject({
+      status: "not_sent", attempts: 1,
+    });
   });
 });

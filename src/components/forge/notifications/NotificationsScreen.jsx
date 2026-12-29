@@ -433,8 +433,17 @@ export default function NotificationsScreen() {
               <button
                 type="button"
                 style={styles.button}
+                onClick={() => act(`/api/forge/notifications/${notification.id}`, {
+                  method: "PATCH", body: JSON.stringify({ hidden: true }),
+                })}
+              >
+                Hide
+              </button>
+              <button
+                type="button"
+                style={styles.button}
                 onClick={() => {
-                  if (!window.confirm(`Delete notification "${notification.title}"? Its delivery log goes with it.`)) return;
+                  if (!window.confirm(`Delete notification "${notification.title}"? Its delivery log goes with it. A notification whose email was handed to the provider cannot be deleted -- hide it instead.`)) return;
                   act(`/api/forge/notifications/${notification.id}`, { method: "DELETE" });
                 }}
               >

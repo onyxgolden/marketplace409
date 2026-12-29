@@ -145,11 +145,11 @@ function makeDb(seed = {}, faults = {}) {
             || new Date(row.claim_expires_at).getTime() <= Date.now())
           ? "outcome_unknown"
         : (row.attempts || 0) >= 3 ? "capped" : "claim_held";
-      return { data: { claimed: false, reason, boundary_version: 2, delivery: { ...row } }, error: null };
+      return { data: { claimed: false, reason, boundary_version: 3, delivery: { ...row } }, error: null };
     }
     row.claim_token = params.p_claim_token;
     row.claim_expires_at = new Date(nowMs + params.p_ttl_seconds * 1000).toISOString();
-    return { data: { claimed: true, reason: null, boundary_version: 2, delivery: { ...row } }, error: null };
+    return { data: { claimed: true, reason: null, boundary_version: 3, delivery: { ...row } }, error: null };
   }
 
   // Contract double for begin_notification_email_handoff: fenced,
