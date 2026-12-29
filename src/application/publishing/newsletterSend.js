@@ -77,6 +77,16 @@
 // send -- retrying one row to a terminal state must never complete
 // the parent while a sibling is still queued, retryable-unknown, or
 // actively claimed by another dispatcher.
+// #970 fix-forward (Dec 28 post-merge re-review): a live FOREIGN
+// claim is outstanding work even at the attempt cap -- handoff
+// increments attempts to the cap and stamps unknown BEFORE the
+// provider call, so a final-attempt sibling is at attempts=3 under
+// an unexpired claim while its provider call is still in flight.
+// Only a settled capped unknown is terminal: no live claim, an
+// expired claim, an explicit no-further-attempt closure, or THIS
+// dispatch's own retained lease after its provider call settled
+// (tracked by claim token). Capped/closed rows regain no retry
+// permission; this only preserves in-flight truth for aggregation.
 
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
@@ -309,16 +319,33 @@ export async function dispatchNewsletterSend({
   const selected = deliveryId
     ? deliveries.filter((row) => row.id === deliveryId) : deliveries;
   const pending = selected.filter((row) => canRetryDelivery(row, now));
+  // Claim tokens THIS dispatch won. A row still carrying one at
+  // aggregation time is our own settled-but-retained lease (provider
+  // error / unrecorded outcome keeps the claim, #938) -- its provider
+  // call has already returned, so at the cap it is terminal. Any
+  // other live claim belongs to a foreign dispatcher whose provider
+  // call may still be in flight, including on the final attempt:
+  // handoff counted attempts up to the cap before that call (#970).
+  const ownClaimTokens = new Set();
+  const isForeignLiveClaim = (row) => isDeliveryClaimed(row, clock())
+    && ["queued", "failed", "unknown"].includes(row.status)
+    && !row.no_further_attempt_reason
+    && !ownClaimTokens.has(row.claim_token);
   // Outstanding whole-send work that forbids parent completion: a
   // queued sibling, an unclosed retryable unknown, or a non-terminal
-  // row actively claimed by another dispatcher (claim truth). A
-  // failed-under-cap row with no live claim is terminal for dispatch
-  // purposes (shown in counts, recoverable via per-delivery Retry),
-  // matching whole-send completion semantics; a terminal unknown at
-  // the cap under our own just-held claim does not block either.
+  // row actively claimed by another dispatcher (claim truth, even
+  // at the attempt cap -- #970). A failed-under-cap row with no live
+  // claim is terminal for dispatch purposes (shown in counts,
+  // recoverable via per-delivery Retry), matching whole-send
+  // completion semantics; a settled capped unknown (no/expired
+  // claim, explicitly closed, or our own retained lease) does not
+  // block either. Our own live claim only blocks under the cap,
+  // where the row is still retryable after the lease expires.
   const isOutstanding = (row) => row.status === "queued"
     || isRetryableUnknownDelivery(row)
+    || isForeignLiveClaim(row)
     || (isDeliveryClaimed(row, clock())
+      && ownClaimTokens.has(row.claim_token)
       && ["queued", "failed", "unknown"].includes(row.status)
       && (row.attempts || 0) < MAX_NEWSLETTER_ATTEMPTS
       && !row.no_further_attempt_reason);
@@ -377,6 +404,15 @@ export async function dispatchNewsletterSend({
       // instead of repeating the claim.
       await updateRow(client, ownerId, "publishing_newsletter_sends", sendId, {
         status: "queued", updated_at: at,
+      });
+    } else if (!outstanding && send.status !== "completed") {
+      // Every delivery is terminal (settled capped/closed unknown
+      // included, #970): reconcile a parent left queued/sending --
+      // e.g. its last dispatcher crashed after a final-attempt
+      // handoff and the foreign lease has since expired -- instead
+      // of stranding it open with nothing left to dispatch.
+      await updateRow(client, ownerId, "publishing_newsletter_sends", sendId, {
+        status: "completed", updated_at: at,
       });
     }
     return {
@@ -517,6 +553,7 @@ export async function dispatchNewsletterSend({
         p_claim_token: claimToken,
       });
     if (!claimed) continue; // another dispatcher owns it
+    ownClaimTokens.add(claimToken); // #970: distinguish our lease
     const releaseClaim = {
       claim_token: null, claimed_at: null, claim_expires_at: null,
     };
@@ -685,6 +722,10 @@ export async function dispatchNewsletterSend({
   // acceptance (#955) -- end the dispatch but are reported honestly
   // in the totals and wording, never as suppressed or clean.
   const retryableUnknown = deliveries.some(isRetryableUnknownDelivery);
+  // #970: a sibling still in a foreign dispatcher's provider call
+  // (final attempt included) keeps the parent open; say so plainly
+  // instead of wording that reads as settled.
+  const foreignInFlight = deliveries.filter(isForeignLiveClaim).length;
   const message = `Sent ${counts.delivered} of ${counts.total} `
     + `(${counts.suppressed} suppressed, ${counts.failed} failed`
     + `${counts.unknown ? `, ${counts.unknown} unknown` : ""}`
@@ -694,6 +735,9 @@ export async function dispatchNewsletterSend({
       : ""}`
     + `${counts.unknownClosed
       ? `. ${counts.unknownClosed} outcome${counts.unknownClosed === 1 ? " remains" : "s remain"} unknown with no further attempt — the provider may have accepted ${counts.unknownClosed === 1 ? "it" : "them"} before the recipient opted out or changed address; check with the provider before resending`
+      : ""}`
+    + `${foreignInFlight
+      ? `. ${foreignInFlight} email${foreignInFlight === 1 ? " is" : "s are"} still being sent by another dispatch`
       : ""}.`;
   await updateRow(client, ownerId, "publishing_newsletter_sends", sendId, {
     status: hasOutstandingWork(deliveries) ? "queued" : "completed",
