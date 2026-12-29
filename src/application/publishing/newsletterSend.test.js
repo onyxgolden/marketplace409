@@ -151,6 +151,29 @@ function makeClient(seed = {}, options = {}) {
         data = [{ applied: false, send_status: null, outstanding: false }];
       } else {
         const ownTokens = new Set(args.p_own_claim_tokens || []);
+        // #975 P1-A snapshot fence: parent + delivery set must
+        // still match what the caller's detail was computed from.
+        const snap = args.p_expected_snapshot;
+        const actualRows = state.publishing_newsletter_deliveries
+          .filter((r) => r.owner_id === args.p_owner_id
+            && r.send_id === args.p_send_id);
+        const snapshotMatches = Boolean(snap)
+          && (sendRow.status ?? null) === (snap.parent_status ?? null)
+          && (sendRow.detail ?? null) === (snap.parent_detail ?? null)
+          && (sendRow.updated_at ?? null) === (snap.parent_updated_at ?? null)
+          && actualRows.length === (snap.deliveries || []).length
+          && (snap.deliveries || []).every((expected) => {
+            const actual = actualRows.find((r) => r.id === expected.id);
+            return actual
+              && actual.status === expected.status
+              && (actual.attempts || 0) === expected.attempts
+              && (actual.claim_token ?? null) === (expected.claim_token ?? null)
+              && Boolean(actual.claim_token
+                && (!actual.claim_expires_at
+                  || new Date(actual.claim_expires_at).getTime() > nowMs))
+                === expected.claim_live
+              && Boolean(actual.no_further_attempt_reason) === expected.closed;
+          });
         const outstanding = state.publishing_newsletter_deliveries
           .filter((r) => r.owner_id === args.p_owner_id
             && r.send_id === args.p_send_id)
@@ -164,7 +187,8 @@ function makeClient(seed = {}, options = {}) {
               && !r.no_further_attempt_reason
               && ((r.attempts || 0) < 3
                 || !ownTokens.has(r.claim_token))));
-        if ((args.p_desired_status === "completed" && outstanding)
+        if (!snapshotMatches
+          || (args.p_desired_status === "completed" && outstanding)
           || (args.p_desired_status === "queued" && !outstanding)) {
           data = [{
             applied: false, send_status: sendRow.status, outstanding,
@@ -183,6 +207,23 @@ function makeClient(seed = {}, options = {}) {
       }
     } else {
       return { data: null, error: new Error(`fake rpc: unknown ${name}`) };
+    }
+    // #975 P1-B: a successful claim/handoff re-opens a completed
+    // parent to "sending" in the same transaction.
+    if (data.length
+      && (name === "publishing_newsletter_claim_delivery"
+        || name === "publishing_newsletter_handoff_delivery")) {
+      const parentRow = state.publishing_newsletter_sends.find(
+        (r) => r.owner_id === args.p_owner_id && r.id === row.send_id);
+      if (parentRow && parentRow.status === "completed") {
+        Object.assign(parentRow, {
+          status: "sending",
+          detail: name === "publishing_newsletter_claim_delivery"
+            ? "Sending — a delivery was claimed after this send had been marked completed; completion will be re-verified when it settles."
+            : "Sending — a delivery was handed to the mail provider after this send had been marked completed; completion will be re-verified when it settles.",
+          updated_at: nowIso,
+        });
+      }
     }
     if (options.afterRpc) options.afterRpc(name, args, state);
     return { data, error: null };
