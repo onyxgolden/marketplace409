@@ -16,6 +16,10 @@
 //     anon has no table access at all.
 // Roles, auth.uid(), workspace_members, and has_workspace_access() mirror
 // production (20260829000100); only those prerequisites are stubbed.
+// service_role carries BYPASSRLS and ALTER DEFAULT PRIVILEGES ambiently
+// grant full table privileges + EXECUTE to the API roles, matching the
+// documented production authority model (20260912020000), so the #974
+// grant-contract assertions run against the real privilege shape.
 
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { readFileSync } from "node:fs";
@@ -32,7 +36,20 @@ const CO_OWNER = "33333333-3333-4333-8333-333333333333";
 const PREREQ_SQL = `
   create role anon nologin;
   create role authenticated nologin;
-  create role service_role nologin;
+  create role service_role nologin bypassrls;
+  -- Production authority model (20260912020000): migrations run as
+  -- supabase_admin, whose ALTER DEFAULT PRIVILEGES ambiently grant
+  -- FULL table privileges and EXECUTE to anon/authenticated/
+  -- service_role on every new object, and service_role carries
+  -- BYPASSRLS. Reproduce both here so grant-contract assertions
+  -- exercise the real production shape, not a weaker local one:
+  -- a bare positive grant must not be mistaken for a restriction.
+  alter default privileges
+    grant all on tables to anon, authenticated, service_role;
+  alter default privileges
+    grant all on sequences to anon, authenticated, service_role;
+  alter default privileges
+    grant execute on functions to anon, authenticated, service_role;
   create schema auth;
   create or replace function auth.uid() returns uuid language sql stable as $$
     select nullif(current_setting('app.test_uid', true), '')::uuid
@@ -108,6 +125,14 @@ function tombstoneMigrationSql() {
   );
 }
 
+function serviceRoleGrantContractMigrationSql() {
+  return readFileSync(
+    join(HERE, "..", "..", "..", "supabase", "migrations",
+      "20261229020000_forge_notifications_service_role_grant_contract_fix974.sql"),
+    "utf8",
+  );
+}
+
 function handoffFairnessMigrationSql() {
   return readFileSync(
     join(HERE, "..", "..", "..", "supabase", "migrations",
@@ -127,6 +152,7 @@ beforeEach(async () => {
   await db.exec(handoffFairnessMigrationSql());
   await db.exec(boundaryMigrationSql());
   await db.exec(tombstoneMigrationSql());
+  await db.exec(serviceRoleGrantContractMigrationSql());
 }, 60000);
 afterEach(async () => {
   await db.close();
@@ -1309,9 +1335,12 @@ describe("handoff tombstone + quarantine wording (#971 fix-forward)", () => {
         `delete from notifications where id = '${notificationId}'`))
         .rejects.toThrow(/cannot be deleted|quarantin/i);
     }
+    // service_role has no DELETE grant at all after the #974
+    // grant contract, so the grant boundary refuses before the
+    // row trigger would.
     await expect(asService(
       `delete from notification_deliveries where id = '${email.id}'`))
-      .rejects.toThrow(/cannot be deleted|quarantin/i);
+      .rejects.toThrow(/permission denied|cannot be deleted|quarantin/i);
     await expect(db.query(
       `delete from notifications where id = '${notificationId}'`))
       .rejects.toThrow(/cannot be deleted|quarantin/i);
@@ -1359,9 +1388,12 @@ describe("handoff tombstone + quarantine wording (#971 fix-forward)", () => {
     await expect(asUser(OWNER_A,
       insertDelivery(OWNER_A, "d_erased", "n_new", "email", "queued")))
       .rejects.toThrow(/quarantin|tombstone/i);
+    // service_role also has no INSERT grant on deliveries (writes
+    // are SECURITY DEFINER RPCs), so the grant boundary refuses
+    // before the tombstone trigger would.
     await expect(asService(
       insertDelivery(OWNER_A, "d_erased", "n_new", "email", "queued")))
-      .rejects.toThrow(/quarantin|tombstone/i);
+      .rejects.toThrow(/permission denied|quarantin|tombstone/i);
     // A live queued row whose id is tombstoned (identity erased and
     // recreated before the guard existed) is never claimable.
     await asUser(OWNER_A, insertDelivery(OWNER_A, "d_live", "n_new", "email", "queued"));
@@ -1495,5 +1527,168 @@ describe("handoff tombstone + quarantine wording (#971 fix-forward)", () => {
          '${OWNER_A}', '${email.id}', 'token-pc', 'delivered',
          'Delivered by email.', 1, 'msg_late', now()) as result`)).rows[0].result)
       .toMatchObject({ recorded: false, reason: "not_sent_terminal" });
+  });
+});
+
+describe("service_role grant contract (#974 residual fix-forward)", () => {
+  async function asService(sql) {
+    await db.exec("set role service_role;");
+    try {
+      return await db.query(sql);
+    } finally {
+      await db.exec("reset role;");
+    }
+  }
+  async function asAnon(sql) {
+    await db.exec("set role anon;");
+    try {
+      return await db.query(sql);
+    } finally {
+      await db.exec("reset role;");
+    }
+  }
+  const seed = async () => {
+    await asUser(OWNER_A, insertSubscriber(OWNER_A, "sub_a", "Jason", "owner"));
+    await asUser(OWNER_A, insertNotification(OWNER_A, "n_a", "sub_a"));
+    await asUser(OWNER_A,
+      insertDelivery(OWNER_A, "d_a", "n_a", "email", "queued"));
+    await asService(
+      `insert into notification_delivery_tombstones
+         (owner_id, delivery_id, notification_id, channel, provider_handoff_at)
+       values ('${OWNER_A}', 'd_tomb', 'n_a', 'email', now())`);
+  };
+
+  it60("fixture carries the production authority model: service_role BYPASSRLS", async () => {
+    const { rows } = await db.query(
+      "select rolbypassrls from pg_roles where rolname = 'service_role'");
+    expect(rows).toEqual([{ rolbypassrls: true }]);
+    const auth = await db.query(
+      "select rolbypassrls from pg_roles where rolname = 'authenticated'");
+    expect(auth.rows).toEqual([{ rolbypassrls: false }]);
+  });
+
+  it60("tombstone is immutable against BYPASSRLS service_role: update/delete/truncate refused, select/insert work", async () => {
+    await seed();
+    // Legitimate contract: read + append.
+    const rows = await asService(
+      "select delivery_id from notification_delivery_tombstones");
+    expect(rows.rows).toEqual([{ delivery_id: "d_tomb" }]);
+    await asService(
+      `insert into notification_delivery_tombstones
+         (owner_id, delivery_id, notification_id, channel)
+       values ('${OWNER_A}', 'd_tomb2', 'n_a', 'email')`);
+    // The #974 residual legs. TRUNCATE is the critical one: it
+    // bypasses row triggers entirely, so only the grant boundary
+    // can refuse it -- and BYPASSRLS means no policy backstop.
+    await expect(asService(
+      "update notification_delivery_tombstones set channel = 'sms'"))
+      .rejects.toThrow(/permission denied/i);
+    await expect(asService(
+      "delete from notification_delivery_tombstones"))
+      .rejects.toThrow(/permission denied/i);
+    await expect(asService(
+      "truncate notification_delivery_tombstones"))
+      .rejects.toThrow(/permission denied/i);
+    const kept = await asService(
+      "select count(*)::int as n from notification_delivery_tombstones");
+    expect(kept.rows).toEqual([{ n: 2 }]);
+  });
+
+  it60("notifications/deliveries: service_role is read-only, truncate/delete/update/insert refused", async () => {
+    await seed();
+    expect((await asService("select id from notifications")).rows)
+      .toEqual([{ id: "n_a" }]);
+    expect((await asService("select id from notification_deliveries")).rows)
+      .toEqual([{ id: "d_a" }]);
+    for (const table of ["notifications", "notification_deliveries"]) {
+      await expect(asService(`truncate ${table}`))
+        .rejects.toThrow(/permission denied/i);
+      await expect(asService(`delete from ${table}`))
+        .rejects.toThrow(/permission denied/i);
+    }
+    await expect(asService(
+      "update notifications set title = 'x' where id = 'n_a'"))
+      .rejects.toThrow(/permission denied/i);
+    await expect(asService(
+      "update notification_deliveries set status = 'failed' where id = 'd_a'"))
+      .rejects.toThrow(/permission denied/i);
+    await expect(asService(insertNotification(OWNER_A, "n_svc", "sub_a")))
+      .rejects.toThrow(/permission denied/i);
+    await expect(asService(
+      insertDelivery(OWNER_A, "d_svc", "n_a", "email", "queued")))
+      .rejects.toThrow(/permission denied/i);
+    // Rows untouched by every refused leg.
+    const kept = await asUser(OWNER_A,
+      `select (select count(*)::int from notifications) as n,
+              (select count(*)::int from notification_deliveries) as d`);
+    expect(kept.rows).toEqual([{ n: 1, d: 1 }]);
+  });
+
+  it60("sibling lineage tables: service_role select-only (outbox select/insert/update), no delete/truncate anywhere", async () => {
+    await seed();
+    for (const table of [
+      "notification_subscribers",
+      "notification_preferences",
+      "notification_templates",
+      "payment_failed_notification_outbox",
+    ]) {
+      await expect(asService(`truncate ${table}`))
+        .rejects.toThrow(/permission denied/i);
+      await expect(asService(`delete from ${table}`))
+        .rejects.toThrow(/permission denied/i);
+      await asService(`select count(*) from ${table}`);
+    }
+    // Outbox stated contract still works end to end.
+    await asService(
+      `insert into payment_failed_notification_outbox
+         (owner_id, provider_event_id, title)
+       values ('${OWNER_A}', 'evt_grant', 'Payment failed')`);
+    await asService(
+      `update payment_failed_notification_outbox
+       set attempts = attempts + 1 where provider_event_id = 'evt_grant'`);
+    const rows = await asService(
+      "select attempts from payment_failed_notification_outbox");
+    expect(rows.rows).toEqual([{ attempts: 1 }]);
+  });
+
+  it60("authenticated keeps intended CRUD but loses ambient truncate; guard functions are not executable by API roles", async () => {
+    await seed();
+    for (const table of [
+      "notifications",
+      "notification_subscribers",
+      "notification_preferences",
+      "notification_templates",
+    ]) {
+      await expect(asUser(OWNER_A, `truncate ${table}`))
+        .rejects.toThrow(/permission denied/i);
+    }
+    // CRUD positive control on the parent table.
+    await asUser(OWNER_A, insertNotification(OWNER_A, "n_crud", "sub_a"));
+    await asUser(OWNER_A,
+      "update notifications set title = 'Updated' where id = 'n_crud'");
+    await asUser(OWNER_A, "delete from notifications where id = 'n_crud'");
+    // Guard trigger functions: ambient EXECUTE revoked for every
+    // API role (triggers still fire -- proven by the #971 suite).
+    for (const fn of [
+      "guard_notification_delivery_identity",
+      "guard_notification_delete",
+    ]) {
+      await expect(asService(`select public.${fn}()`))
+        .rejects.toThrow(/permission denied/i);
+      await expect(asUser(OWNER_A, `select public.${fn}()`))
+        .rejects.toThrow(/permission denied/i);
+      await expect(asAnon(`select public.${fn}()`))
+        .rejects.toThrow(/permission denied/i);
+    }
+  });
+
+  it60("SECURITY DEFINER RPC path still works as service_role after the revoke", async () => {
+    await seed();
+    const { rows } = await asService(
+      `select claim_notification_email_delivery(
+         '${OWNER_A}', 'd_a', 'token-grant', 600) as result`);
+    expect(rows[0].result).toMatchObject({
+      claimed: true, boundary_version: 3,
+    });
   });
 });
