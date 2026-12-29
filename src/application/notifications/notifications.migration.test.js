@@ -100,6 +100,14 @@ function boundaryMigrationSql() {
   );
 }
 
+function tombstoneMigrationSql() {
+  return readFileSync(
+    join(HERE, "..", "..", "..", "supabase", "migrations",
+      "20261228260000_forge_notifications_tombstone_fix971.sql"),
+    "utf8",
+  );
+}
+
 function handoffFairnessMigrationSql() {
   return readFileSync(
     join(HERE, "..", "..", "..", "supabase", "migrations",
@@ -118,6 +126,7 @@ beforeEach(async () => {
   await db.exec(outboxMigrationSql());
   await db.exec(handoffFairnessMigrationSql());
   await db.exec(boundaryMigrationSql());
+  await db.exec(tombstoneMigrationSql());
 }, 60000);
 afterEach(async () => {
   await db.close();
@@ -730,7 +739,7 @@ describe("payment_failed outbox + delivery claim (#939 fix-forward)", () => {
     await expect(asUser(OWNER_B, claimSql(OWNER_A, "evil"))).rejects.toThrow();
     const won = await asService(claimSql(OWNER_A, "server-token"));
     expect(won.rows[0].result.claimed).toBe(true);
-    expect(won.rows[0].result.boundary_version).toBe(2);
+    expect(won.rows[0].result.boundary_version).toBe(3);
 
     await db.exec("set role anon;");
     try {
@@ -1256,5 +1265,235 @@ describe("unknown trust boundary + rendezvous (#966 fix-forward)", () => {
     // A second outcome write under the spent token records nothing.
     expect((await asService(outcomeSql("token-1", "unknown", 1))).rows[0].result)
       .toMatchObject({ recorded: false });
+  });
+});
+
+describe("handoff tombstone + quarantine wording (#971 fix-forward)", () => {
+  async function asService(sql) {
+    await db.exec("set role service_role;");
+    try {
+      return await db.query(sql);
+    } finally {
+      await db.exec("reset role;");
+    }
+  }
+  const seedOwnerSubscriber = async () => {
+    await asUser(OWNER_A, insertSubscriber(OWNER_A, "sub_a", "Jason", "owner"));
+  };
+  const queueSql = (dedupeKey) =>
+    `select queue_payment_failed_notification(
+       '${OWNER_A}', 'sub_a', '${dedupeKey}',
+       'Payment failed: $1600.00', 'A $1600.00 payment failed.',
+       '/forge/rental', '2026-12-28T16:00:00Z'::timestamptz) as result`;
+  async function handedOffEmail(dedupeKey, token) {
+    const queued = await asService(queueSql(dedupeKey));
+    const email = queued.rows[0].result.deliveries.find((row) => row.channel === "email");
+    await asService(
+      `select claim_notification_email_delivery(
+         '${OWNER_A}', '${email.id}', '${token}', 600) as result`);
+    const begun = await asService(
+      `select begin_notification_email_handoff(
+         '${OWNER_A}', '${email.id}', '${token}', 600) as result`);
+    expect(begun.rows[0].result.begun).toBe(true);
+    return { email, notificationId: queued.rows[0].result.notification_id };
+  }
+
+  it60("P1-A: cascade erase of a handed-off identity is refused for owner, co-owner, service, and direct SQL; hide path preserves it", async () => {
+    await seedOwnerSubscriber();
+    const { email, notificationId } = await handedOffEmail(
+      "payment_failed:evt_tomb:sub_a", "token-tomb");
+    // The exact #971 sequence leg 1: delete the parent so the FK
+    // cascade erases the unknown delivery. Every actor must refuse.
+    for (const uid of [OWNER_A, CO_OWNER]) {
+      await expect(asUser(uid,
+        `delete from notifications where id = '${notificationId}'`))
+        .rejects.toThrow(/cannot be deleted|quarantin/i);
+    }
+    await expect(asService(
+      `delete from notification_deliveries where id = '${email.id}'`))
+      .rejects.toThrow(/cannot be deleted|quarantin/i);
+    await expect(db.query(
+      `delete from notifications where id = '${notificationId}'`))
+      .rejects.toThrow(/cannot be deleted|quarantin/i);
+    // Identity intact, still unknown, still unclaimable after expiry.
+    await db.query(
+      `update notification_deliveries
+       set claim_expires_at = now() - interval '1 minute' where id = '${email.id}'`);
+    expect((await asService(
+      `select claim_notification_email_delivery(
+         '${OWNER_A}', '${email.id}', 'token-2', 600) as result`)).rows[0].result)
+      .toMatchObject({ claimed: false, reason: "outcome_unknown" });
+    // Safe hide path: the owner can hide it from the inbox without
+    // destroying the delivery identity/log.
+    await asUser(OWNER_A,
+      `update notifications set hidden_at = now() where id = '${notificationId}'`);
+    const hidden = await asUser(OWNER_A,
+      `select hidden_at from notifications where id = '${notificationId}'`);
+    expect(hidden.rows[0].hidden_at).toBeTruthy();
+    const kept = await asUser(OWNER_A,
+      `select status, attempts from notification_deliveries where id = '${email.id}'`);
+    expect(kept.rows).toEqual([{ status: "unknown", attempts: 1 }]);
+    // Terminal not_sent is equally undeletable.
+    const resolved = await asService(
+      `select resolve_notification_email_outcome_unknown(
+         '${OWNER_A}', '${email.id}', 'not_sent', null,
+         'Provider lookup: no record at check time.') as result`);
+    expect(resolved.rows[0].result.delivery.status).toBe("not_sent");
+    await expect(asUser(OWNER_A,
+      `delete from notifications where id = '${notificationId}'`))
+      .rejects.toThrow(/cannot be deleted|quarantin/i);
+  });
+
+  it60("P1-A: tombstoned delivery id can never be recreated or claimed, even if the live row is gone; fresh ids still work", async () => {
+    await seedOwnerSubscriber();
+    // Simulate an erased identity: a tombstone exists with no live
+    // delivery row (e.g. erased before this migration, then
+    // backfilled from a surviving record, or a future cleanup bug).
+    await asService(
+      `insert into notification_delivery_tombstones
+         (owner_id, delivery_id, notification_id, channel, provider_handoff_at)
+       values ('${OWNER_A}', 'd_erased', 'n_erased', 'email', now())`);
+    await asUser(OWNER_A, insertNotification(OWNER_A, "n_new", "sub_a"));
+    // Leg 2 of #971: recreate the same delivery id as a clean
+    // zero-attempt queued plan. Authenticated and service both refuse.
+    await expect(asUser(OWNER_A,
+      insertDelivery(OWNER_A, "d_erased", "n_new", "email", "queued")))
+      .rejects.toThrow(/quarantin|tombstone/i);
+    await expect(asService(
+      insertDelivery(OWNER_A, "d_erased", "n_new", "email", "queued")))
+      .rejects.toThrow(/quarantin|tombstone/i);
+    // A live queued row whose id is tombstoned (identity erased and
+    // recreated before the guard existed) is never claimable.
+    await asUser(OWNER_A, insertDelivery(OWNER_A, "d_live", "n_new", "email", "queued"));
+    await asService(
+      `insert into notification_delivery_tombstones
+         (owner_id, delivery_id, notification_id, channel, provider_handoff_at)
+       values ('${OWNER_A}', 'd_live', 'n_new', 'email', now())`);
+    expect((await asService(
+      `select claim_notification_email_delivery(
+         '${OWNER_A}', 'd_live', 'token-x', 600) as result`)).rows[0].result)
+      .toMatchObject({ claimed: false, reason: "not_sent_terminal", boundary_version: 3 });
+    // And it can never begin a second handoff either.
+    expect((await asService(
+      `select begin_notification_email_handoff(
+         '${OWNER_A}', 'd_live', 'token-x', 600) as result`)).rows[0].result)
+      .toMatchObject({ begun: false, reason: "not_sent_terminal" });
+    // Positive control: a fresh, never-tombstoned queued email on a
+    // new notification claims normally.
+    await asUser(OWNER_A, insertNotification(OWNER_A, "n_fresh", "sub_a"));
+    await asUser(OWNER_A, insertDelivery(OWNER_A, "d_fresh", "n_fresh", "email", "queued"));
+    expect((await asService(
+      `select claim_notification_email_delivery(
+         '${OWNER_A}', 'd_fresh', 'token-fresh', 600) as result`)).rows[0].result)
+      .toMatchObject({ claimed: true, boundary_version: 3 });
+  });
+
+  it60("P1-A positive control: never-handed-off notification deletes, cascades, and its ids can be recreated and claimed", async () => {
+    await seedOwnerSubscriber();
+    await asUser(OWNER_A, insertNotification(OWNER_A, "n_plan", "sub_a"));
+    await asUser(OWNER_A, insertDelivery(OWNER_A, "d_plan_inbox", "n_plan", "in_app", "delivered"));
+    await asUser(OWNER_A, insertDelivery(OWNER_A, "d_plan_email", "n_plan", "email", "queued"));
+    await asUser(OWNER_A, "delete from notifications where id = 'n_plan'");
+    const gone = await asUser(OWNER_A,
+      "select count(*)::int as n from notification_deliveries where notification_id = 'n_plan'");
+    expect(gone.rows[0].n).toBe(0);
+    // Same ids recreated as an honest plan: allowed, claimable.
+    await asUser(OWNER_A, insertNotification(OWNER_A, "n_plan", "sub_a"));
+    await asUser(OWNER_A, insertDelivery(OWNER_A, "d_plan_email", "n_plan", "email", "queued"));
+    expect((await asService(
+      `select claim_notification_email_delivery(
+         '${OWNER_A}', 'd_plan_email', 'token-plan', 600) as result`)).rows[0].result)
+      .toMatchObject({ claimed: true, boundary_version: 3 });
+  });
+
+  it60("tombstone is server-controlled and immutable: authenticated/anon cannot read it, service cannot update or delete it", async () => {
+    await seedOwnerSubscriber();
+    const { email } = await handedOffEmail(
+      "payment_failed:evt_immut:sub_a", "token-immut");
+    // Handoff itself wrote the tombstone (visible to service only).
+    const rows = await asService(
+      `select delivery_id, channel from notification_delivery_tombstones
+       where owner_id = '${OWNER_A}'`);
+    expect(rows.rows).toEqual([{ delivery_id: email.id, channel: "email" }]);
+    await expect(asUser(OWNER_A,
+      "select * from notification_delivery_tombstones")).rejects.toThrow();
+    await expect(asUser(CO_OWNER,
+      "select * from notification_delivery_tombstones")).rejects.toThrow();
+    await db.exec("set role anon;");
+    try {
+      await expect(db.query(
+        "select * from notification_delivery_tombstones")).rejects.toThrow();
+    } finally {
+      await db.exec("reset role;");
+    }
+    await expect(asService(
+      `delete from notification_delivery_tombstones
+       where delivery_id = '${email.id}'`)).rejects.toThrow();
+    await expect(asService(
+      `update notification_delivery_tombstones set channel = 'sms'
+       where delivery_id = '${email.id}'`)).rejects.toThrow();
+    // Identity fields of a stamped delivery cannot be rewritten or
+    // unstamped to launder it back into a clean plan.
+    await expect(db.query(
+      `update notification_deliveries
+       set provider_handoff_at = null, provider_handoff_token = null
+       where id = '${email.id}'`)).rejects.toThrow();
+    await expect(db.query(
+      `update notification_deliveries set id = 'd_laundered'
+       where id = '${email.id}'`)).rejects.toThrow();
+  });
+
+  it60("migration re-apply backfills tombstones for already-stamped rows (idempotent)", async () => {
+    await seedOwnerSubscriber();
+    const { email } = await handedOffEmail(
+      "payment_failed:evt_backfill:sub_a", "token-backfill");
+    // Simulate a row stamped before the tombstone existed.
+    await db.query(
+      `delete from notification_delivery_tombstones
+       where delivery_id = '${email.id}'`);
+    await db.exec(tombstoneMigrationSql());
+    const rows = await asService(
+      `select delivery_id from notification_delivery_tombstones
+       where owner_id = '${OWNER_A}'`);
+    expect(rows.rows).toEqual([{ delivery_id: email.id }]);
+  });
+
+  it60("P1-B post-confirm rendezvous: confirm succeeds, worker held, lease expires, not_sent resolution is quarantine wording with no replacement advice", async () => {
+    await seedOwnerSubscriber();
+    const { email } = await handedOffEmail(
+      "payment_failed:evt_postconfirm:sub_a", "token-pc");
+    // Final confirm succeeds -- the worker is now held AFTER confirm,
+    // before the provider call (the exact #971 P1-B interval).
+    expect((await asService(
+      `select confirm_notification_email_handoff(
+         '${OWNER_A}', '${email.id}', 'token-pc') as result`)).rows[0].result)
+      .toMatchObject({ confirmed: true });
+    await db.query(
+      `update notification_deliveries
+       set claim_expires_at = now() - interval '1 second' where id = '${email.id}'`);
+    // Provider has seen nothing YET; a person resolves not_sent.
+    // The stored wording must stay unresolved/quarantine: the held
+    // worker may still complete the original invocation, so this
+    // must not establish no-send or advise a replacement.
+    const resolved = await asService(
+      `select resolve_notification_email_outcome_unknown(
+         '${OWNER_A}', '${email.id}', 'not_sent', null,
+         'Provider lookup: no record at check time.') as result`);
+    const detail = resolved.rows[0].result.delivery.detail;
+    expect(detail).toMatch(/quarantin/i);
+    expect(detail).toMatch(/may still complete|unresolved/i);
+    expect(detail).not.toMatch(/create a new notification/i);
+    expect(detail).not.toMatch(/confirmed not sent/i);
+    // Same-row claim stays refused; the held worker's late outcome
+    // cannot reopen the terminal row.
+    expect((await asService(
+      `select claim_notification_email_delivery(
+         '${OWNER_A}', '${email.id}', 'token-replacement', 600) as result`)).rows[0].result)
+      .toMatchObject({ claimed: false, reason: "not_sent_terminal" });
+    expect((await asService(
+      `select record_notification_email_outcome(
+         '${OWNER_A}', '${email.id}', 'token-pc', 'delivered',
+         'Delivered by email.', 1, 'msg_late', now()) as result`)).rows[0].result)
+      .toMatchObject({ recorded: false, reason: "not_sent_terminal" });
   });
 });

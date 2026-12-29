@@ -60,17 +60,18 @@ export async function POST(request, { params }) {
     }
     if (delivery.status === "unknown") {
       return NextResponse.json(
-        { error: "This email was already handed to the provider and its outcome is not confirmed. It will not be sent again -- check with the provider, then resolve it as delivered or confirmed not sent." },
+        { error: "This email was already handed to the provider and its outcome is not confirmed. It will not be sent again -- check with the provider before resolving it. A provider check showing no record does not prove the original send cannot still complete, so do not create a replacement." },
         { status: 409 },
       );
     }
     if (delivery.status === "not_sent" || delivery.provider_handoff_at) {
-      // Terminal/quarantined (#966): a confirmed-not-sent resolution
-      // (or a legacy failed row with a handoff stamp) never re-enables
-      // this row -- lease expiry does not prove the handed-off worker
-      // cannot resume.
+      // Terminal/quarantined (#966/#971): a not_sent resolution (or
+      // a legacy failed row with a handoff stamp) never re-enables
+      // this row, and no replacement is advised -- lease expiry and
+      // a provider no-record check do not prove the handed-off
+      // worker cannot still complete the original invocation.
       return NextResponse.json(
-        { error: "This email was confirmed not sent after an unconfirmed handoff and is closed. It will not be sent again -- create a new notification if it is still needed." },
+        { error: "This email is quarantined after an unconfirmed handoff: the provider had no record when checked, but the original send is unresolved and may still complete, so that is not proof it was not sent. Do not resend it and do not create a replacement -- that could send a duplicate. It will not be sent again automatically." },
         { status: 409 },
       );
     }

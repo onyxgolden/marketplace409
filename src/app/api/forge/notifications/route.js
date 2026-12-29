@@ -56,12 +56,14 @@ export async function GET(request) {
       search: params.get("q") || "",
       category: params.get("category") || "",
       unreadOnly: params.get("unread") === "1",
+      includeHidden: params.get("hidden") === "1",
     }));
     return NextResponse.json({
       success: true,
       notifications: visible,
-      // Badge count is the whole inbox, not the filtered view.
-      unreadCount: unreadCount(enriched),
+      // Badge count is the whole visible inbox, not the filtered
+      // view; hidden rows (#971) do not badge.
+      unreadCount: unreadCount(enriched.filter((row) => !row.hidden_at)),
     });
   } catch (error) {
     console.error("Notifications list error", error);
@@ -165,7 +167,7 @@ export async function POST(request) {
       if (row.status === "suppressed") return `${label} suppressed by preferences`;
       if (row.status === "failed") return `${label} failed — see the delivery log`;
       if (row.status === "unknown") return `${label} handed to the provider, outcome not confirmed — see the delivery log, do not resend`;
-      if (row.status === "not_sent") return `${label} confirmed not sent and closed — see the delivery log, do not resend`;
+      if (row.status === "not_sent") return `${label} quarantined, outcome unresolved — see the delivery log, do not resend or replace`;
       if (row.channel === "email") {
         return emailEnabled
           ? `${label} queued for delivery`

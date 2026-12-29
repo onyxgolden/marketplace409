@@ -284,12 +284,12 @@ function makeClient(
             || new Date(row.claim_expires_at).getTime() <= Date.now())
           ? "outcome_unknown"
         : (row.attempts || 0) >= 3 ? "capped" : "claim_held";
-      return { data: { claimed: false, reason, boundary_version: 2, delivery: { ...row } }, error: null };
+      return { data: { claimed: false, reason, boundary_version: 3, delivery: { ...row } }, error: null };
     }
     row.claim_token = params.p_claim_token;
     row.claim_expires_at = new Date(
       Date.now() + params.p_ttl_seconds * 1000).toISOString();
-    return { data: { claimed: true, reason: null, boundary_version: 2, delivery: { ...row } }, error: null };
+    return { data: { claimed: true, reason: null, boundary_version: 3, delivery: { ...row } }, error: null };
   }
   return { client: { from: vi.fn(from), rpc: vi.fn(rpc) }, state };
 }
@@ -441,6 +441,47 @@ describe("notifications inbox API", () => {
     expect(state.notification_deliveries.map((row) => row.id)).toEqual(["d_x"]);
     expect((await deleteNotification(request("DELETE"),
       { params: Promise.resolve({ notificationId: "n_x" }) })).status).toBe(404);
+  });
+
+  it("DELETE refuses a handed-off/quarantined notification and points at hide; PATCH hide/unhide preserves the log (#971)", async () => {
+    const seeded = seed();
+    seeded.deliveries = [
+      ...seeded.deliveries,
+      {
+        owner_id: OWNER, id: "d_unknown", notification_id: "n_a", channel: "email",
+        status: "unknown", detail: "Handed to the provider; outcome not confirmed.",
+        attempts: 1, attempted_at: "2026-12-25T15:00:00Z",
+        created_at: "2026-12-25T15:00:00Z",
+        provider_handoff_at: "2026-12-25T15:00:00Z",
+      },
+    ];
+    const { client, state } = makeClient(seeded);
+    auth(client);
+    const refused = await deleteNotification(request("DELETE"),
+      { params: Promise.resolve({ notificationId: "n_a" }) });
+    expect(refused.status).toBe(409);
+    const refusedBody = await refused.json();
+    expect(refusedBody.error).toMatch(/cannot be deleted/i);
+    expect(refusedBody.error).toMatch(/hide/i);
+    // Nothing was erased: notification + delivery identity intact.
+    expect(state.notifications.map((row) => row.id)).toContain("n_a");
+    expect(state.notification_deliveries.map((row) => row.id)).toContain("d_unknown");
+    // Safe hide path: hidden from the inbox list + badge, log kept.
+    const hide = await patchNotification(request("PATCH", { hidden: true }),
+      { params: Promise.resolve({ notificationId: "n_a" }) });
+    expect(hide.status).toBe(200);
+    expect(state.notifications.find((row) => row.id === "n_a").hidden_at).toBeTruthy();
+    const listed = await (await getNotifications(request("GET"))).json();
+    expect(listed.notifications.map((row) => row.id)).toEqual(["n_b"]);
+    expect(listed.unreadCount).toBe(0);
+    const withHidden = await (await getNotifications(
+      request("GET", undefined, "?hidden=1"))).json();
+    expect(withHidden.notifications.map((row) => row.id)).toContain("n_a");
+    const unhide = await patchNotification(request("PATCH", { hidden: false }),
+      { params: Promise.resolve({ notificationId: "n_a" }) });
+    expect(unhide.status).toBe(200);
+    expect(state.notifications.find((row) => row.id === "n_a").hidden_at).toBeNull();
+    expect(state.notification_deliveries.map((row) => row.id)).toContain("d_unknown");
   });
 
   it("503 notApplied when the migration is not applied", async () => {
@@ -734,10 +775,15 @@ describe("notifications slice 2 email API", () => {
     expect((await unknown.json()).error).toContain("not confirmed");
     expect(providerSend).not.toHaveBeenCalled();
 
-    // Terminal/quarantined (#966): confirmed not sent never retries.
+    // Terminal/quarantined (#966/#971): not_sent never retries and
+    // the refusal must not advise creating a replacement -- the
+    // original invocation may still complete.
     const notSent = await retryDelivery(request("POST"), params("d_not_sent"));
     expect(notSent.status).toBe(409);
-    expect((await notSent.json()).error).toContain("confirmed not sent");
+    const notSentError = (await notSent.json()).error;
+    expect(notSentError).toMatch(/quarantin/i);
+    expect(notSentError).not.toMatch(/create a new notification/i);
+    expect(notSentError).not.toMatch(/confirmed not sent/i);
     expect(providerSend).not.toHaveBeenCalled();
 
     const capped = await retryDelivery(request("POST"), params("d_cap"));

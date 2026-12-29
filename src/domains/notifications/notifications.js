@@ -79,7 +79,7 @@ export const DELIVERY_STATUS_LABELS = {
   failed: "Failed",
   suppressed: "Suppressed",
   unknown: "Unknown — handed to the mail provider, outcome not confirmed",
-  not_sent: "Not sent — confirmed with the provider, closed (will not be sent again)",
+  not_sent: "Quarantined — provider had no record when checked, original send unresolved and may still complete (do not resend or replace)",
 };
 
 // Columns a workspace session may read on notification_deliveries
@@ -231,8 +231,16 @@ export function validateNotificationInput(input, { partial = false } = {}) {
       read = body.read;
     }
   }
+  let hidden;
+  if ("hidden" in body) {
+    if (typeof body.hidden !== "boolean") {
+      errors.hidden = "Hidden must be true or false.";
+    } else {
+      hidden = body.hidden;
+    }
+  }
 
-  return { ok: Object.keys(errors).length === 0, errors, value, channels, read };
+  return { ok: Object.keys(errors).length === 0, errors, value, channels, read, hidden };
 }
 
 // Validate one preference upsert: subscriber + category + channel +
@@ -304,9 +312,10 @@ export function effectivePreferences(preferences) {
 // outcome unconfirmed, #958) is never retryable automatically or by
 // hand: acceptance was not disproved, so only a provider-checked
 // manual resolution moves it. A 'not_sent' resolution is terminal/
-// quarantined (#966): lease expiry never proved the handed-off
-// worker could not resume, so the row is never attempted again --
-// a still-needed email is a new notification. A legacy 'failed' row
+// quarantined (#966/#971): lease expiry never proved the handed-off
+// worker could not resume, so the row is never attempted again and
+// no replacement is advised (the original may still complete). A
+// legacy 'failed' row
 // carrying a handoff stamp is quarantined the same way.
 export const MAX_EMAIL_ATTEMPTS = 3;
 
@@ -467,9 +476,12 @@ export function sortNotifications(notifications) {
   });
 }
 
-export function filterNotifications(notifications, { search = "", category = "", unreadOnly = false } = {}) {
+export function filterNotifications(notifications, { search = "", category = "", unreadOnly = false, includeHidden = false } = {}) {
   const query = trimmed(search).toLowerCase();
   return (notifications || []).filter((notification) => {
+    // Hidden (#971 safe hide path) rows leave the inbox view but
+    // keep their delivery log/identity; ?hidden=1 reveals them.
+    if (!includeHidden && notification.hidden_at) return false;
     if (unreadOnly && notification.read_at) return false;
     if (category && notification.category !== category) return false;
     if (!query) return true;

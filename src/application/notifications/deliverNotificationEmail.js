@@ -50,8 +50,15 @@
 // lease expiry or past a manual resolution resumes to a refusal and
 // never invokes the provider. A manual 'not_sent' resolution is
 // terminal/quarantined -- lease expiry is not proof the handed-off
-// worker cannot resume, so that row is never claimable again.
-// Pre-migration the claim lacks boundary_version 2 (or an RPC is
+// worker cannot resume, so that row is never claimable again, and
+// no replacement is advised: a worker held after the final confirm
+// may still complete the original invocation (#971 P1-B), so a
+// not_sent check is unresolved/quarantine, never proof of no-send.
+// The handed-off identity is tombstoned (20261228260000): the
+// parent cannot be cascade-deleted to erase it, the delivery id
+// cannot be recreated, and a tombstoned row is never claimable;
+// hiding the notification is the safe inbox path.
+// Pre-migration the claim lacks boundary_version 3 (or an RPC is
 // missing) and the attempt fails closed (skipped, provider never
 // called): no unclaimed, unrecorded dispatch.
 
@@ -230,7 +237,7 @@ export async function attemptEmailDelivery(db, {
       already_delivered: "This email was already delivered. Nothing was sent again.",
       suppressed: "This email was suppressed by the subscriber's preferences. Nothing was sent.",
       outcome_unknown: "This email was already handed to the provider and its outcome is not confirmed. It will not be sent again automatically -- check with the provider before resolving it.",
-      not_sent_terminal: "This email was confirmed not sent after an unconfirmed handoff and is closed. It will not be sent again -- create a new notification if it is still needed.",
+      not_sent_terminal: "This email is quarantined after an unconfirmed handoff: the provider had no record when checked, but the original send is unresolved and may still complete, so that is not proof it was not sent. Do not resend it and do not create a replacement -- that could send a duplicate. It will not be sent again automatically.",
       not_applied: "Email delivery claims are not set up yet, so nothing was sent.",
       not_found: "The delivery no longer exists. Nothing was sent.",
       not_email: "Not an email delivery.",
@@ -242,9 +249,9 @@ export async function attemptEmailDelivery(db, {
       detail: details[claim.reason] || "This email was not attempted. Nothing was sent.",
     };
   }
-  if (claim.boundaryVersion !== 2) {
-    // Boundary migration (20261228251000) not applied yet: the
-    // validated outcome/confirm RPCs may not exist, so do not hand
+  if (claim.boundaryVersion !== 3) {
+    // Tombstone migration (20261228260000) not applied yet: the
+    // handoff-identity tombstone guard may not exist, so do not hand
     // off. The claim expires on its own; nothing was sent and the
     // attempt count is untouched.
     return {
@@ -325,7 +332,7 @@ export async function attemptEmailDelivery(db, {
     const details = {
       claim_lost: "This send attempt lost its claim before reaching the provider. Nothing was sent by this attempt.",
       outcome_unknown: "This email was already handed to the provider and its outcome is not confirmed. It will not be sent again automatically -- check with the provider before resolving it.",
-      not_sent_terminal: "This email was confirmed not sent after an unconfirmed handoff and is closed. It will not be sent again -- create a new notification if it is still needed.",
+      not_sent_terminal: "This email is quarantined after an unconfirmed handoff: the provider had no record when checked, but the original send is unresolved and may still complete, so that is not proof it was not sent. Do not resend it and do not create a replacement -- that could send a duplicate. It will not be sent again automatically.",
       already_delivered: "This email was already delivered. Nothing was sent again.",
       suppressed: "This email was suppressed by the subscriber's preferences. Nothing was sent.",
       not_found: "The delivery no longer exists. Nothing was sent.",
@@ -356,7 +363,7 @@ export async function attemptEmailDelivery(db, {
     const details = {
       claim_lost: "This send attempt lost its claim before reaching the provider. Nothing was sent by this attempt.",
       outcome_unknown: "This email was already handed to the provider and its outcome is not confirmed. It will not be sent again automatically -- check with the provider before resolving it.",
-      not_sent_terminal: "This email was confirmed not sent after an unconfirmed handoff and is closed. It will not be sent again -- create a new notification if it is still needed.",
+      not_sent_terminal: "This email is quarantined after an unconfirmed handoff: the provider had no record when checked, but the original send is unresolved and may still complete, so that is not proof it was not sent. Do not resend it and do not create a replacement -- that could send a duplicate. It will not be sent again automatically.",
       not_applied: "Email delivery safeguards are not set up yet, so nothing was sent.",
       not_found: "The delivery no longer exists. Nothing was sent.",
     };
