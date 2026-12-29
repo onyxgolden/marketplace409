@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::path::Path;
 
 /// Spool subdirectory for narration jobs.
@@ -1525,8 +1525,9 @@ fn validate_revocable_asset_target(
     rel: &str,
     consent_artifact_path: &str,
 ) -> Result<(), String> {
+    let parts: Vec<&str> = rel.split('/').collect();
     let mut cursor = presenter_dir.to_path_buf();
-    for part in rel.split('/') {
+    for (index, part) in parts.iter().enumerate() {
         cursor.push(part);
         match fs::symlink_metadata(&cursor) {
             Ok(metadata) => {
@@ -1544,6 +1545,19 @@ fn validate_revocable_asset_target(
                         "derived asset {rel} is a symlink/junction alias, \
                          not a deletable derived file; refusing to claim \
                          deletion of bytes an alias unlink would leave behind"
+                    ));
+                }
+                // A present parent component must still be a
+                // directory (#969 fix-forward): on Windows a
+                // regular file in the parent's place makes the
+                // leaf probe return NotFound, which would bless
+                // the file's surviving bytes as confirmed-absent.
+                if index + 1 < parts.len() && !metadata.is_dir() {
+                    return Err(format!(
+                        "derived asset {rel} parent component {} is not \
+                         a directory; refusing to claim deletion of \
+                         bytes a replaced parent could be carrying",
+                        parts[..=index].join("/")
                     ));
                 }
             }
@@ -1665,6 +1679,97 @@ fn scan_conditionals_staging(presenter_dir: &Path) -> Result<Vec<String>, String
     Ok(found)
 }
 
+/// Final-sweep absence proof for one derived asset (#968
+/// fix-forward): ONLY `ErrorKind::NotFound` proves absence. A
+/// present path fails as remaining, and every other probe failure
+/// — PermissionDenied, I/O error — fails as unproven: inspection
+/// failure is never absence, or a writer outside the protocol
+/// could hide surviving bytes behind an unsearchable parent while
+/// the receipt claims completeness. Callers fail the transaction
+/// through `fail`, so the pending evidence is retained and no
+/// receipt publishes.
+fn verify_derived_asset_absent<T>(probe: io::Result<T>, label: &str) -> Result<(), String> {
+    match probe {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Ok(_) => Err(format!("{label} remains after revocation")),
+        Err(e) => Err(format!(
+            "cannot verify absence of {label} after revocation: {e}"
+        )),
+    }
+}
+
+/// Absence proof for one planned derived asset, parent components
+/// included (#969 fix-forward). The leaf rule above is not enough
+/// on Windows: probing `legacy/extra.bin` when `legacy` has been
+/// replaced by a regular file returns `ERROR_PATH_NOT_FOUND`,
+/// which std maps to `ErrorKind::NotFound` — indistinguishable
+/// from genuine absence (Unix returns `ENOTDIR` instead). So every
+/// parent component of the planned path is probed first, in
+/// order, and each one that is present must still be a real
+/// directory — not a regular file carrying the surviving bytes,
+/// not a symlink/junction alias. A present non-directory parent,
+/// or any non-`NotFound` parent probe failure, fails closed as
+/// unproven absence. A parent component that is itself
+/// `NotFound` under already-verified directory ancestors proves
+/// absence of everything below it (nothing can exist under a
+/// missing component of a verified directory), so that — and
+/// only that — short-circuits the leaf probe. Malformed planned
+/// shapes (empty / `.` / `..` / `:` components, which a confirmed
+/// entry could carry past plan validation on resume) also fail
+/// closed instead of probing outside the presenter directory.
+fn verify_planned_derived_asset_absent(
+    presenter_dir: &Path,
+    rel: &str,
+    label: &str,
+) -> Result<(), String> {
+    let normalized = rel.replace('\\', "/");
+    let parts: Vec<&str> = normalized.split('/').collect();
+    if parts
+        .iter()
+        .any(|p| matches!(*p, "" | "." | "..") || p.contains(':'))
+    {
+        return Err(format!(
+            "cannot verify absence of {label} after revocation: \
+             planned path {rel} is not a plain presenter-relative path"
+        ));
+    }
+    let mut cursor = presenter_dir.to_path_buf();
+    for (index, part) in parts[..parts.len() - 1].iter().enumerate() {
+        cursor.push(part);
+        match fs::symlink_metadata(&cursor) {
+            Ok(metadata) => {
+                #[cfg(windows)]
+                let reparse = {
+                    use std::os::windows::fs::MetadataExt;
+                    // FILE_ATTRIBUTE_REPARSE_POINT: symlink, junction,
+                    // and mount-point aliases all carry it.
+                    metadata.file_attributes() & 0x400 != 0
+                };
+                #[cfg(not(windows))]
+                let reparse = false;
+                if metadata.file_type().is_symlink() || reparse || !metadata.is_dir() {
+                    return Err(format!(
+                        "cannot verify absence of {label} after revocation: \
+                         parent component {} is not a directory",
+                        parts[..=index].join("/")
+                    ));
+                }
+            }
+            // Missing under verified directory ancestors: nothing
+            // can exist below it, so the planned asset is absent.
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                return Err(format!(
+                    "cannot verify absence of {label} after revocation: \
+                     cannot inspect parent component {}: {e}",
+                    parts[..=index].join("/")
+                ));
+            }
+        }
+    }
+    verify_derived_asset_absent(fs::symlink_metadata(presenter_dir.join(&normalized)), label)
+}
+
 /// Execute a consent revocation as a fail-closed, restartable
 /// transaction (scope brief: "Revocation is a transaction, not a note").
 ///
@@ -1702,8 +1807,13 @@ fn scan_conditionals_staging(presenter_dir: &Path) -> Result<Vec<String>, String
 ///    planned status change verified.
 /// 8. Final verification sweep, still under the lock: the jobs spool
 ///    and managed-outputs index are re-read and must show no queued
-///    job and no active managed output for this presenter. A
-///    violation fails closed — the receipt is never published.
+///    job and no active managed output for this presenter, and
+///    every conventional/planned derived asset must probe absent
+///    with ONLY `ErrorKind::NotFound` counting as absence and
+///    every parent component still a real directory (a parent
+///    replaced by a file probes `NotFound` on Windows). A
+///    violation — or an unprovable absence — fails closed with the
+///    pending state retained; the receipt is never published.
 /// 9. The final receipt — built from CONFIRMED effects only, never the
 ///    plan — is written, and the audit event appended.
 /// 10. Only then is the pending-state file removed and the receipt
@@ -2115,14 +2225,15 @@ pub fn execute_revocation(
                 ));
             }
         }
-        match fs::symlink_metadata(&target) {
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            _ => {
-                return Err(fail(
-                    &mut state,
-                    format!("derived asset {rel} still exists after deletion"),
-                ));
-            }
+        // Absence proof includes the parent components (#969
+        // fix-forward): a leaf NotFound under a parent replaced
+        // by a regular file proves nothing on Windows.
+        if let Err(e) = verify_planned_derived_asset_absent(
+            &presenter_dir,
+            &rel,
+            &format!("planned derived asset {rel}"),
+        ) {
+            return Err(fail(&mut state, e));
         }
         deleted.push(rel);
     }
@@ -2157,11 +2268,25 @@ pub fn execute_revocation(
                 ));
             }
         }
-        if fs::symlink_metadata(job_dir.join(".queued")).is_ok() {
-            return Err(fail(
-                &mut state,
-                format!(".queued marker for job {job_id} still exists after removal"),
-            ));
+        // Only NotFound proves the marker gone (#968 fix-forward,
+        // same absence rule as the final sweep): a non-NotFound
+        // probe failure is unproven removal, not absence.
+        match fs::symlink_metadata(job_dir.join(".queued")) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Ok(_) => {
+                return Err(fail(
+                    &mut state,
+                    format!(".queued marker for job {job_id} still exists after removal"),
+                ));
+            }
+            Err(e) => {
+                return Err(fail(
+                    &mut state,
+                    format!(
+                        "cannot verify removal of .queued marker for job {job_id}: {e}"
+                    ),
+                ));
+            }
         }
         let manifest_bytes = match fs::read(job_dir.join("job.json")) {
             Ok(b) => b,
@@ -2391,15 +2516,24 @@ pub fn execute_revocation(
                 ),
             ));
         }
+        // Absence means ONLY ErrorKind::NotFound (#968 fix-forward):
+        // a non-NotFound probe failure (PermissionDenied, I/O, ...)
+        // is unproven absence and fails through `fail`, retaining
+        // the pending evidence instead of publishing the receipt.
+        // Every parent component must also still be a directory
+        // (#969 fix-forward): on Windows a parent replaced by a
+        // regular file makes the leaf probe return NotFound, so
+        // the leaf rule alone would publish over surviving bytes.
         for name in [
             crate::managed_output_store::ENROLLMENT_ARTIFACT_NAME,
             crate::managed_output_store::LEGACY_ENROLLMENT_ARTIFACT_NAME,
         ] {
-            if fs::symlink_metadata(presenter_dir.join(name)).is_ok() {
-                return Err(fail(
-                    &mut state,
-                    format!("derived asset {name} remains after revocation"),
-                ));
+            if let Err(e) = verify_planned_derived_asset_absent(
+                &presenter_dir,
+                name,
+                &format!("derived asset {name}"),
+            ) {
+                return Err(fail(&mut state, e));
             }
         }
         // Every planned derived asset — including distinct
@@ -2408,11 +2542,12 @@ pub fn execute_revocation(
         // earlier run — must be absent under its exact planned
         // name before the receipt publishes.
         for rel in state.planned_deleted_assets.clone() {
-            if fs::symlink_metadata(presenter_dir.join(&rel)).is_ok() {
-                return Err(fail(
-                    &mut state,
-                    format!("planned derived asset {rel} remains after revocation"),
-                ));
+            if let Err(e) = verify_planned_derived_asset_absent(
+                &presenter_dir,
+                &rel,
+                &format!("planned derived asset {rel}"),
+            ) {
+                return Err(fail(&mut state, e));
             }
         }
         // The consent record must still exist (#946): an alias
@@ -4127,6 +4262,14 @@ mod tests {
     }
 
     fn write_pending_plan(fx: &RevocationFixture, planned: Vec<String>) {
+        write_pending_plan_confirmed(fx, planned, Vec::new());
+    }
+
+    fn write_pending_plan_confirmed(
+        fx: &RevocationFixture,
+        planned: Vec<String>,
+        confirmed_deleted_assets: Vec<String>,
+    ) {
         write_json(
             &fx.presenter_dir.join(REVOCATION_PENDING_FILE),
             &RevocationState {
@@ -4137,7 +4280,7 @@ mod tests {
                 planned_deleted_assets: planned,
                 planned_blocked_jobs: vec![fx.queued_job_id.clone()],
                 planned_unpublished_outputs: vec![fx.managed_job_id.clone()],
-                confirmed_deleted_assets: Vec::new(),
+                confirmed_deleted_assets,
                 confirmed_blocked_jobs: Vec::new(),
                 confirmed_unpublished_outputs: Vec::new(),
                 processing_at_revocation: Vec::new(),
@@ -4293,6 +4436,240 @@ mod tests {
         let receipt = execute_revocation(&fx.root, "tyler-welch", "Withdrawn.").unwrap();
         assert!(!receipt.deleted_assets.contains(&"CONSENT.JSON".to_string()));
         assert_eq!(read_consent(&fx.presenter_dir).status, "revoked");
+    }
+
+    #[test]
+    fn final_sweep_absence_proof_accepts_only_not_found() {
+        // #968 fix-forward classification: NotFound is the only
+        // absence proof; PermissionDenied / I/O-class failures and
+        // a present path all refuse. Synthetic probe results cover
+        // the kinds a real filesystem cannot be made to produce on
+        // demand (e.g. PermissionDenied under root); the resume
+        // fixture below covers the real path.
+        let label = "planned derived asset legacy/extra.bin";
+        assert!(verify_derived_asset_absent::<()>(
+            Err(std::io::Error::from(ErrorKind::NotFound)),
+            label,
+        )
+        .is_ok());
+        for kind in [
+            ErrorKind::PermissionDenied,
+            ErrorKind::Interrupted,
+            ErrorKind::Other,
+        ] {
+            let err = verify_derived_asset_absent::<()>(
+                Err(std::io::Error::from(kind)),
+                label,
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("cannot verify absence") && err.contains("legacy/extra.bin"),
+                "{kind:?} must not prove absence: {err}"
+            );
+        }
+        let dir = temp_dir();
+        let present = dir.join("extra.bin");
+        std::fs::write(&present, b"derived bytes").unwrap();
+        let err = verify_derived_asset_absent(
+            std::fs::symlink_metadata(&present),
+            label,
+        )
+        .unwrap_err();
+        assert!(err.contains("remains after revocation"), "{err}");
+        // Real NotFound positive control through the same helper.
+        assert!(verify_derived_asset_absent(
+            std::fs::symlink_metadata(dir.join("absent.bin")),
+            label,
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn revocation_resume_final_sweep_parent_replaced_by_file_retains_pending() {
+        // #968/#969 fix-forward P1: legacy/extra.bin was confirmed
+        // deleted on a previous pass, so the resume skips it in
+        // (c2)/(d) without revalidating. An external writer then
+        // replaces the legacy parent directory with a regular
+        // file carrying the surviving bytes. On Unix the leaf
+        // probe fails ENOTDIR, but on Windows it returns
+        // ERROR_PATH_NOT_FOUND -> ErrorKind::NotFound, so the
+        // leaf rule alone would publish the receipt over the
+        // file's bytes. The sweep must instead verify the parent
+        // component is still a directory, fail, retain the
+        // pending evidence, and publish no receipt. (No assertion
+        // on the leaf probe kind: it legitimately differs by
+        // platform, which is the defect this fixtures.)
+        let fx = revocation_alias_fixture(vec!["legacy/extra.bin".to_string()]);
+        write_pending_plan_confirmed(
+            &fx,
+            vec![
+                "reference.wav".to_string(),
+                "conditionals.pt".to_string(),
+                "legacy/extra.bin".to_string(),
+            ],
+            vec!["legacy/extra.bin".to_string()],
+        );
+        std::fs::write(fx.presenter_dir.join("legacy"), b"recreated derived bytes")
+            .unwrap();
+        assert!(
+            fx.presenter_dir.join("legacy").is_file(),
+            "fixture parent component is a regular file, not a directory"
+        );
+        let err = execute_revocation(&fx.root, "tyler-welch", "Withdrawn.").unwrap_err();
+        assert!(
+            err.contains("cannot verify absence")
+                && err.contains("legacy/extra.bin")
+                && err.contains("parent component legacy is not a directory"),
+            "error names the replaced parent: {err}"
+        );
+        let pending = read_pending_state(&fx.presenter_dir);
+        assert!(
+            pending
+                .planned_deleted_assets
+                .contains(&"legacy/extra.bin".to_string()),
+            "pending plan retained: {:?}",
+            pending.planned_deleted_assets
+        );
+        assert!(
+            pending
+                .confirmed_deleted_assets
+                .contains(&"legacy/extra.bin".to_string()),
+            "confirmed evidence retained: {:?}",
+            pending.confirmed_deleted_assets
+        );
+        assert!(
+            pending
+                .last_error
+                .as_ref()
+                .is_some_and(|e| e.contains("cannot verify absence")),
+            "pending records the failure: {:?}",
+            pending.last_error
+        );
+        assert!(revocation_receipt_files(&fx).is_empty(), "no receipt published");
+        assert_eq!(
+            std::fs::read(fx.presenter_dir.join("legacy")).unwrap(),
+            b"recreated derived bytes",
+            "surviving bytes untouched"
+        );
+        assert!(fx.presenter_dir.join("consent.json").is_file());
+
+        // Positive NotFound control on the same resume: remove the
+        // obstructing parent so the probe of the exact planned
+        // path returns NotFound, and the transaction completes.
+        std::fs::remove_file(fx.presenter_dir.join("legacy")).unwrap();
+        std::fs::create_dir(fx.presenter_dir.join("legacy")).unwrap();
+        let probe = std::fs::symlink_metadata(
+            fx.presenter_dir.join("legacy").join("extra.bin"),
+        )
+        .unwrap_err();
+        assert_eq!(probe.kind(), ErrorKind::NotFound);
+        let receipt = execute_revocation(&fx.root, "tyler-welch", "Withdrawn.").unwrap();
+        assert!(receipt.deleted_assets.contains(&"legacy/extra.bin".to_string()));
+        assert!(!fx.presenter_dir.join(REVOCATION_PENDING_FILE).exists());
+        assert_eq!(revocation_receipt_files(&fx).len(), 1, "receipt published once");
+    }
+
+    #[test]
+    fn revocation_resume_final_sweep_non_notfound_probe_retains_pending() {
+        // #969 fix-forward: a genuinely non-NotFound leaf probe
+        // failure on the resume final sweep must retain pending
+        // and publish no receipt, on Windows as well as Unix.
+        // The earlier parent-replaced-by-file fixture cannot
+        // prove this on Windows (its leaf probe collapses to
+        // NotFound there), and a chmod-unsearchable parent cannot
+        // fixture it under root. An overlong path component can:
+        // no filesystem here accepts a >255-byte component, so
+        // symlink_metadata fails ENAMETOOLONG on Unix and
+        // ERROR_FILENAME_EXCED_RANGE / ERROR_INVALID_NAME on
+        // Windows — InvalidFilename either way, never NotFound.
+        let overlong = format!("{}.bin", "a".repeat(300));
+        let fx = revocation_alias_fixture(vec![overlong.clone()]);
+        write_pending_plan_confirmed(
+            &fx,
+            vec![
+                "reference.wav".to_string(),
+                "conditionals.pt".to_string(),
+                overlong.clone(),
+            ],
+            vec![overlong.clone()],
+        );
+        let probe = std::fs::symlink_metadata(fx.presenter_dir.join(&overlong))
+            .unwrap_err();
+        assert_ne!(
+            probe.kind(),
+            ErrorKind::NotFound,
+            "fixture must produce a non-NotFound metadata failure, got {probe}"
+        );
+        let err = execute_revocation(&fx.root, "tyler-welch", "Withdrawn.").unwrap_err();
+        assert!(
+            err.contains("cannot verify absence"),
+            "error names the unproven absence: {err}"
+        );
+        let pending = read_pending_state(&fx.presenter_dir);
+        assert!(
+            pending.planned_deleted_assets.contains(&overlong),
+            "pending plan retained"
+        );
+        assert!(
+            pending.confirmed_deleted_assets.contains(&overlong),
+            "confirmed evidence retained"
+        );
+        assert!(
+            pending
+                .last_error
+                .as_ref()
+                .is_some_and(|e| e.contains("cannot verify absence")),
+            "pending records the failure: {:?}",
+            pending.last_error
+        );
+        assert!(revocation_receipt_files(&fx).is_empty(), "no receipt published");
+        assert!(fx.presenter_dir.join("consent.json").is_file());
+    }
+
+    #[test]
+    fn planned_asset_absence_proof_verifies_parent_components() {
+        // #969 fix-forward helper coverage: every parent
+        // component of a planned asset must still be a real
+        // directory; a missing parent under verified ancestors
+        // proves absence; malformed shapes fail closed.
+        let dir = temp_dir();
+        let label = "planned derived asset legacy/nested/extra.bin";
+        // Missing first parent: nothing can exist below it.
+        assert!(verify_planned_derived_asset_absent(&dir, "legacy/nested/extra.bin", label)
+            .is_ok());
+        // Directory parents + absent leaf: proven absent.
+        std::fs::create_dir_all(dir.join("legacy").join("nested")).unwrap();
+        assert!(verify_planned_derived_asset_absent(&dir, "legacy/nested/extra.bin", label)
+            .is_ok());
+        // Present leaf under directory parents: remains.
+        std::fs::write(
+            dir.join("legacy").join("nested").join("extra.bin"),
+            b"derived bytes",
+        )
+        .unwrap();
+        let err =
+            verify_planned_derived_asset_absent(&dir, "legacy/nested/extra.bin", label)
+                .unwrap_err();
+        assert!(err.contains("remains after revocation"), "{err}");
+        std::fs::remove_file(dir.join("legacy").join("nested").join("extra.bin")).unwrap();
+        // Deeper parent replaced by a regular file: unproven,
+        // even where the leaf probe would return NotFound.
+        std::fs::remove_dir(dir.join("legacy").join("nested")).unwrap();
+        std::fs::write(dir.join("legacy").join("nested"), b"surviving bytes").unwrap();
+        let err =
+            verify_planned_derived_asset_absent(&dir, "legacy/nested/extra.bin", label)
+                .unwrap_err();
+        assert!(
+            err.contains("cannot verify absence")
+                && err.contains("parent component legacy/nested is not a directory"),
+            "{err}"
+        );
+        // Malformed planned shapes never probe outside the
+        // presenter directory.
+        for rel in ["../extra.bin", "legacy/../extra.bin", "legacy//extra.bin", "legacy:ads/extra.bin"] {
+            let err = verify_planned_derived_asset_absent(&dir, rel, label).unwrap_err();
+            assert!(err.contains("cannot verify absence"), "{rel}: {err}");
+        }
     }
 
     // --- presenter lock + revocation/concurrency (P1 fix round 2) ---
