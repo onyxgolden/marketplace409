@@ -70,6 +70,13 @@
 // already-expired) claim. It is never recorded "Suppressed -- not
 // emailed", stays in the unknown totals, and the send's terminal
 // wording says the outcome remains unresolved.
+// #963 fix-forward (Dec 28 post-merge re-review): work selection is
+// separate from whole-send aggregation. A single-delivery retry only
+// DISPATCHES that delivery, but every send-level count, detail, and
+// completion decision is computed from the FULL delivery set of the
+// send -- retrying one row to a terminal state must never complete
+// the parent while a sibling is still queued, retryable-unknown, or
+// actively claimed by another dispatcher.
 
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
@@ -291,13 +298,31 @@ export async function dispatchNewsletterSend({
     const message = "That newsletter send was not found.";
     throw Object.assign(new Error(message), { refusal: message, status: 404 });
   }
-  const loadDeliveries = async () => {
-    const rows = await loadRows(
-      client, ownerId, "publishing_newsletter_deliveries", { send_id: sendId });
-    return deliveryId ? rows.filter((row) => row.id === deliveryId) : rows;
-  };
-  let deliveries = await loadDeliveries();
-  const pending = deliveries.filter((row) => canRetryDelivery(row, now));
+  // #963: `deliveries` is ALWAYS the authoritative full delivery set
+  // of the send -- every send-level count/detail/completion below is
+  // derived from it. `selected`/`pending` are only the work this
+  // dispatch may touch (one row on the single-delivery Retry path);
+  // the filtered subset must never feed parent aggregation.
+  const loadAllDeliveries = async () => loadRows(
+    client, ownerId, "publishing_newsletter_deliveries", { send_id: sendId });
+  let deliveries = await loadAllDeliveries();
+  const selected = deliveryId
+    ? deliveries.filter((row) => row.id === deliveryId) : deliveries;
+  const pending = selected.filter((row) => canRetryDelivery(row, now));
+  // Outstanding whole-send work that forbids parent completion: a
+  // queued sibling, an unclosed retryable unknown, or a non-terminal
+  // row actively claimed by another dispatcher (claim truth). A
+  // failed-under-cap row with no live claim is terminal for dispatch
+  // purposes (shown in counts, recoverable via per-delivery Retry),
+  // matching whole-send completion semantics; a terminal unknown at
+  // the cap under our own just-held claim does not block either.
+  const isOutstanding = (row) => row.status === "queued"
+    || isRetryableUnknownDelivery(row)
+    || (isDeliveryClaimed(row, clock())
+      && ["queued", "failed", "unknown"].includes(row.status)
+      && (row.attempts || 0) < MAX_NEWSLETTER_ATTEMPTS
+      && !row.no_further_attempt_reason);
+  const hasOutstandingWork = (rows) => rows.some(isOutstanding);
   const at = now.toISOString();
   // Per-row eligibility bound, computed when the row is reached --
   // never the dispatch-start instant (#938). Second precision: the
@@ -306,8 +331,13 @@ export async function dispatchNewsletterSend({
     .replace(/\.\d{3}Z$/, "Z");
 
   if (!isNewsletterEmailGateEnabled(env)) {
+    // Whole-send count (#963): the detail is written on the parent,
+    // so it states every email still queued in the send, not just
+    // the single retried row.
+    const queuedCount = deliveries
+      .filter((row) => canRetryDelivery(row, now)).length;
     const message = "Email sending is not turned on yet — "
-      + `${pending.length} email${pending.length === 1 ? "" : "s"} stay queued and nothing was sent.`;
+      + `${queuedCount} email${queuedCount === 1 ? "" : "s"} stay queued and nothing was sent.`;
     await updateRow(client, ownerId, "publishing_newsletter_sends", sendId, {
       detail: message, updated_at: at,
     });
@@ -334,18 +364,32 @@ export async function dispatchNewsletterSend({
   const snapshotProblem = snapshotRefusal(send);
   if (snapshotProblem) return refuseSend(snapshotProblem);
   if (!pending.length) {
-    const claimed = deliveries.some((row) => isDeliveryClaimed(row, clock())
+    // Claim truth is scoped to the selected work (#963): "that email
+    // is already being sent" only when the retried row itself is
+    // claimed. Counts and any outstanding-work wording are whole-send.
+    const claimed = selected.some((row) => isDeliveryClaimed(row, clock())
       && ["queued", "failed", "unknown"].includes(row.status));
     const counts = deliveryCounts(deliveries);
+    const outstanding = deliveries.filter(isOutstanding).length;
+    if (outstanding && send.status === "completed") {
+      // A parent marked completed while siblings are outstanding is
+      // false completion (#963) -- reconcile it back to queued
+      // instead of repeating the claim.
+      await updateRow(client, ownerId, "publishing_newsletter_sends", sendId, {
+        status: "queued", updated_at: at,
+      });
+    }
     return {
       gateOff: false, providerCalls: 0,
       message: claimed
         ? "That email is already being sent by another dispatch — nothing was sent twice."
-        : counts.unknown
-          // #955: terminal unknown rows (at the cap, or closed to
-          // further attempts) are unresolved, not clean completion.
-          ? `Nothing left to send — ${counts.unknown} outcome${counts.unknown === 1 ? " remains" : "s remain"} unknown (the provider may have accepted ${counts.unknown === 1 ? "it" : "them"}; check with the provider before resending), and every other email is delivered, suppressed, or out of retries.`
-          : "Nothing left to send — every email is delivered, suppressed, or out of retries.",
+        : outstanding
+          ? `Nothing to send for that email — ${outstanding} email${outstanding === 1 ? "" : "s"} in this send ${outstanding === 1 ? "is" : "are"} still queued, awaiting an unknown-outcome retry, or being sent by another dispatch.`
+          : counts.unknown
+            // #955: terminal unknown rows (at the cap, or closed to
+            // further attempts) are unresolved, not clean completion.
+            ? `Nothing left to send — ${counts.unknown} outcome${counts.unknown === 1 ? " remains" : "s remain"} unknown (the provider may have accepted ${counts.unknown === 1 ? "it" : "them"}; check with the provider before resending), and every other email is delivered, suppressed, or out of retries.`
+            : "Nothing left to send — every email is delivered, suppressed, or out of retries.",
       counts,
     };
   }
@@ -367,12 +411,12 @@ export async function dispatchNewsletterSend({
         (query) => query.in("status", ["queued", "failed"])
           .or(`claim_token.is.null,claim_expires_at.lt.${rowAtSeconds()}`));
     }
-    deliveries = await loadDeliveries();
+    deliveries = await loadAllDeliveries(); // full set (#963)
     await updateRow(client, ownerId, "publishing_newsletter_sends", sendId, {
-      // A closed unknown (#955) is terminal, not retryable work; only
-      // an unknown that may still be re-presented keeps the send open.
-      status: deliveries.some(isRetryableUnknownDelivery)
-        ? "queued" : "completed",
+      // Whole-send completion (#963): a closed unknown (#955) is
+      // terminal, but a queued / retryable-unknown / actively claimed
+      // sibling the single retry never touched keeps the send open.
+      status: hasOutstandingWork(deliveries) ? "queued" : "completed",
       detail, dispatched_at: at, updated_at: at,
     });
     return {
@@ -403,7 +447,7 @@ export async function dispatchNewsletterSend({
       const message = `Not sent: ${postProblem} `
         + "The remaining emails stay queued — fix the post, then dispatch again, "
         + "or delete this send and queue a new one.";
-      deliveries = await loadDeliveries();
+      deliveries = await loadAllDeliveries(); // full set (#963)
       await updateRow(client, ownerId, "publishing_newsletter_sends", sendId, {
         status: "queued", detail: message, dispatched_at: at, updated_at: at,
       });
@@ -520,7 +564,7 @@ export async function dispatchNewsletterSend({
       const message = `Not sent: ${postProblemNow} `
         + "The remaining emails stay queued — fix the post, then dispatch again, "
         + "or delete this send and queue a new one.";
-      deliveries = await loadDeliveries();
+      deliveries = await loadAllDeliveries(); // full set (#963)
       await updateRow(client, ownerId, "publishing_newsletter_sends", sendId, {
         status: "queued", detail: message, dispatched_at: at, updated_at: at,
       });
@@ -630,7 +674,7 @@ export async function dispatchNewsletterSend({
     }
   }
 
-  deliveries = await loadDeliveries();
+  deliveries = await loadAllDeliveries(); // full set (#963)
   const counts = deliveryCounts(deliveries);
   const stillQueued = counts.queued;
   // Unknown rows are unresolved work, not completion: the send stays
@@ -652,7 +696,7 @@ export async function dispatchNewsletterSend({
       ? `. ${counts.unknownClosed} outcome${counts.unknownClosed === 1 ? " remains" : "s remain"} unknown with no further attempt — the provider may have accepted ${counts.unknownClosed === 1 ? "it" : "them"} before the recipient opted out or changed address; check with the provider before resending`
       : ""}.`;
   await updateRow(client, ownerId, "publishing_newsletter_sends", sendId, {
-    status: (stillQueued || retryableUnknown) ? "queued" : "completed",
+    status: hasOutstandingWork(deliveries) ? "queued" : "completed",
     detail: message, dispatched_at: at, updated_at: at,
   });
   return { gateOff: false, providerCalls, message, counts };
