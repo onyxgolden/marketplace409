@@ -1131,3 +1131,277 @@ describe("shipped dispatcher closes the #963 hazard", () => {
     expect(client.state.publishing_newsletter_sends[0].status).toBe("queued");
   });
 });
+
+// ---- #970 fix-forward hazard (Dec 28 post-merge re-review) -------------
+//
+// Hazard I: the live-claim outstanding predicate also required
+// attempts < MAX (3). But the handoff RPC increments attempts and
+// stamps unknown BEFORE the provider call, so a sibling on its final
+// allowed attempt sits at attempts=3 under a live foreign claim while
+// its provider call is still in flight. A second dispatcher closing
+// another row then saw no outstanding work and wrote the parent
+// "completed" mid-send. A foreign live claim is in-flight truth even
+// at the cap; only a SETTLED capped unknown -- no live claim, an
+// expired claim, an explicit no-further-attempt closure, or this
+// dispatch's own retained lease after its provider call settled --
+// is terminal. No capped/closed row regains retry permission.
+
+describe("negative control: #970 at-cap live-claim false-completion hazard", () => {
+  it("hazard I: capped-attempts predicate excludes a live final-attempt claim", () => {
+    const MAX = 3;
+    const rows = [
+      { id: "a", status: "unknown", attempts: 1, no_further_attempt_reason: "opted out" },
+      // B handed off to attempt 3, provider promise still held,
+      // unexpired foreign claim.
+      { id: "b", status: "unknown", attempts: 3, claim_token: "other", claim_live: true },
+    ];
+    const isOutstanding = (row) => row.status === "queued"
+      || (row.status === "unknown" && row.attempts < MAX
+        && !row.no_further_attempt_reason)
+      || (row.claim_live && ["queued", "failed", "unknown"].includes(row.status)
+        && row.attempts < MAX && !row.no_further_attempt_reason);
+    const parentStatus = rows.some(isOutstanding) ? "queued" : "completed";
+    expect(parentStatus).toBe("completed"); // false: B is still sending
+    expect(rows[1].claim_live).toBe(true);
+  });
+});
+
+describe("shipped dispatcher closes the #970 hazard", () => {
+  const GATE_ON = { FORGE_PUBLISHING_EMAIL_ENABLED: "true" };
+  const SETTINGS = [{
+    owner_id: OWNER, provider: "resend", sender_name: "FORGE",
+    sender_email: "news@example.com", status: "active",
+  }];
+
+  async function twoMemberSend() {
+    const members = [member("a"), member("b")];
+    const client = makeClient({
+      publishing_posts: [POST], publishing_members: members,
+      rental_email_settings: SETTINGS,
+    });
+    const { send } = await queuedSend(client, members);
+    const byMember = () => Object.fromEntries(client.state
+      .publishing_newsletter_deliveries.map((row) => [row.member_id, row]));
+    return { client, send, byMember };
+  }
+
+  // A: retryable unknown, now opted out -- retrying A closes it to
+  // further attempts with zero provider calls (#955).
+  function makeAUnknownOptedOut(client, byMember) {
+    const a = byMember().a;
+    Object.assign(a, {
+      status: "unknown", attempts: 1,
+      claim_token: "crashed-dispatcher",
+      claimed_at: "2026-12-28T00:00:00Z",
+      claim_expires_at: new Date(Date.now() - 1000).toISOString(),
+    });
+    client.state.publishing_members.find((row) => row.id === "a")
+      .unsubscribed_at = "2026-12-28T13:00:00Z";
+    return a;
+  }
+
+  it("rendezvous: B held in provider on final attempt, A closes -- parent stays outstanding until B settles", async () => {
+    const { client, send, byMember } = await twoMemberSend();
+    const a = makeAUnknownOptedOut(client, byMember);
+    // B: unknown at attempts=2, lease expired -- one attempt left.
+    Object.assign(byMember().b, {
+      status: "unknown", attempts: 2,
+      claim_token: "crashed-dispatcher",
+      claimed_at: "2026-12-28T00:00:00Z",
+      claim_expires_at: new Date(Date.now() - 1000).toISOString(),
+    });
+    let signalBEntered;
+    let releaseB;
+    const bEntered = new Promise((resolve) => { signalBEntered = resolve; });
+    const bGate = new Promise((resolve) => { releaseB = resolve; });
+    const provider = {
+      send: vi.fn(async (message) => {
+        if (message.recipient === "b@example.com") {
+          signalBEntered();
+          await bGate; // held inside the provider call
+          return { messageId: "msg-b" };
+        }
+        return { messageId: "msg-other" };
+      }),
+    };
+    // B's dispatcher wins the claim and hands off to attempt 3
+    // (attempts incremented + unknown stamped BEFORE the provider
+    // call), then pauses inside the provider promise.
+    const bDispatch = dispatchNewsletterSend({
+      client, ownerId: OWNER, sendId: send.id,
+      deliveryId: byMember().b.id, provider, env: GATE_ON,
+    });
+    await bEntered;
+    const bHeld = byMember().b;
+    expect(bHeld).toMatchObject({ status: "unknown", attempts: 3 });
+    expect(bHeld.claim_token).toBeTruthy();
+    expect(new Date(bHeld.claim_expires_at).getTime())
+      .toBeGreaterThan(Date.now());
+    const bClaimToken = bHeld.claim_token;
+
+    // Retry A: closes terminal with zero provider calls while B is
+    // still actively sending on its final attempt.
+    const aResult = await dispatchNewsletterSend({
+      client, ownerId: OWNER, sendId: send.id, deliveryId: a.id,
+      provider, env: GATE_ON,
+    });
+    expect(provider.send).toHaveBeenCalledTimes(1);
+    expect(provider.send.mock.calls[0][0].recipient).toBe("b@example.com");
+    expect(aResult.providerCalls).toBe(0);
+    expect(byMember().a.status).toBe("unknown");
+    expect(byMember().a.no_further_attempt_reason).toMatch(/Unsubscribed/);
+    expect(aResult.counts).toMatchObject({
+      total: 2, delivered: 0, unknown: 2, unknownClosed: 1,
+    });
+    // The parent must NOT complete over B's live final attempt.
+    const sendRow = client.state.publishing_newsletter_sends[0];
+    expect(sendRow.status).not.toBe("completed");
+    expect(sendRow.status).toBe("queued");
+    expect(aResult.message).toMatch(/still being sent by another dispatch/);
+    expect(byMember().b.claim_token).toBe(bClaimToken);
+
+    // B settles delivered: now -- and only now -- the parent
+    // completes, with whole-send counts.
+    releaseB();
+    const bResult = await bDispatch;
+    expect(bResult.providerCalls).toBe(1);
+    expect(byMember().b).toMatchObject({
+      status: "delivered", attempts: 3, provider_message_id: "msg-b",
+    });
+    expect(byMember().b.claim_token).toBeNull();
+    expect(bResult.counts).toMatchObject({
+      total: 2, delivered: 1, unknown: 1, unknownClosed: 1,
+    });
+    expect(sendRow.status).toBe("completed");
+  });
+
+  it("control: settled capped unknown (expired claim) is terminal -- A closing completes the parent, no retry reopened", async () => {
+    const { client, send, byMember } = await twoMemberSend();
+    const a = makeAUnknownOptedOut(client, byMember);
+    Object.assign(byMember().b, {
+      status: "unknown", attempts: 3,
+      claim_token: "settled-dispatcher",
+      claimed_at: "2026-12-28T00:00:00Z",
+      claim_expires_at: new Date(Date.now() - 1000).toISOString(),
+    });
+    const provider = { send: vi.fn(async () => ({ messageId: "m1" })) };
+    const result = await dispatchNewsletterSend({
+      client, ownerId: OWNER, sendId: send.id, deliveryId: a.id,
+      provider, env: GATE_ON,
+    });
+    expect(provider.send).not.toHaveBeenCalled();
+    expect(byMember().b).toMatchObject({ status: "unknown", attempts: 3 });
+    expect(result.counts).toMatchObject({
+      total: 2, unknown: 2, unknownClosed: 1,
+    });
+    expect(client.state.publishing_newsletter_sends[0].status)
+      .toBe("completed");
+    // Genuine terminal-unknown wording, and B never regains a retry.
+    const again = await dispatchNewsletterSend({
+      client, ownerId: OWNER, sendId: send.id,
+      deliveryId: byMember().b.id, provider, env: GATE_ON,
+    });
+    expect(provider.send).not.toHaveBeenCalled();
+    expect(again.providerCalls).toBe(0);
+    expect(again.message).toMatch(/remains unknown|remain unknown/);
+  });
+
+  it("control: own settled capped lease does not block completion (A closes, B errors on final attempt, same dispatch)", async () => {
+    const { client, send, byMember } = await twoMemberSend();
+    makeAUnknownOptedOut(client, byMember);
+    Object.assign(byMember().b, {
+      status: "unknown", attempts: 2,
+      claim_token: "crashed-dispatcher",
+      claimed_at: "2026-12-28T00:00:00Z",
+      claim_expires_at: new Date(Date.now() - 1000).toISOString(),
+    });
+    const provider = {
+      send: vi.fn(async () => {
+        throw new Error("connection lost after acceptance");
+      }),
+    };
+    // Whole-send dispatch: A closes pre-claim (zero calls), B hands
+    // off to attempt 3 and the provider errors -- B stays unknown
+    // under THIS dispatch's retained live lease.
+    const result = await dispatchNewsletterSend({
+      client, ownerId: OWNER, sendId: send.id, provider, env: GATE_ON,
+    });
+    expect(provider.send).toHaveBeenCalledTimes(1);
+    expect(provider.send.mock.calls[0][0].recipient).toBe("b@example.com");
+    const b = byMember().b;
+    expect(b).toMatchObject({ status: "unknown", attempts: 3 });
+    expect(b.claim_token).toBeTruthy();
+    expect(new Date(b.claim_expires_at).getTime())
+      .toBeGreaterThan(Date.now());
+    expect(result.counts).toMatchObject({
+      total: 2, unknown: 2, unknownClosed: 1,
+    });
+    // Settled: the provider call already returned, so our own
+    // retained capped lease is terminal, not outstanding work.
+    expect(client.state.publishing_newsletter_sends[0].status)
+      .toBe("completed");
+  });
+
+  it("control: explicitly closed sibling is terminal -- A closing completes the parent, closed row never re-dispatched", async () => {
+    const { client, send, byMember } = await twoMemberSend();
+    const a = makeAUnknownOptedOut(client, byMember);
+    Object.assign(byMember().b, {
+      status: "unknown", attempts: 1,
+      no_further_attempt_reason: "Unsubscribed — not emailed.",
+      no_further_attempt_at: "2026-12-28T13:00:00Z",
+      claim_token: null, claimed_at: null, claim_expires_at: null,
+    });
+    const provider = { send: vi.fn(async () => ({ messageId: "m1" })) };
+    const result = await dispatchNewsletterSend({
+      client, ownerId: OWNER, sendId: send.id, deliveryId: a.id,
+      provider, env: GATE_ON,
+    });
+    expect(provider.send).not.toHaveBeenCalled();
+    expect(result.counts).toMatchObject({
+      total: 2, unknown: 2, unknownClosed: 2,
+    });
+    expect(client.state.publishing_newsletter_sends[0].status)
+      .toBe("completed");
+  });
+
+  it("foreign at-cap live claim reconciles a falsely completed parent back to queued on a no-work dispatch", async () => {
+    const { client, send, byMember } = await twoMemberSend();
+    const a = makeAUnknownOptedOut(client, byMember);
+    Object.assign(a, {
+      no_further_attempt_reason: "Unsubscribed — not emailed.",
+      no_further_attempt_at: "2026-12-28T13:00:00Z",
+      claim_token: null, claimed_at: null, claim_expires_at: null,
+    });
+    Object.assign(byMember().b, {
+      status: "unknown", attempts: 3,
+      claim_token: "other-dispatcher",
+      claimed_at: new Date().toISOString(),
+      claim_expires_at: new Date(Date.now() + 600000).toISOString(),
+    });
+    client.state.publishing_newsletter_sends[0].status = "completed";
+    const provider = { send: vi.fn(async () => ({ messageId: "m1" })) };
+    const result = await dispatchNewsletterSend({
+      client, ownerId: OWNER, sendId: send.id, deliveryId: a.id,
+      provider, env: GATE_ON,
+    });
+    expect(provider.send).not.toHaveBeenCalled();
+    expect(result.providerCalls).toBe(0);
+    expect(result.message).toMatch(/still queued|being sent/);
+    expect(client.state.publishing_newsletter_sends[0].status)
+      .toBe("queued");
+    expect(byMember().b.claim_token).toBe("other-dispatcher");
+    // Once that foreign lease expires with B still capped unknown,
+    // B is settled terminal: a no-work dispatch completes the
+    // parent instead of stranding it queued, still zero calls.
+    byMember().b.claim_expires_at =
+      new Date(Date.now() - 1000).toISOString();
+    const settled = await dispatchNewsletterSend({
+      client, ownerId: OWNER, sendId: send.id, deliveryId: a.id,
+      provider, env: GATE_ON,
+    });
+    expect(provider.send).not.toHaveBeenCalled();
+    expect(settled.message).toMatch(/remain unknown/);
+    expect(client.state.publishing_newsletter_sends[0].status)
+      .toBe("completed");
+  });
+});
