@@ -19,7 +19,11 @@
 // notificationsRouteShared / the trigger. Tests inject a provider
 // double; no test sends to a real person.
 //
-// Delivery claim + durable handoff (#939/#958 fix-forwards): every
+// Delivery claim + durable handoff (#939/#958/#966 fix-forwards):
+// every transition is server-only (service_role RPCs; a workspace
+// session can only read safe columns and insert plan rows --
+// migration 20261228251000), so dispatch must run on the server
+// client, never the authenticated browser session. Every
 // attempt first wins the atomic claim_notification_email_delivery
 // RPC (token + expiry from the database clock at the claim instant,
 // migration 20261228211000), so webhook, sweep, create, and retry
@@ -36,11 +40,20 @@
 // retention, so unknown is resolved only by a person who checked
 // with the provider (resolve_notification_email_outcome_unknown),
 // never automatically. Outcome writes are fenced by the claim token
-// and clear it; a lost claim makes the outcome write match zero
-// rows and throw instead of overwriting the new holder's row, and
-// the row stays 'unknown' either way. Pre-migration the claim or
-// handoff RPC is missing and the attempt fails closed (skipped,
-// provider never called): no unclaimed, unrecorded dispatch.
+// and clear it; a lost claim makes the outcome write record nothing
+// and throw instead of overwriting the new holder's row, and the row
+// stays 'unknown' either way. Outcome recording is itself a
+// validated RPC (record_notification_email_outcome): 'failed' can
+// never be recorded after a handoff and attempts cannot be
+// rewritten. Immediately before the provider call the attempt
+// re-confirms handoff ownership (confirm RPC): a worker held past
+// lease expiry or past a manual resolution resumes to a refusal and
+// never invokes the provider. A manual 'not_sent' resolution is
+// terminal/quarantined -- lease expiry is not proof the handed-off
+// worker cannot resume, so that row is never claimable again.
+// Pre-migration the claim lacks boundary_version 2 (or an RPC is
+// missing) and the attempt fails closed (skipped, provider never
+// called): no unclaimed, unrecorded dispatch.
 
 import {
   MAX_EMAIL_ATTEMPTS,
@@ -95,6 +108,7 @@ export async function claimEmailDelivery(db, { ownerId, delivery }) {
   return {
     claimed: Boolean(data?.claimed),
     reason: data?.reason || null,
+    boundaryVersion: data?.boundary_version ?? null,
     delivery: data?.delivery || null,
     claimToken: data?.claimed ? claimToken : null,
   };
@@ -127,26 +141,55 @@ export async function beginEmailHandoff(db, { ownerId, delivery, claimToken }) {
   };
 }
 
-// Token-fenced outcome write: only the claim holder may record the
-// outcome, and recording clears the claim. Zero matched rows means
-// the claim was lost -- throw rather than overwrite the new holder's
-// row; a handed-off row stays 'unknown' (never auto-resent) whether
-// or not this write lands.
+// Token-fenced, validated outcome write (server-only RPC,
+// 20261228251000): only real state-machine transitions record --
+// pre-handoff suppressed/counted-failed/release, post-handoff
+// delivered/still-unknown -- and recording clears the claim.
+// recorded=false means the claim was lost, the row was resolved
+// terminal, or the transition is invalid: throw rather than
+// overwrite; a handed-off row stays 'unknown' (never auto-resent)
+// whether or not this write lands.
 async function recordOutcome(db, ownerId, delivery, fields, claimToken) {
-  const { data, error } = await db
-    .from("notification_deliveries")
-    .update({ ...fields, claim_token: null, claim_expires_at: null })
-    .eq("owner_id", ownerId)
-    .eq("id", delivery.id)
-    .eq("claim_token", claimToken)
-    .select();
+  const { data, error } = await db.rpc("record_notification_email_outcome", {
+    p_owner_id: ownerId,
+    p_delivery_id: delivery.id,
+    p_claim_token: claimToken,
+    p_status: fields.status,
+    p_detail: fields.detail,
+    p_attempts: fields.attempts ?? delivery.attempts ?? 0,
+    p_provider_message_id: fields.provider_message_id ?? null,
+    p_attempted_at: fields.attempted_at ?? null,
+  });
   if (error) throw error;
-  if (!data || data.length === 0) {
+  if (!data?.recorded) {
     const lost = new Error("Notification email delivery claim was lost before the outcome was recorded.");
-    lost.code = "claim_lost";
+    lost.code = data?.reason || "claim_lost";
     throw lost;
   }
   return { ...delivery, ...fields };
+}
+
+// Pre-call ownership re-confirmation: still 'unknown' under this
+// exact token with an unexpired lease, checked immediately before
+// the provider invocation. A worker held past expiry/resolution
+// must not call the provider.
+export async function confirmEmailHandoff(db, { ownerId, delivery, claimToken }) {
+  const { data, error } = await db.rpc("confirm_notification_email_handoff", {
+    p_owner_id: ownerId,
+    p_delivery_id: delivery.id,
+    p_claim_token: claimToken,
+  });
+  if (error) {
+    if (isMissingRpc(error)) {
+      return { confirmed: false, reason: "not_applied", delivery: null };
+    }
+    throw error;
+  }
+  return {
+    confirmed: Boolean(data?.confirmed),
+    reason: data?.reason || null,
+    delivery: data?.delivery || null,
+  };
 }
 
 // Attempt one email delivery. `provider` is the existing Resend sender
@@ -187,6 +230,7 @@ export async function attemptEmailDelivery(db, {
       already_delivered: "This email was already delivered. Nothing was sent again.",
       suppressed: "This email was suppressed by the subscriber's preferences. Nothing was sent.",
       outcome_unknown: "This email was already handed to the provider and its outcome is not confirmed. It will not be sent again automatically -- check with the provider before resolving it.",
+      not_sent_terminal: "This email was confirmed not sent after an unconfirmed handoff and is closed. It will not be sent again -- create a new notification if it is still needed.",
       not_applied: "Email delivery claims are not set up yet, so nothing was sent.",
       not_found: "The delivery no longer exists. Nothing was sent.",
       not_email: "Not an email delivery.",
@@ -196,6 +240,18 @@ export async function attemptEmailDelivery(db, {
       reason: claim.reason,
       attempts: freshAttempts,
       detail: details[claim.reason] || "This email was not attempted. Nothing was sent.",
+    };
+  }
+  if (claim.boundaryVersion !== 2) {
+    // Boundary migration (20261228251000) not applied yet: the
+    // validated outcome/confirm RPCs may not exist, so do not hand
+    // off. The claim expires on its own; nothing was sent and the
+    // attempt count is untouched.
+    return {
+      status: "skipped",
+      reason: "not_applied",
+      attempts: claim.delivery?.attempts ?? delivery.attempts ?? 0,
+      detail: "Email delivery safeguards are not set up yet, so nothing was sent.",
     };
   }
   const claimedDelivery = claim.delivery || delivery;
@@ -258,6 +314,7 @@ export async function attemptEmailDelivery(db, {
         status: claimedDelivery.status,
         detail: "Email provider handoff recording is not set up yet, so nothing was sent.",
         attempts,
+        attempted_at: claimedDelivery.attempted_at ?? null,
       }, claim.claimToken);
       return {
         status: "skipped", reason: "not_applied", attempts,
@@ -268,6 +325,7 @@ export async function attemptEmailDelivery(db, {
     const details = {
       claim_lost: "This send attempt lost its claim before reaching the provider. Nothing was sent by this attempt.",
       outcome_unknown: "This email was already handed to the provider and its outcome is not confirmed. It will not be sent again automatically -- check with the provider before resolving it.",
+      not_sent_terminal: "This email was confirmed not sent after an unconfirmed handoff and is closed. It will not be sent again -- create a new notification if it is still needed.",
       already_delivered: "This email was already delivered. Nothing was sent again.",
       suppressed: "This email was suppressed by the subscriber's preferences. Nothing was sent.",
       not_found: "The delivery no longer exists. Nothing was sent.",
@@ -286,6 +344,30 @@ export async function attemptEmailDelivery(db, {
     };
   }
   const handoffAttempts = handoff.delivery?.attempts ?? attempts + 1;
+
+  // Re-confirm ownership at the last moment (#966 rendezvous): if
+  // this invocation was held past lease expiry or past a manual
+  // resolution, it no longer owns the send and must not invoke the
+  // provider. The row stays 'unknown'/'not_sent' either way.
+  const confirmation = await confirmEmailHandoff(db, {
+    ownerId, delivery: claimedDelivery, claimToken: claim.claimToken,
+  });
+  if (!confirmation.confirmed) {
+    const details = {
+      claim_lost: "This send attempt lost its claim before reaching the provider. Nothing was sent by this attempt.",
+      outcome_unknown: "This email was already handed to the provider and its outcome is not confirmed. It will not be sent again automatically -- check with the provider before resolving it.",
+      not_sent_terminal: "This email was confirmed not sent after an unconfirmed handoff and is closed. It will not be sent again -- create a new notification if it is still needed.",
+      not_applied: "Email delivery safeguards are not set up yet, so nothing was sent.",
+      not_found: "The delivery no longer exists. Nothing was sent.",
+    };
+    return {
+      status: "skipped",
+      reason: confirmation.reason,
+      attempts: handoffAttempts,
+      detail: details[confirmation.reason]
+        || "This email was not handed to the provider. Nothing was sent.",
+    };
+  }
 
   let sent;
   try {

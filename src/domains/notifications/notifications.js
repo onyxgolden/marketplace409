@@ -71,7 +71,7 @@ export const NOTIFICATION_CHANNEL_LABELS = {
   push: "Push",
 };
 
-export const DELIVERY_STATUSES = ["queued", "delivered", "failed", "suppressed", "unknown"];
+export const DELIVERY_STATUSES = ["queued", "delivered", "failed", "suppressed", "unknown", "not_sent"];
 
 export const DELIVERY_STATUS_LABELS = {
   queued: "Queued",
@@ -79,7 +79,19 @@ export const DELIVERY_STATUS_LABELS = {
   failed: "Failed",
   suppressed: "Suppressed",
   unknown: "Unknown — handed to the mail provider, outcome not confirmed",
+  not_sent: "Not sent — confirmed with the provider, closed (will not be sent again)",
 };
+
+// Columns a workspace session may read on notification_deliveries
+// (#966 boundary migration 20261228251000): claim/handoff tokens are
+// server secrets and are not granted to authenticated, so owner
+// reads must name columns explicitly -- select("*") is refused.
+export const DELIVERY_READ_COLUMNS = [
+  "owner_id", "id", "notification_id", "channel", "status", "detail",
+  "attempted_at", "created_at", "attempts", "provider_message_id",
+  "claim_expires_at", "provider_handoff_at",
+  "resolution_evidence", "resolved_at", "resolved_by",
+].join(",");
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -291,13 +303,18 @@ export function effectivePreferences(preferences) {
 // silently or forever. An 'unknown' row (handed to the provider,
 // outcome unconfirmed, #958) is never retryable automatically or by
 // hand: acceptance was not disproved, so only a provider-checked
-// manual resolution (delivered / confirmed not sent) moves it.
+// manual resolution moves it. A 'not_sent' resolution is terminal/
+// quarantined (#966): lease expiry never proved the handed-off
+// worker could not resume, so the row is never attempted again --
+// a still-needed email is a new notification. A legacy 'failed' row
+// carrying a handoff stamp is quarantined the same way.
 export const MAX_EMAIL_ATTEMPTS = 3;
 
 export function canRetryDelivery(delivery) {
   return Boolean(delivery)
     && delivery.channel === "email"
     && (delivery.status === "failed" || delivery.status === "queued")
+    && !delivery.provider_handoff_at
     && (delivery.attempts || 0) < MAX_EMAIL_ATTEMPTS;
 }
 

@@ -7,6 +7,15 @@ const providerSend = vi.fn(async () => ({ messageId: "msg_test" }));
 vi.mock("@/infrastructure/notifications/ResendRentalEmailProvider", () => ({
   createResendRentalEmailProvider: () => ({ send: providerSend }),
 }));
+// Dispatch runs on the server client (#966 boundary); the double
+// shares the same in-memory state as the authenticated client.
+const serviceHolder = vi.hoisted(() => ({ client: null }));
+vi.mock("@/lib/supabase/createRentalWebhookClient", () => ({
+  createRentalWebhookClient: () => {
+    if (!serviceHolder.client) throw new Error("no service double");
+    return serviceHolder.client;
+  },
+}));
 import { createAuthenticatedForgeApplication } from "@/lib/supabase/createAuthenticatedForgeApplication";
 import { GET as getNotifications, POST as postNotification } from "./route";
 import { PATCH as patchNotification, DELETE as deleteNotification } from "./[notificationId]/route";
@@ -160,7 +169,10 @@ function makeClient(
         && new Date(row.claim_expires_at).getTime() > Date.now()
         && row.provider_handoff_token !== params.p_claim_token;
       if (!begun) {
-        const reason = row.status === "unknown" ? "outcome_unknown"
+        const reason = row.status === "not_sent"
+          || (row.status === "failed" && row.provider_handoff_at)
+          ? "not_sent_terminal"
+          : row.status === "unknown" ? "outcome_unknown"
           : row.status === "delivered" ? "already_delivered"
           : row.status === "suppressed" ? "suppressed"
           : (row.attempts || 0) >= 3 ? "capped" : "claim_lost";
@@ -174,6 +186,81 @@ function makeClient(
       row.claim_expires_at = new Date(
         Date.now() + params.p_ttl_seconds * 1000).toISOString();
       return { data: { begun: true, reason: null, delivery: { ...row } }, error: null };
+    }
+
+    if (name === "confirm_notification_email_handoff") {
+      const row = state.notification_deliveries.find((entry) =>
+        entry.owner_id === params.p_owner_id && entry.id === params.p_delivery_id);
+      if (!row) return { data: { confirmed: false, reason: "not_found", delivery: null }, error: null };
+      const confirmed = row.channel === "email" && row.status === "unknown"
+        && row.claim_token === params.p_claim_token
+        && row.provider_handoff_token === params.p_claim_token
+        && row.claim_expires_at
+        && new Date(row.claim_expires_at).getTime() > Date.now();
+      if (!confirmed) {
+        const reason = row.status === "not_sent"
+          || (row.status === "failed" && row.provider_handoff_at)
+          ? "not_sent_terminal"
+          : row.status === "unknown" && row.claim_token !== params.p_claim_token
+            ? "outcome_unknown" : "claim_lost";
+        return { data: { confirmed: false, reason, delivery: { ...row } }, error: null };
+      }
+      return { data: { confirmed: true, reason: null, delivery: { ...row } }, error: null };
+    }
+    if (name === "record_notification_email_outcome") {
+      // Validated transitions mirroring 20261228251000.
+      const row = state.notification_deliveries.find((entry) =>
+        entry.owner_id === params.p_owner_id && entry.id === params.p_delivery_id);
+      if (!row) return { data: { recorded: false, reason: "not_found", delivery: null }, error: null };
+      const preHandoff = ["queued", "failed"].includes(row.status)
+        && !row.provider_handoff_at && !params.p_provider_message_id
+        && ((params.p_status === "suppressed" && params.p_attempts === (row.attempts || 0))
+          || (params.p_status === "failed" && params.p_attempts === (row.attempts || 0) + 1
+            && params.p_attempts <= 3)
+          || (params.p_status === row.status && params.p_attempts === (row.attempts || 0)));
+      const postHandoff = row.status === "unknown"
+        && row.provider_handoff_token === params.p_claim_token
+        && params.p_attempts === (row.attempts || 0)
+        && (params.p_status === "delivered"
+          || (params.p_status === "unknown" && !params.p_provider_message_id));
+      if (row.claim_token !== params.p_claim_token || !(preHandoff || postHandoff)) {
+        const reason = row.status === "not_sent"
+          || (row.status === "failed" && row.provider_handoff_at)
+          ? "not_sent_terminal"
+          : row.claim_token !== params.p_claim_token ? "claim_lost" : "invalid_transition";
+        return { data: { recorded: false, reason, delivery: { ...row } }, error: null };
+      }
+      row.status = params.p_status;
+      row.detail = params.p_detail;
+      row.attempts = params.p_attempts;
+      if (params.p_status === "delivered") {
+        row.provider_message_id = params.p_provider_message_id;
+      }
+      row.attempted_at = params.p_attempted_at;
+      row.claim_token = null;
+      row.claim_expires_at = null;
+      return { data: { recorded: true, reason: null, delivery: { ...row } }, error: null };
+    }
+    if (name === "resolve_notification_email_outcome_unknown") {
+      const row = state.notification_deliveries.find((entry) =>
+        entry.owner_id === params.p_owner_id && entry.id === params.p_delivery_id);
+      if (!row) return { data: { resolved: false, reason: "not_found", delivery: null }, error: null };
+      if (!params.p_evidence || !String(params.p_evidence).trim()) {
+        return { data: null, error: { code: "P0001" } };
+      }
+      if (row.status !== "unknown") {
+        return { data: { resolved: false, reason: "not_unknown", delivery: { ...row } }, error: null };
+      }
+      if (row.claim_expires_at && new Date(row.claim_expires_at).getTime() > Date.now()) {
+        return { data: { resolved: false, reason: "claim_held", delivery: { ...row } }, error: null };
+      }
+      row.status = params.p_resolution === "delivered" ? "delivered" : "not_sent";
+      row.resolution_evidence = params.p_evidence;
+      row.resolved_at = new Date().toISOString();
+      row.resolved_by = "service_role";
+      row.claim_token = null;
+      row.claim_expires_at = null;
+      return { data: { resolved: true, reason: null, delivery: { ...row } }, error: null };
     }
     if (name !== "claim_notification_email_delivery") {
       return { data: null, error: { code: "PGRST202" } };
@@ -197,12 +284,12 @@ function makeClient(
             || new Date(row.claim_expires_at).getTime() <= Date.now())
           ? "outcome_unknown"
         : (row.attempts || 0) >= 3 ? "capped" : "claim_held";
-      return { data: { claimed: false, reason, delivery: { ...row } }, error: null };
+      return { data: { claimed: false, reason, boundary_version: 2, delivery: { ...row } }, error: null };
     }
     row.claim_token = params.p_claim_token;
     row.claim_expires_at = new Date(
       Date.now() + params.p_ttl_seconds * 1000).toISOString();
-    return { data: { claimed: true, reason: null, delivery: { ...row } }, error: null };
+    return { data: { claimed: true, reason: null, boundary_version: 2, delivery: { ...row } }, error: null };
   }
   return { client: { from: vi.fn(from), rpc: vi.fn(rpc) }, state };
 }
@@ -230,6 +317,7 @@ const seed = () => ({
 });
 
 function auth(client) {
+  serviceHolder.client = client;
   createAuthenticatedForgeApplication.mockResolvedValue({
     user: { id: OWNER }, effectiveOwnerId: OWNER, supabaseClient: client,
   });
@@ -611,6 +699,13 @@ describe("notifications slice 2 email API", () => {
         provider_handoff_token: "token-old",
       },
       {
+        owner_id: OWNER, id: "d_not_sent", notification_id: "n_a", channel: "email",
+        status: "not_sent", detail: "Confirmed not sent; closed.",
+        attempts: 1, attempted_at: "2026-12-25T15:00:00Z",
+        created_at: "2026-12-25T15:00:00Z",
+        provider_handoff_at: "2026-12-25T15:00:00Z",
+      },
+      {
         owner_id: OWNER, id: "d_cap", notification_id: "n_a", channel: "email",
         status: "failed", detail: "Failed. Retry limit reached (3 attempts).",
         attempts: 3, attempted_at: "2026-12-25T15:00:00Z",
@@ -637,6 +732,12 @@ describe("notifications slice 2 email API", () => {
     const unknown = await retryDelivery(request("POST"), params("d_unknown"));
     expect(unknown.status).toBe(409);
     expect((await unknown.json()).error).toContain("not confirmed");
+    expect(providerSend).not.toHaveBeenCalled();
+
+    // Terminal/quarantined (#966): confirmed not sent never retries.
+    const notSent = await retryDelivery(request("POST"), params("d_not_sent"));
+    expect(notSent.status).toBe(409);
+    expect((await notSent.json()).error).toContain("confirmed not sent");
     expect(providerSend).not.toHaveBeenCalled();
 
     const capped = await retryDelivery(request("POST"), params("d_cap"));
