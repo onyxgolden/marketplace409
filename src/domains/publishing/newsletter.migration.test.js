@@ -79,6 +79,8 @@ describe("publishing newsletter migration (shipped slice 4)", () => {
       "20261228230000_forge_publishing_newsletter_claim_lease_fix938.sql"));
     await db.exec(migrationSql(
       "20261228243000_forge_publishing_newsletter_unknown_preserved_fix955.sql"));
+    await db.exec(migrationSql(
+      "20261229010000_forge_publishing_newsletter_completion_fence_fix972.sql"));
     await db.exec(`
       insert into publishing_posts
         (owner_id, id, kind, title, slug, body_markdown, status, visibility, published_at) values
@@ -384,6 +386,162 @@ describe("publishing newsletter migration (shipped slice 4)", () => {
              no_further_attempt_at = now()
        where id = 'd2'`))
       .rejects.toThrow(/check/);
+  });
+
+  // #972 residual: the aggregate completion write is fenced in
+  // the database. finalize evaluates the outstanding predicate
+  // at write time under parent+delivery row locks; a desired
+  // status that no longer matches reality writes nothing and
+  // returns applied=false for the caller's re-read/re-decide.
+  const finalizeSql = (desired, detail, {
+    dispatchedAt = null, ownTokens = [],
+  } = {}) => `select applied, send_status, outstanding
+    from public.publishing_newsletter_finalize_send(
+      '${OWNER}', 's1', '${desired}', '${detail}',
+      ${dispatchedAt ? `'${dispatchedAt}'::timestamptz` : "null"},
+      now(),
+      ${ownTokens.length
+        ? `array[${ownTokens.map((token) => `'${token}'`).join(", ")}]::text[]`
+        : "'{}'::text[]"})`;
+
+  it60("#972 residual: completed refused while queued outstanding; queued applies; terminal completes", async () => {
+    // d1 queued, d2 suppressed: completion must be refused and
+    // write nothing (status/detail untouched).
+    const refused = await asRole(db, "authenticated",
+      finalizeSql("completed", "Sent 0 of 2."), OWNER);
+    expect(refused.rows[0]).toMatchObject({
+      applied: false, send_status: "queued", outstanding: true,
+    });
+    let send = await db.query(
+      "select status, detail, dispatched_at from publishing_newsletter_sends where id = 's1'");
+    expect(send.rows[0].status).toBe("queued");
+    expect(send.rows[0].detail).toBeNull();
+    // Queued matches reality: applies, detail written with it,
+    // dispatched_at preserved (null argument = keep).
+    const queued = await asRole(db, "authenticated",
+      finalizeSql("queued", "1 email is still queued."), OWNER);
+    expect(queued.rows[0]).toMatchObject({
+      applied: true, send_status: "queued", outstanding: true,
+    });
+    send = await db.query(
+      "select status, detail, dispatched_at from publishing_newsletter_sends where id = 's1'");
+    expect(send.rows[0].detail).toBe("1 email is still queued.");
+    expect(send.rows[0].dispatched_at).toBeNull();
+    // Every delivery terminal: queued now conflicts (caller
+    // re-decides), completed applies with detail + dispatched_at.
+    await db.query(
+      `update publishing_newsletter_deliveries
+         set status = 'delivered', attempts = 1,
+             provider_message_id = 'msg-1'
+       where id = 'd1'`);
+    const staleQueued = await asRole(db, "authenticated",
+      finalizeSql("queued", "1 email is still queued."), OWNER);
+    expect(staleQueued.rows[0]).toMatchObject({
+      applied: false, send_status: "queued", outstanding: false,
+    });
+    const completed = await asRole(db, "authenticated",
+      finalizeSql("completed", "Sent 1 of 2.",
+        { dispatchedAt: "2026-12-29T00:00:00Z" }), OWNER);
+    expect(completed.rows[0]).toMatchObject({
+      applied: true, send_status: "completed", outstanding: false,
+    });
+    send = await db.query(
+      "select status, detail, dispatched_at from publishing_newsletter_sends where id = 's1'");
+    expect(send.rows[0].status).toBe("completed");
+    expect(send.rows[0].detail).toBe("Sent 1 of 2.");
+    expect(new Date(send.rows[0].dispatched_at).toISOString())
+      .toBe("2026-12-29T00:00:00.000Z");
+  });
+
+  it60("#972 residual: foreign live claim blocks at cap; own settled capped lease terminal; retryable/closed unknown", async () => {
+    await db.query(
+      `update publishing_newsletter_sends
+         set dispatched_at = '2026-12-28T00:00:00Z' where id = 's1'`);
+    // B failed under a live claim: outstanding foreign AND own
+    // (own lease only settles at the cap).
+    await db.query(
+      `update publishing_newsletter_deliveries
+         set status = 'failed', attempts = 2, claim_token = 'tok-b',
+             claimed_at = now(),
+             claim_expires_at = now() + interval '10 minutes'
+       where id = 'd1'`);
+    for (const ownTokens of [[], ["tok-b"]]) {
+      const refused = await asRole(db, "authenticated",
+        finalizeSql("completed", "Sent 0 of 2.", { ownTokens }), OWNER);
+      expect(refused.rows[0]).toMatchObject({
+        applied: false, outstanding: true,
+      });
+    }
+    // Handoff to the final attempt: unknown at the cap under the
+    // live claim -- foreign still blocks (#970), the caller's own
+    // settled lease does not.
+    await db.query(
+      `update publishing_newsletter_deliveries
+         set status = 'unknown', attempts = 3,
+             provider_handoff_at = now(),
+             provider_handoff_token = 'tok-b'
+       where id = 'd1'`);
+    const foreign = await asRole(db, "authenticated",
+      finalizeSql("completed", "Sent 0 of 2."), OWNER);
+    expect(foreign.rows[0]).toMatchObject({
+      applied: false, outstanding: true,
+    });
+    const own = await asRole(db, "authenticated",
+      finalizeSql("completed", "Sent 0 of 2.", { ownTokens: ["tok-b"] }),
+      OWNER);
+    expect(own.rows[0]).toMatchObject({
+      applied: true, send_status: "completed", outstanding: false,
+    });
+    // dispatched_at preserved when the caller passes null
+    // (no-pending reconciliation must not erase it).
+    let send = await db.query(
+      "select dispatched_at from publishing_newsletter_sends where id = 's1'");
+    expect(new Date(send.rows[0].dispatched_at).toISOString())
+      .toBe("2026-12-28T00:00:00.000Z");
+    // Retryable unknown under the cap blocks even for its owner.
+    await db.query(
+      "update publishing_newsletter_sends set status = 'queued' where id = 's1'");
+    await db.query(
+      "update publishing_newsletter_deliveries set attempts = 2 where id = 'd1'");
+    const retryable = await asRole(db, "authenticated",
+      finalizeSql("completed", "Sent 0 of 2.", { ownTokens: ["tok-b"] }),
+      OWNER);
+    expect(retryable.rows[0]).toMatchObject({
+      applied: false, outstanding: true,
+    });
+    // Closed unknown (#955) is terminal: completion applies.
+    await db.query(
+      `update publishing_newsletter_deliveries
+         set no_further_attempt_reason = 'Unsubscribed — not emailed.',
+             no_further_attempt_at = now(),
+             claim_token = null, claimed_at = null,
+             claim_expires_at = null
+       where id = 'd1'`);
+    const closed = await asRole(db, "authenticated",
+      finalizeSql("completed", "Sent 0 of 2."), OWNER);
+    expect(closed.rows[0]).toMatchObject({
+      applied: true, send_status: "completed", outstanding: false,
+    });
+    send = await db.query(
+      "select status from publishing_newsletter_sends where id = 's1'");
+    expect(send.rows[0].status).toBe("completed");
+  });
+
+  it60("#972 residual: finalize is authenticated owner-only; invalid desired status refused", async () => {
+    await expect(asRole(db, "anon",
+      finalizeSql("queued", "Still queued.")))
+      .rejects.toThrow(/permission denied/);
+    // The dispatch routes call through the authenticated client
+    // (like the claim RPCs); service_role has no grant here.
+    await expect(asRole(db, "service_role",
+      finalizeSql("queued", "Still queued.")))
+      .rejects.toThrow(/permission denied/);
+    await expect(asRole(db, "authenticated",
+      finalizeSql("queued", "Still queued."), OTHER))
+      .rejects.toThrow(/PUB_FORBIDDEN/);
+    await expect(asRole(db, "authenticated",
+      finalizeSql("sending", "Still sending."), OWNER))
+      .rejects.toThrow(/PUB_INVALID/);
   });
 
   it60("deleting post/member keeps the log; deleting send cascades", async () => {

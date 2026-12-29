@@ -41,6 +41,7 @@ function makeClient(seed = {}, options = {}) {
       update(patch) { op = "update"; payload = patch; return builder; },
       delete() { op = "delete"; return builder; },
       then(resolve) {
+        const execute = () => {
         if (op === "insert") {
           state[table].push(...payload.map((row) => ({ ...row })));
           return resolve({ data: null, error: null });
@@ -61,6 +62,19 @@ function makeClient(seed = {}, options = {}) {
           data: state[table].filter(matches).map((row) => ({ ...row })),
           error: null,
         });
+        };
+        // Hold a bare "completed" parent UPDATE in flight too:
+        // that was the pre-fix aggregate write, and the #972
+        // rendezvous must fail against it (negative control).
+        if (op === "update"
+          && table === "publishing_newsletter_sends"
+          && payload?.status === "completed"
+          && options.beforeAggregateWrite) {
+          return Promise.resolve(
+            options.beforeAggregateWrite("bare-completed-update", payload, state),
+          ).then(execute);
+        }
+        return execute();
       },
     };
     return builder;
@@ -71,6 +85,13 @@ function makeClient(seed = {}, options = {}) {
   const rpcCalls = [];
   async function rpc(name, args) {
     rpcCalls.push({ name, args });
+    // Test gate: hold a computed RPC write in flight (the #972
+    // residual rendezvous holds dispatcher A's finalize here).
+    if (name === "publishing_newsletter_finalize_send"
+      && options.beforeAggregateWrite) {
+      await options.beforeAggregateWrite(name, args, state);
+    }
+    if (options.beforeRpc) await options.beforeRpc(name, args, state);
     const nowMs = options.dbNow ? options.dbNow() : Date.now();
     const nowIso = new Date(nowMs).toISOString();
     const expiresIso = new Date(nowMs + 600000).toISOString();
@@ -111,6 +132,54 @@ function makeClient(seed = {}, options = {}) {
           detail: "Handed to the mail provider — outcome not recorded yet.",
         });
         data = [{ ...row }];
+      }
+    } else if (name === "publishing_newsletter_finalize_send") {
+      // Faithful fake of the #972-residual finalize RPC: the
+      // outstanding predicate is evaluated at WRITE time (when
+      // this call executes, after any beforeRpc gate), never at
+      // the caller's read time, replicating the SQL/JS predicate
+      // exactly -- queued, retryable unknown, or a live claim
+      // that is foreign (cap included) or the caller's own under
+      // the cap. Desired status must match reality or nothing is
+      // written and applied=false comes back for a re-decide.
+      if (options.finalizeRpcError) {
+        return { data: null, error: options.finalizeRpcError };
+      }
+      const sendRow = state.publishing_newsletter_sends.find(
+        (r) => r.owner_id === args.p_owner_id && r.id === args.p_send_id);
+      if (!sendRow) {
+        data = [{ applied: false, send_status: null, outstanding: false }];
+      } else {
+        const ownTokens = new Set(args.p_own_claim_tokens || []);
+        const outstanding = state.publishing_newsletter_deliveries
+          .filter((r) => r.owner_id === args.p_owner_id
+            && r.send_id === args.p_send_id)
+          .some((r) => r.status === "queued"
+            || (r.status === "unknown" && (r.attempts || 0) < 3
+              && !r.no_further_attempt_reason)
+            || (r.claim_token
+              && (!r.claim_expires_at
+                || new Date(r.claim_expires_at).getTime() > nowMs)
+              && ["queued", "failed", "unknown"].includes(r.status)
+              && !r.no_further_attempt_reason
+              && ((r.attempts || 0) < 3
+                || !ownTokens.has(r.claim_token))));
+        if ((args.p_desired_status === "completed" && outstanding)
+          || (args.p_desired_status === "queued" && !outstanding)) {
+          data = [{
+            applied: false, send_status: sendRow.status, outstanding,
+          }];
+        } else {
+          Object.assign(sendRow, {
+            status: args.p_desired_status,
+            detail: args.p_detail,
+            dispatched_at: args.p_dispatched_at ?? sendRow.dispatched_at,
+            updated_at: args.p_updated_at,
+          });
+          data = [{
+            applied: true, send_status: sendRow.status, outstanding,
+          }];
+        }
       }
     } else {
       return { data: null, error: new Error(`fake rpc: unknown ${name}`) };

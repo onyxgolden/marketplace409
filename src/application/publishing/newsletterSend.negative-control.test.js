@@ -88,6 +88,7 @@ function makeClient(seed = {}, options = {}) {
       update(patch) { op = "update"; payload = patch; return builder; },
       delete() { op = "delete"; return builder; },
       then(resolve) {
+        const execute = () => {
         if (op === "insert") {
           state[table].push(...payload.map((row) => ({ ...row })));
           return resolve({ data: null, error: null });
@@ -108,6 +109,19 @@ function makeClient(seed = {}, options = {}) {
           data: state[table].filter(matches).map((row) => ({ ...row })),
           error: null,
         });
+        };
+        // Hold a bare "completed" parent UPDATE in flight too:
+        // that was the pre-fix aggregate write, and the #972
+        // rendezvous must fail against it (negative control).
+        if (op === "update"
+          && table === "publishing_newsletter_sends"
+          && payload?.status === "completed"
+          && options.beforeAggregateWrite) {
+          return Promise.resolve(
+            options.beforeAggregateWrite("bare-completed-update", payload, state),
+          ).then(execute);
+        }
+        return execute();
       },
     };
     return builder;
@@ -118,6 +132,13 @@ function makeClient(seed = {}, options = {}) {
   const rpcCalls = [];
   async function rpc(name, args) {
     rpcCalls.push({ name, args });
+    // Test gate: hold a computed RPC write in flight (the #972
+    // residual rendezvous holds dispatcher A's finalize here).
+    if (name === "publishing_newsletter_finalize_send"
+      && options.beforeAggregateWrite) {
+      await options.beforeAggregateWrite(name, args, state);
+    }
+    if (options.beforeRpc) await options.beforeRpc(name, args, state);
     const nowMs = options.dbNow ? options.dbNow() : Date.now();
     const nowIso = new Date(nowMs).toISOString();
     const expiresIso = new Date(nowMs + 600000).toISOString();
@@ -158,6 +179,54 @@ function makeClient(seed = {}, options = {}) {
           detail: "Handed to the mail provider — outcome not recorded yet.",
         });
         data = [{ ...row }];
+      }
+    } else if (name === "publishing_newsletter_finalize_send") {
+      // Faithful fake of the #972-residual finalize RPC: the
+      // outstanding predicate is evaluated at WRITE time (when
+      // this call executes, after any beforeRpc gate), never at
+      // the caller's read time, replicating the SQL/JS predicate
+      // exactly -- queued, retryable unknown, or a live claim
+      // that is foreign (cap included) or the caller's own under
+      // the cap. Desired status must match reality or nothing is
+      // written and applied=false comes back for a re-decide.
+      if (options.finalizeRpcError) {
+        return { data: null, error: options.finalizeRpcError };
+      }
+      const sendRow = state.publishing_newsletter_sends.find(
+        (r) => r.owner_id === args.p_owner_id && r.id === args.p_send_id);
+      if (!sendRow) {
+        data = [{ applied: false, send_status: null, outstanding: false }];
+      } else {
+        const ownTokens = new Set(args.p_own_claim_tokens || []);
+        const outstanding = state.publishing_newsletter_deliveries
+          .filter((r) => r.owner_id === args.p_owner_id
+            && r.send_id === args.p_send_id)
+          .some((r) => r.status === "queued"
+            || (r.status === "unknown" && (r.attempts || 0) < 3
+              && !r.no_further_attempt_reason)
+            || (r.claim_token
+              && (!r.claim_expires_at
+                || new Date(r.claim_expires_at).getTime() > nowMs)
+              && ["queued", "failed", "unknown"].includes(r.status)
+              && !r.no_further_attempt_reason
+              && ((r.attempts || 0) < 3
+                || !ownTokens.has(r.claim_token))));
+        if ((args.p_desired_status === "completed" && outstanding)
+          || (args.p_desired_status === "queued" && !outstanding)) {
+          data = [{
+            applied: false, send_status: sendRow.status, outstanding,
+          }];
+        } else {
+          Object.assign(sendRow, {
+            status: args.p_desired_status,
+            detail: args.p_detail,
+            dispatched_at: args.p_dispatched_at ?? sendRow.dispatched_at,
+            updated_at: args.p_updated_at,
+          });
+          data = [{
+            applied: true, send_status: sendRow.status, outstanding,
+          }];
+        }
       }
     } else {
       return { data: null, error: new Error(`fake rpc: unknown ${name}`) };
@@ -1403,5 +1472,323 @@ describe("shipped dispatcher closes the #970 hazard", () => {
     expect(settled.message).toMatch(/remain unknown/);
     expect(client.state.publishing_newsletter_sends[0].status)
       .toBe("completed");
+  });
+});
+
+// ---- #972 residual hazard (Dec 28 post-merge re-review) ----------------
+//
+// Hazard J: the aggregate completion decision and the write that
+// persists it have no atomicity between them. Dispatcher A reads
+// the full delivery set (B failed, unclaimed -- terminal for
+// aggregation), computes "completed", and before that bare UPDATE
+// lands, dispatcher B claims + hands off B (attempts to the cap,
+// unknown, live claim) and enters the provider. A's stale
+// "completed" then clobbers the parent over B's live claim. The
+// #970 predicate was correct for every row it was given; the row
+// set went stale between read and write. The shipped dispatcher
+// must fence the aggregate write in the database
+// (publishing_newsletter_finalize_send: parent + delivery row
+// locks, outstanding re-evaluated at write time), re-read and
+// re-decide status AND detail on conflict, and fail closed
+// (parent queued) when the RPC is missing or conflicts persist.
+
+describe("negative control: #972 residual unfenced completion write", () => {
+  it("hazard J: stale computed completed clobbers a sibling claimed after the read", () => {
+    const deliveries = [
+      { id: "a", status: "unknown", no_further_attempt_reason: "opted out" },
+      { id: "b", status: "failed", attempts: 2, claim_token: null },
+    ];
+    const parent = { status: "sending" };
+    // A reads the full set and computes completion: B unclaimed
+    // failed is terminal for aggregation.
+    const snapshot = deliveries.map((row) => ({ ...row }));
+    const computed = snapshot.some((row) => row.status === "queued"
+      || (row.status === "unknown" && !row.no_further_attempt_reason)
+      || row.claim_token) ? "queued" : "completed";
+    expect(computed).toBe("completed");
+    // B's Retry claims + hands off + enters the provider BEFORE
+    // A's computed write lands.
+    Object.assign(deliveries[1], {
+      status: "unknown", attempts: 3, claim_token: "dispatcher-b",
+    });
+    // A's bare UPDATE lands anyway.
+    parent.status = computed;
+    expect(parent.status).toBe("completed"); // false: B is sending
+    expect(deliveries[1].claim_token).toBe("dispatcher-b");
+  });
+});
+
+describe("shipped dispatcher closes the #972 residual hazard", () => {
+  const GATE_ON = { FORGE_PUBLISHING_EMAIL_ENABLED: "true" };
+  const SETTINGS = [{
+    owner_id: OWNER, provider: "resend", sender_name: "FORGE",
+    sender_email: "news@example.com", status: "active",
+  }];
+
+  async function twoMemberSend(options = {}) {
+    const members = [member("a"), member("b")];
+    const client = makeClient({
+      publishing_posts: [POST], publishing_members: members,
+      rental_email_settings: SETTINGS,
+    }, options);
+    const { send } = await queuedSend(client, members);
+    const byMember = () => Object.fromEntries(client.state
+      .publishing_newsletter_deliveries.map((row) => [row.member_id, row]));
+    return { client, send, byMember };
+  }
+
+  // A: retryable unknown, now opted out -- retrying A closes it
+  // terminal with zero provider calls (#955).
+  function makeAUnknownOptedOut(client, byMember) {
+    const a = byMember().a;
+    Object.assign(a, {
+      status: "unknown", attempts: 1,
+      claim_token: "crashed-dispatcher",
+      claimed_at: "2026-12-28T00:00:00Z",
+      claim_expires_at: new Date(Date.now() - 1000).toISOString(),
+    });
+    client.state.publishing_members.find((row) => row.id === "a")
+      .unsubscribed_at = "2026-12-28T13:00:00Z";
+    return a;
+  }
+
+  it("rendezvous A-first: A's computed completed is held, B claims+hands off+enters provider, A cannot clobber", async () => {
+    // Hold dispatcher A's first finalize write in flight -- the
+    // exact gap the bare UPDATE used to lose.
+    let signalAFinalize;
+    let releaseAFinalize;
+    const aFinalizeEntered = new Promise((resolve) => {
+      signalAFinalize = resolve;
+    });
+    const aFinalizeGate = new Promise((resolve) => {
+      releaseAFinalize = resolve;
+    });
+    let finalizeCalls = 0;
+    const { client, send, byMember } = await twoMemberSend({
+      // Fires on the finalize RPC (shipped) and on a bare
+      // "completed" parent UPDATE (pre-fix tail), so this same
+      // rendezvous fails against the old code: A's stale write
+      // lands over B's live claim.
+      beforeAggregateWrite: async () => {
+        finalizeCalls += 1;
+        if (finalizeCalls === 1) {
+          signalAFinalize();
+          await aFinalizeGate;
+        }
+      },
+    });
+    const a = makeAUnknownOptedOut(client, byMember);
+    // B: failed at attempts=2, no live claim -- legally retryable,
+    // terminal for aggregation until somebody claims it.
+    Object.assign(byMember().b, {
+      status: "failed", attempts: 2,
+      claim_token: null, claimed_at: null, claim_expires_at: null,
+    });
+    let signalBEntered;
+    let releaseB;
+    const bEntered = new Promise((resolve) => { signalBEntered = resolve; });
+    const bGate = new Promise((resolve) => { releaseB = resolve; });
+    const provider = {
+      send: vi.fn(async (message) => {
+        if (message.recipient === "b@example.com") {
+          signalBEntered();
+          await bGate; // held inside the provider call
+          return { messageId: "msg-b" };
+        }
+        return { messageId: "msg-other" };
+      }),
+    };
+    // Dispatcher A retries A: closes terminal, reads the full set
+    // (B still failed/unclaimed), computes "completed", and its
+    // finalize write is held before it reaches the database.
+    const aDispatch = dispatchNewsletterSend({
+      client, ownerId: OWNER, sendId: send.id, deliveryId: a.id,
+      provider, env: GATE_ON,
+    });
+    await aFinalizeEntered;
+    expect(byMember().a.no_further_attempt_reason).toMatch(/Unsubscribed/);
+    const heldCall = client.rpcCalls.find(
+      (call) => call.name === "publishing_newsletter_finalize_send");
+    // Shipped code holds a finalize RPC computed "completed";
+    // pre-fix code holds the bare UPDATE itself (no RPC call).
+    if (heldCall) expect(heldCall.args.p_desired_status).toBe("completed");
+
+    // Dispatcher B retries B in the gap: claims, hands off to
+    // attempt 3 (unknown + live claim), enters the provider.
+    const bDispatch = dispatchNewsletterSend({
+      client, ownerId: OWNER, sendId: send.id,
+      deliveryId: byMember().b.id, provider, env: GATE_ON,
+    });
+    await bEntered;
+    const bHeld = byMember().b;
+    expect(bHeld).toMatchObject({ status: "unknown", attempts: 3 });
+    expect(bHeld.claim_token).toBeTruthy();
+    expect(new Date(bHeld.claim_expires_at).getTime())
+      .toBeGreaterThan(Date.now());
+    const bClaimToken = bHeld.claim_token;
+
+    // Release A's stale computed write. The fence must refuse it,
+    // and A re-reads + re-decides queued with fresh wording.
+    releaseAFinalize();
+    const aResult = await aDispatch;
+    expect(aResult.providerCalls).toBe(0);
+    expect(provider.send).toHaveBeenCalledTimes(1);
+    const sendRow = client.state.publishing_newsletter_sends[0];
+    expect(sendRow.status).not.toBe("completed");
+    expect(sendRow.status).toBe("queued");
+    expect(aResult.counts).toMatchObject({
+      total: 2, delivered: 0, unknown: 2, unknownClosed: 1,
+    });
+    expect(aResult.message).toMatch(/still being sent by another dispatch/);
+    expect(sendRow.detail).toMatch(/still being sent by another dispatch/);
+    expect(byMember().b.claim_token).toBe(bClaimToken);
+
+    // B settles delivered: now -- and only now -- the parent
+    // completes, with whole-send counts.
+    releaseB();
+    const bResult = await bDispatch;
+    expect(bResult.providerCalls).toBe(1);
+    expect(byMember().b).toMatchObject({
+      status: "delivered", attempts: 3, provider_message_id: "msg-b",
+    });
+    expect(bResult.counts).toMatchObject({
+      total: 2, delivered: 1, unknown: 1, unknownClosed: 1,
+    });
+    expect(sendRow.status).toBe("completed");
+  });
+
+  it.each([
+    ["PGRST202", "Could not find the function "
+      + "public.publishing_newsletter_finalize_send in the schema cache"],
+    ["42883", "function public.publishing_newsletter_finalize_send"
+      + "(text, text, text, text, timestamptz, timestamptz, text[]) "
+      + "does not exist"],
+  ])("finalize RPC missing (%s, migration unapplied): fail closed queued, never blind completed",
+    async (code, message) => {
+      const { client, send, byMember } = await twoMemberSend({
+        finalizeRpcError: Object.assign(new Error(message), { code }),
+      });
+      const a = makeAUnknownOptedOut(client, byMember);
+      Object.assign(byMember().b, {
+        status: "delivered", attempts: 1, provider_message_id: "msg-b",
+      });
+      const provider = { send: vi.fn(async () => ({ messageId: "m1" })) };
+      const result = await dispatchNewsletterSend({
+        client, ownerId: OWNER, sendId: send.id, deliveryId: a.id,
+        provider, env: GATE_ON,
+      });
+      expect(provider.send).not.toHaveBeenCalled();
+      expect(result.counts).toMatchObject({
+        total: 2, delivered: 1, unknown: 1, unknownClosed: 1,
+      });
+      // Every delivery is terminal, but completion cannot be
+      // verified atomically without the RPC: queued, honestly.
+      const sendRow = client.state.publishing_newsletter_sends[0];
+      expect(sendRow.status).toBe("queued");
+      expect(sendRow.detail).toMatch(/left queued until its completion/);
+      expect(result.message).toMatch(/left queued until its completion/);
+    });
+
+  it("persistent conflicts exhaust bounded retries and leave the parent queued", async () => {
+    let flip = null;
+    const { client, send, byMember } = await twoMemberSend({
+      beforeRpc: async (name, _args, state) => {
+        if (name !== "publishing_newsletter_finalize_send" || !flip) return;
+        // The delivery set changes under every snapshot: whatever
+        // status was computed, reality at write time disagrees.
+        const b = state.publishing_newsletter_deliveries
+          .find((row) => row.member_id === "b");
+        if (b.status === "failed") {
+          Object.assign(b, { status: "queued", attempts: 2 });
+        } else {
+          Object.assign(b, {
+            status: "failed", attempts: 2,
+            claim_token: null, claimed_at: null, claim_expires_at: null,
+          });
+        }
+      },
+    });
+    const a = makeAUnknownOptedOut(client, byMember);
+    Object.assign(byMember().b, {
+      status: "failed", attempts: 2,
+      claim_token: null, claimed_at: null, claim_expires_at: null,
+    });
+    flip = true;
+    const provider = { send: vi.fn(async () => ({ messageId: "m1" })) };
+    const result = await dispatchNewsletterSend({
+      client, ownerId: OWNER, sendId: send.id, deliveryId: a.id,
+      provider, env: GATE_ON,
+    });
+    expect(provider.send).not.toHaveBeenCalled();
+    const finalizeCalls = client.rpcCalls.filter(
+      (call) => call.name === "publishing_newsletter_finalize_send");
+    expect(finalizeCalls).toHaveLength(3); // bounded
+    const sendRow = client.state.publishing_newsletter_sends[0];
+    expect(sendRow.status).toBe("queued");
+    expect(sendRow.detail).toMatch(/kept changing while completion/);
+    expect(result.message).toMatch(/kept changing while completion/);
+  });
+
+  it("no-pending reconciliation rewrites stale detail with status (terminal set)", async () => {
+    const { client, send, byMember } = await twoMemberSend();
+    const a = makeAUnknownOptedOut(client, byMember);
+    Object.assign(a, {
+      no_further_attempt_reason: "Unsubscribed — not emailed.",
+      no_further_attempt_at: "2026-12-28T13:00:00Z",
+      claim_token: null, claimed_at: null, claim_expires_at: null,
+    });
+    // B settled capped unknown: terminal. Parent was left queued
+    // with a stale in-flight detail.
+    Object.assign(byMember().b, {
+      status: "unknown", attempts: 3,
+      claim_token: "settled-dispatcher",
+      claimed_at: "2026-12-28T00:00:00Z",
+      claim_expires_at: new Date(Date.now() - 1000).toISOString(),
+    });
+    const sendRow = client.state.publishing_newsletter_sends[0];
+    sendRow.status = "queued";
+    sendRow.detail = "Sent 0 of 2. 1 email is still being sent "
+      + "by another dispatch.";
+    const provider = { send: vi.fn(async () => ({ messageId: "m1" })) };
+    const result = await dispatchNewsletterSend({
+      client, ownerId: OWNER, sendId: send.id, deliveryId: a.id,
+      provider, env: GATE_ON,
+    });
+    expect(provider.send).not.toHaveBeenCalled();
+    expect(sendRow.status).toBe("completed");
+    expect(sendRow.detail).toMatch(/Nothing left to send/);
+    expect(sendRow.detail).toMatch(/remain unknown/);
+    expect(sendRow.detail).not.toMatch(/still being sent/);
+    expect(result.message).toBe(sendRow.detail);
+  });
+
+  it("no-pending reconciliation rewrites stale detail with status (false completion)", async () => {
+    const { client, send, byMember } = await twoMemberSend();
+    const a = makeAUnknownOptedOut(client, byMember);
+    Object.assign(a, {
+      no_further_attempt_reason: "Unsubscribed — not emailed.",
+      no_further_attempt_at: "2026-12-28T13:00:00Z",
+      claim_token: null, claimed_at: null, claim_expires_at: null,
+    });
+    Object.assign(byMember().b, {
+      status: "unknown", attempts: 3,
+      claim_token: "other-dispatcher",
+      claimed_at: new Date().toISOString(),
+      claim_expires_at: new Date(Date.now() + 600000).toISOString(),
+    });
+    const sendRow = client.state.publishing_newsletter_sends[0];
+    sendRow.status = "completed";
+    sendRow.detail = "Sent 1 of 2 (0 suppressed, 0 failed).";
+    const provider = { send: vi.fn(async () => ({ messageId: "m1" })) };
+    const result = await dispatchNewsletterSend({
+      client, ownerId: OWNER, sendId: send.id, deliveryId: a.id,
+      provider, env: GATE_ON,
+    });
+    expect(provider.send).not.toHaveBeenCalled();
+    expect(sendRow.status).toBe("queued");
+    expect(sendRow.detail).toMatch(/still queued, awaiting/);
+    expect(sendRow.detail).not.toMatch(/Sent 1 of 2/);
+    expect(result.message).toBe(sendRow.detail);
+    expect(byMember().b.claim_token).toBe("other-dispatcher");
   });
 });

@@ -87,6 +87,20 @@
 // dispatch's own retained lease after its provider call settled
 // (tracked by claim token). Capped/closed rows regain no retry
 // permission; this only preserves in-flight truth for aggregation.
+// #972 residual fix-forward (Dec 28 post-merge re-review): the
+// aggregate parent write itself is fenced. The tail used to read
+// the full delivery set, compute completed/queued, then bare-UPDATE
+// the parent -- a concurrent Retry claiming + handing off another
+// delivery between read and write was clobbered to "completed"
+// over its live claim. Every aggregate write (tail, missing-
+// identity branch, no-pending reconciliation) now goes through
+// publishing_newsletter_finalize_send, which locks the parent and
+// delivery rows and re-evaluates the outstanding predicate at
+// write time in the database; on conflict the caller re-reads,
+// re-decides status AND detail from one authoritative snapshot,
+// and retries (bounded, then leaves the parent queued). If the
+// RPC is missing (migration unapplied) it fails closed: parent
+// left queued, never a blind "completed" write.
 
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
@@ -156,6 +170,18 @@ async function claimRpc(client, name, ownerId, deliveryId, extra = {}) {
   if (error) throw error;
   const rows = Array.isArray(data) ? data : (data ? [data] : []);
   return rows[0] || null;
+}
+
+// The finalize RPC ships in a file-only migration; until Jason
+// applies it, PostgREST answers PGRST202 (function not in the
+// schema cache) / Postgres 42883 (undefined function). That class
+// -- and only that class -- fails closed in finalizeAggregate
+// below; every other database error propagates.
+function isMissingFinalizeRpcError(error) {
+  if (!error) return false;
+  if (error.code === "PGRST202" || error.code === "42883") return true;
+  return /could not find the function|function .* does not exist/i
+    .test(String(error.message || ""));
 }
 
 async function loadOne(client, ownerId, table, id) {
@@ -357,6 +383,70 @@ export async function dispatchNewsletterSend({
   const rowAtSeconds = () => clock().toISOString()
     .replace(/\.\d{3}Z$/, "Z");
 
+  // Fenced aggregate parent write (#972 residual). `build` derives
+  // { status, detail, message, counts, dispatchedAt } from ONE
+  // authoritative full-set re-read; the RPC then locks the parent
+  // + delivery rows and re-evaluates the outstanding predicate at
+  // write time (own claim tokens passed so our settled capped
+  // lease stays terminal, #970). A conflict -- a concurrent Retry
+  // claimed/handed off a sibling between our read and write, or
+  // the last outstanding row settled -- writes nothing; we
+  // re-read, re-decide status AND detail, and retry, bounded.
+  // Exhausted retries, or a missing RPC (migration unapplied),
+  // fail closed: the parent is left queued with the reason in its
+  // detail, never blind-written "completed" from a stale snapshot.
+  const finalizeAggregate = async (build) => {
+    let built = null;
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      deliveries = await loadAllDeliveries(); // full set (#963)
+      built = build(deliveries);
+      const { data, error } = await client.rpc(
+        "publishing_newsletter_finalize_send", {
+          p_owner_id: ownerId,
+          p_send_id: sendId,
+          p_desired_status: built.status,
+          p_detail: built.detail,
+          p_dispatched_at: built.dispatchedAt || null,
+          p_updated_at: clock().toISOString(),
+          p_own_claim_tokens: [...ownClaimTokens],
+        });
+      if (error) {
+        if (!isMissingFinalizeRpcError(error)) throw error;
+        const note = " This send is left queued until its completion "
+          + "can be verified atomically — dispatch again after the "
+          + "pending database update is applied to reconcile it.";
+        await updateRow(
+          client, ownerId, "publishing_newsletter_sends", sendId, {
+            status: "queued", detail: built.detail + note,
+            updated_at: clock().toISOString(),
+          });
+        return {
+          ...built, status: "queued", applied: false, rpcMissing: true,
+          detail: built.detail + note,
+          message: (built.message || built.detail) + note,
+        };
+      }
+      const row = Array.isArray(data) ? data[0] : data;
+      if (row?.applied) {
+        return { ...built, status: row.send_status || built.status, applied: true };
+      }
+      // Conflict: the delivery set changed under our snapshot.
+      // Loop re-reads and re-decides; nothing was written.
+    }
+    const note = " This send is left queued because its deliveries "
+      + "kept changing while completion was being verified — "
+      + "dispatch again to reconcile it.";
+    await updateRow(client, ownerId, "publishing_newsletter_sends", sendId, {
+      status: "queued", detail: built.detail + note,
+      updated_at: clock().toISOString(),
+    });
+    return {
+      ...built, status: "queued", applied: false, conflictExhausted: true,
+      detail: built.detail + note,
+      message: (built.message || built.detail) + note,
+    };
+  };
+
   if (!isNewsletterEmailGateEnabled(env)) {
     // Whole-send count (#963): the detail is written on the parent,
     // so it states every email still queued in the send, not just
@@ -391,42 +481,47 @@ export async function dispatchNewsletterSend({
   const snapshotProblem = snapshotRefusal(send);
   if (snapshotProblem) return refuseSend(snapshotProblem);
   if (!pending.length) {
-    // Claim truth is scoped to the selected work (#963): "that email
-    // is already being sent" only when the retried row itself is
-    // claimed. Counts and any outstanding-work wording are whole-send.
-    const claimed = selected.some((row) => isDeliveryClaimed(row, clock())
-      && ["queued", "failed", "unknown"].includes(row.status));
-    const counts = deliveryCounts(deliveries);
-    const outstanding = deliveries.filter(isOutstanding).length;
-    if (outstanding && send.status === "completed") {
-      // A parent marked completed while siblings are outstanding is
-      // false completion (#963) -- reconcile it back to queued
-      // instead of repeating the claim.
-      await updateRow(client, ownerId, "publishing_newsletter_sends", sendId, {
-        status: "queued", updated_at: at,
-      });
-    } else if (!outstanding && send.status !== "completed") {
-      // Every delivery is terminal (settled capped/closed unknown
-      // included, #970): reconcile a parent left queued/sending --
-      // e.g. its last dispatcher crashed after a final-attempt
-      // handoff and the foreign lease has since expired -- instead
-      // of stranding it open with nothing left to dispatch.
-      await updateRow(client, ownerId, "publishing_newsletter_sends", sendId, {
-        status: "completed", updated_at: at,
-      });
-    }
+    // Reconciliation through the fenced finalize (#972 residual):
+    // status AND detail derive from one authoritative re-read per
+    // attempt -- a parent falsely completed while siblings are
+    // outstanding (#963) goes back to queued with fresh wording,
+    // and a parent stranded queued/sending with every delivery
+    // terminal (settled capped/closed unknown included, #970 --
+    // e.g. its last dispatcher crashed after a final-attempt
+    // handoff and the foreign lease has since expired) completes
+    // with fresh wording instead of a stale "still being sent"
+    // detail surviving the status correction.
+    const finalized = await finalizeAggregate((fresh) => {
+      // Claim truth is scoped to the selected work (#963): "that
+      // email is already being sent" only when the retried row
+      // itself is claimed. Counts and outstanding-work wording
+      // are whole-send.
+      const freshSelected = deliveryId
+        ? fresh.filter((row) => row.id === deliveryId) : fresh;
+      const claimed = freshSelected.some(
+        (row) => isDeliveryClaimed(row, clock())
+          && ["queued", "failed", "unknown"].includes(row.status));
+      const counts = deliveryCounts(fresh);
+      const outstanding = fresh.filter(isOutstanding).length;
+      const detail = outstanding
+        ? `Nothing to send for that email — ${outstanding} email${outstanding === 1 ? "" : "s"} in this send ${outstanding === 1 ? "is" : "are"} still queued, awaiting an unknown-outcome retry, or being sent by another dispatch.`
+        : counts.unknown
+          // #955: terminal unknown rows (at the cap, or closed to
+          // further attempts) are unresolved, not clean completion.
+          ? `Nothing left to send — ${counts.unknown} outcome${counts.unknown === 1 ? " remains" : "s remain"} unknown (the provider may have accepted ${counts.unknown === 1 ? "it" : "them"}; check with the provider before resending), and every other email is delivered, suppressed, or out of retries.`
+          : "Nothing left to send — every email is delivered, suppressed, or out of retries.";
+      return {
+        status: outstanding ? "queued" : "completed",
+        detail,
+        message: claimed
+          ? "That email is already being sent by another dispatch — nothing was sent twice."
+          : detail,
+        counts, dispatchedAt: null,
+      };
+    });
     return {
       gateOff: false, providerCalls: 0,
-      message: claimed
-        ? "That email is already being sent by another dispatch — nothing was sent twice."
-        : outstanding
-          ? `Nothing to send for that email — ${outstanding} email${outstanding === 1 ? "" : "s"} in this send ${outstanding === 1 ? "is" : "are"} still queued, awaiting an unknown-outcome retry, or being sent by another dispatch.`
-          : counts.unknown
-            // #955: terminal unknown rows (at the cap, or closed to
-            // further attempts) are unresolved, not clean completion.
-            ? `Nothing left to send — ${counts.unknown} outcome${counts.unknown === 1 ? " remains" : "s remain"} unknown (the provider may have accepted ${counts.unknown === 1 ? "it" : "them"}; check with the provider before resending), and every other email is delivered, suppressed, or out of retries.`
-            : "Nothing left to send — every email is delivered, suppressed, or out of retries.",
-      counts,
+      message: finalized.message, counts: finalized.counts,
     };
   }
 
@@ -447,17 +542,19 @@ export async function dispatchNewsletterSend({
         (query) => query.in("status", ["queued", "failed"])
           .or(`claim_token.is.null,claim_expires_at.lt.${rowAtSeconds()}`));
     }
-    deliveries = await loadAllDeliveries(); // full set (#963)
-    await updateRow(client, ownerId, "publishing_newsletter_sends", sendId, {
-      // Whole-send completion (#963): a closed unknown (#955) is
-      // terminal, but a queued / retryable-unknown / actively claimed
-      // sibling the single retry never touched keeps the send open.
-      status: hasOutstandingWork(deliveries) ? "queued" : "completed",
-      detail, dispatched_at: at, updated_at: at,
-    });
+    // Whole-send completion (#963) through the fenced finalize
+    // (#972 residual): a closed unknown (#955) is terminal, but a
+    // queued / retryable-unknown / actively claimed sibling the
+    // single retry never touched keeps the send open -- including
+    // one claimed between our read and the write.
+    const finalized = await finalizeAggregate((fresh) => ({
+      status: hasOutstandingWork(fresh) ? "queued" : "completed",
+      detail, message: detail,
+      counts: deliveryCounts(fresh), dispatchedAt: at,
+    }));
     return {
-      gateOff: false, providerCalls: 0, message: detail,
-      counts: deliveryCounts(deliveries),
+      gateOff: false, providerCalls: 0, message: finalized.message,
+      counts: finalized.counts,
     };
   }
 
@@ -711,37 +808,48 @@ export async function dispatchNewsletterSend({
     }
   }
 
-  deliveries = await loadAllDeliveries(); // full set (#963)
-  const counts = deliveryCounts(deliveries);
-  const stillQueued = counts.queued;
-  // Unknown rows are unresolved work, not completion: the send stays
-  // queued while any delivery is unknown under the attempt cap and
-  // not closed (an idempotent retry after claim expiry resolves it).
-  // Terminal unknowns -- at the cap, or closed to further attempts
-  // because the recipient became ineligible after a possible
-  // acceptance (#955) -- end the dispatch but are reported honestly
-  // in the totals and wording, never as suppressed or clean.
-  const retryableUnknown = deliveries.some(isRetryableUnknownDelivery);
-  // #970: a sibling still in a foreign dispatcher's provider call
-  // (final attempt included) keeps the parent open; say so plainly
-  // instead of wording that reads as settled.
-  const foreignInFlight = deliveries.filter(isForeignLiveClaim).length;
-  const message = `Sent ${counts.delivered} of ${counts.total} `
-    + `(${counts.suppressed} suppressed, ${counts.failed} failed`
-    + `${counts.unknown ? `, ${counts.unknown} unknown` : ""}`
-    + `${stillQueued ? `, ${stillQueued} still queued` : ""})`
-    + `${unknownOutcomes
-      ? `. ${unknownOutcomes} outcome${unknownOutcomes === 1 ? " is" : "s are"} unknown — the provider may have accepted ${unknownOutcomes === 1 ? "it" : "them"}; ${retryableUnknown ? "retried safely with the same idempotency id after the claim expires" : "check with the provider before resending"}`
-      : ""}`
-    + `${counts.unknownClosed
-      ? `. ${counts.unknownClosed} outcome${counts.unknownClosed === 1 ? " remains" : "s remain"} unknown with no further attempt — the provider may have accepted ${counts.unknownClosed === 1 ? "it" : "them"} before the recipient opted out or changed address; check with the provider before resending`
-      : ""}`
-    + `${foreignInFlight
-      ? `. ${foreignInFlight} email${foreignInFlight === 1 ? " is" : "s are"} still being sent by another dispatch`
-      : ""}.`;
-  await updateRow(client, ownerId, "publishing_newsletter_sends", sendId, {
-    status: hasOutstandingWork(deliveries) ? "queued" : "completed",
-    detail: message, dispatched_at: at, updated_at: at,
+  // Fenced aggregate write (#972 residual): counts/detail/status
+  // derive from one authoritative re-read per attempt, and the
+  // RPC re-evaluates outstanding at write time under row locks --
+  // a sibling claimed + handed off after our read conflicts the
+  // "completed" write instead of being clobbered by it, and the
+  // retry re-decides queued with fresh wording.
+  const finalized = await finalizeAggregate((fresh) => {
+    const counts = deliveryCounts(fresh);
+    const stillQueued = counts.queued;
+    // Unknown rows are unresolved work, not completion: the send
+    // stays queued while any delivery is unknown under the
+    // attempt cap and not closed (an idempotent retry after claim
+    // expiry resolves it). Terminal unknowns -- at the cap, or
+    // closed to further attempts because the recipient became
+    // ineligible after a possible acceptance (#955) -- end the
+    // dispatch but are reported honestly in the totals and
+    // wording, never as suppressed or clean.
+    const retryableUnknown = fresh.some(isRetryableUnknownDelivery);
+    // #970: a sibling still in a foreign dispatcher's provider
+    // call (final attempt included) keeps the parent open; say so
+    // plainly instead of wording that reads as settled.
+    const foreignInFlight = fresh.filter(isForeignLiveClaim).length;
+    const message = `Sent ${counts.delivered} of ${counts.total} `
+      + `(${counts.suppressed} suppressed, ${counts.failed} failed`
+      + `${counts.unknown ? `, ${counts.unknown} unknown` : ""}`
+      + `${stillQueued ? `, ${stillQueued} still queued` : ""})`
+      + `${unknownOutcomes
+        ? `. ${unknownOutcomes} outcome${unknownOutcomes === 1 ? " is" : "s are"} unknown — the provider may have accepted ${unknownOutcomes === 1 ? "it" : "them"}; ${retryableUnknown ? "retried safely with the same idempotency id after the claim expires" : "check with the provider before resending"}`
+        : ""}`
+      + `${counts.unknownClosed
+        ? `. ${counts.unknownClosed} outcome${counts.unknownClosed === 1 ? " remains" : "s remain"} unknown with no further attempt — the provider may have accepted ${counts.unknownClosed === 1 ? "it" : "them"} before the recipient opted out or changed address; check with the provider before resending`
+        : ""}`
+      + `${foreignInFlight
+        ? `. ${foreignInFlight} email${foreignInFlight === 1 ? " is" : "s are"} still being sent by another dispatch`
+        : ""}.`;
+    return {
+      status: hasOutstandingWork(fresh) ? "queued" : "completed",
+      detail: message, message, counts, dispatchedAt: at,
+    };
   });
-  return { gateOff: false, providerCalls, message, counts };
+  return {
+    gateOff: false, providerCalls,
+    message: finalized.message, counts: finalized.counts,
+  };
 }
