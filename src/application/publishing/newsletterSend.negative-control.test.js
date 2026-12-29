@@ -2046,3 +2046,73 @@ describe("shipped dispatcher closes the #975 residual hazards", () => {
     });
   });
 });
+
+// Hazard M (#977 residual): lease liveness resampled between
+// detail build and snapshot serialization. Foreign capped B's
+// lease expires in that gap; delivered code built "2 outstanding /
+// already being sent" from B-live, serialized claim_live:false,
+// and SQL accepted the stale detail because C queued kept the
+// Boolean true. Fix: ONE liveness observation per aggregate
+// attempt feeds detail, status, response and snapshot; expiry
+// after that observation mismatches the DB-clock snapshot fence
+// and the retry rebuilds from the expired observation.
+describe("shipped dispatcher closes the #977 lease-liveness hazard", () => {
+  const GATE_ON = { FORGE_PUBLISHING_EMAIL_ENABLED: "true" };
+  const SETTINGS = [{
+    owner_id: OWNER, provider: "resend", sender_name: "FORGE",
+    sender_email: "news@example.com", status: "active",
+  }];
+
+  it("injected clock: capped foreign lease expiring between build and serialization retries, reports only the queued sibling", async () => {
+    const T0 = Date.parse("2026-12-29T12:00:00.000Z");
+    let ms = T0;
+    // Each clock() read advances 1s: on delivered code B is live
+    // for every build read and expired by the snapshotOf resample
+    // (expiry T0+5.5s sits between them). beforeRpc then jumps
+    // past expiry so the DB clock agrees the lease is dead.
+    const clock = () => { ms += 1000; return new Date(ms); };
+    const client = makeClient({
+      publishing_posts: [POST],
+      publishing_members: [member("a"), member("b"), member("c")],
+      rental_email_settings: SETTINGS,
+    }, {
+      dbNow: () => ms,
+      beforeRpc: (name) => {
+        if (name === "publishing_newsletter_finalize_send"
+          && ms < T0 + 60000) ms = T0 + 60000;
+      },
+    });
+    const { send } = await queuedSend(client,
+      [member("a"), member("b"), member("c")]);
+    const byMember = () => Object.fromEntries(client.state
+      .publishing_newsletter_deliveries.map((row) => [row.member_id, row]));
+    Object.assign(byMember().a, { status: "delivered", attempts: 1 });
+    Object.assign(byMember().b, {
+      status: "unknown", attempts: 3,
+      claim_expires_at: new Date(T0 + 5500).toISOString(),
+    });
+    byMember().b.claim_token = "foreign-dispatcher";
+    // C stays queued: the one genuinely outstanding sibling.
+    const provider = { send: vi.fn(async () => ({ messageId: "m" })) };
+    const result = await dispatchNewsletterSend({
+      client, ownerId: OWNER, sendId: send.id,
+      deliveryId: byMember().b.id, provider, env: GATE_ON, clock,
+    });
+    expect(provider.send).not.toHaveBeenCalled();
+    const calls = client.rpcCalls.filter(
+      (call) => call.name === "publishing_newsletter_finalize_send");
+    // First attempt refused (observed-live vs DB-expired), retry
+    // rebuilt from the expired observation and applied.
+    expect(calls).toHaveLength(2);
+    const snapB = (call) => call.args.p_expected_snapshot.deliveries
+      .find((row) => row.id === byMember().b.id);
+    expect(snapB(calls[0]).claim_live).toBe(true);
+    expect(snapB(calls[1]).claim_live).toBe(false);
+    const sendRow = client.state.publishing_newsletter_sends[0];
+    expect(sendRow.status).toBe("queued");
+    expect(sendRow.detail).toMatch(/1 email in this send is still queued/);
+    expect(sendRow.detail).not.toMatch(/2 emails/);
+    expect(result.message).not.toMatch(/already being sent/);
+    expect(result.message).toBe(sendRow.detail);
+  });
+});
