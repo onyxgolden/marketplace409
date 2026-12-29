@@ -367,7 +367,20 @@ export async function dispatchNewsletterSend({
   // call may still be in flight, including on the final attempt:
   // handoff counted attempts up to the cap before that call (#970).
   const ownClaimTokens = new Set();
-  const isForeignLiveClaim = (row) => isDeliveryClaimed(row, clock())
+  // #977 residual: lease liveness is observed ONCE per aggregate
+  // attempt (one clock instant, per-row verdicts) and that single
+  // observation feeds detail text, status, the selected-claim
+  // response AND the serialized snapshot. Resampling between
+  // build and serialization let a lease expiring in the gap
+  // publish stale "still being sent" wording under a snapshot
+  // that classified it dead. Expiry after the observation now
+  // mismatches the RPC's DB-clock claim_live under the locks,
+  // so the attempt is refused and rebuilt -- never published.
+  const observeLiveness = (rows) => {
+    const at = clock();
+    return new Map(rows.map((row) => [row.id, isDeliveryClaimed(row, at)]));
+  };
+  const isForeignLiveClaim = (row, live) => live.get(row.id)
     && ["queued", "failed", "unknown"].includes(row.status)
     && !row.no_further_attempt_reason
     && !ownClaimTokens.has(row.claim_token);
@@ -381,15 +394,16 @@ export async function dispatchNewsletterSend({
   // claim, explicitly closed, or our own retained lease) does not
   // block either. Our own live claim only blocks under the cap,
   // where the row is still retryable after the lease expires.
-  const isOutstanding = (row) => row.status === "queued"
+  const isOutstanding = (row, live) => row.status === "queued"
     || isRetryableUnknownDelivery(row)
-    || isForeignLiveClaim(row)
-    || (isDeliveryClaimed(row, clock())
+    || isForeignLiveClaim(row, live)
+    || (live.get(row.id)
       && ownClaimTokens.has(row.claim_token)
       && ["queued", "failed", "unknown"].includes(row.status)
       && (row.attempts || 0) < MAX_NEWSLETTER_ATTEMPTS
       && !row.no_further_attempt_reason);
-  const hasOutstandingWork = (rows) => rows.some(isOutstanding);
+  const hasOutstandingWork = (rows, live) => rows.some(
+    (row) => isOutstanding(row, live));
   const at = now.toISOString();
   // Per-row eligibility bound, computed when the row is reached --
   // never the dispatch-start instant (#938). Second precision: the
@@ -413,7 +427,7 @@ export async function dispatchNewsletterSend({
   // a missing RPC (migration unapplied) also writes nothing --
   // the fallbacks never blind-write a last-known detail over a
   // possibly newer one, and never blind-write "completed".
-  const snapshotOf = (parent, rows) => ({
+  const snapshotOf = (parent, rows, live) => ({
     parent_status: parent?.status ?? null,
     parent_detail: parent?.detail ?? null,
     parent_updated_at: parent?.updated_at ?? null,
@@ -422,11 +436,11 @@ export async function dispatchNewsletterSend({
       status: row.status,
       attempts: row.attempts || 0,
       claim_token: row.claim_token ?? null,
-      claim_live: isDeliveryClaimed(row, clock()),
+      claim_live: Boolean(live.get(row.id)),
       closed: Boolean(row.no_further_attempt_reason),
     })).sort((a, b) => String(a.id).localeCompare(String(b.id))),
   });
-  const callFinalize = async (built, parent, rows) => {
+  const callFinalize = async (built, parent, rows, live) => {
     const { data, error } = await client.rpc(
       "publishing_newsletter_finalize_send", {
         p_owner_id: ownerId,
@@ -436,7 +450,7 @@ export async function dispatchNewsletterSend({
         p_dispatched_at: built.dispatchedAt || null,
         p_updated_at: clock().toISOString(),
         p_own_claim_tokens: [...ownClaimTokens],
-        p_expected_snapshot: snapshotOf(parent, rows),
+        p_expected_snapshot: snapshotOf(parent, rows, live),
       });
     if (error) return { error };
     const row = Array.isArray(data) ? data[0] : data;
@@ -449,8 +463,10 @@ export async function dispatchNewsletterSend({
       parent = await loadOne(
         client, ownerId, "publishing_newsletter_sends", sendId);
       deliveries = await loadAllDeliveries(); // full set (#963)
-      built = build(deliveries);
-      const { row, error } = await callFinalize(built, parent, deliveries);
+      const live = observeLiveness(deliveries);
+      built = build(deliveries, live);
+      const { row, error } = await callFinalize(
+        built, parent, deliveries, live);
       if (error) {
         if (!isMissingFinalizeRpcError(error)) throw error;
         const note = " This send is left as-is until its completion "
@@ -470,9 +486,12 @@ export async function dispatchNewsletterSend({
       // changed under our snapshot. Loop re-reads and re-decides;
       // nothing was written.
     }
-    const note = " This send is left queued because its deliveries "
+    const queuedNote = " This send is left queued because its deliveries "
       + "kept changing while completion was being verified — "
       + "dispatch again to reconcile it.";
+    const unpublishedNote = " No aggregate result was published "
+      + "because its deliveries kept changing while completion "
+      + "was being verified — dispatch again to reconcile it.";
     // One last fenced attempt from a fresh read, queued only when
     // work is genuinely outstanding; if that also conflicts (or
     // nothing is outstanding, so "queued" would be untruthful),
@@ -480,25 +499,29 @@ export async function dispatchNewsletterSend({
     parent = await loadOne(
       client, ownerId, "publishing_newsletter_sends", sendId);
     deliveries = await loadAllDeliveries();
-    built = build(deliveries);
-    if (hasOutstandingWork(deliveries)) {
+    const live = observeLiveness(deliveries);
+    built = build(deliveries, live);
+    if (hasOutstandingWork(deliveries, live)) {
       const fallback = {
-        ...built, status: "queued", detail: built.detail + note,
+        ...built, status: "queued", detail: built.detail + queuedNote,
       };
-      const { row, error } = await callFinalize(fallback, parent, deliveries);
+      const { row, error } = await callFinalize(
+        fallback, parent, deliveries, live);
       if (error && !isMissingFinalizeRpcError(error)) throw error;
       if (row?.applied) {
         return {
           ...fallback, applied: false, conflictExhausted: true,
-          message: (built.message || built.detail) + note,
+          message: (built.message || built.detail) + queuedNote,
         };
       }
     }
+    // Nothing was written: do not claim "left queued" when the
+    // observed parent may be completed/sending (#977 wording).
     return {
       ...built, status: parent?.status || built.status,
       applied: false, conflictExhausted: true,
-      detail: built.detail + note,
-      message: (built.message || built.detail) + note,
+      detail: built.detail + unpublishedNote,
+      message: (built.message || built.detail) + unpublishedNote,
     };
   };
 
@@ -546,7 +569,7 @@ export async function dispatchNewsletterSend({
     // handoff and the foreign lease has since expired) completes
     // with fresh wording instead of a stale "still being sent"
     // detail surviving the status correction.
-    const finalized = await finalizeAggregate((fresh) => {
+    const finalized = await finalizeAggregate((fresh, live) => {
       // Claim truth is scoped to the selected work (#963): "that
       // email is already being sent" only when the retried row
       // itself is claimed. Counts and outstanding-work wording
@@ -554,10 +577,11 @@ export async function dispatchNewsletterSend({
       const freshSelected = deliveryId
         ? fresh.filter((row) => row.id === deliveryId) : fresh;
       const claimed = freshSelected.some(
-        (row) => isDeliveryClaimed(row, clock())
+        (row) => live.get(row.id)
           && ["queued", "failed", "unknown"].includes(row.status));
       const counts = deliveryCounts(fresh);
-      const outstanding = fresh.filter(isOutstanding).length;
+      const outstanding = fresh.filter(
+        (row) => isOutstanding(row, live)).length;
       const detail = outstanding
         ? `Nothing to send for that email — ${outstanding} email${outstanding === 1 ? "" : "s"} in this send ${outstanding === 1 ? "is" : "are"} still queued, awaiting an unknown-outcome retry, or being sent by another dispatch.`
         : counts.unknown
@@ -602,8 +626,8 @@ export async function dispatchNewsletterSend({
     // queued / retryable-unknown / actively claimed sibling the
     // single retry never touched keeps the send open -- including
     // one claimed between our read and the write.
-    const finalized = await finalizeAggregate((fresh) => ({
-      status: hasOutstandingWork(fresh) ? "queued" : "completed",
+    const finalized = await finalizeAggregate((fresh, live) => ({
+      status: hasOutstandingWork(fresh, live) ? "queued" : "completed",
       detail, message: detail,
       counts: deliveryCounts(fresh), dispatchedAt: at,
     }));
@@ -892,7 +916,7 @@ export async function dispatchNewsletterSend({
   // a sibling claimed + handed off after our read conflicts the
   // "completed" write instead of being clobbered by it, and the
   // retry re-decides queued with fresh wording.
-  const finalized = await finalizeAggregate((fresh) => {
+  const finalized = await finalizeAggregate((fresh, live) => {
     const counts = deliveryCounts(fresh);
     const stillQueued = counts.queued;
     // Unknown rows are unresolved work, not completion: the send
@@ -907,7 +931,8 @@ export async function dispatchNewsletterSend({
     // #970: a sibling still in a foreign dispatcher's provider
     // call (final attempt included) keeps the parent open; say so
     // plainly instead of wording that reads as settled.
-    const foreignInFlight = fresh.filter(isForeignLiveClaim).length;
+    const foreignInFlight = fresh.filter(
+      (row) => isForeignLiveClaim(row, live)).length;
     const message = `Sent ${counts.delivered} of ${counts.total} `
       + `(${counts.suppressed} suppressed, ${counts.failed} failed`
       + `${counts.unknown ? `, ${counts.unknown} unknown` : ""}`
@@ -922,7 +947,7 @@ export async function dispatchNewsletterSend({
         ? `. ${foreignInFlight} email${foreignInFlight === 1 ? " is" : "s are"} still being sent by another dispatch`
         : ""}.`;
     return {
-      status: hasOutstandingWork(fresh) ? "queued" : "completed",
+      status: hasOutstandingWork(fresh, live) ? "queued" : "completed",
       detail: message, message, counts, dispatchedAt: at,
     };
   });
