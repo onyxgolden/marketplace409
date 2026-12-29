@@ -101,6 +101,20 @@
 // and retries (bounded, then leaves the parent queued). If the
 // RPC is missing (migration unapplied) it fails closed: parent
 // left queued, never a blind "completed" write.
+// #975 residual fix-forward (Dec 29 post-merge re-review): the
+// Boolean fence alone let a same-Boolean stale detail/count
+// overwrite a sibling's newer detail (P1-A), and claim/handoff
+// never re-opened a parent a sibling had completed while a Retry
+// was paused before its claim (P1-B). Finalize now also carries
+// the exact parent+delivery snapshot its detail was computed
+// from and the RPC refuses any write whose snapshot no longer
+// matches under the locks; the exhaustion/missing-RPC fallbacks
+// never write stale detail (one last fenced queued attempt from
+// a fresh read, or no write at all). Claim/handoff lock the
+// parent first (finalize's order) and re-open a completed parent
+// to "sending" in the same transaction; the dispatcher re-asserts
+// that re-open conditionally after claim and handoff so the
+// repair also holds before the migration is applied.
 
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
@@ -383,65 +397,106 @@ export async function dispatchNewsletterSend({
   const rowAtSeconds = () => clock().toISOString()
     .replace(/\.\d{3}Z$/, "Z");
 
-  // Fenced aggregate parent write (#972 residual). `build` derives
-  // { status, detail, message, counts, dispatchedAt } from ONE
-  // authoritative full-set re-read; the RPC then locks the parent
-  // + delivery rows and re-evaluates the outstanding predicate at
-  // write time (own claim tokens passed so our settled capped
-  // lease stays terminal, #970). A conflict -- a concurrent Retry
-  // claimed/handed off a sibling between our read and write, or
-  // the last outstanding row settled -- writes nothing; we
-  // re-read, re-decide status AND detail, and retry, bounded.
-  // Exhausted retries, or a missing RPC (migration unapplied),
-  // fail closed: the parent is left queued with the reason in its
-  // detail, never blind-written "completed" from a stale snapshot.
+  // Fenced aggregate parent write (#972 residual, snapshot fence
+  // #975 residual P1-A). `build` derives { status, detail,
+  // message, counts, dispatchedAt } from ONE authoritative
+  // full-set re-read; the RPC locks the parent + delivery rows
+  // and writes only when BOTH the outstanding Boolean still
+  // matches the desired status AND the parent+delivery snapshot
+  // the detail/counts were computed from still matches reality
+  // under the locks. A sibling finalize that committed a newer
+  // detail under the same Boolean therefore conflicts instead of
+  // being overwritten by our stale detail; we re-read, re-decide
+  // status AND detail, and retry, bounded. Exhaustion makes one
+  // last fenced "queued" attempt from a fresh read (only when
+  // work is genuinely outstanding) and otherwise writes nothing;
+  // a missing RPC (migration unapplied) also writes nothing --
+  // the fallbacks never blind-write a last-known detail over a
+  // possibly newer one, and never blind-write "completed".
+  const snapshotOf = (parent, rows) => ({
+    parent_status: parent?.status ?? null,
+    parent_detail: parent?.detail ?? null,
+    parent_updated_at: parent?.updated_at ?? null,
+    deliveries: rows.map((row) => ({
+      id: row.id,
+      status: row.status,
+      attempts: row.attempts || 0,
+      claim_token: row.claim_token ?? null,
+      claim_live: isDeliveryClaimed(row, clock()),
+      closed: Boolean(row.no_further_attempt_reason),
+    })).sort((a, b) => String(a.id).localeCompare(String(b.id))),
+  });
+  const callFinalize = async (built, parent, rows) => {
+    const { data, error } = await client.rpc(
+      "publishing_newsletter_finalize_send", {
+        p_owner_id: ownerId,
+        p_send_id: sendId,
+        p_desired_status: built.status,
+        p_detail: built.detail,
+        p_dispatched_at: built.dispatchedAt || null,
+        p_updated_at: clock().toISOString(),
+        p_own_claim_tokens: [...ownClaimTokens],
+        p_expected_snapshot: snapshotOf(parent, rows),
+      });
+    if (error) return { error };
+    const row = Array.isArray(data) ? data[0] : data;
+    return { row };
+  };
   const finalizeAggregate = async (build) => {
     let built = null;
+    let parent = null;
     for (let attempt = 1; attempt <= 3; attempt += 1) {
+      parent = await loadOne(
+        client, ownerId, "publishing_newsletter_sends", sendId);
       deliveries = await loadAllDeliveries(); // full set (#963)
       built = build(deliveries);
-      const { data, error } = await client.rpc(
-        "publishing_newsletter_finalize_send", {
-          p_owner_id: ownerId,
-          p_send_id: sendId,
-          p_desired_status: built.status,
-          p_detail: built.detail,
-          p_dispatched_at: built.dispatchedAt || null,
-          p_updated_at: clock().toISOString(),
-          p_own_claim_tokens: [...ownClaimTokens],
-        });
+      const { row, error } = await callFinalize(built, parent, deliveries);
       if (error) {
         if (!isMissingFinalizeRpcError(error)) throw error;
-        const note = " This send is left queued until its completion "
+        const note = " This send is left as-is until its completion "
           + "can be verified atomically — dispatch again after the "
           + "pending database update is applied to reconcile it.";
-        await updateRow(
-          client, ownerId, "publishing_newsletter_sends", sendId, {
-            status: "queued", detail: built.detail + note,
-            updated_at: clock().toISOString(),
-          });
         return {
-          ...built, status: "queued", applied: false, rpcMissing: true,
+          ...built, status: parent?.status || built.status,
+          applied: false, rpcMissing: true,
           detail: built.detail + note,
           message: (built.message || built.detail) + note,
         };
       }
-      const row = Array.isArray(data) ? data[0] : data;
       if (row?.applied) {
         return { ...built, status: row.send_status || built.status, applied: true };
       }
-      // Conflict: the delivery set changed under our snapshot.
-      // Loop re-reads and re-decides; nothing was written.
+      // Conflict: the delivery set (or a sibling's newer detail)
+      // changed under our snapshot. Loop re-reads and re-decides;
+      // nothing was written.
     }
     const note = " This send is left queued because its deliveries "
       + "kept changing while completion was being verified — "
       + "dispatch again to reconcile it.";
-    await updateRow(client, ownerId, "publishing_newsletter_sends", sendId, {
-      status: "queued", detail: built.detail + note,
-      updated_at: clock().toISOString(),
-    });
+    // One last fenced attempt from a fresh read, queued only when
+    // work is genuinely outstanding; if that also conflicts (or
+    // nothing is outstanding, so "queued" would be untruthful),
+    // write nothing rather than a stale detail (#975 P1-A).
+    parent = await loadOne(
+      client, ownerId, "publishing_newsletter_sends", sendId);
+    deliveries = await loadAllDeliveries();
+    built = build(deliveries);
+    if (hasOutstandingWork(deliveries)) {
+      const fallback = {
+        ...built, status: "queued", detail: built.detail + note,
+      };
+      const { row, error } = await callFinalize(fallback, parent, deliveries);
+      if (error && !isMissingFinalizeRpcError(error)) throw error;
+      if (row?.applied) {
+        return {
+          ...fallback, applied: false, conflictExhausted: true,
+          message: (built.message || built.detail) + note,
+        };
+      }
+    }
     return {
-      ...built, status: "queued", applied: false, conflictExhausted: true,
+      ...built, status: parent?.status || built.status,
+      applied: false, conflictExhausted: true,
       detail: built.detail + note,
       message: (built.message || built.detail) + note,
     };
@@ -651,6 +706,23 @@ export async function dispatchNewsletterSend({
       });
     if (!claimed) continue; // another dispatcher owns it
     ownClaimTokens.add(claimToken); // #970: distinguish our lease
+    // Reverse-order repair (#975 residual P1-B): a sibling
+    // finalize may have completed the parent while this dispatch
+    // was paused between "set parent sending" and the claim. The
+    // claim/handoff RPCs re-open a completed parent under the
+    // parent lock once the migration lands; this conditional
+    // re-assert (completed -> sending only, zero rows otherwise)
+    // holds the same repair before it is applied. A live claim
+    // must never sit under a persisted "completed".
+    const reopenCompletedParent = async (detail) => {
+      await conditionalUpdate(
+        client, ownerId, "publishing_newsletter_sends", sendId,
+        { status: "sending", detail, updated_at: clock().toISOString() },
+        (query) => query.eq("status", "completed"));
+    };
+    await reopenCompletedParent(
+      "Sending — a delivery was claimed after this send had been "
+      + "marked completed; completion will be re-verified when it settles.");
     const releaseClaim = {
       claim_token: null, claimed_at: null, claim_expires_at: null,
     };
@@ -728,6 +800,12 @@ export async function dispatchNewsletterSend({
       client, "publishing_newsletter_handoff_delivery", ownerId,
       claimed.id, { p_claim_token: claimToken });
     if (!handedOff) continue;
+    // Same P1-B re-assert at handoff: the provider call is about
+    // to be live, so the parent must not read "completed".
+    await reopenCompletedParent(
+      "Sending — a delivery was handed to the mail provider after "
+      + "this send had been marked completed; completion will be "
+      + "re-verified when it settles.");
     const attempts = handedOff.attempts;
 
     // Renew ownership while the provider call is in flight, so a

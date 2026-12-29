@@ -81,6 +81,8 @@ describe("publishing newsletter migration (shipped slice 4)", () => {
       "20261228243000_forge_publishing_newsletter_unknown_preserved_fix955.sql"));
     await db.exec(migrationSql(
       "20261229010000_forge_publishing_newsletter_completion_fence_fix972.sql"));
+    await db.exec(migrationSql(
+      "20261229030000_forge_publishing_newsletter_detail_lock_fix975.sql"));
     await db.exec(`
       insert into publishing_posts
         (owner_id, id, kind, title, slug, body_markdown, status, visibility, published_at) values
@@ -393,22 +395,56 @@ describe("publishing newsletter migration (shipped slice 4)", () => {
   // at write time under parent+delivery row locks; a desired
   // status that no longer matches reality writes nothing and
   // returns applied=false for the caller's re-read/re-decide.
-  const finalizeSql = (desired, detail, {
-    dispatchedAt = null, ownTokens = [],
-  } = {}) => `select applied, send_status, outstanding
+  // #975 P1-A: finalize carries the exact parent+delivery
+  // snapshot its detail was computed from. Build it from the
+  // current DB state (microsecond-exact parent updated_at, the
+  // way PostgREST returns it) unless a test passes a stale one.
+  const currentSnapshot = async () => {
+    const parent = await db.query(
+      `select status, detail,
+              to_char(updated_at at time zone 'UTC',
+                      'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as updated_at
+         from publishing_newsletter_sends where id = 's1'`);
+    const rows = await db.query(
+      `select id, status, attempts, claim_token, claim_expires_at,
+              no_further_attempt_reason
+         from publishing_newsletter_deliveries
+        where send_id = 's1' order by id`);
+    return {
+      parent_status: parent.rows[0].status,
+      parent_detail: parent.rows[0].detail,
+      parent_updated_at: parent.rows[0].updated_at,
+      deliveries: rows.rows.map((row) => ({
+        id: row.id, status: row.status, attempts: row.attempts,
+        claim_token: row.claim_token,
+        claim_live: Boolean(row.claim_token
+          && (!row.claim_expires_at
+            || new Date(row.claim_expires_at).getTime() > Date.now())),
+        closed: Boolean(row.no_further_attempt_reason),
+      })),
+    };
+  };
+  const finalizeSql = async (desired, detail, {
+    dispatchedAt = null, ownTokens = [], snapshot = null,
+  } = {}) => {
+    const snap = snapshot || await currentSnapshot();
+    const snapLiteral = JSON.stringify(snap).replace(/'/g, "''");
+    return `select applied, send_status, outstanding
     from public.publishing_newsletter_finalize_send(
       '${OWNER}', 's1', '${desired}', '${detail}',
       ${dispatchedAt ? `'${dispatchedAt}'::timestamptz` : "null"},
       now(),
       ${ownTokens.length
         ? `array[${ownTokens.map((token) => `'${token}'`).join(", ")}]::text[]`
-        : "'{}'::text[]"})`;
+        : "'{}'::text[]"},
+      '${snapLiteral}'::jsonb)`;
+  };
 
   it60("#972 residual: completed refused while queued outstanding; queued applies; terminal completes", async () => {
     // d1 queued, d2 suppressed: completion must be refused and
     // write nothing (status/detail untouched).
     const refused = await asRole(db, "authenticated",
-      finalizeSql("completed", "Sent 0 of 2."), OWNER);
+      await finalizeSql("completed", "Sent 0 of 2."), OWNER);
     expect(refused.rows[0]).toMatchObject({
       applied: false, send_status: "queued", outstanding: true,
     });
@@ -419,7 +455,7 @@ describe("publishing newsletter migration (shipped slice 4)", () => {
     // Queued matches reality: applies, detail written with it,
     // dispatched_at preserved (null argument = keep).
     const queued = await asRole(db, "authenticated",
-      finalizeSql("queued", "1 email is still queued."), OWNER);
+      await finalizeSql("queued", "1 email is still queued."), OWNER);
     expect(queued.rows[0]).toMatchObject({
       applied: true, send_status: "queued", outstanding: true,
     });
@@ -435,12 +471,12 @@ describe("publishing newsletter migration (shipped slice 4)", () => {
              provider_message_id = 'msg-1'
        where id = 'd1'`);
     const staleQueued = await asRole(db, "authenticated",
-      finalizeSql("queued", "1 email is still queued."), OWNER);
+      await finalizeSql("queued", "1 email is still queued."), OWNER);
     expect(staleQueued.rows[0]).toMatchObject({
       applied: false, send_status: "queued", outstanding: false,
     });
     const completed = await asRole(db, "authenticated",
-      finalizeSql("completed", "Sent 1 of 2.",
+      await finalizeSql("completed", "Sent 1 of 2.",
         { dispatchedAt: "2026-12-29T00:00:00Z" }), OWNER);
     expect(completed.rows[0]).toMatchObject({
       applied: true, send_status: "completed", outstanding: false,
@@ -467,7 +503,7 @@ describe("publishing newsletter migration (shipped slice 4)", () => {
        where id = 'd1'`);
     for (const ownTokens of [[], ["tok-b"]]) {
       const refused = await asRole(db, "authenticated",
-        finalizeSql("completed", "Sent 0 of 2.", { ownTokens }), OWNER);
+        await finalizeSql("completed", "Sent 0 of 2.", { ownTokens }), OWNER);
       expect(refused.rows[0]).toMatchObject({
         applied: false, outstanding: true,
       });
@@ -482,12 +518,12 @@ describe("publishing newsletter migration (shipped slice 4)", () => {
              provider_handoff_token = 'tok-b'
        where id = 'd1'`);
     const foreign = await asRole(db, "authenticated",
-      finalizeSql("completed", "Sent 0 of 2."), OWNER);
+      await finalizeSql("completed", "Sent 0 of 2."), OWNER);
     expect(foreign.rows[0]).toMatchObject({
       applied: false, outstanding: true,
     });
     const own = await asRole(db, "authenticated",
-      finalizeSql("completed", "Sent 0 of 2.", { ownTokens: ["tok-b"] }),
+      await finalizeSql("completed", "Sent 0 of 2.", { ownTokens: ["tok-b"] }),
       OWNER);
     expect(own.rows[0]).toMatchObject({
       applied: true, send_status: "completed", outstanding: false,
@@ -504,7 +540,7 @@ describe("publishing newsletter migration (shipped slice 4)", () => {
     await db.query(
       "update publishing_newsletter_deliveries set attempts = 2 where id = 'd1'");
     const retryable = await asRole(db, "authenticated",
-      finalizeSql("completed", "Sent 0 of 2.", { ownTokens: ["tok-b"] }),
+      await finalizeSql("completed", "Sent 0 of 2.", { ownTokens: ["tok-b"] }),
       OWNER);
     expect(retryable.rows[0]).toMatchObject({
       applied: false, outstanding: true,
@@ -518,7 +554,7 @@ describe("publishing newsletter migration (shipped slice 4)", () => {
              claim_expires_at = null
        where id = 'd1'`);
     const closed = await asRole(db, "authenticated",
-      finalizeSql("completed", "Sent 0 of 2."), OWNER);
+      await finalizeSql("completed", "Sent 0 of 2."), OWNER);
     expect(closed.rows[0]).toMatchObject({
       applied: true, send_status: "completed", outstanding: false,
     });
@@ -529,19 +565,112 @@ describe("publishing newsletter migration (shipped slice 4)", () => {
 
   it60("#972 residual: finalize is authenticated owner-only; invalid desired status refused", async () => {
     await expect(asRole(db, "anon",
-      finalizeSql("queued", "Still queued.")))
+      await finalizeSql("queued", "Still queued.")))
       .rejects.toThrow(/permission denied/);
     // The dispatch routes call through the authenticated client
     // (like the claim RPCs); service_role has no grant here.
     await expect(asRole(db, "service_role",
-      finalizeSql("queued", "Still queued.")))
+      await finalizeSql("queued", "Still queued.")))
       .rejects.toThrow(/permission denied/);
     await expect(asRole(db, "authenticated",
-      finalizeSql("queued", "Still queued."), OTHER))
+      await finalizeSql("queued", "Still queued."), OTHER))
       .rejects.toThrow(/PUB_FORBIDDEN/);
     await expect(asRole(db, "authenticated",
-      finalizeSql("sending", "Still sending."), OWNER))
+      await finalizeSql("sending", "Still sending."), OWNER))
       .rejects.toThrow(/PUB_INVALID/);
+  });
+
+  it60("#975 P1-A: same-Boolean stale detail refused; newer detail survives", async () => {
+    // d1 queued, d2 suppressed: outstanding throughout, so every
+    // write here is queued->queued -- the Boolean never changes.
+    const staleSnapshot = await currentSnapshot();
+    const newer = await asRole(db, "authenticated",
+      await finalizeSql("queued", "Sent 0 of 2, 1 still queued."), OWNER);
+    expect(newer.rows[0]).toMatchObject({ applied: true, outstanding: true });
+    // A caller still holding the pre-write snapshot (its detail
+    // computed before the sibling finalize committed) is refused
+    // even though queued still matches reality.
+    const stale = await asRole(db, "authenticated",
+      await finalizeSql("queued", "STALE detail from an old read.",
+        { snapshot: staleSnapshot }), OWNER);
+    expect(stale.rows[0]).toMatchObject({
+      applied: false, send_status: "queued", outstanding: true,
+    });
+    let send = await db.query(
+      "select status, detail from publishing_newsletter_sends where id = 's1'");
+    expect(send.rows[0].detail).toBe("Sent 0 of 2, 1 still queued.");
+    // Delivery-set change under the same Boolean also refuses:
+    // d2 suppressed -> failed changes the counts the detail
+    // states, while d1 queued keeps outstanding true.
+    const beforeChange = await currentSnapshot();
+    await db.query(
+      `update publishing_newsletter_deliveries
+         set status = 'failed', attempts = 1 where id = 'd2'`);
+    const staleCounts = await asRole(db, "authenticated",
+      await finalizeSql("queued", "Sent 0 of 2, 1 still queued.",
+        { snapshot: beforeChange }), OWNER);
+    expect(staleCounts.rows[0].applied).toBe(false);
+    // A fresh snapshot applies with the corrected counts.
+    const fresh = await asRole(db, "authenticated",
+      await finalizeSql("queued",
+        "Sent 0 of 2 (0 suppressed, 1 failed, 1 still queued)."), OWNER);
+    expect(fresh.rows[0].applied).toBe(true);
+    send = await db.query(
+      "select detail from publishing_newsletter_sends where id = 's1'");
+    expect(send.rows[0].detail).toMatch(/1 failed/);
+    // The pre-#975 Boolean-only signature is no longer executable
+    // by the dispatch routes.
+    await expect(asRole(db, "authenticated",
+      `select * from public.publishing_newsletter_finalize_send(
+         '${OWNER}', 's1', 'queued', 'old path', null, now(),
+         '{}'::text[])`, OWNER))
+      .rejects.toThrow(/permission denied/);
+  });
+
+  it60("#975 P1-B: claim and handoff re-open a completed parent", async () => {
+    // Sibling finalize completed the parent while this Retry was
+    // paused before its claim (d1 still queued, unclaimed).
+    await db.query(
+      `update publishing_newsletter_sends
+         set status = 'completed', detail = 'Sent 0 of 2.'
+       where id = 's1'`);
+    const claim = await asRole(db, "authenticated",
+      `select status, attempts
+         from public.publishing_newsletter_claim_delivery(
+           '${OWNER}', 'd1', 0, 'tok-late')`, OWNER);
+    expect(claim.rows).toHaveLength(1);
+    let send = await db.query(
+      "select status, detail from publishing_newsletter_sends where id = 's1'");
+    expect(send.rows[0].status).toBe("sending");
+    expect(send.rows[0].detail).toMatch(/claimed after this send/);
+    // Handoff re-opens too, even if the parent was completed
+    // again between claim and handoff.
+    await db.query(
+      `update publishing_newsletter_sends
+         set status = 'completed', detail = 'Sent 0 of 2.'
+       where id = 's1'`);
+    const handoff = await asRole(db, "authenticated",
+      `select status, attempts
+         from public.publishing_newsletter_handoff_delivery(
+           '${OWNER}', 'd1', 'tok-late')`, OWNER);
+    expect(handoff.rows[0]).toMatchObject({ status: "unknown", attempts: 1 });
+    send = await db.query(
+      "select status, detail from publishing_newsletter_sends where id = 's1'");
+    expect(send.rows[0].status).toBe("sending");
+    expect(send.rows[0].detail).toMatch(/handed to the mail provider/);
+    // A losing claim (row already held) writes nothing and does
+    // not touch the parent.
+    await db.query(
+      `update publishing_newsletter_sends
+         set status = 'completed', detail = 'Sent 0 of 2.'
+       where id = 's1'`);
+    const loser = await asRole(db, "authenticated",
+      `select * from public.publishing_newsletter_claim_delivery(
+         '${OWNER}', 'd1', 1, 'tok-loser')`, OWNER);
+    expect(loser.rows).toHaveLength(0);
+    send = await db.query(
+      "select status from publishing_newsletter_sends where id = 's1'");
+    expect(send.rows[0].status).toBe("completed");
   });
 
   it60("deleting post/member keeps the log; deleting send cascades", async () => {

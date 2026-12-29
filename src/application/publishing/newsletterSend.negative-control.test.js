@@ -198,6 +198,29 @@ function makeClient(seed = {}, options = {}) {
         data = [{ applied: false, send_status: null, outstanding: false }];
       } else {
         const ownTokens = new Set(args.p_own_claim_tokens || []);
+        // #975 P1-A snapshot fence: parent + delivery set must
+        // still match what the caller's detail was computed from.
+        const snap = args.p_expected_snapshot;
+        const actualRows = state.publishing_newsletter_deliveries
+          .filter((r) => r.owner_id === args.p_owner_id
+            && r.send_id === args.p_send_id);
+        const snapshotMatches = Boolean(snap)
+          && (sendRow.status ?? null) === (snap.parent_status ?? null)
+          && (sendRow.detail ?? null) === (snap.parent_detail ?? null)
+          && (sendRow.updated_at ?? null) === (snap.parent_updated_at ?? null)
+          && actualRows.length === (snap.deliveries || []).length
+          && (snap.deliveries || []).every((expected) => {
+            const actual = actualRows.find((r) => r.id === expected.id);
+            return actual
+              && actual.status === expected.status
+              && (actual.attempts || 0) === expected.attempts
+              && (actual.claim_token ?? null) === (expected.claim_token ?? null)
+              && Boolean(actual.claim_token
+                && (!actual.claim_expires_at
+                  || new Date(actual.claim_expires_at).getTime() > nowMs))
+                === expected.claim_live
+              && Boolean(actual.no_further_attempt_reason) === expected.closed;
+          });
         const outstanding = state.publishing_newsletter_deliveries
           .filter((r) => r.owner_id === args.p_owner_id
             && r.send_id === args.p_send_id)
@@ -211,7 +234,8 @@ function makeClient(seed = {}, options = {}) {
               && !r.no_further_attempt_reason
               && ((r.attempts || 0) < 3
                 || !ownTokens.has(r.claim_token))));
-        if ((args.p_desired_status === "completed" && outstanding)
+        if (!snapshotMatches
+          || (args.p_desired_status === "completed" && outstanding)
           || (args.p_desired_status === "queued" && !outstanding)) {
           data = [{
             applied: false, send_status: sendRow.status, outstanding,
@@ -230,6 +254,23 @@ function makeClient(seed = {}, options = {}) {
       }
     } else {
       return { data: null, error: new Error(`fake rpc: unknown ${name}`) };
+    }
+    // #975 P1-B: a successful claim/handoff re-opens a completed
+    // parent to "sending" in the same transaction.
+    if (data.length
+      && (name === "publishing_newsletter_claim_delivery"
+        || name === "publishing_newsletter_handoff_delivery")) {
+      const parentRow = state.publishing_newsletter_sends.find(
+        (r) => r.owner_id === args.p_owner_id && r.id === row.send_id);
+      if (parentRow && parentRow.status === "completed") {
+        Object.assign(parentRow, {
+          status: "sending",
+          detail: name === "publishing_newsletter_claim_delivery"
+            ? "Sending — a delivery was claimed after this send had been marked completed; completion will be re-verified when it settles."
+            : "Sending — a delivery was handed to the mail provider after this send had been marked completed; completion will be re-verified when it settles.",
+          updated_at: nowIso,
+        });
+      }
     }
     if (options.afterRpc) options.afterRpc(name, args, state);
     return { data, error: null };
@@ -1663,7 +1704,7 @@ describe("shipped dispatcher closes the #972 residual hazard", () => {
     ["42883", "function public.publishing_newsletter_finalize_send"
       + "(text, text, text, text, timestamptz, timestamptz, text[]) "
       + "does not exist"],
-  ])("finalize RPC missing (%s, migration unapplied): fail closed queued, never blind completed",
+  ])("finalize RPC missing (%s, migration unapplied): fail closed, parent untouched, never blind completed",
     async (code, message) => {
       const { client, send, byMember } = await twoMemberSend({
         finalizeRpcError: Object.assign(new Error(message), { code }),
@@ -1682,18 +1723,25 @@ describe("shipped dispatcher closes the #972 residual hazard", () => {
         total: 2, delivered: 1, unknown: 1, unknownClosed: 1,
       });
       // Every delivery is terminal, but completion cannot be
-      // verified atomically without the RPC: queued, honestly.
+      // verified atomically without the RPC. #975 P1-A: the
+      // fallback writes NOTHING -- no blind "completed", and no
+      // unconditional queued + last-known detail that could
+      // overwrite a sibling's newer detail. Parent is untouched
+      // ("sending" from dispatch start, detail still null).
       const sendRow = client.state.publishing_newsletter_sends[0];
-      expect(sendRow.status).toBe("queued");
-      expect(sendRow.detail).toMatch(/left queued until its completion/);
-      expect(result.message).toMatch(/left queued until its completion/);
+      expect(sendRow.status).toBe("sending");
+      expect(sendRow.detail).toBeNull();
+      expect(result.message).toMatch(/left as-is until its completion/);
     });
 
   it("persistent conflicts exhaust bounded retries and leave the parent queued", async () => {
     let flip = null;
+    let flipCalls = 0;
     const { client, send, byMember } = await twoMemberSend({
       beforeRpc: async (name, _args, state) => {
         if (name !== "publishing_newsletter_finalize_send" || !flip) return;
+        flipCalls += 1;
+        if (flipCalls > 3) return; // fenced fallback read is stable
         // The delivery set changes under every snapshot: whatever
         // status was computed, reality at write time disagrees.
         const b = state.publishing_newsletter_deliveries
@@ -1722,7 +1770,7 @@ describe("shipped dispatcher closes the #972 residual hazard", () => {
     expect(provider.send).not.toHaveBeenCalled();
     const finalizeCalls = client.rpcCalls.filter(
       (call) => call.name === "publishing_newsletter_finalize_send");
-    expect(finalizeCalls).toHaveLength(3); // bounded
+    expect(finalizeCalls).toHaveLength(4); // 3 bounded + 1 fenced fallback
     const sendRow = client.state.publishing_newsletter_sends[0];
     expect(sendRow.status).toBe("queued");
     expect(sendRow.detail).toMatch(/kept changing while completion/);
@@ -1790,5 +1838,211 @@ describe("shipped dispatcher closes the #972 residual hazard", () => {
     expect(sendRow.detail).not.toMatch(/Sent 1 of 2/);
     expect(result.message).toBe(sendRow.detail);
     expect(byMember().b.claim_token).toBe("other-dispatcher");
+  });
+});
+
+// Hazard K (#975 P1-A): same-Boolean stale detail. A computes a
+// queued detail, B's finalize commits a newer queued detail, then
+// A's write lands because the Boolean still matches -- detail and
+// counts regress. Hazard L (#975 P1-B): reverse lock order. A
+// Retry pauses between "set parent sending" and claiming its
+// child; a sibling finalize completes the parent; the Retry then
+// claims + hands off under a persisted "completed".
+describe("negative control: #975 residual hazards", () => {
+  it("hazard K: Boolean-only fence lets stale detail overwrite newer detail", () => {
+    const parent = { status: "queued", detail: "Sent 0 of 3, 1 still queued." };
+    const staleDetail = parent.detail; // A computed this from its read
+    // B resolves delivered; B's finalize writes the newer detail
+    // under the same queued Boolean (C still queued).
+    parent.detail = "Sent 1 of 3, 1 still queued.";
+    // A's Boolean-only conditioned write lands anyway.
+    parent.detail = staleDetail;
+    expect(parent.detail).toBe("Sent 0 of 3, 1 still queued."); // regressed
+  });
+
+  it("hazard L: late claim under a completed parent is never re-opened", () => {
+    const parent = { status: "sending" };
+    const child = { status: "failed", attempts: 2, claim_token: null };
+    // Sibling finalize completes the parent in the pause.
+    parent.status = "completed";
+    // Paused Retry resumes: claim + handoff, parent untouched.
+    Object.assign(child, { status: "unknown", attempts: 3, claim_token: "b" });
+    expect(parent.status).toBe("completed"); // false: B is sending
+    expect(child.claim_token).toBe("b");
+  });
+});
+
+describe("shipped dispatcher closes the #975 residual hazards", () => {
+  const GATE_ON = { FORGE_PUBLISHING_EMAIL_ENABLED: "true" };
+  const SETTINGS = [{
+    owner_id: OWNER, provider: "resend", sender_name: "FORGE",
+    sender_email: "news@example.com", status: "active",
+  }];
+
+  async function sendWith(members, options = {}) {
+    const client = makeClient({
+      publishing_posts: [POST], publishing_members: members,
+      rental_email_settings: SETTINGS,
+    }, options);
+    const { send } = await queuedSend(client, members);
+    const byMember = () => Object.fromEntries(client.state
+      .publishing_newsletter_deliveries.map((row) => [row.member_id, row]));
+    return { client, send, byMember };
+  }
+
+  function makeAUnknownOptedOut(client, byMember) {
+    const a = byMember().a;
+    Object.assign(a, {
+      status: "unknown", attempts: 1,
+      claimed_at: "2026-12-28T00:00:00Z",
+      claim_expires_at: new Date(Date.now() - 1000).toISOString(),
+    });
+    a.claim_token = "a-old-token";
+    client.state.publishing_members.find((row) => row.id === "a")
+      .unsubscribed_at = "2026-12-28T13:00:00Z";
+    return a;
+  }
+
+  it("rendezvous P1-A: same-Boolean stale detail refused, retry publishes newer counts", async () => {
+    let signalHeld;
+    let releaseHeld;
+    const heldEntered = new Promise((resolve) => { signalHeld = resolve; });
+    const heldGate = new Promise((resolve) => { releaseHeld = resolve; });
+    let finalizeCalls = 0;
+    const { client, send, byMember } = await sendWith(
+      [member("a"), member("b"), member("c")], {
+        beforeAggregateWrite: async () => {
+          finalizeCalls += 1;
+          if (finalizeCalls === 1) {
+            signalHeld();
+            await heldGate;
+          }
+        },
+      });
+    const a = makeAUnknownOptedOut(client, byMember);
+    Object.assign(byMember().b, { status: "failed", attempts: 2 });
+    byMember().b.claim_token = null;
+    // C stays queued: outstanding throughout, so every finalize
+    // here is queued->queued -- the Boolean never changes.
+    const provider = { send: vi.fn(async () => ({ messageId: "m" })) };
+    const aDispatch = dispatchNewsletterSend({
+      client, ownerId: OWNER, sendId: send.id, deliveryId: a.id,
+      provider, env: GATE_ON,
+    });
+    await heldEntered;
+    const heldCall = client.rpcCalls.find(
+      (call) => call.name === "publishing_newsletter_finalize_send");
+    expect(heldCall.args.p_desired_status).toBe("queued");
+    expect(heldCall.args.p_detail).toMatch(/Sent 0 of 3/);
+    expect(heldCall.args.p_expected_snapshot.deliveries
+      .find((row) => row.id === byMember().b.id).status).toBe("failed");
+
+    // Sibling B resolves delivered and its finalize commits the
+    // newer queued detail while A's stale write is held.
+    Object.assign(byMember().b, {
+      status: "delivered", attempts: 3, provider_message_id: "msg-b",
+    });
+    const sendRow = client.state.publishing_newsletter_sends[0];
+    Object.assign(sendRow, {
+      status: "queued",
+      detail: "Sent 1 of 3 (0 suppressed, 0 failed, 1 unknown, 1 still queued).",
+      updated_at: new Date(Date.now() + 1000).toISOString(),
+    });
+
+    releaseHeld();
+    const result = await aDispatch;
+    expect(provider.send).not.toHaveBeenCalled();
+    // A's stale "Sent 0 of 3" was refused on snapshot mismatch;
+    // the retry re-read and published the newer counts.
+    const calls = client.rpcCalls.filter(
+      (call) => call.name === "publishing_newsletter_finalize_send");
+    expect(calls).toHaveLength(2);
+    expect(calls[1].args.p_expected_snapshot.deliveries
+      .find((row) => row.id === byMember().b.id).status).toBe("delivered");
+    expect(sendRow.status).toBe("queued");
+    expect(sendRow.detail).toMatch(/Sent 1 of 3/);
+    expect(sendRow.detail).not.toMatch(/Sent 0 of 3/);
+    expect(result.counts).toMatchObject({
+      total: 3, delivered: 1, queued: 1, unknown: 1, unknownClosed: 1,
+    });
+  });
+
+  it("rendezvous P1-B: Retry paused before claim, sibling completes, late claim+handoff re-opens parent", async () => {
+    let signalClaim;
+    let releaseClaim;
+    const claimEntered = new Promise((resolve) => { signalClaim = resolve; });
+    const claimGate = new Promise((resolve) => { releaseClaim = resolve; });
+    let claimCalls = 0;
+    const { client, send, byMember } = await sendWith(
+      [member("a"), member("b")], {
+        beforeRpc: async (name) => {
+          if (name !== "publishing_newsletter_claim_delivery") return;
+          claimCalls += 1;
+          if (claimCalls === 1) {
+            signalClaim();
+            await claimGate;
+          }
+        },
+      });
+    const a = makeAUnknownOptedOut(client, byMember);
+    Object.assign(byMember().b, { status: "failed", attempts: 2 });
+    byMember().b.claim_token = null;
+    let signalProvider;
+    let releaseProvider;
+    const providerEntered = new Promise((resolve) => {
+      signalProvider = resolve;
+    });
+    const providerGate = new Promise((resolve) => {
+      releaseProvider = resolve;
+    });
+    const provider = {
+      send: vi.fn(async (message) => {
+        if (message.recipient === "b@example.com") {
+          signalProvider();
+          await providerGate;
+          return { messageId: "msg-b" };
+        }
+        return { messageId: "msg-other" };
+      }),
+    };
+    const sendRow = client.state.publishing_newsletter_sends[0];
+
+    // Retry B: sets parent "sending", pauses before its claim.
+    const bDispatch = dispatchNewsletterSend({
+      client, ownerId: OWNER, sendId: send.id,
+      deliveryId: byMember().b.id, provider, env: GATE_ON,
+    });
+    await claimEntered;
+    expect(sendRow.status).toBe("sending");
+    expect(byMember().b.claim_token).toBeNull();
+
+    // Sibling A closes terminal; its finalize legitimately
+    // completes the parent (B still failed/unclaimed).
+    const aResult = await dispatchNewsletterSend({
+      client, ownerId: OWNER, sendId: send.id, deliveryId: a.id,
+      provider, env: GATE_ON,
+    });
+    expect(aResult.providerCalls).toBe(0);
+    expect(sendRow.status).toBe("completed");
+
+    // Paused Retry resumes: claim + handoff + live provider call.
+    // The parent must be re-opened, never left "completed".
+    releaseClaim();
+    await providerEntered;
+    expect(byMember().b).toMatchObject({ status: "unknown", attempts: 3 });
+    expect(byMember().b.claim_token).toBeTruthy();
+    expect(sendRow.status).toBe("sending");
+    expect(sendRow.detail).toMatch(/marked completed/);
+
+    releaseProvider();
+    const bResult = await bDispatch;
+    expect(bResult.providerCalls).toBe(1);
+    expect(byMember().b).toMatchObject({
+      status: "delivered", attempts: 3, provider_message_id: "msg-b",
+    });
+    expect(sendRow.status).toBe("completed");
+    expect(bResult.counts).toMatchObject({
+      total: 2, delivered: 1, unknown: 1, unknownClosed: 1,
+    });
   });
 });
