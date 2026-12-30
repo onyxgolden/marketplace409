@@ -26,9 +26,12 @@ function routeInventory() {
 function shellFacts() {
   const source = readFileSync(
     path.join(process.cwd(), "src/components/workspace-shell.jsx"), "utf8");
+  const railSource = readFileSync(
+    path.join(process.cwd(), "src/components/forge/ForgeApplicationRail.jsx"), "utf8");
   return {
     allAppsHref: source.includes('href="/?chooseWorkspace=1"')
       ? "/?chooseWorkspace=1" : null,
+    railAllAppsCount: (railSource.match(/href="\/\?chooseWorkspace=1"/g) || []).length,
     // #915: always-visible phone Apps button in the header.
     phoneAllAppsVisible: source.includes('aria-label="Open workspace navigation"'),
     // #922: drawer nav scrolls instead of dead-ending.
@@ -103,6 +106,16 @@ describe("app-surface parity (row 180)", () => {
       declarations: APP_SURFACE_DECLARATIONS.map((d) =>
         d.id === "cost" ? { ...d, gate: undefined } : d),
     })).some((v) => v.includes("gate state undeclared"))).toBe(true);
+  });
+
+  it("removing Forge rail All-apps links fails parity", () => {
+    for (const count of [0, 1, 2]) {
+      const violations = checkAppSurfaceParity(liveInputs({
+        shell: { ...shellFacts(), railAllAppsCount: count },
+      }));
+      expect(violations.some((v) => v.includes("Forge rail All-apps"))).toBe(true);
+    }
+    expect(shellFacts().railAllAppsCount).toBeGreaterThanOrEqual(3);
   });
 
   it("programmer-only Dev is declared, not required for everybody", () => {

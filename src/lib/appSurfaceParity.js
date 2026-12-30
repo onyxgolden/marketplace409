@@ -78,6 +78,13 @@ export function checkAppSurfaceParity({
   if (!shell || shell.allAppsHref !== "/?chooseWorkspace=1") {
     violations.push("shell: All-apps back link missing or wrong href");
   }
+  // Forge rail carries its own three All-apps links (desktop rail,
+  // phone header, mobile drawer); removing them must fail parity
+  // even though workspace-shell still has its link (ChatGPT Dec 30).
+  if (!shell || !(shell.railAllAppsCount >= 3)) {
+    violations.push(
+      `shell: Forge rail All-apps links missing (found ${shell?.railAllAppsCount ?? 0}, need 3: desktop/phone-header/drawer)`);
+  }
   if (!shell || shell.phoneAllAppsVisible !== true) {
     violations.push("shell: phone All-apps button buried/not always visible (#915)");
   }
