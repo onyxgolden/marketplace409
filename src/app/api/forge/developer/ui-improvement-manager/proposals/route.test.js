@@ -4,8 +4,10 @@ const mocks = vi.hoisted(() => ({
   loadProgrammerAuthorization: vi.fn(),
   readProposals: vi.fn(),
   applyProposalAction: vi.fn(),
+  rpc: vi.fn(),
 }));
 vi.mock("@/lib/supabase/loadProgrammerAuthorization", () => ({ loadProgrammerAuthorization: mocks.loadProgrammerAuthorization }));
+vi.mock("@/lib/supabase/server", () => ({ createClient: async () => ({ rpc: mocks.rpc }) }));
 vi.mock("../../../../../../../scripts/ui-improvement-manager/finding-engine/proposalStore.mjs", () => ({
   readProposals: mocks.readProposals, applyProposalAction: mocks.applyProposalAction,
   ProposalStoreError: class ProposalStoreError extends Error {
@@ -17,6 +19,7 @@ import { GET, POST } from "./route";
 
 const AUTHORIZED = { ok: true, authorized: true, user: { email: "jasonmorgan99@gmail.com" } };
 const finding = { findingId: "finding_1", status: "new" };
+const MISSING_SCHEMA = { code: "PGRST202", message: "Could not find the function public.forge_ui_proposals_list" };
 
 function jsonRequest(body) {
   return new Request("http://localhost/api/forge/developer/ui-improvement-manager/proposals", {
@@ -24,53 +27,97 @@ function jsonRequest(body) {
   });
 }
 
-describe("GET/POST /api/forge/developer/ui-improvement-manager/proposals", () => {
+describe("GET/POST /api/forge/developer/ui-improvement-manager/proposals (Supabase-backed)", () => {
   const originalVercel = process.env.VERCEL;
   beforeEach(() => { vi.clearAllMocks(); delete process.env.VERCEL; });
   afterEach(() => { process.env.VERCEL = originalVercel; });
 
-  it("GET refuses with 403 when running on Vercel, before ever checking authorization", async () => {
+  it("GET works on Vercel for an authorized programmer -- the phone path", async () => {
     process.env.VERCEL = "1";
+    mocks.loadProgrammerAuthorization.mockResolvedValue(AUTHORIZED);
+    mocks.rpc.mockResolvedValue({ data: [finding], error: null });
+    const response = await GET();
+    const body = await response.json();
+    expect(response.status).toBe(200);
+    expect(body.source).toBe("supabase");
+    expect(body.findings).toEqual([finding]);
+    expect(mocks.rpc).toHaveBeenCalledWith("forge_ui_proposals_list");
+    expect(mocks.readProposals).not.toHaveBeenCalled();
+  });
+
+  it("GET returns 403 for an authenticated but unauthorized caller, before any RPC", async () => {
+    process.env.VERCEL = "1";
+    mocks.loadProgrammerAuthorization.mockResolvedValue({ ok: true, authorized: false, user: null });
     const response = await GET();
     expect(response.status).toBe(403);
-    expect(mocks.loadProgrammerAuthorization).not.toHaveBeenCalled();
+    expect(mocks.rpc).not.toHaveBeenCalled();
   });
 
   it("GET returns 500 when the authorization check itself failed", async () => {
     mocks.loadProgrammerAuthorization.mockResolvedValue({ ok: false, message: "auth check failed" });
     const response = await GET();
     expect(response.status).toBe(500);
+    expect(mocks.rpc).not.toHaveBeenCalled();
   });
 
-  it("GET returns 403 for an authenticated but unauthorized caller", async () => {
-    mocks.loadProgrammerAuthorization.mockResolvedValue({ ok: true, authorized: false, user: null });
-    const response = await GET();
-    expect(response.status).toBe(403);
-  });
-
-  it("GET returns the findings manifest for an authorized local caller", async () => {
+  it("GET fails closed on Vercel when the schema is missing -- no local fallback there", async () => {
+    process.env.VERCEL = "1";
     mocks.loadProgrammerAuthorization.mockResolvedValue(AUTHORIZED);
+    mocks.rpc.mockResolvedValue({ data: null, error: MISSING_SCHEMA });
+    const response = await GET();
+    expect(response.status).toBe(500);
+    expect(mocks.readProposals).not.toHaveBeenCalled();
+  });
+
+  it("GET falls back to the local manifest off Vercel only when the schema is missing", async () => {
+    mocks.loadProgrammerAuthorization.mockResolvedValue(AUTHORIZED);
+    mocks.rpc.mockResolvedValue({ data: null, error: MISSING_SCHEMA });
     mocks.readProposals.mockReturnValue({ schemaVersion: "1.0", findings: [finding] });
     const response = await GET();
     const body = await response.json();
     expect(response.status).toBe(200);
+    expect(body.source).toBe("local");
     expect(body.findings).toEqual([finding]);
   });
 
-  it("GET returns an empty list (not an error) when no evidence has been captured yet", async () => {
+  it("GET never falls back locally on a programmer refusal (42501) -- it surfaces as an error", async () => {
     mocks.loadProgrammerAuthorization.mockResolvedValue(AUTHORIZED);
-    const { ProposalStoreError } = await import("../../../../../../../scripts/ui-improvement-manager/finding-engine/proposalStore.mjs");
-    mocks.readProposals.mockImplementation(() => { throw new ProposalStoreError("not_found", "no manifest"); });
+    mocks.rpc.mockResolvedValue({ data: null, error: { code: "42501", message: "Programmer authorization is required." } });
+    const response = await GET();
+    expect(response.status).toBe(500);
+    expect(mocks.readProposals).not.toHaveBeenCalled();
+  });
+
+  it("GET returns an empty list when the table is empty (not the local manifest)", async () => {
+    mocks.loadProgrammerAuthorization.mockResolvedValue(AUTHORIZED);
+    mocks.rpc.mockResolvedValue({ data: [], error: null });
     const response = await GET();
     const body = await response.json();
     expect(response.status).toBe(200);
     expect(body.findings).toEqual([]);
+    expect(mocks.readProposals).not.toHaveBeenCalled();
   });
 
-  it("POST refuses with 403 when running on Vercel", async () => {
+  it("POST applies the action through the RPC on Vercel and returns the updated finding", async () => {
     process.env.VERCEL = "1";
+    mocks.loadProgrammerAuthorization.mockResolvedValue(AUTHORIZED);
+    mocks.rpc.mockResolvedValue({ data: { ...finding, status: "rejected" }, error: null });
+    const response = await POST(jsonRequest({ findingId: "finding_1", action: "reject" }));
+    const body = await response.json();
+    expect(response.status).toBe(200);
+    expect(body.source).toBe("supabase");
+    expect(body.finding.status).toBe("rejected");
+    expect(mocks.rpc).toHaveBeenCalledWith("forge_ui_proposal_apply_action", {
+      p_finding_id: "finding_1", p_action: "reject",
+    });
+    expect(mocks.applyProposalAction).not.toHaveBeenCalled();
+  });
+
+  it("POST refuses an unauthorized caller before any RPC or local write", async () => {
+    mocks.loadProgrammerAuthorization.mockResolvedValue({ ok: true, authorized: false, user: null });
     const response = await POST(jsonRequest({ findingId: "finding_1", action: "reject" }));
     expect(response.status).toBe(403);
+    expect(mocks.rpc).not.toHaveBeenCalled();
     expect(mocks.applyProposalAction).not.toHaveBeenCalled();
   });
 
@@ -78,52 +125,39 @@ describe("GET/POST /api/forge/developer/ui-improvement-manager/proposals", () =>
     mocks.loadProgrammerAuthorization.mockResolvedValue(AUTHORIZED);
     const response = await POST(jsonRequest({}));
     expect(response.status).toBe(400);
+    expect(mocks.rpc).not.toHaveBeenCalled();
   });
 
-  it("POST applies the action and returns the updated finding", async () => {
+  it("POST maps the RPC unknown-finding refusal to 404 and unknown action to 400", async () => {
     mocks.loadProgrammerAuthorization.mockResolvedValue(AUTHORIZED);
+    mocks.rpc.mockResolvedValue({ data: null, error: { code: "P0002", message: 'No finding with id "nope".' } });
+    expect((await POST(jsonRequest({ findingId: "nope", action: "reject" }))).status).toBe(404);
+    mocks.rpc.mockResolvedValue({ data: null, error: { code: "22023", message: 'Unknown review action "new".' } });
+    expect((await POST(jsonRequest({ findingId: "finding_1", action: "new" }))).status).toBe(400);
+    expect(mocks.applyProposalAction).not.toHaveBeenCalled();
+  });
+
+  it("POST falls back to the local store off Vercel only when the schema is missing, fixed dir only", async () => {
+    mocks.loadProgrammerAuthorization.mockResolvedValue(AUTHORIZED);
+    mocks.rpc.mockResolvedValue({ data: null, error: MISSING_SCHEMA });
     mocks.applyProposalAction.mockReturnValue({ ...finding, status: "rejected" });
-    const response = await POST(jsonRequest({ findingId: "finding_1", action: "reject" }));
+    const response = await POST(jsonRequest({
+      findingId: "finding_1", action: "reject", evidenceDir: "/tmp/attacker-controlled",
+    }));
     const body = await response.json();
     expect(response.status).toBe(200);
-    expect(body.finding.status).toBe("rejected");
-    expect(mocks.applyProposalAction).toHaveBeenCalledWith(expect.stringContaining("ui-improvement-manager"), "finding_1", "reject");
-  });
-
-  it("POST returns 404 when the finding id is unknown", async () => {
-    mocks.loadProgrammerAuthorization.mockResolvedValue(AUTHORIZED);
-    const { ProposalStoreError } = await import("../../../../../../../scripts/ui-improvement-manager/finding-engine/proposalStore.mjs");
-    mocks.applyProposalAction.mockImplementation(() => { throw new ProposalStoreError("not_found", "No finding with that id."); });
-    const response = await POST(jsonRequest({ findingId: "nope", action: "reject" }));
-    expect(response.status).toBe(404);
-  });
-
-  it("POST never calls any git/deploy-related API -- only proposalStore's applyProposalAction", async () => {
-    mocks.loadProgrammerAuthorization.mockResolvedValue(AUTHORIZED);
-    mocks.applyProposalAction.mockReturnValue({ ...finding, status: "preview_approved" });
-    await POST(jsonRequest({ findingId: "finding_1", action: "approve_preview" }));
-    expect(mocks.applyProposalAction).toHaveBeenCalledTimes(1);
-  });
-
-  it("treats findingId as an opaque lookup key, never as a filesystem path -- a path-traversal-shaped id is passed through unmodified, not resolved", async () => {
-    mocks.loadProgrammerAuthorization.mockResolvedValue(AUTHORIZED);
-    const { ProposalStoreError } = await import("../../../../../../../scripts/ui-improvement-manager/finding-engine/proposalStore.mjs");
-    mocks.applyProposalAction.mockImplementation(() => { throw new ProposalStoreError("not_found", "No finding with that id."); });
-    const traversal = "../../../../../../etc/passwd";
-    const response = await POST(jsonRequest({ findingId: traversal, action: "reject" }));
-    expect(response.status).toBe(404);
-    // The exact string reaches proposalStore untouched -- it is never joined into a path or resolved
-    // by this route before being handed off, so proposalStore's own array .find() lookup (never a
-    // filesystem read keyed by this value) is the only thing that ever sees it.
-    expect(mocks.applyProposalAction.mock.calls[0][1]).toBe(traversal);
-  });
-
-  it("always targets the same fixed local evidence directory regardless of request-supplied values", async () => {
-    mocks.loadProgrammerAuthorization.mockResolvedValue(AUTHORIZED);
-    mocks.applyProposalAction.mockReturnValue({ ...finding, status: "rejected" });
-    await POST(jsonRequest({ findingId: "finding_1", action: "reject", evidenceDir: "/tmp/attacker-controlled" }));
+    expect(body.source).toBe("local");
     const [evidenceDirArg] = mocks.applyProposalAction.mock.calls[0];
     expect(evidenceDirArg).not.toContain("attacker-controlled");
     expect(evidenceDirArg).toContain("ui-improvement-manager");
+  });
+
+  it("treats findingId as an opaque lookup key, never a filesystem path", async () => {
+    mocks.loadProgrammerAuthorization.mockResolvedValue(AUTHORIZED);
+    mocks.rpc.mockResolvedValue({ data: null, error: { code: "P0002", message: "No finding with that id." } });
+    const traversal = "../../../../../../etc/passwd";
+    const response = await POST(jsonRequest({ findingId: traversal, action: "reject" }));
+    expect(response.status).toBe(404);
+    expect(mocks.rpc.mock.calls[0][1].p_finding_id).toBe(traversal);
   });
 });
