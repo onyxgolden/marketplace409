@@ -63,6 +63,15 @@ function intersectionArea(a, b) {
 // ancestor/descendant pair shares a literal prefix up to the shorter selector's length. Not a perfect
 // DOM-ancestry check, but sufficient to avoid flagging a container and its own child as "overlapping" --
 // which is exactly why this rule's confidence is capped at MEDIUM, never HIGH.
+// Pair identity (fix982 residual): a finding about two elements
+// must name BOTH in its identity, in sorted order, or one element
+// overlapping two siblings produces two distinct findings with one
+// findingId. Sorted order keeps identity and explanation stable
+// when snapshot element order changes between captures.
+function sortedPair(selectorA, selectorB) {
+  return [selectorA, selectorB].sort();
+}
+
 function looksLikeAncestorPair(selectorA, selectorB) {
   return selectorA.startsWith(selectorB) || selectorB.startsWith(selectorA);
 }
@@ -79,11 +88,13 @@ export function findOverlappingContent(context) {
       if (overlap <= 0) continue;
       const smallerArea = Math.min(rectArea(a.rect), rectArea(b.rect));
       if (smallerArea === 0 || overlap / smallerArea < OVERLAP_AREA_RATIO_THRESHOLD) continue;
+      const [firstSelector, secondSelector] = sortedPair(a.selector, b.selector);
       drafts.push(baseDraft(context, {
         ruleId: "overlapping-content", category: FINDING_CATEGORY.OVERLAPPING_CONTENT,
         severity: FINDING_SEVERITY.MEDIUM, confidence: FINDING_CONFIDENCE.MEDIUM,
-        probableSourceFiles: [`(inspect the components rendering "${a.selector}" and "${b.selector}")`], affectedComponent: a.selector,
-        explanation: `"${a.selector}" and "${b.selector}" overlap by roughly ${Math.round((overlap / smallerArea) * 100)}% of the smaller element's area, which is unusual for two unrelated, non-nested elements and often indicates a positioning defect (e.g. a missing z-index/stacking context, or a fixed/absolute-positioned element not accounting for surrounding content).`,
+        identityDiscriminator: JSON.stringify([firstSelector, secondSelector]),
+        probableSourceFiles: [`(inspect the components rendering "${firstSelector}" and "${secondSelector}")`], affectedComponent: firstSelector,
+        explanation: `"${firstSelector}" and "${secondSelector}" overlap by roughly ${Math.round((overlap / smallerArea) * 100)}% of the smaller element's area, which is unusual for two unrelated, non-nested elements and often indicates a positioning defect (e.g. a missing z-index/stacking context, or a fixed/absolute-positioned element not accounting for surrounding content).`,
         proposedImprovement: "Confirm whether this overlap is intentional (a deliberate overlay). If not, adjust the positioning/stacking of one of the two elements so they no longer intersect.",
         validationRequirements: ["Re-capture screenshot evidence and visually confirm the elements no longer overlap unintentionally", "Confirm the fix does not hide an element that should remain visible"],
         prohibitedScope: ["Must not change financial calculations, authorization, RLS, payment behavior, or contractual workflows", "Must not remove either element to resolve the overlap without owner confirmation this is safe"],
@@ -105,14 +116,18 @@ const SPACING_TOLERANCE_PX = 1;
 export function findInconsistentSpacing(context) {
   return context.snapshot.spacingSamples
     .filter((sample) => Math.abs(Math.round(sample.gapPx / SPACING_GRID_PX) * SPACING_GRID_PX - sample.gapPx) > SPACING_TOLERANCE_PX)
-    .map((sample) => baseDraft(context, {
+    .map((sample) => {
+      const [firstSelector, secondSelector] = sortedPair(sample.selectorA, sample.selectorB);
+      return baseDraft(context, {
       ruleId: "inconsistent-spacing", category: FINDING_CATEGORY.INCONSISTENT_SPACING,
       severity: FINDING_SEVERITY.LOW, confidence: FINDING_CONFIDENCE.MEDIUM,
-      probableSourceFiles: [`(inspect spacing between "${sample.selectorA}" and "${sample.selectorB}")`], affectedComponent: sample.selectorA,
-      explanation: `The gap between "${sample.selectorA}" and "${sample.selectorB}" is ${Math.round(sample.gapPx)}px, which does not fall on this review's ${SPACING_GRID_PX}px spacing grid -- inconsistent gaps between otherwise-similar elements are a common source of a page looking visually uneven.`,
+      identityDiscriminator: JSON.stringify([firstSelector, secondSelector]),
+      probableSourceFiles: [`(inspect spacing between "${firstSelector}" and "${secondSelector}")`], affectedComponent: firstSelector,
+      explanation: `The gap between "${firstSelector}" and "${secondSelector}" is ${Math.round(sample.gapPx)}px, which does not fall on this review's ${SPACING_GRID_PX}px spacing grid -- inconsistent gaps between otherwise-similar elements are a common source of a page looking visually uneven.`,
       proposedImprovement: `Adjust the gap to the nearest ${SPACING_GRID_PX}px increment (or to this app's own documented spacing scale, if different from the generic grid this rule checks against).`,
       validationRequirements: ["Re-measure the gap after the fix and confirm it falls on the intended spacing scale", "Visually confirm the change doesn't cause new crowding or excessive whitespace"],
       prohibitedScope: ["Must not change financial calculations, authorization, RLS, payment behavior, or contractual workflows"],
       rollbackDescription: "Revert the spacing/margin change; no data or schema is touched.",
-    }));
+      });
+    });
 }

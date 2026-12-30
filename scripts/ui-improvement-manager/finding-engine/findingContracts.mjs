@@ -118,5 +118,15 @@ export function validateFindingsManifest(manifest) {
   if (!Array.isArray(manifest.findings)) fail("findings must be an array");
   const findings = manifest.findings.map((finding) => validateUiFinding(finding))
     .sort((a, b) => a.findingId.localeCompare(b.findingId));
+  // Uniqueness is part of the manifest contract (fix982 residual):
+  // two findings sharing one findingId are ambiguous -- no reader
+  // or decision path may pick between them. Refuse here, at the
+  // common boundary every local read/apply/publish passes through,
+  // rather than at publish alone.
+  for (let i = 1; i < findings.length; i += 1) {
+    if (findings[i].findingId === findings[i - 1].findingId) {
+      fail(`manifest contains duplicate findingId "${findings[i].findingId}"; refusing an ambiguous manifest -- regenerate it with the finding engine (historical decisions on the duplicate id are not carried over)`);
+    }
+  }
   return Object.freeze({ schemaVersion: FINDING_CONTRACT_SCHEMA_VERSION, findings: Object.freeze(findings) });
 }

@@ -135,3 +135,65 @@ describe("runFindingEngine", () => {
     expect(callCount).toBeGreaterThan(0);
   });
 });
+
+describe("pair-finding identity (fix982 residual)", () => {
+  const el = (selector, x, width) => ({
+    selector, tagName: "div", role: null, rect: { x, y: 0, width, height: 40 },
+    overflow: { scrollWidth: width, clientWidth: width, scrollHeight: 40, clientHeight: 40 },
+    computedStyle: { color: "rgb(0,0,0)", backgroundColor: "rgb(255,255,255)", effectiveBackgroundColor: "rgb(255,255,255)", fontSizePx: 14, fontWeight: "400" },
+    accessibleName: selector, text: selector, isInteractive: false, focusVisibleChanged: true, visible: true,
+  });
+  // div#a spans 100px; div#b (0-40) and div#c (60-100) both overlap
+  // it but not each other -- two distinct pair findings.
+  const overlapSnapshot = (elements) => ({
+    documentMetrics: { scrollWidth: 1440, clientWidth: 1440, scrollHeight: 900, clientHeight: 900, colorScheme: "light" },
+    elements, statusMarkers: [], chartMarkers: [], emptyStateMarkers: [], spacingSamples: [],
+  });
+  const abc = () => [el("div#a", 0, 100), el("div#b", 0, 40), el("div#c", 60, 40)];
+  const overlapsOf = (elements) => runFindingEngineForRoute(
+    routeEvidence({ desktop: overlapSnapshot(elements) }),
+    { now: "2026-12-30T00:00:00.000Z", citeSourceFiles: NO_CITATIONS },
+  ).filter((f) => f.category === "overlapping_content");
+
+  it("one element overlapping two siblings yields two findings with distinct ids", () => {
+    const findings = overlapsOf(abc());
+    expect(findings).toHaveLength(2);
+    expect(new Set(findings.map((f) => f.findingId)).size).toBe(2);
+  });
+
+  it("identity and content are stable when element order reverses (re-detection)", () => {
+    const forward = overlapsOf(abc());
+    const reversed = overlapsOf([...abc()].reverse());
+    const byId = (list) => Object.fromEntries(list.map((f) => [f.findingId, f.explanation]));
+    expect(byId(reversed)).toEqual(byId(forward));
+  });
+
+  it("changed overlap evidence keeps the pair id but changes content", () => {
+    const before = overlapsOf(abc());
+    const moved = [el("div#a", 0, 100), el("div#b", 0, 40), el("div#c", 70, 40)];
+    const after = overlapsOf(moved);
+    expect(after.map((f) => f.findingId).sort()).toEqual(before.map((f) => f.findingId).sort());
+    const changed = after.find((f) => f.explanation.includes("div#c"));
+    const original = before.find((f) => f.explanation.includes("div#c"));
+    expect(changed.explanation).not.toBe(original.explanation);
+  });
+
+  it("engine manifest with A/B and A/C overlaps publishes cleanly", async () => {
+    const { mkdtempSync, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const path = (await import("node:path")).default;
+    const { publishFindingsManifest, readProposals } = await import("../proposalStore.mjs");
+    const dir = mkdtempSync(path.join(tmpdir(), "fb-ui-982r-"));
+    try {
+      const manifest = runFindingEngine(
+        [routeEvidence({ desktop: overlapSnapshot(abc()) })],
+        { now: "2026-12-30T00:00:00.000Z", citeSourceFiles: NO_CITATIONS },
+      );
+      const published = publishFindingsManifest(dir, manifest);
+      expect(published.findings.filter((f) => f.category === "overlapping_content")).toHaveLength(2);
+      expect(readProposals(dir).findings).toHaveLength(published.findings.length);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

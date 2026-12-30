@@ -13,7 +13,7 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, fsyncSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { validateFindingsManifest, PROPOSAL_STATUS } from "./findingContracts.mjs";
+import { validateFindingsManifest, MalformedFindingError, PROPOSAL_STATUS } from "./findingContracts.mjs";
 
 export class ProposalStoreError extends Error {
   constructor(reasonCode, detail) {
@@ -180,7 +180,18 @@ export function readProposals(evidenceDir) {
   } catch (cause) {
     throw new ProposalStoreError("malformed", `Findings manifest is not valid JSON: ${cause.message}`);
   }
-  return validateFindingsManifest(parsed);
+  try {
+    return validateFindingsManifest(parsed);
+  } catch (cause) {
+    // Duplicate-id and other contract failures on stored bytes are
+    // malformed-manifest refusals (fix982 residual): read/apply
+    // surface them with the same reason code publish uses, and the
+    // bytes stay untouched for regeneration.
+    if (cause instanceof MalformedFindingError) {
+      throw new ProposalStoreError("malformed", cause.message);
+    }
+    throw cause;
+  }
 }
 
 function assertNoDuplicateFindingIds(manifest, source) {
@@ -205,7 +216,15 @@ function assertNoDuplicateFindingIds(manifest, source) {
 // existing manifest that cannot be read or parsed refuses the
 // publish untouched rather than overwriting decisions blind.
 export function publishFindingsManifest(evidenceDir, producedManifest, options = {}) {
-  const produced = validateFindingsManifest(producedManifest);
+  let produced;
+  try {
+    produced = validateFindingsManifest(producedManifest);
+  } catch (cause) {
+    if (cause instanceof MalformedFindingError) {
+      throw new ProposalStoreError("malformed", cause.message);
+    }
+    throw cause;
+  }
   assertNoDuplicateFindingIds(produced, "Produced findings manifest");
   return withManifestLock(evidenceDir, options, () => {
     let existing = null;
