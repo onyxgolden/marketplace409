@@ -307,6 +307,29 @@ describe("manifest lock coordination (fix981 residual)", () => {
     expect(existsSync(lockFile())).toBe(false);
   });
 
+  it("legacy interleaved duplicate manifest: read, apply and publish all refuse (fix983 residual P2-2)", () => {
+    // Exact duplicate separated by a collation-equivalent id must
+    // refuse everywhere, not only at publish's Set check.
+    const dup = finding({ findingId: "finding_same" });
+    writeManifest([
+      dup,
+      finding({ findingId: "finding_\u200bsame", explanation: "collation-equivalent distinct id" }),
+      finding({ findingId: "finding_same", explanation: "exact duplicate separated" }),
+    ]);
+    const before = readFileSync(manifestFile(), "utf8");
+    expect(reasonCodeOf(() => readProposals(evidenceDir))).toBe("malformed");
+    expect(reasonCodeOf(() => applyProposalAction(
+      evidenceDir, "finding_same", "approve_preview", findingContentRevision(dup),
+    ))).toBe("malformed");
+    expect(readFileSync(manifestFile(), "utf8")).toBe(before);
+    expect(existsSync(lockFile())).toBe(false);
+    expect(reasonCodeOf(() => publishFindingsManifest(
+      evidenceDir, { schemaVersion: "1.0", findings: [finding({ findingId: "finding_clean" })] },
+    ))).toBe("malformed");
+    expect(readFileSync(manifestFile(), "utf8")).toBe(before);
+    expect(existsSync(lockFile())).toBe(false);
+  });
+
   it("read error (manifest path is a directory): apply and publish refuse as read_error, lock released", () => {
     mkdirSync(manifestFile());
     expect(reasonCodeOf(() => readProposals(evidenceDir))).toBe("read_error");

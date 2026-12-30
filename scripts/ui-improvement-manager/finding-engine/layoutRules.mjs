@@ -59,21 +59,49 @@ function intersectionArea(a, b) {
   return x * y;
 }
 
-// A crude but deterministic ancestor guard: our selectors are truncated DOM-path strings, so a real
-// ancestor/descendant pair shares a literal prefix up to the shorter selector's length. Not a perfect
-// DOM-ancestry check, but sufficient to avoid flagging a container and its own child as "overlapping" --
-// which is exactly why this rule's confidence is capped at MEDIUM, never HIGH.
 // Pair identity (fix982 residual): a finding about two elements
 // must name BOTH in its identity, in sorted order, or one element
 // overlapping two siblings produces two distinct findings with one
 // findingId. Sorted order keeps identity and explanation stable
 // when snapshot element order changes between captures.
-function sortedPair(selectorA, selectorB) {
-  return [selectorA, selectorB].sort();
+// The named identity is the captured elementIdentity (fix983
+// residual P2-1) -- the full structural path -- NOT the display
+// selector, which is capped at six ancestry parts and collides
+// across identically-structured repeated subtrees. Snapshots
+// captured before elementIdentity existed fall back to the
+// selector, preserving their pair ids exactly.
+function pairIdentityOf(element) {
+  return element.elementIdentity || element.selector;
 }
 
-function looksLikeAncestorPair(selectorA, selectorB) {
-  return selectorA.startsWith(selectorB) || selectorB.startsWith(selectorA);
+function sortedPair(identityA, identityB) {
+  return [identityA, identityB].sort();
+}
+
+// Ancestor guard: with structural identities this is exact -- an
+// ancestor's segment array is a strict prefix of a descendant's.
+// Equal identities are the same element captured twice, never a
+// pair. Legacy snapshots without identities keep the old crude
+// selector-prefix guard (truncated paths share a literal prefix),
+// which is why this rule's confidence stays capped at MEDIUM.
+function looksLikeAncestorPair(a, b) {
+  if (a.elementIdentity && b.elementIdentity) {
+    let segmentsA;
+    let segmentsB;
+    try {
+      segmentsA = JSON.parse(a.elementIdentity);
+      segmentsB = JSON.parse(b.elementIdentity);
+    } catch {
+      return a.elementIdentity === b.elementIdentity;
+    }
+    if (!Array.isArray(segmentsA) || !Array.isArray(segmentsB)) {
+      return a.elementIdentity === b.elementIdentity;
+    }
+    const [shorter, longer] = segmentsA.length <= segmentsB.length
+      ? [segmentsA, segmentsB] : [segmentsB, segmentsA];
+    return shorter.every((segment, i) => JSON.stringify(segment) === JSON.stringify(longer[i]));
+  }
+  return a.selector.startsWith(b.selector) || b.selector.startsWith(a.selector);
 }
 
 export function findOverlappingContent(context) {
@@ -83,7 +111,7 @@ export function findOverlappingContent(context) {
     for (let j = i + 1; j < candidates.length; j += 1) {
       const a = candidates[i];
       const b = candidates[j];
-      if (looksLikeAncestorPair(a.selector, b.selector)) continue;
+      if (looksLikeAncestorPair(a, b)) continue;
       const overlap = intersectionArea(a.rect, b.rect);
       if (overlap <= 0) continue;
       const smallerArea = Math.min(rectArea(a.rect), rectArea(b.rect));
@@ -92,7 +120,7 @@ export function findOverlappingContent(context) {
       drafts.push(baseDraft(context, {
         ruleId: "overlapping-content", category: FINDING_CATEGORY.OVERLAPPING_CONTENT,
         severity: FINDING_SEVERITY.MEDIUM, confidence: FINDING_CONFIDENCE.MEDIUM,
-        identityDiscriminator: JSON.stringify([firstSelector, secondSelector]),
+        identityDiscriminator: JSON.stringify(sortedPair(pairIdentityOf(a), pairIdentityOf(b))),
         probableSourceFiles: [`(inspect the components rendering "${firstSelector}" and "${secondSelector}")`], affectedComponent: firstSelector,
         explanation: `"${firstSelector}" and "${secondSelector}" overlap by roughly ${Math.round((overlap / smallerArea) * 100)}% of the smaller element's area, which is unusual for two unrelated, non-nested elements and often indicates a positioning defect (e.g. a missing z-index/stacking context, or a fixed/absolute-positioned element not accounting for surrounding content).`,
         proposedImprovement: "Confirm whether this overlap is intentional (a deliberate overlay). If not, adjust the positioning/stacking of one of the two elements so they no longer intersect.",
@@ -121,7 +149,9 @@ export function findInconsistentSpacing(context) {
       return baseDraft(context, {
       ruleId: "inconsistent-spacing", category: FINDING_CATEGORY.INCONSISTENT_SPACING,
       severity: FINDING_SEVERITY.LOW, confidence: FINDING_CONFIDENCE.MEDIUM,
-      identityDiscriminator: JSON.stringify([firstSelector, secondSelector]),
+      identityDiscriminator: JSON.stringify(sortedPair(
+        sample.identityA || sample.selectorA, sample.identityB || sample.selectorB,
+      )),
       probableSourceFiles: [`(inspect spacing between "${firstSelector}" and "${secondSelector}")`], affectedComponent: firstSelector,
       explanation: `The gap between "${firstSelector}" and "${secondSelector}" is ${Math.round(sample.gapPx)}px, which does not fall on this review's ${SPACING_GRID_PX}px spacing grid -- inconsistent gaps between otherwise-similar elements are a common source of a page looking visually uneven.`,
       proposedImprovement: `Adjust the gap to the nearest ${SPACING_GRID_PX}px increment (or to this app's own documented spacing scale, if different from the generic grid this rule checks against).`,

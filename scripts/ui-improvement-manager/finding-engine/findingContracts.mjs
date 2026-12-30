@@ -116,17 +116,26 @@ export function validateFindingsManifest(manifest) {
   if (typeof manifest !== "object" || manifest === null) fail("manifest must be an object");
   if (manifest.schemaVersion !== FINDING_CONTRACT_SCHEMA_VERSION) fail(`schemaVersion must be exactly "${FINDING_CONTRACT_SCHEMA_VERSION}"`);
   if (!Array.isArray(manifest.findings)) fail("findings must be an array");
-  const findings = manifest.findings.map((finding) => validateUiFinding(finding))
-    .sort((a, b) => a.findingId.localeCompare(b.findingId));
+  const validated = manifest.findings.map((finding) => validateUiFinding(finding));
   // Uniqueness is part of the manifest contract (fix982 residual):
   // two findings sharing one findingId are ambiguous -- no reader
   // or decision path may pick between them. Refuse here, at the
   // common boundary every local read/apply/publish passes through,
-  // rather than at publish alone.
-  for (let i = 1; i < findings.length; i += 1) {
-    if (findings[i].findingId === findings[i - 1].findingId) {
-      fail(`manifest contains duplicate findingId "${findings[i].findingId}"; refusing an ambiguous manifest -- regenerate it with the finding engine (historical decisions on the duplicate id are not carried over)`);
+  // rather than at publish alone. Exact Set membership (fix983
+  // residual P2-2): a sorted-adjacent check is NOT equivalent --
+  // locale collation compares distinct ids equal (e.g. an id with
+  // an inserted U+200B), so a duplicate can sort non-adjacent and
+  // slip past. Membership is exact string equality, independent
+  // of any display sort.
+  const seenIds = new Set();
+  for (const finding of validated) {
+    if (seenIds.has(finding.findingId)) {
+      fail(`manifest contains duplicate findingId "${finding.findingId}"; refusing an ambiguous manifest -- preserve the original file and its decisions unmodified, stop/coordinate any writers, and regenerate into a fresh evidence run (regenerating into the same directory refuses on the same bytes by design; historical decisions on the duplicate id are never auto-carried onto new identities)`);
     }
+    seenIds.add(finding.findingId);
   }
+  // Code-unit order, not localeCompare: deterministic across
+  // locales/ICU builds for the same manifest bytes.
+  const findings = validated.sort((a, b) => (a.findingId < b.findingId ? -1 : a.findingId > b.findingId ? 1 : 0));
   return Object.freeze({ schemaVersion: FINDING_CONTRACT_SCHEMA_VERSION, findings: Object.freeze(findings) });
 }

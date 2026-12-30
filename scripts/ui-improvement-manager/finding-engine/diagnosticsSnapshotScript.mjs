@@ -50,6 +50,32 @@ export function buildDiagnosticsCaptureScript() {
       return parts.join(" > ");
     }
 
+    // Unambiguous captured-element identity (fix983 residual P2-1):
+    // cssPath above is a human display selector capped at six
+    // ancestry parts and stopping at the first id, so two leaves in
+    // identically-structured repeated subtrees can share it exactly.
+    // Pair-finding identity built on that string collides the same
+    // way. This identity is the FULL structural path to the root --
+    // every ancestor, no cap, no early exit on id (duplicate ids in
+    // a page therefore cannot collide either) -- encoded as a JSON
+    // array of [tag, siblingIndex, idOrNull] segments so ids
+    // containing selector punctuation cannot forge a segment
+    // boundary. It depends only on DOM structure: not geometry,
+    // not capture order. Display selectors are unchanged, so
+    // non-pair finding ids (which hash the display selector) do
+    // not move; only pair identity consumes this.
+    function elementIdentity(el) {
+      if (!(el instanceof Element)) return "";
+      const segments = [];
+      let node = el;
+      while (node && node.nodeType === 1) {
+        const siblingIndex = [...(node.parentElement ? node.parentElement.children : [])].indexOf(node) + 1;
+        segments.unshift([node.tagName.toLowerCase(), siblingIndex, node.id || null]);
+        node = node.parentElement;
+      }
+      return JSON.stringify(segments);
+    }
+
     function computedAccessibleName(el) {
       const ariaLabel = el.getAttribute("aria-label");
       if (ariaLabel && ariaLabel.trim()) return ariaLabel.trim();
@@ -94,6 +120,7 @@ export function buildDiagnosticsCaptureScript() {
       const style = getComputedStyle(el);
       return {
         selector: cssPath(el),
+        elementIdentity: elementIdentity(el),
         tagName: el.tagName.toLowerCase(),
         role: el.getAttribute("role") || null,
         rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
@@ -166,7 +193,7 @@ export function buildDiagnosticsCaptureScript() {
         const a = sorted[i].getBoundingClientRect();
         const b = sorted[i + 1].getBoundingClientRect();
         const gapPx = Math.max(0, b.top - a.bottom, b.left - a.right);
-        samples.push({ group, selectorA: cssPath(sorted[i]), selectorB: cssPath(sorted[i + 1]), gapPx });
+        samples.push({ group, selectorA: cssPath(sorted[i]), selectorB: cssPath(sorted[i + 1]), identityA: elementIdentity(sorted[i]), identityB: elementIdentity(sorted[i + 1]), gapPx });
       }
       return samples;
     });
