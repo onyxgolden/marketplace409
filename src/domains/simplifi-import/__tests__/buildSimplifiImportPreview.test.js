@@ -44,6 +44,33 @@ describe("buildSimplifiImportPreview", () => {
     ]);
   });
 
+  it("summarizes the reviewed/unreviewed inbox from the export", () => {
+    const result = preview({
+      csv: [
+        "Account,Date,Payee,Amount,Category,Status,Reviewed",
+        "Checking,8/1/2026,Tenant,1500.00,Rent Income,Cleared,Yes",
+        "Card,8/2/2026,Store,-50.00,Repairs,Cleared,No",
+      ].join("\n"),
+    });
+    expect(result.reviewed_inbox).toMatchObject({
+      row_count: 2,
+      reviewed_count: 1,
+      needs_review_count: 1,
+      unknown_count: 0,
+      approvable_reviewed_count: 1,
+      approvable_needs_review_count: 1,
+      has_reviewed_column: true,
+    });
+    expect(result.rows.map((row) => row.reviewed)).toEqual([true, false]);
+  });
+
+  it("reports an unknown inbox when the export has no Reviewed column", () => {
+    expect(preview().reviewed_inbox).toMatchObject({
+      unknown_count: 2,
+      has_reviewed_column: false,
+    });
+  });
+
   it("translates platform credit and depository account types into the import vocabulary", () => {
     const result = preview({
       ownerAccounts: [

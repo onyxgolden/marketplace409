@@ -57,6 +57,32 @@ describe("parseSimplifiCsv", () => {
     expect(() => parseSimplifiCsv(csv)).toThrow(message);
   });
 
+  it("parses the Simplifi Reviewed column instead of dropping it as unknown", () => {
+    const result = parseSimplifiCsv(
+      [
+        "Date,Account,Check #,Reviewed,Status,Payee,Category,Split,Tags,Amount",
+        "8/1/2026,Checking,,Yes,Cleared,Synthetic A,Utilities,No,,-10.00",
+        "8/2/2026,Checking,,No,Cleared,Synthetic B,Utilities,No,,-20.00",
+        "8/3/2026,Checking,,,Cleared,Synthetic C,Utilities,No,,-30.00",
+        "8/4/2026,Checking,,TRUE,Cleared,Synthetic D,Utilities,No,,-40.00",
+      ].join("\n"),
+    );
+    expect(result.unknown_headers).toEqual([]);
+    expect(result.rows.map((row) => row.reviewed)).toEqual([true, false, false, true]);
+  });
+
+  it("marks reviewed unknown (null) when the export has no Reviewed column", () => {
+    const result = parseSimplifiCsv(fixture);
+    expect(result.rows.map((row) => row.reviewed)).toEqual([null, null, null]);
+  });
+
+  it("never guesses reviewed for an unrecognized value", () => {
+    const result = parseSimplifiCsv(
+      "Account,Date,Payee,Amount,Reviewed\nChecking,8/1/2026,A,1.00,maybe",
+    );
+    expect(result.rows[0].reviewed).toBeNull();
+  });
+
   it("rejects explicit byte and row cap overflow rather than truncating", () => {
     expect(() => parseSimplifiCsv(fixture, { maximumBytes: 10 })).toThrow("10 bytes or smaller");
     expect(() => parseSimplifiCsv(fixture, { maximumRows: 2 })).toThrow("2 rows or fewer");

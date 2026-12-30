@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { classifySimplifiImportPreview } from "./classifySimplifiImportPreview";
 import { fingerprintSimplifiRows } from "./fingerprintSimplifiRows";
 import { parseSimplifiCsv } from "./parseSimplifiCsv";
+import { summarizeReviewedInbox } from "./reviewedInbox";
 
 const ACCOUNT_TYPES = new Set([
   "checking",
@@ -119,6 +120,7 @@ export function buildSimplifiImportPreview(input) {
     row_count: parsed.row_count,
     unknown_headers: parsed.unknown_headers,
     accounts: summarizeAccounts(classified.rows),
+    reviewed_inbox: summarizeReviewedInbox(classified.rows),
     totals: classified.totals,
     can_approve: classified.can_approve,
     rows: classified.rows,
