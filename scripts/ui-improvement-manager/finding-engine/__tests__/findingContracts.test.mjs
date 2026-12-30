@@ -111,6 +111,19 @@ describe("validateFindingsManifest", () => {
       .toThrow(/duplicate findingId "finding_abc123"/);
   });
 
+  it("rejects duplicates separated by a collation-equivalent id (fix983 residual P2-2)", () => {
+    // localeCompare("finding_same", "finding_\u200bsame") === 0 in
+    // default collation, so a sorted-adjacent check can leave the
+    // exact duplicate non-adjacent. Exact membership must refuse.
+    const findings = [
+      validDeterministicFinding({ findingId: "finding_same" }),
+      validDeterministicFinding({ findingId: "finding_\u200bsame", explanation: "Collation-equivalent, distinct id." }),
+      validDeterministicFinding({ findingId: "finding_same", explanation: "Exact duplicate, separated." }),
+    ];
+    expect(() => validateFindingsManifest({ schemaVersion: "1.0", findings }))
+      .toThrow(/duplicate findingId "finding_same"/);
+  });
+
   it("rejects the wrong schema version", () => {
     expect(() => validateFindingsManifest({ schemaVersion: "9.9", findings: [] })).toThrow(/schemaVersion/);
   });

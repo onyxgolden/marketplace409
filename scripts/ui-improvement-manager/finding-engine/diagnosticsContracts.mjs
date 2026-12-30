@@ -35,6 +35,12 @@ function validateRect(rect, field) {
 function validateElement(element, index) {
   if (typeof element !== "object" || element === null) fail(`elements[${index}] must be an object`);
   if (!isNonEmptyString(element.selector)) fail(`elements[${index}].selector must be a non-empty string`);
+  // Optional for snapshots captured before fix983; when present it
+  // must be a usable identity string (pair rules fall back to the
+  // display selector only when it is absent entirely).
+  if (element.elementIdentity !== undefined && !isNonEmptyString(element.elementIdentity)) {
+    fail(`elements[${index}].elementIdentity must be a non-empty string when present`);
+  }
   if (!isNonEmptyString(element.tagName)) fail(`elements[${index}].tagName must be a non-empty string`);
   const rect = validateRect(element.rect, `elements[${index}].rect`);
   if (typeof element.overflow !== "object" || element.overflow === null) fail(`elements[${index}].overflow must be an object`);
@@ -42,7 +48,8 @@ function validateElement(element, index) {
   if (typeof element.isInteractive !== "boolean") fail(`elements[${index}].isInteractive must be a boolean`);
   if (typeof element.visible !== "boolean") fail(`elements[${index}].visible must be a boolean`);
   return Object.freeze({
-    selector: element.selector, tagName: element.tagName, role: element.role ?? null, rect: Object.freeze(rect),
+    selector: element.selector, elementIdentity: element.elementIdentity ?? null,
+    tagName: element.tagName, role: element.role ?? null, rect: Object.freeze(rect),
     overflow: Object.freeze({ ...element.overflow }), computedStyle: Object.freeze({ ...element.computedStyle }),
     accessibleName: element.accessibleName ?? "", text: element.text ?? "", isInteractive: element.isInteractive,
     focusVisibleChanged: element.focusVisibleChanged ?? null, visible: element.visible,

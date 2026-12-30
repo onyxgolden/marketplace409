@@ -196,4 +196,109 @@ describe("pair-finding identity (fix982 residual)", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("spacing pairs with identical selectors but distinct element identities get distinct ids (fix983 P2-1)", () => {
+    const snapshot = {
+      ...overlapSnapshot([]),
+      spacingSamples: [
+        { group: "cards", selectorA: "div:nth-child(1)", selectorB: "div:nth-child(2)", identityA: "card-b/a", identityB: "card-b/b", gapPx: 6 },
+        { group: "cards", selectorA: "div:nth-child(1)", selectorB: "div:nth-child(2)", identityA: "card-c/a", identityB: "card-c/b", gapPx: 6 },
+      ],
+    };
+    const findings = runFindingEngineForRoute(
+      routeEvidence({ desktop: snapshot }),
+      { now: "2026-12-30T00:00:00.000Z", citeSourceFiles: NO_CITATIONS },
+    ).filter((f) => f.category === "inconsistent_spacing");
+    expect(findings).toHaveLength(2);
+    expect(new Set(findings.map((f) => f.findingId)).size).toBe(2);
+  });
+
+  it("capture-to-engine-to-publish: deep repeated components overlapping A yield two distinct findings (fix983 P2-1)", async () => {
+    // Execute the REAL capture script against a minimal DOM mock:
+    // A=div#a (0-100); sections #card-b/#card-c each hold five
+    // nested single-child wrappers + a text leaf (B 0-40, C 70-110).
+    // The 6-part display selector is identical for B and C; pair
+    // identity must still distinguish them.
+    const vm = await import("node:vm");
+    const { buildDiagnosticsCaptureScript } = await import("../diagnosticsSnapshotScript.mjs");
+    class MockElement {
+      constructor(tagName, { id = "", text = "", rect = { x: 0, y: 0, width: 40, height: 40 } } = {}) {
+        this.tagName = tagName.toUpperCase(); this.id = id; this.nodeType = 1;
+        this.children = []; this.parentElement = null; this._rect = rect;
+        this.textContent = text;
+        this.childNodes = text ? [{ nodeType: 3, textContent: text }] : [];
+        this.scrollWidth = rect.width; this.clientWidth = rect.width;
+        this.scrollHeight = rect.height; this.clientHeight = rect.height;
+      }
+      append(child) { child.parentElement = this; this.children.push(child); return child; }
+      getAttribute() { return null; }
+      matches() { return false; }
+      closest() { return null; }
+      getBoundingClientRect() { return { ...this._rect, top: this._rect.y, left: this._rect.x, bottom: this._rect.y + this._rect.height, right: this._rect.x + this._rect.width }; }
+    }
+    const html = new MockElement("html");
+    const body = html.append(new MockElement("body"));
+    const a = body.append(new MockElement("div", { id: "a", text: "A", rect: { x: 0, y: 0, width: 100, height: 40 } }));
+    const leaves = [a];
+    for (const [sectionId, x, label] of [["card-b", 0, "B"], ["card-c", 70, "C"]]) {
+      let node = body.append(new MockElement("section", { id: sectionId }));
+      for (let i = 0; i < 5; i += 1) node = node.append(new MockElement("div"));
+      leaves.push(node.append(new MockElement("div", { text: label, rect: { x, y: 0, width: 40, height: 40 } })));
+    }
+    const documentElement = new MockElement("html");
+    Object.assign(documentElement, { scrollWidth: 1440, clientWidth: 1440, scrollHeight: 900, clientHeight: 900 });
+    const sandbox = {
+      Element: MockElement,
+      document: {
+        documentElement,
+        querySelectorAll: (selector) => (selector === "body *" ? leaves : []),
+        querySelector: () => null,
+        getElementById: () => null,
+      },
+      window: { matchMedia: () => ({ matches: false }) },
+      getComputedStyle: () => ({
+        color: "rgb(0,0,0)", backgroundColor: "rgb(255,255,255)", fontSize: "14px", fontWeight: "400",
+        outlineStyle: "none", outlineWidth: "0px", boxShadow: "none", textOverflow: "clip",
+        whiteSpace: "normal", visibility: "visible", display: "block", colorScheme: "light",
+      }),
+      CSS: { escape: (s) => s },
+    };
+    const snapshot = vm.runInNewContext(buildDiagnosticsCaptureScript(), sandbox);
+    const captured = snapshot.elements.filter((e) => ["A", "B", "C"].includes(e.text));
+    expect(captured).toHaveLength(3);
+    // Display selectors for B/C collide by construction (6-part cap);
+    // captured element identities must not.
+    const [, leafB, leafC] = captured;
+    expect(leafB.selector).toBe(leafC.selector);
+    expect(leafB.elementIdentity).toBeTruthy();
+    expect(leafB.elementIdentity).not.toBe(leafC.elementIdentity);
+
+    const { mkdtempSync, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const path = (await import("node:path")).default;
+    const { publishFindingsManifest, readProposals } = await import("../proposalStore.mjs");
+    const dir = mkdtempSync(path.join(tmpdir(), "fb-ui-983r-"));
+    try {
+      const manifest = runFindingEngine(
+        [routeEvidence({ desktop: snapshot })],
+        { now: "2026-12-30T00:00:00.000Z", citeSourceFiles: NO_CITATIONS },
+      );
+      const overlaps = manifest.findings.filter((f) => f.category === "overlapping_content");
+      expect(overlaps).toHaveLength(2);
+      expect(new Set(overlaps.map((f) => f.findingId)).size).toBe(2);
+      expect(overlaps.map((f) => f.explanation).join(" ")).toContain("100%");
+      expect(overlaps.map((f) => f.explanation).join(" ")).toContain("75%");
+      const published = publishFindingsManifest(dir, manifest);
+      expect(readProposals(dir).findings).toHaveLength(published.findings.length);
+      // Reordered evidence: same ids (identity is structural, not order).
+      const reordered = { ...snapshot, elements: [...snapshot.elements].reverse() };
+      const again = runFindingEngine(
+        [routeEvidence({ desktop: reordered })],
+        { now: "2026-12-30T00:00:00.000Z", citeSourceFiles: NO_CITATIONS },
+      ).findings.filter((f) => f.category === "overlapping_content");
+      expect(again.map((f) => f.findingId).sort()).toEqual(overlaps.map((f) => f.findingId).sort());
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
