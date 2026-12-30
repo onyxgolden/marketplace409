@@ -46,6 +46,7 @@ function liveInputs(overrides = {}) {
     internalRoutes: INTERNAL_ROUTES,
     routeHrefs: routeInventory(),
     chooserHrefs: WORKSPACES.map((w) => w.href),
+    chooserEntries: WORKSPACES.map((w) => ({ id: w.id, href: w.href })),
     railHrefs: FORGE_APPLICATIONS.map((a) => a.href),
     shell: shellFacts(),
     ...overrides,
@@ -105,7 +106,7 @@ describe("app-surface parity (row 180)", () => {
     expect(checkAppSurfaceParity(liveInputs({
       declarations: APP_SURFACE_DECLARATIONS.map((d) =>
         d.id === "cost" ? { ...d, gate: undefined } : d),
-    })).some((v) => v.includes("gate state undeclared"))).toBe(true);
+    })).some((v) => v.includes("gate state unknown"))).toBe(true);
   });
 
   it("removing Forge rail All-apps links fails parity", () => {
@@ -116,6 +117,20 @@ describe("app-surface parity (row 180)", () => {
       expect(violations.some((v) => v.includes("Forge rail All-apps"))).toBe(true);
     }
     expect(shellFacts().railAllAppsCount).toBeGreaterThanOrEqual(3);
+  });
+
+  it("unknown gate, duplicate href, swapped chooser target fail", () => {
+    expect(checkAppSurfaceParity(liveInputs({
+      declarations: APP_SURFACE_DECLARATIONS.map((d) =>
+        d.id === "cost" ? { ...d, gate: "UNKNOWN" } : d),
+    })).some((v) => v.includes("gate state unknown"))).toBe(true);
+    expect(checkAppSurfaceParity(liveInputs({
+      chooserHrefs: [...WORKSPACES.map((w) => w.href), "/forge/crm"],
+    })).some((v) => v.includes("duplicate chooser"))).toBe(true);
+    expect(checkAppSurfaceParity(liveInputs({
+      chooserEntries: WORKSPACES.map((w) =>
+        w.id === "crm" ? { id: w.id, href: "/forge/cost" } : { id: w.id, href: w.href }),
+    })).some((v) => v.includes("swapped target"))).toBe(true);
   });
 
   it("programmer-only Dev is declared, not required for everybody", () => {
