@@ -7,7 +7,7 @@
 // this checker never lifts a gate and never requires a
 // programmer-only app to render for everybody.
 export function checkAppSurfaceParity({
-  declarations, internalRoutes, routeHrefs, chooserHrefs, railHrefs, shell,
+  declarations, internalRoutes, routeHrefs, chooserHrefs, railHrefs, shell, chooserEntries,
 }) {
   const violations = [];
   const routes = new Set(routeHrefs);
@@ -20,8 +20,8 @@ export function checkAppSurfaceParity({
       violations.push(`duplicate declaration for ${app.href}`);
     }
     declaredHrefs.add(app.href);
-    if (!app.gate) {
-      violations.push(`${app.id}: gate state undeclared (unproved, cannot pass as live)`);
+    if (!["live", "programmer-only"].includes(app.gate)) {
+      violations.push(`${app.id}: gate state unknown/undeclared (${app.gate}, unproved)`);
     }
     if (!routes.has(app.href)) {
       violations.push(`${app.id}: declared href ${app.href} has no route on disk`);
@@ -40,6 +40,24 @@ export function checkAppSurfaceParity({
     }
     if (app.backToAllApps !== true) {
       violations.push(`${app.id}: All-apps return not declared`);
+    }
+  }
+
+  for (const [label, hrefs] of [["chooser", chooserHrefs], ["rail", railHrefs]]) {
+    const seen = new Set();
+    for (const href of hrefs) {
+      if (seen.has(href)) violations.push(`duplicate ${label} href ${href}`);
+      seen.add(href);
+    }
+  }
+  // Identity-to-target: chooser entry id must point at declared href
+  // (swapped targets pass membership-only checks).
+  if (chooserEntries) {
+    const byId = new Map(declarations.map((d) => [d.id, d.href]));
+    for (const entry of chooserEntries) {
+      if (byId.has(entry.id) && byId.get(entry.id) !== entry.href) {
+        violations.push(`chooser entry ${entry.id} points at ${entry.href}, declared ${byId.get(entry.id)} (swapped target)`);
+      }
     }
   }
 
@@ -77,6 +95,13 @@ export function checkAppSurfaceParity({
   // (#915 shape), drawer scrollable (#922 shape).
   if (!shell || shell.allAppsHref !== "/?chooseWorkspace=1") {
     violations.push("shell: All-apps back link missing or wrong href");
+  }
+  // Forge rail carries its own three All-apps links (desktop rail,
+  // phone header, mobile drawer); removing them must fail parity
+  // even though workspace-shell still has its link (ChatGPT Dec 30).
+  if (!shell || !(shell.railAllAppsCount >= 3)) {
+    violations.push(
+      `shell: Forge rail All-apps links missing (found ${shell?.railAllAppsCount ?? 0}, need 3: desktop/phone-header/drawer)`);
   }
   if (!shell || shell.phoneAllAppsVisible !== true) {
     violations.push("shell: phone All-apps button buried/not always visible (#915)");
