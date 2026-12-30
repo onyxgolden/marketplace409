@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   defaultReviewFilter,
+  describeImportWarning,
   describeReviewedInbox,
   selectApprovableRows,
   summarizeReviewedInbox,
@@ -34,6 +35,19 @@ describe("summarizeReviewedInbox", () => {
     const inbox = summarizeReviewedInbox([{ approvable: true, reviewed: null }]);
     expect(inbox.has_reviewed_column).toBe(false);
     expect(inbox.unknown_count).toBe(1);
+  });
+
+  it("keeps actual header presence when every Reviewed value is unknown", () => {
+    // ChatGPT Dec 30 P2: header present + value "later" must not read
+    // as "no Reviewed column" (which defaulted to importing all rows).
+    const inbox = summarizeReviewedInbox(
+      [{ approvable: true, reviewed: null }],
+      { hasReviewedColumn: true },
+    );
+    expect(inbox.has_reviewed_column).toBe(true);
+    expect(inbox.unknown_count).toBe(1);
+    expect(defaultReviewFilter(inbox)).toBe("reviewed");
+    expect(selectApprovableRows([{ approvable: true, reviewed: null }], defaultReviewFilter(inbox))).toEqual([]);
   });
 
   it("handles an empty or missing row list", () => {
@@ -91,6 +105,32 @@ describe("describeReviewedInbox", () => {
     expect(text).toContain("no Reviewed column");
   });
 
+  it("never claims clear when unknown rows sit beside reviewed rows", () => {
+    const text = describeReviewedInbox(summarizeReviewedInbox(
+      [
+        { approvable: true, reviewed: true },
+        { approvable: true, reviewed: null },
+      ],
+      { hasReviewedColumn: true },
+    ));
+    expect(text).not.toContain("nothing is waiting on review");
+    expect(text).toContain("1");
+    expect(text.toLowerCase()).toContain("unknown");
+  });
+
+  it("distinguishes known-unreviewed from unknown in mixed exports", () => {
+    const text = describeReviewedInbox(summarizeReviewedInbox(
+      [
+        { approvable: true, reviewed: true },
+        { approvable: true, reviewed: false },
+        { approvable: true, reviewed: null },
+      ],
+      { hasReviewedColumn: true },
+    ));
+    expect(text).toContain("1 of 3 transactions still need review");
+    expect(text.toLowerCase()).toContain("unknown");
+  });
+
   it("celebrates a clear inbox without inventing counts", () => {
     const text = describeReviewedInbox(
       summarizeReviewedInbox([{ approvable: true, reviewed: true }]),
@@ -121,5 +161,39 @@ describe("reviewed state never changes transaction identity", () => {
     const [unreviewed] = fingerprintSimplifiRows([{ ...base, reviewed: false }], options);
     expect(reviewed.fingerprint).toBe(unreviewed.fingerprint);
     expect(reviewed.evidence_hash).toBe(unreviewed.evidence_hash);
+  });
+});
+
+describe("describeImportWarning", () => {
+  it("counts unknown rows even when no row is known-unreviewed", () => {
+    const warning = describeImportWarning(
+      [{ reviewed: true }, { reviewed: null }],
+      { has_reviewed_column: true },
+    );
+    expect(warning).toContain("1");
+    expect(warning.toLowerCase()).toContain("unknown");
+  });
+
+  it("counts known-unreviewed and unknown separately", () => {
+    const warning = describeImportWarning(
+      [{ reviewed: true }, { reviewed: false }, { reviewed: null }],
+      { has_reviewed_column: true },
+    );
+    expect(warning).toContain("1 transaction not marked reviewed");
+    expect(warning.toLowerCase()).toContain("unknown");
+  });
+
+  it("states unknown state plainly for legacy no-column exports", () => {
+    const warning = describeImportWarning(
+      [{ reviewed: null }, { reviewed: null }],
+      { has_reviewed_column: false },
+    );
+    expect(warning).toContain("2");
+    expect(warning).toContain("no Reviewed column");
+  });
+
+  it("is empty only when every selected row is marked reviewed", () => {
+    expect(describeImportWarning([{ reviewed: true }], { has_reviewed_column: true })).toBe("");
+    expect(describeImportWarning([], { has_reviewed_column: true })).toBe("");
   });
 });

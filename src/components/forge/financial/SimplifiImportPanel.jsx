@@ -4,6 +4,7 @@ import { useMemo, useRef, useState } from "react";
 import {
   REVIEW_FILTERS,
   defaultReviewFilter,
+  describeImportWarning,
   describeReviewedInbox,
   selectApprovableRows,
   summarizeReviewedInbox,
@@ -90,7 +91,9 @@ export default function SimplifiImportPanel() {
       if (reviewFilterBatchRef.current !== payload.batch_hash) {
         reviewFilterBatchRef.current = payload.batch_hash;
         setReviewFilter(defaultReviewFilter(
-          payload.reviewed_inbox ?? summarizeReviewedInbox(payload.rows),
+          payload.reviewed_inbox ?? summarizeReviewedInbox(payload.rows, {
+            hasReviewedColumn: payload.has_reviewed_column,
+          }),
         ));
       }
       setCategoryMappings((current) => {
@@ -127,10 +130,7 @@ export default function SimplifiImportPanel() {
   async function approveNextBatch() {
     const batch = selectApprovableRows(preview?.rows, reviewFilter, 500);
     const selected = batch.map((row) => row.fingerprint);
-    const unreviewedInBatch = batch.filter((row) => row.reviewed === false).length;
-    const warning = unreviewedInBatch
-      ? ` This includes ${unreviewedInBatch} transaction${unreviewedInBatch === 1 ? "" : "s"} not marked reviewed in Simplifi.`
-      : "";
+    const warning = describeImportWarning(batch, preview?.reviewed_inbox);
     if (!selected.length || !window.confirm(`Import ${selected.length} Simplifi transactions now?${warning}`)) return;
     setBusy(true); setError("");
     try {
@@ -159,7 +159,9 @@ export default function SimplifiImportPanel() {
 
   const safeCount = approvableRowCount(preview?.rows);
   const reviewedInbox = preview
-    ? preview.reviewed_inbox ?? summarizeReviewedInbox(preview.rows)
+    ? preview.reviewed_inbox ?? summarizeReviewedInbox(preview.rows, {
+        hasReviewedColumn: preview.has_reviewed_column,
+      })
     : null;
   const filteredCount = preview
     ? selectApprovableRows(preview.rows, reviewFilter, Number.MAX_SAFE_INTEGER).length

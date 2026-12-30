@@ -248,6 +248,11 @@ export function parseSimplifiCsv(csv, options = {}) {
     byte_length: byteLength,
     row_count: rows.length,
     unknown_headers: Object.freeze(unknownHeaders),
+    // Actual header presence, separate from per-row values: a column
+    // whose every value is unrecognized is still a Reviewed column
+    // (ChatGPT Dec 30 P2 -- inferring presence from known values
+    // defaulted unknown rows into the import with no choice shown).
+    has_reviewed_column: fieldIndexes.reviewed !== undefined,
     rows: Object.freeze(rows),
   });
 }

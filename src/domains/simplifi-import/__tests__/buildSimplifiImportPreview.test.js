@@ -64,6 +64,21 @@ describe("buildSimplifiImportPreview", () => {
     expect(result.rows.map((row) => row.reviewed)).toEqual([true, false]);
   });
 
+  it("keeps header presence when every Reviewed value is unrecognized", () => {
+    const result = preview({
+      csv: [
+        "Account,Date,Payee,Amount,Category,Status,Reviewed",
+        "Checking,8/1/2026,Tenant,1500.00,Rent Income,Cleared,later",
+      ].join("\n"),
+    });
+    expect(result.rows.map((row) => row.reviewed)).toEqual([null]);
+    expect(result.reviewed_inbox).toMatchObject({
+      unknown_count: 1,
+      needs_review_count: 0,
+      has_reviewed_column: true,
+    });
+  });
+
   it("reports an unknown inbox when the export has no Reviewed column", () => {
     expect(preview().reviewed_inbox).toMatchObject({
       unknown_count: 2,
