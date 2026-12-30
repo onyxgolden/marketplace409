@@ -139,4 +139,42 @@ describe("UiImprovementManagerPanel", () => {
     expect(mounted.container.textContent).toContain("Deterministic findings (1)");
     expect(mounted.container.textContent).toContain("Subjective suggestions (1) — not defects");
   });
+
+  it("reconciles to another device's later decision on refresh -- no stale overlay masks server truth (fix979)", async () => {
+    // Phone A approves; the background revalidate then returns the
+    // workstation's later rejection with refreshed evidence. The old
+    // statusOverrides overlay kept showing A's approved row forever.
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(response(200, { success: true, findings: [deterministicFinding] }))
+      .mockResolvedValueOnce(response(200, { success: true, finding: { ...deterministicFinding, status: "preview_approved" } }))
+      .mockResolvedValueOnce(response(200, {
+        success: true,
+        findings: [{ ...deterministicFinding, status: "rejected", explanation: "Rejected on the workstation." }],
+      }));
+    vi.stubGlobal("fetch", fetchMock);
+    mounted = mount(<UiImprovementManagerPanel />);
+    await flush();
+
+    const approveButton = [...mounted.container.querySelectorAll("button")].find((b) => b.textContent === "Approve preview");
+    await act(async () => { approveButton.click(); await Promise.resolve(); await Promise.resolve(); });
+    await flush();
+
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(mounted.container.textContent).toContain("Rejected");
+    expect(mounted.container.textContent).not.toContain("Preview approved");
+    const showDetail = [...mounted.container.querySelectorAll("button")].find((b) => b.textContent === "Show detail");
+    act(() => showDetail.click());
+    expect(mounted.container.textContent).toContain("Rejected on the workstation.");
+  });
+
+  it("a malformed legacy row missing evidence arrays renders without crashing Show detail (fix979)", async () => {
+    const malformed = { findingId: "bad_1", status: "new", findingClass: "deterministic" };
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response(200, { success: true, findings: [malformed, null, "junk"] })));
+    mounted = mount(<UiImprovementManagerPanel />);
+    await flush();
+    expect(mounted.container.textContent).toContain("Deterministic findings (1)");
+    const showDetail = [...mounted.container.querySelectorAll("button")].find((b) => b.textContent === "Show detail");
+    act(() => showDetail.click());
+    expect(mounted.container.textContent).toContain("Probable source files");
+  });
 });

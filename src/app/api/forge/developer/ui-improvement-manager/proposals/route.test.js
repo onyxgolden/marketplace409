@@ -29,8 +29,16 @@ function jsonRequest(body) {
 
 describe("GET/POST /api/forge/developer/ui-improvement-manager/proposals (Supabase-backed)", () => {
   const originalVercel = process.env.VERCEL;
-  beforeEach(() => { vi.clearAllMocks(); delete process.env.VERCEL; });
-  afterEach(() => { process.env.VERCEL = originalVercel; });
+  const originalLocalOnly = process.env.UI_IMPROVEMENT_MANAGER_LOCAL_ONLY;
+  beforeEach(() => {
+    vi.clearAllMocks();
+    delete process.env.VERCEL;
+    delete process.env.UI_IMPROVEMENT_MANAGER_LOCAL_ONLY;
+  });
+  afterEach(() => {
+    process.env.VERCEL = originalVercel;
+    process.env.UI_IMPROVEMENT_MANAGER_LOCAL_ONLY = originalLocalOnly;
+  });
 
   it("GET works on Vercel for an authorized programmer -- the phone path", async () => {
     process.env.VERCEL = "1";
@@ -69,20 +77,66 @@ describe("GET/POST /api/forge/developer/ui-improvement-manager/proposals (Supaba
     expect(mocks.readProposals).not.toHaveBeenCalled();
   });
 
-  it("GET falls back to the local manifest off Vercel only when the schema is missing", async () => {
+  it("GET never infers a missing schema from an RPC error off Vercel -- no silent local fallback (fix979)", async () => {
     mocks.loadProgrammerAuthorization.mockResolvedValue(AUTHORIZED);
-    mocks.rpc.mockResolvedValue({ data: null, error: MISSING_SCHEMA });
+    mocks.readProposals.mockReturnValue({ schemaVersion: "1.0", findings: [finding] });
+    for (const error of [
+      MISSING_SCHEMA,
+      { code: "42883", message: "function public.forge_ui_proposals_list() does not exist" },
+      { code: "42P01", message: 'relation "public.forge_ui_improvement_proposals" does not exist' },
+      { code: "XX000", message: "something does not exist" },
+    ]) {
+      mocks.rpc.mockResolvedValue({ data: null, error });
+      const response = await GET();
+      expect(response.status).toBe(500);
+    }
+    expect(mocks.readProposals).not.toHaveBeenCalled();
+  });
+
+  it("GET uses the local manifest only in explicit local-only mode, without calling the RPC", async () => {
+    process.env.UI_IMPROVEMENT_MANAGER_LOCAL_ONLY = "1";
+    mocks.loadProgrammerAuthorization.mockResolvedValue(AUTHORIZED);
     mocks.readProposals.mockReturnValue({ schemaVersion: "1.0", findings: [finding] });
     const response = await GET();
     const body = await response.json();
     expect(response.status).toBe(200);
     expect(body.source).toBe("local");
     expect(body.findings).toEqual([finding]);
+    expect(mocks.rpc).not.toHaveBeenCalled();
   });
 
-  it("GET never falls back locally on a programmer refusal (42501) -- it surfaces as an error", async () => {
+  it("local-only mode is ignored on Vercel -- the RPC path still fails closed there", async () => {
+    process.env.VERCEL = "1";
+    process.env.UI_IMPROVEMENT_MANAGER_LOCAL_ONLY = "1";
     mocks.loadProgrammerAuthorization.mockResolvedValue(AUTHORIZED);
-    mocks.rpc.mockResolvedValue({ data: null, error: { code: "42501", message: "Programmer authorization is required." } });
+    mocks.rpc.mockResolvedValue({ data: null, error: MISSING_SCHEMA });
+    const response = await GET();
+    expect(response.status).toBe(500);
+    expect(mocks.readProposals).not.toHaveBeenCalled();
+  });
+
+  it("GET maps a programmer refusal (42501) to a sanitized 403 and never falls back, whatever the message says (fix979)", async () => {
+    mocks.loadProgrammerAuthorization.mockResolvedValue(AUTHORIZED);
+    mocks.readProposals.mockReturnValue({ schemaVersion: "1.0", findings: [finding] });
+    for (const message of [
+      "Programmer authorization is required.",
+      // The exact mixed code/message shape that used to take the
+      // substring fallback and report local success.
+      "role required by authorization does not exist",
+      "Could not find the function in the schema cache",
+    ]) {
+      mocks.rpc.mockResolvedValue({ data: null, error: { code: "42501", message } });
+      const response = await GET();
+      const body = await response.json();
+      expect(response.status).toBe(403);
+      expect(body.error).toBe("Programmer authorization is required.");
+    }
+    expect(mocks.readProposals).not.toHaveBeenCalled();
+  });
+
+  it("GET fails closed when the RPC returns a non-array payload", async () => {
+    mocks.loadProgrammerAuthorization.mockResolvedValue(AUTHORIZED);
+    mocks.rpc.mockResolvedValue({ data: { findingId: "finding_1" }, error: null });
     const response = await GET();
     expect(response.status).toBe(500);
     expect(mocks.readProposals).not.toHaveBeenCalled();
@@ -137,9 +191,9 @@ describe("GET/POST /api/forge/developer/ui-improvement-manager/proposals (Supaba
     expect(mocks.applyProposalAction).not.toHaveBeenCalled();
   });
 
-  it("POST falls back to the local store off Vercel only when the schema is missing, fixed dir only", async () => {
+  it("POST writes the local store only in explicit local-only mode, fixed dir only, no RPC call", async () => {
+    process.env.UI_IMPROVEMENT_MANAGER_LOCAL_ONLY = "1";
     mocks.loadProgrammerAuthorization.mockResolvedValue(AUTHORIZED);
-    mocks.rpc.mockResolvedValue({ data: null, error: MISSING_SCHEMA });
     mocks.applyProposalAction.mockReturnValue({ ...finding, status: "rejected" });
     const response = await POST(jsonRequest({
       findingId: "finding_1", action: "reject", evidenceDir: "/tmp/attacker-controlled",
@@ -147,9 +201,39 @@ describe("GET/POST /api/forge/developer/ui-improvement-manager/proposals (Supaba
     const body = await response.json();
     expect(response.status).toBe(200);
     expect(body.source).toBe("local");
+    expect(mocks.rpc).not.toHaveBeenCalled();
     const [evidenceDirArg] = mocks.applyProposalAction.mock.calls[0];
     expect(evidenceDirArg).not.toContain("attacker-controlled");
     expect(evidenceDirArg).toContain("ui-improvement-manager");
+  });
+
+  it("POST maps 42501 to a sanitized 403 and never writes locally, whatever the message says (fix979)", async () => {
+    mocks.loadProgrammerAuthorization.mockResolvedValue(AUTHORIZED);
+    for (const message of [
+      "Programmer authorization is required.",
+      "role required by authorization does not exist",
+    ]) {
+      mocks.rpc.mockResolvedValue({ data: null, error: { code: "42501", message } });
+      const response = await POST(jsonRequest({ findingId: "finding_1", action: "reject" }));
+      const body = await response.json();
+      expect(response.status).toBe(403);
+      expect(body.error).toBe("Programmer authorization is required.");
+    }
+    expect(mocks.applyProposalAction).not.toHaveBeenCalled();
+  });
+
+  it("POST never infers a missing schema from an RPC error off Vercel (fix979)", async () => {
+    mocks.loadProgrammerAuthorization.mockResolvedValue(AUTHORIZED);
+    for (const error of [
+      MISSING_SCHEMA,
+      { code: "42883", message: "function does not exist" },
+      { code: "XX000", message: "could not find the function" },
+    ]) {
+      mocks.rpc.mockResolvedValue({ data: null, error });
+      const response = await POST(jsonRequest({ findingId: "finding_1", action: "reject" }));
+      expect(response.status).toBe(500);
+    }
+    expect(mocks.applyProposalAction).not.toHaveBeenCalled();
   });
 
   it("treats findingId as an opaque lookup key, never a filesystem path", async () => {
