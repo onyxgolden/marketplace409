@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { PROPOSAL_ACTIONS, ProposalStoreError, applyProposalAction, findingContentRevision, publishFindingsManifest, readProposals } from "../proposalStore.mjs";
 
@@ -237,7 +237,7 @@ describe("manifest lock coordination (fix981 residual)", () => {
     }));
     writeManifest([...ids.map((findingId) => finding({ findingId })), ...fillers]);
     const storeUrl = pathToFileURL(path.join(
-      path.dirname(new URL(import.meta.url).pathname), "..", "proposalStore.mjs",
+      path.dirname(fileURLToPath(import.meta.url)), "..", "proposalStore.mjs",
     )).href;
     const childScript = path.join(evidenceDir, "apply-child.mjs");
     writeFileSync(childScript, `
