@@ -68,6 +68,28 @@ describe("validateUiFinding", () => {
     expect(() => validateUiFinding(validDeterministicFinding({ status: "in_progress" }))).toThrow(/status/);
   });
 
+  it("rejects whitespace-only strings the JS trim set covers (fix980 SQL parity)", () => {
+    for (const explanation of ["   ", "\t\n", "\u00a0", "\u2000\u2001\u3000", "\ufeff"]) {
+      expect(() => validateUiFinding(validDeterministicFinding({ explanation })))
+        .toThrow(/explanation/);
+    }
+    expect(() => validateUiFinding(validDeterministicFinding({ validationRequirements: ["\t"] })))
+      .toThrow(/validationRequirements/);
+    expect(() => validateUiFinding(validDeterministicFinding({ affectedComponent: "\n" })))
+      .toThrow(/affectedComponent/);
+  });
+
+  it("rejects padded (untrimmed) strings (fix980 SQL parity)", () => {
+    expect(() => validateUiFinding(validDeterministicFinding({ application: " 409 Marketplace FORGE " })))
+      .toThrow(/application/);
+    expect(() => validateUiFinding(validDeterministicFinding({ findingId: " finding_abc123" })))
+      .toThrow(/findingId/);
+    expect(() => validateUiFinding(validDeterministicFinding({ probableSourceFiles: [" src/app/page.js"] })))
+      .toThrow(/probableSourceFiles/);
+    expect(() => validateUiFinding(validDeterministicFinding({ affectedComponent: " button " })))
+      .toThrow(/affectedComponent/);
+  });
+
   it("returns a frozen object", () => {
     const finding = validateUiFinding(validDeterministicFinding());
     expect(() => { finding.severity = "critical"; }).toThrow();

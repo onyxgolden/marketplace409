@@ -11,6 +11,7 @@
 // of those here at all, which is what makes "Approve preview" safe to expose as a button: it changes a
 // label, not a permission.
 
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { validateFindingsManifest, PROPOSAL_STATUS } from "./findingContracts.mjs";
 
@@ -31,6 +32,30 @@ const ACTION_TO_STATUS = Object.freeze({
 });
 export const PROPOSAL_ACTIONS = Object.freeze(Object.keys(ACTION_TO_STATUS));
 
+// Content revision (fix980): hash of the exact reviewed content --
+// the finding minus `status` (the decision itself) and `detectedAt`
+// (re-detection metadata) -- mirroring the Supabase content_revision
+// binding. The panel echoes the revision it rendered; an action
+// carrying any other revision is stale and refuses, so a decision
+// can never land on content the reviewer did not see. Canonical
+// key-sorted JSON keeps the hash stable across key orderings. The
+// token is opaque and mode-local: local-mode revisions need not
+// equal Supabase md5 revisions, only be consistent within the mode.
+function canonicalJson(value) {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (value && typeof value === "object") {
+    return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+export function findingContentRevision(finding) {
+  const { status, detectedAt, contentRevision, ...content } = finding;
+  return createHash("sha256").update(canonicalJson(content)).digest("hex");
+}
+
+export const STALE_REVISION_MESSAGE = "This proposal changed since you loaded it. Refresh and review the current version before deciding.";
+
 function manifestPath(evidenceDir) {
   return `${evidenceDir}/findings-manifest.json`;
 }
@@ -50,14 +75,23 @@ export function readProposals(evidenceDir) {
 // Applies one action to one finding by id and persists the result. Fails closed on an unknown action
 // or an unknown findingId rather than silently no-op-ing -- a caller (the API route) must see an error
 // if the update it asked for didn't actually happen.
-export function applyProposalAction(evidenceDir, findingId, action) {
+export function applyProposalAction(evidenceDir, findingId, action, expectedRevision) {
   if (!ACTION_TO_STATUS[action]) throw new ProposalStoreError("unknown_action", `Unknown review action "${action}" -- must be one of ${PROPOSAL_ACTIONS.join(", ")}`);
   const manifest = readProposals(evidenceDir);
   const index = manifest.findings.findIndex((finding) => finding.findingId === findingId);
   if (index === -1) throw new ProposalStoreError("not_found", `No finding with id "${findingId}" in the current manifest.`);
+  // Revision binding (fix980): the decision must name the exact
+  // content revision the reviewer saw. A missing or mismatched
+  // revision refuses as stale -- never a silent decision on
+  // changed content.
+  if (typeof expectedRevision !== "string"
+      || expectedRevision !== findingContentRevision(manifest.findings[index])) {
+    throw new ProposalStoreError("stale_revision", STALE_REVISION_MESSAGE);
+  }
 
   const updatedFindings = manifest.findings.map((finding, i) => (i === index ? { ...finding, status: ACTION_TO_STATUS[action] } : finding));
   const updatedManifest = validateFindingsManifest({ schemaVersion: manifest.schemaVersion, findings: updatedFindings });
   writeFileSync(manifestPath(evidenceDir), JSON.stringify(updatedManifest, null, 2));
-  return updatedManifest.findings.find((finding) => finding.findingId === findingId);
+  const updated = updatedManifest.findings.find((finding) => finding.findingId === findingId);
+  return { ...updated, contentRevision: findingContentRevision(updated) };
 }

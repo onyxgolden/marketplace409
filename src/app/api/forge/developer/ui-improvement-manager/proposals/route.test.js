@@ -4,12 +4,14 @@ const mocks = vi.hoisted(() => ({
   loadProgrammerAuthorization: vi.fn(),
   readProposals: vi.fn(),
   applyProposalAction: vi.fn(),
+  findingContentRevision: vi.fn(() => "rev-abc"),
   rpc: vi.fn(),
 }));
 vi.mock("@/lib/supabase/loadProgrammerAuthorization", () => ({ loadProgrammerAuthorization: mocks.loadProgrammerAuthorization }));
 vi.mock("@/lib/supabase/server", () => ({ createClient: async () => ({ rpc: mocks.rpc }) }));
 vi.mock("../../../../../../../scripts/ui-improvement-manager/finding-engine/proposalStore.mjs", () => ({
   readProposals: mocks.readProposals, applyProposalAction: mocks.applyProposalAction,
+  findingContentRevision: mocks.findingContentRevision,
   ProposalStoreError: class ProposalStoreError extends Error {
     constructor(reasonCode, detail) { super(detail); this.name = "ProposalStoreError"; this.reasonCode = reasonCode; }
   },
@@ -101,7 +103,7 @@ describe("GET/POST /api/forge/developer/ui-improvement-manager/proposals (Supaba
     const body = await response.json();
     expect(response.status).toBe(200);
     expect(body.source).toBe("local");
-    expect(body.findings).toEqual([finding]);
+    expect(body.findings).toEqual([{ ...finding, contentRevision: "rev-abc" }]);
     expect(mocks.rpc).not.toHaveBeenCalled();
   });
 
@@ -156,38 +158,56 @@ describe("GET/POST /api/forge/developer/ui-improvement-manager/proposals (Supaba
     process.env.VERCEL = "1";
     mocks.loadProgrammerAuthorization.mockResolvedValue(AUTHORIZED);
     mocks.rpc.mockResolvedValue({ data: { ...finding, status: "rejected" }, error: null });
-    const response = await POST(jsonRequest({ findingId: "finding_1", action: "reject" }));
+    const response = await POST(jsonRequest({ findingId: "finding_1", action: "reject", expectedRevision: "rev-abc" }));
     const body = await response.json();
     expect(response.status).toBe(200);
     expect(body.source).toBe("supabase");
     expect(body.finding.status).toBe("rejected");
     expect(mocks.rpc).toHaveBeenCalledWith("forge_ui_proposal_apply_action", {
-      p_finding_id: "finding_1", p_action: "reject",
+      p_finding_id: "finding_1", p_action: "reject", p_expected_revision: "rev-abc",
     });
     expect(mocks.applyProposalAction).not.toHaveBeenCalled();
   });
 
   it("POST refuses an unauthorized caller before any RPC or local write", async () => {
     mocks.loadProgrammerAuthorization.mockResolvedValue({ ok: true, authorized: false, user: null });
-    const response = await POST(jsonRequest({ findingId: "finding_1", action: "reject" }));
+    const response = await POST(jsonRequest({ findingId: "finding_1", action: "reject", expectedRevision: "rev-abc" }));
     expect(response.status).toBe(403);
     expect(mocks.rpc).not.toHaveBeenCalled();
     expect(mocks.applyProposalAction).not.toHaveBeenCalled();
   });
 
-  it("POST requires findingId and action", async () => {
+  it("POST requires findingId, action, and expectedRevision (fix980)", async () => {
     mocks.loadProgrammerAuthorization.mockResolvedValue(AUTHORIZED);
-    const response = await POST(jsonRequest({}));
-    expect(response.status).toBe(400);
+    for (const body of [{}, { findingId: "finding_1", action: "reject" },
+      { findingId: "finding_1", action: "reject", expectedRevision: "" },
+      { findingId: "finding_1", action: "reject", expectedRevision: 42 }]) {
+      const response = await POST(jsonRequest(body));
+      expect(response.status).toBe(400);
+    }
     expect(mocks.rpc).not.toHaveBeenCalled();
+    expect(mocks.applyProposalAction).not.toHaveBeenCalled();
+  });
+
+  it("POST maps a stale-revision refusal (40001) to 409 with the refresh message (fix980)", async () => {
+    mocks.loadProgrammerAuthorization.mockResolvedValue(AUTHORIZED);
+    mocks.rpc.mockResolvedValue({ data: null, error: {
+      code: "40001",
+      message: "This proposal changed since you loaded it. Refresh and review the current version before deciding.",
+    } });
+    const response = await POST(jsonRequest({ findingId: "finding_1", action: "approve_preview", expectedRevision: "rev-stale" }));
+    const body = await response.json();
+    expect(response.status).toBe(409);
+    expect(body.error).toMatch(/changed since you loaded it/);
+    expect(mocks.applyProposalAction).not.toHaveBeenCalled();
   });
 
   it("POST maps the RPC unknown-finding refusal to 404 and unknown action to 400", async () => {
     mocks.loadProgrammerAuthorization.mockResolvedValue(AUTHORIZED);
     mocks.rpc.mockResolvedValue({ data: null, error: { code: "P0002", message: 'No finding with id "nope".' } });
-    expect((await POST(jsonRequest({ findingId: "nope", action: "reject" }))).status).toBe(404);
+    expect((await POST(jsonRequest({ findingId: "nope", action: "reject", expectedRevision: "rev-abc" }))).status).toBe(404);
     mocks.rpc.mockResolvedValue({ data: null, error: { code: "22023", message: 'Unknown review action "new".' } });
-    expect((await POST(jsonRequest({ findingId: "finding_1", action: "new" }))).status).toBe(400);
+    expect((await POST(jsonRequest({ findingId: "finding_1", action: "new", expectedRevision: "rev-abc" }))).status).toBe(400);
     expect(mocks.applyProposalAction).not.toHaveBeenCalled();
   });
 
@@ -196,7 +216,7 @@ describe("GET/POST /api/forge/developer/ui-improvement-manager/proposals (Supaba
     mocks.loadProgrammerAuthorization.mockResolvedValue(AUTHORIZED);
     mocks.applyProposalAction.mockReturnValue({ ...finding, status: "rejected" });
     const response = await POST(jsonRequest({
-      findingId: "finding_1", action: "reject", evidenceDir: "/tmp/attacker-controlled",
+      findingId: "finding_1", action: "reject", expectedRevision: "rev-abc", evidenceDir: "/tmp/attacker-controlled",
     }));
     const body = await response.json();
     expect(response.status).toBe(200);
@@ -214,7 +234,7 @@ describe("GET/POST /api/forge/developer/ui-improvement-manager/proposals (Supaba
       "role required by authorization does not exist",
     ]) {
       mocks.rpc.mockResolvedValue({ data: null, error: { code: "42501", message } });
-      const response = await POST(jsonRequest({ findingId: "finding_1", action: "reject" }));
+      const response = await POST(jsonRequest({ findingId: "finding_1", action: "reject", expectedRevision: "rev-abc" }));
       const body = await response.json();
       expect(response.status).toBe(403);
       expect(body.error).toBe("Programmer authorization is required.");
@@ -230,7 +250,7 @@ describe("GET/POST /api/forge/developer/ui-improvement-manager/proposals (Supaba
       { code: "XX000", message: "could not find the function" },
     ]) {
       mocks.rpc.mockResolvedValue({ data: null, error });
-      const response = await POST(jsonRequest({ findingId: "finding_1", action: "reject" }));
+      const response = await POST(jsonRequest({ findingId: "finding_1", action: "reject", expectedRevision: "rev-abc" }));
       expect(response.status).toBe(500);
     }
     expect(mocks.applyProposalAction).not.toHaveBeenCalled();
@@ -240,7 +260,7 @@ describe("GET/POST /api/forge/developer/ui-improvement-manager/proposals (Supaba
     mocks.loadProgrammerAuthorization.mockResolvedValue(AUTHORIZED);
     mocks.rpc.mockResolvedValue({ data: null, error: { code: "P0002", message: "No finding with that id." } });
     const traversal = "../../../../../../etc/passwd";
-    const response = await POST(jsonRequest({ findingId: traversal, action: "reject" }));
+    const response = await POST(jsonRequest({ findingId: traversal, action: "reject", expectedRevision: "rev-abc" }));
     expect(response.status).toBe(404);
     expect(mocks.rpc.mock.calls[0][1].p_finding_id).toBe(traversal);
   });

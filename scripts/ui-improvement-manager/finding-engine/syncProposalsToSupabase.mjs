@@ -14,9 +14,12 @@
 // Requires NEXT_PUBLIC_SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY in
 // the environment; the key is never read from a file or argument.
 //
-// The RPC preserves each existing row's status, so re-running this
-// after a fresh finding-engine pass refreshes finding payloads without
-// resetting review decisions made in the panel. A finding the server
+// The RPC preserves each existing row's status only when the synced
+// content is identical (same content revision, fix980), so re-running
+// this after a fresh finding-engine pass refreshes finding payloads
+// without resetting review decisions made in the panel -- but a sync
+// that changes a finding's content resets its decision to 'new', so
+// no approval ever carries onto content the reviewer did not see. A finding the server
 // has never seen always starts as 'new' (fix979): a status recorded
 // only in the local manifest is never imported as a review decision
 // -- decisions are made in the panel, by a programmer, or not at all. This CLI never edits
