@@ -127,11 +127,22 @@ describe("app-surface parity (row 180)", () => {
   // inert/comment occurrence of the old href must not substitute.
   it("negative source mutations on both shells fail parity", () => {
     const { workspaceShellSource, forgeRailSource } = shellSources();
+    // CRLF-tolerant: stock Windows checkout (core.autocrlf=true)
+    // smudges these sources to CRLF (Claude review Dec 30).
     const scrollMutant = (src) => src.replace(
-      'data-testid="mobile-nav-scroll"\n                className="min-h-0 flex-1 overflow-y-auto',
-      'data-testid="mobile-nav-scroll"\n                className="min-h-0 flex-1');
+      /data-testid="mobile-nav-scroll"\r?\n(\s*)className="min-h-0 flex-1 overflow-y-auto/,
+      'data-testid="mobile-nav-scroll"\n$1className="min-h-0 flex-1');
     expect(scrollMutant(forgeRailSource)).not.toBe(forgeRailSource);
     expect(scrollMutant(workspaceShellSource)).not.toBe(workspaceShellSource);
+    // CRLF-smudged sources: parity still passes, mutant still bites.
+    const crlf = (src) => src.replace(/\r?\n/g, "\r\n");
+    expect(checkAppSurfaceParity(liveInputs({
+      shell: shellFacts({
+        workspaceShellSource: crlf(workspaceShellSource),
+        forgeRailSource: crlf(forgeRailSource),
+      }),
+    }))).toEqual([]);
+    expect(scrollMutant(crlf(forgeRailSource))).not.toBe(crlf(forgeRailSource));
     let violations = checkAppSurfaceParity(liveInputs({
       shell: shellFacts({ forgeRailSource: scrollMutant(forgeRailSource) }),
     }));
