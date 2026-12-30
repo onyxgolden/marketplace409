@@ -148,7 +148,7 @@ export async function POST(request) {
   } catch (localError) {
     if (localError instanceof ProposalStoreError) {
       const status = localError.reasonCode === "not_found" ? 404
-        : localError.reasonCode === "stale_revision" ? 409
+        : localError.reasonCode === "stale_revision" || localError.reasonCode === "manifest_locked" ? 409
         : 400;
       return NextResponse.json({ error: localError.message }, { status });
     }

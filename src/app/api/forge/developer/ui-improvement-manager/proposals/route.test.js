@@ -18,6 +18,7 @@ vi.mock("../../../../../../../scripts/ui-improvement-manager/finding-engine/prop
 }));
 
 import { GET, POST } from "./route";
+import { ProposalStoreError } from "../../../../../../../scripts/ui-improvement-manager/finding-engine/proposalStore.mjs";
 
 const AUTHORIZED = { ok: true, authorized: true, user: { email: "jasonmorgan99@gmail.com" } };
 const finding = { findingId: "finding_1", status: "new" };
@@ -264,4 +265,15 @@ describe("GET/POST /api/forge/developer/ui-improvement-manager/proposals (Supaba
     expect(response.status).toBe(404);
     expect(mocks.rpc.mock.calls[0][1].p_finding_id).toBe(traversal);
   });
+  it("POST maps a local manifest-lock refusal to 409 so the panel can retry (fix981 residual)", async () => {
+    process.env.UI_IMPROVEMENT_MANAGER_LOCAL_ONLY = "1";
+    mocks.loadProgrammerAuthorization.mockResolvedValue(AUTHORIZED);
+    mocks.applyProposalAction.mockImplementation(() => {
+      throw new ProposalStoreError("manifest_locked", "The findings manifest is locked by another local writer.");
+    });
+    const response = await POST(jsonRequest({ findingId: "finding_1", action: "reject", expectedRevision: "rev-abc" }));
+    expect(response.status).toBe(409);
+    expect(mocks.rpc).not.toHaveBeenCalled();
+  });
+
 });
