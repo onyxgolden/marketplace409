@@ -47,8 +47,14 @@ function fail(reason) {
   throw new MalformedFindingError(reason);
 }
 
+// Exact-trimmed non-empty (fix980): whitespace-only AND padded
+// (" untrimmed ") strings refuse, mirroring the sync RPC's
+// forge_ui_string_is_trimmed_nonempty so the JS contract and the SQL
+// write boundary accept exactly the same strings. String.trim()
+// strips the full JS whitespace set (tab/newline/NBSP/unicode spaces),
+// which Postgres btrim alone does not.
 function isNonEmptyString(value) {
-  return typeof value === "string" && value.trim().length > 0;
+  return typeof value === "string" && value.trim().length > 0 && value === value.trim();
 }
 
 function isStringArray(value) {

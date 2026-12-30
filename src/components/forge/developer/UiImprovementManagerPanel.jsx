@@ -119,7 +119,7 @@ function FindingCard({ finding, onAction, actionPending }) {
             key={action}
             type="button"
             disabled={actionPending}
-            onClick={() => onAction(finding.findingId, action)}
+            onClick={() => onAction(finding.findingId, action, finding.contentRevision)}
             className="min-h-11 rounded-xl border border-slate-300 px-3 py-2 text-xs font-black text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-600 dark:text-slate-300 dark:hover:bg-slate-800"
           >
             {label}
@@ -144,6 +144,12 @@ function sanitizeFinding(finding) {
     : []);
   return {
     ...finding,
+    // Revision binding (fix980): keep only a usable revision token;
+    // a legacy row without one sends null and the server refuses the
+    // decision as stale instead of deciding unseen content.
+    contentRevision: typeof finding.contentRevision === "string" && finding.contentRevision
+      ? finding.contentRevision
+      : null,
     probableSourceFiles: stringList(finding.probableSourceFiles),
     validationRequirements: stringList(finding.validationRequirements),
     prohibitedScope: stringList(finding.prohibitedScope),
@@ -185,16 +191,26 @@ export default function UiImprovementManagerPanel() {
   // list with server truth -- including other devices' changes.
   const visibleFindings = useMemo(() => findings ?? [], [findings]);
 
-  const onAction = useCallback((findingId, action) => {
+  const onAction = useCallback((findingId, action, expectedRevision) => {
     setPendingFindingId(findingId);
+    setActionError("");
     fetch("/api/forge/developer/ui-improvement-manager/proposals", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ findingId, action }),
+      // Bind the decision to the exact content revision rendered
+      // (fix980): if a sync changed the finding after this list
+      // loaded, the server refuses with 409 instead of carrying the
+      // decision onto unseen content.
+      body: JSON.stringify({ findingId, action, expectedRevision }),
     })
       .then((res) => res.json().then((payload) => ({ res, payload })))
       .then(({ res, payload }) => {
-        if (!res.ok) throw new Error(payload.error || "Unable to update this proposal.");
+        if (!res.ok) {
+          // Stale revision: pull server truth so the reviewer sees
+          // the current content before deciding again.
+          if (res.status === 409) void refresh();
+          throw new Error(payload.error || "Unable to update this proposal.");
+        }
         const updated = sanitizeFinding(payload.finding);
         if (!updated || updated.findingId !== findingId) {
           throw new Error("Unable to update this proposal.");

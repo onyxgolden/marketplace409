@@ -2,12 +2,13 @@ import path from "node:path";
 import { NextResponse } from "next/server";
 import { loadProgrammerAuthorization } from "@/lib/supabase/loadProgrammerAuthorization";
 import { createClient } from "@/lib/supabase/server";
-import { applyProposalAction, ProposalStoreError, readProposals } from "../../../../../../../scripts/ui-improvement-manager/finding-engine/proposalStore.mjs";
+import { applyProposalAction, findingContentRevision, ProposalStoreError, readProposals } from "../../../../../../../scripts/ui-improvement-manager/finding-engine/proposalStore.mjs";
 
 // Supabase-backed since Dec 29, 2026 (Jason: "Build Supabase-backed UI
 // panel so it works on my phone"). Findings live in
 // forge_ui_improvement_proposals (migration 20261229235900, hardened
-// by 20261230010000), synced up from the workstation by
+// by 20261230010000 and 20261230020000), synced up from the
+// workstation by
 // syncProposalsToSupabase.mjs; this route reads/writes them through
 // programmer-only RPCs, so the panel works on Vercel (phone) exactly
 // as it does locally.
@@ -23,7 +24,15 @@ import { applyProposalAction, ProposalStoreError, readProposals } from "../../..
 // sets UI_IMPROVEMENT_MANAGER_LOCAL_ONLY=1 off Vercel (a workstation
 // where the migration has not been applied yet), in which case the
 // RPCs are not called at all. Every RPC error otherwise surfaces,
-// sanitized: 42501 -> 403, P0002 -> 404, 22023 -> 400, else 500.
+// sanitized: 42501 -> 403, P0002 -> 404, 22023 -> 400, 40001 -> 409
+// (stale content revision, fix980), else 500.
+//
+// Revision binding (fix980): every finding the panel renders carries
+// a contentRevision hash of the exact reviewed content; a POST must
+// echo it as expectedRevision and the apply RPC (or the local store)
+// refuses a stale one with 409, so a decision can never land on
+// content that changed after the reviewer loaded it. A sync that
+// changes content likewise resets the stored decision to 'new'.
 //
 // Same closed evidence-directory convention the FB-UI-1/FB-UI-2 CLIs
 // write to. Not caller-supplied -- local-only mode only ever
@@ -62,6 +71,7 @@ function rpcErrorResponse(error, fallbackMessage) {
   const status = error?.code === "42501" ? 403
     : error?.code === "P0002" ? 404
     : error?.code === "22023" ? 400
+    : error?.code === "40001" ? 409
     : 500;
   if (status === 500) console.error("UI Improvement Manager proposals RPC error", error);
   const message = status === 403 ? "Programmer authorization is required."
@@ -73,7 +83,10 @@ function rpcErrorResponse(error, fallbackMessage) {
 function localReadResponse() {
   try {
     const manifest = readProposals(EVIDENCE_DIR);
-    return NextResponse.json({ success: true, schemaVersion: manifest.schemaVersion, source: "local", findings: manifest.findings });
+    const findings = manifest.findings.map((finding) => ({
+      ...finding, contentRevision: findingContentRevision(finding),
+    }));
+    return NextResponse.json({ success: true, schemaVersion: manifest.schemaVersion, source: "local", findings });
   } catch (localError) {
     if (localError instanceof ProposalStoreError && localError.reasonCode === "not_found") {
       return NextResponse.json({ success: true, schemaVersion: "1.0", source: "local", findings: [] });
@@ -107,8 +120,9 @@ export async function POST(request) {
   const body = await request.json().catch(() => ({}));
   const findingId = typeof body?.findingId === "string" ? body.findingId : "";
   const action = typeof body?.action === "string" ? body.action : "";
-  if (!findingId || !action) {
-    return NextResponse.json({ error: "findingId and action are required." }, { status: 400 });
+  const expectedRevision = typeof body?.expectedRevision === "string" ? body.expectedRevision : "";
+  if (!findingId || !action || !expectedRevision) {
+    return NextResponse.json({ error: "findingId, action, and expectedRevision are required." }, { status: 400 });
   }
 
   if (!isLocalOnlyMode()) {
@@ -116,6 +130,7 @@ export async function POST(request) {
     const { data, error } = await supabase.rpc("forge_ui_proposal_apply_action", {
       p_finding_id: findingId,
       p_action: action,
+      p_expected_revision: expectedRevision,
     });
     if (error) {
       return rpcErrorResponse(error, "Unable to update this proposal.");
@@ -128,11 +143,14 @@ export async function POST(request) {
   }
 
   try {
-    const updated = applyProposalAction(EVIDENCE_DIR, findingId, action);
+    const updated = applyProposalAction(EVIDENCE_DIR, findingId, action, expectedRevision);
     return NextResponse.json({ success: true, source: "local", finding: updated });
   } catch (localError) {
     if (localError instanceof ProposalStoreError) {
-      return NextResponse.json({ error: localError.message }, { status: localError.reasonCode === "not_found" ? 404 : 400 });
+      const status = localError.reasonCode === "not_found" ? 404
+        : localError.reasonCode === "stale_revision" ? 409
+        : 400;
+      return NextResponse.json({ error: localError.message }, { status });
     }
     console.error("UI Improvement Manager proposal action error", localError);
     return NextResponse.json({ error: localError instanceof Error ? localError.message : "Unable to update this proposal." }, { status: 500 });

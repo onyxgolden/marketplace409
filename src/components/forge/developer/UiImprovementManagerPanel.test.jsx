@@ -35,6 +35,7 @@ const deterministicFinding = {
   proposedImprovement: "Increase padding to reach the minimum target size.",
   validationRequirements: ["Re-measure after the fix."], prohibitedScope: ["Must not change financial calculations."],
   rollbackDescription: "Revert the padding change.", status: "new", detectedAt: "2026-09-01T00:00:00.000Z",
+  contentRevision: "rev-abc123",
 };
 
 describe("UiImprovementManagerPanel", () => {
@@ -117,7 +118,7 @@ describe("UiImprovementManagerPanel", () => {
 
     const [, [url, options]] = fetchMock.mock.calls;
     expect(url).toBe("/api/forge/developer/ui-improvement-manager/proposals");
-    expect(JSON.parse(options.body)).toEqual({ findingId: "finding_abc", action: "approve_preview" });
+    expect(JSON.parse(options.body)).toEqual({ findingId: "finding_abc", action: "approve_preview", expectedRevision: "rev-abc123" });
     expect(mounted.container.textContent).toContain("Preview approved");
   });
 
@@ -165,6 +166,31 @@ describe("UiImprovementManagerPanel", () => {
     const showDetail = [...mounted.container.querySelectorAll("button")].find((b) => b.textContent === "Show detail");
     act(() => showDetail.click());
     expect(mounted.container.textContent).toContain("Rejected on the workstation.");
+  });
+
+  it("a stale-revision 409 shows the refresh message and reloads server truth (fix980)", async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(response(200, { success: true, findings: [deterministicFinding] }))
+      .mockResolvedValueOnce(response(409, {
+        error: "This proposal changed since you loaded it. Refresh and review the current version before deciding.",
+      }))
+      .mockResolvedValueOnce(response(200, {
+        success: true,
+        findings: [{ ...deterministicFinding, explanation: "Updated content.", contentRevision: "rev-def456" }],
+      }));
+    vi.stubGlobal("fetch", fetchMock);
+    mounted = mount(<UiImprovementManagerPanel />);
+    await flush();
+
+    const approveButton = [...mounted.container.querySelectorAll("button")].find((b) => b.textContent === "Approve preview");
+    await act(async () => { approveButton.click(); await Promise.resolve(); await Promise.resolve(); });
+    await flush();
+
+    expect(mounted.container.textContent).toContain("changed since you loaded it");
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    const showDetail = [...mounted.container.querySelectorAll("button")].find((b) => b.textContent === "Show detail");
+    act(() => showDetail.click());
+    expect(mounted.container.textContent).toContain("Updated content.");
   });
 
   it("a malformed legacy row missing evidence arrays renders without crashing Show detail (fix979)", async () => {
