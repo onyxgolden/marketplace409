@@ -6,17 +6,28 @@ import { applyProposalAction, ProposalStoreError, readProposals } from "../../..
 
 // Supabase-backed since Dec 29, 2026 (Jason: "Build Supabase-backed UI
 // panel so it works on my phone"). Findings live in
-// forge_ui_improvement_proposals (migration 20261229235900), synced up
-// from the workstation by syncProposalsToSupabase.mjs; this route
-// reads/writes them through programmer-only RPCs, so the panel works
-// on Vercel (phone) exactly as it does locally. The local JSON store
-// remains only as an off-Vercel fallback for a workstation where the
-// migration has not been applied yet -- on Vercel there is no local
-// manifest to fall back to, and a missing schema fails closed.
+// forge_ui_improvement_proposals (migration 20261229235900, hardened
+// by 20261230010000), synced up from the workstation by
+// syncProposalsToSupabase.mjs; this route reads/writes them through
+// programmer-only RPCs, so the panel works on Vercel (phone) exactly
+// as it does locally.
+//
+// Local store: EXPLICIT local-only mode only (fix979, ChatGPT P2).
+// The old code inferred a missing schema from RPC error codes OR a
+// /does not exist/ message substring, so an authorization denial
+// (42501) whose message happened to contain that phrase -- or any
+// ambiguous schema-cache / missing-dependency error -- silently fell
+// back to the workstation manifest and reported success for a write
+// the phone would never see. There is no error inference anymore:
+// the local JSON store is used only when the operator deliberately
+// sets UI_IMPROVEMENT_MANAGER_LOCAL_ONLY=1 off Vercel (a workstation
+// where the migration has not been applied yet), in which case the
+// RPCs are not called at all. Every RPC error otherwise surfaces,
+// sanitized: 42501 -> 403, P0002 -> 404, 22023 -> 400, else 500.
 //
 // Same closed evidence-directory convention the FB-UI-1/FB-UI-2 CLIs
-// write to. Not caller-supplied -- the fallback only ever reads/writes
-// this one fixed local path.
+// write to. Not caller-supplied -- local-only mode only ever
+// reads/writes this one fixed local path.
 const EVIDENCE_DIR = path.join(process.cwd(), "ui-improvement-manager", "evidence", "latest");
 
 // Programmer gate, unchanged: active forge_programmer_grants row for
@@ -36,32 +47,30 @@ async function requireProgrammerAuthorization() {
   return null;
 }
 
-// PostgREST reports a not-yet-applied migration as a missing function
-// (PGRST202 / 42883) or missing table (42P01). Only that shape may
-// fall back to the local store, and only off Vercel; every other RPC
-// error (including the RPC's own 42501 programmer refusal) surfaces.
-function isMissingSchemaError(error) {
-  return ["PGRST202", "42883", "42P01"].includes(error?.code)
-    || /could not find the function|does not exist/i.test(error?.message || "");
+function isLocalOnlyMode() {
+  return process.env.VERCEL !== "1"
+    && process.env.UI_IMPROVEMENT_MANAGER_LOCAL_ONLY === "1";
 }
 
-function canUseLocalFallback(error) {
-  return process.env.VERCEL !== "1" && isMissingSchemaError(error);
+// Map an RPC refusal to a sanitized HTTP error. The RPC's own
+// programmer refusal (42501) is a 403 consistent with the route
+// gate -- never a fallback trigger, whatever its message contains.
+// Unknown-finding (P0002) and unknown-action (22023) messages are
+// caller-facing and safe to pass through; everything else is a
+// generic 500 with the detail only in the server log.
+function rpcErrorResponse(error, fallbackMessage) {
+  const status = error?.code === "42501" ? 403
+    : error?.code === "P0002" ? 404
+    : error?.code === "22023" ? 400
+    : 500;
+  if (status === 500) console.error("UI Improvement Manager proposals RPC error", error);
+  const message = status === 403 ? "Programmer authorization is required."
+    : status === 500 ? fallbackMessage
+    : error.message;
+  return NextResponse.json({ error: message }, { status });
 }
 
-export async function GET() {
-  const denied = await requireProgrammerAuthorization();
-  if (denied) return denied;
-
-  const supabase = await createClient();
-  const { data, error } = await supabase.rpc("forge_ui_proposals_list");
-  if (!error) {
-    return NextResponse.json({ success: true, schemaVersion: "1.0", source: "supabase", findings: data ?? [] });
-  }
-  if (!canUseLocalFallback(error)) {
-    console.error("UI Improvement Manager proposals read error", error);
-    return NextResponse.json({ error: "Unable to read UI improvement proposals." }, { status: 500 });
-  }
+function localReadResponse() {
   try {
     const manifest = readProposals(EVIDENCE_DIR);
     return NextResponse.json({ success: true, schemaVersion: manifest.schemaVersion, source: "local", findings: manifest.findings });
@@ -72,6 +81,23 @@ export async function GET() {
     console.error("UI Improvement Manager proposals read error", localError);
     return NextResponse.json({ error: localError instanceof Error ? localError.message : "Unable to read UI improvement proposals." }, { status: 500 });
   }
+}
+
+export async function GET() {
+  const denied = await requireProgrammerAuthorization();
+  if (denied) return denied;
+  if (isLocalOnlyMode()) return localReadResponse();
+
+  const supabase = await createClient();
+  const { data, error } = await supabase.rpc("forge_ui_proposals_list");
+  if (error) {
+    return rpcErrorResponse(error, "Unable to read UI improvement proposals.");
+  }
+  if (!Array.isArray(data)) {
+    console.error("UI Improvement Manager proposals read error: RPC returned a non-array payload");
+    return NextResponse.json({ error: "Unable to read UI improvement proposals." }, { status: 500 });
+  }
+  return NextResponse.json({ success: true, schemaVersion: "1.0", source: "supabase", findings: data });
 }
 
 export async function POST(request) {
@@ -85,24 +111,22 @@ export async function POST(request) {
     return NextResponse.json({ error: "findingId and action are required." }, { status: 400 });
   }
 
-  const supabase = await createClient();
-  const { data, error } = await supabase.rpc("forge_ui_proposal_apply_action", {
-    p_finding_id: findingId,
-    p_action: action,
-  });
-  if (!error) {
+  if (!isLocalOnlyMode()) {
+    const supabase = await createClient();
+    const { data, error } = await supabase.rpc("forge_ui_proposal_apply_action", {
+      p_finding_id: findingId,
+      p_action: action,
+    });
+    if (error) {
+      return rpcErrorResponse(error, "Unable to update this proposal.");
+    }
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+      console.error("UI Improvement Manager proposal action error: RPC returned a non-object payload");
+      return NextResponse.json({ error: "Unable to update this proposal." }, { status: 500 });
+    }
     return NextResponse.json({ success: true, source: "supabase", finding: data });
   }
-  if (!canUseLocalFallback(error)) {
-    // P0002 = the RPC's unknown-finding refusal; 22023 = unknown
-    // action. Both are caller errors, never a silent no-op.
-    const status = error.code === "P0002" ? 404 : error.code === "22023" ? 400 : 500;
-    if (status === 500) console.error("UI Improvement Manager proposal action error", error);
-    return NextResponse.json(
-      { error: status === 500 ? "Unable to update this proposal." : error.message },
-      { status },
-    );
-  }
+
   try {
     const updated = applyProposalAction(EVIDENCE_DIR, findingId, action);
     return NextResponse.json({ success: true, source: "local", finding: updated });

@@ -46,11 +46,15 @@ function Detail({ label, children }) {
 }
 
 function DetailList({ label, items }) {
+  // Defensive: a malformed/legacy row must never crash the panel on
+  // items.map (fix979 -- the sync RPC now enforces the contract, but
+  // the render path does not trust the payload blindly either).
+  const safeItems = Array.isArray(items) ? items.filter((item) => typeof item === "string") : [];
   return (
     <div className="mt-3">
       <div className="text-xs font-black uppercase tracking-wide text-slate-500">{label}</div>
       <ul className="mt-1 list-disc space-y-1 pl-5 text-sm text-slate-700 dark:text-slate-300">
-        {items.map((item) => <li key={item}>{item}</li>)}
+        {safeItems.map((item) => <li key={item}>{item}</li>)}
       </ul>
     </div>
   );
@@ -126,18 +130,41 @@ function FindingCard({ finding, onAction, actionPending }) {
   );
 }
 
+// Defensive payload validation (fix979): only renderable findings
+// reach the cards. A row missing its evidence arrays (the shape the
+// old sync RPC used to accept) is normalized to empty lists instead
+// of crashing Show detail; a row without a usable id/class is
+// dropped rather than rendered as a broken card.
+function sanitizeFinding(finding) {
+  if (!finding || typeof finding !== "object" || Array.isArray(finding)) return null;
+  if (typeof finding.findingId !== "string" || !finding.findingId) return null;
+  if (finding.findingClass !== "deterministic" && finding.findingClass !== "subjective") return null;
+  const stringList = (value) => (Array.isArray(value)
+    ? value.filter((item) => typeof item === "string")
+    : []);
+  return {
+    ...finding,
+    probableSourceFiles: stringList(finding.probableSourceFiles),
+    validationRequirements: stringList(finding.validationRequirements),
+    prohibitedScope: stringList(finding.prohibitedScope),
+  };
+}
+
 async function fetchProposals() {
   const res = await fetch("/api/forge/developer/ui-improvement-manager/proposals");
   const payload = await res.json();
   if (!res.ok) throw new Error(payload.error || "Unable to load UI improvement proposals.");
-  return payload.findings ?? [];
+  if (!Array.isArray(payload.findings)) {
+    throw new Error("Unable to load UI improvement proposals.");
+  }
+  return payload.findings.map(sanitizeFinding).filter(Boolean);
 }
 
 export default function UiImprovementManagerPanel() {
   // Proposal list: stale-while-revalidate. The last saved list stays on
   // screen while a background revalidate is in flight; the review/reject
   // actions below still apply their server responses as local updates.
-  const { data, error, isLoading, isRefreshing, refresh } = useStaleWhileRevalidate(
+  const { data, error, isLoading, isRefreshing, refresh, mutate } = useStaleWhileRevalidate(
     "ui-improvement:proposals",
     fetchProposals,
     { ttlMs: 60_000 },
@@ -147,14 +174,16 @@ export default function UiImprovementManagerPanel() {
   // Transient action failures (review/reject/etc.) -- separate from the list's
   // own load error, which the shared ForgeErrorState below renders.
   const [actionError, setActionError] = useState("");
-  // Server-confirmed status changes apply as a local overlay immediately (the
-  // same instant update the pre-SWR code did); the background revalidate below
-  // then converges the cached list with the server truth.
-  const [statusOverrides, setStatusOverrides] = useState({});
-  const visibleFindings = useMemo(
-    () => (findings ?? []).map((finding) => statusOverrides[finding.findingId] ?? finding),
-    [findings, statusOverrides],
-  );
+  // No per-row overlay (fix979, ChatGPT P2): the old statusOverrides
+  // map preferred this device's last action response over every
+  // later fetch indefinitely, so after another device changed a
+  // finding, a confirmed refresh still showed this device's stale
+  // status/payload. The server-confirmed row now patches the shared
+  // SWR cache directly (mutate): instant update, the patch's version
+  // bump orphans any older in-flight fetch so it cannot undo the
+  // confirmed action, and the revalidate below replaces the whole
+  // list with server truth -- including other devices' changes.
+  const visibleFindings = useMemo(() => findings ?? [], [findings]);
 
   const onAction = useCallback((findingId, action) => {
     setPendingFindingId(findingId);
@@ -166,14 +195,24 @@ export default function UiImprovementManagerPanel() {
       .then((res) => res.json().then((payload) => ({ res, payload })))
       .then(({ res, payload }) => {
         if (!res.ok) throw new Error(payload.error || "Unable to update this proposal.");
-        // Apply the server's updated finding immediately, then revalidate in
-        // the background so the stale list stays visible while it fetches.
-        setStatusOverrides((current) => ({ ...current, [findingId]: payload.finding }));
+        const updated = sanitizeFinding(payload.finding);
+        if (!updated || updated.findingId !== findingId) {
+          throw new Error("Unable to update this proposal.");
+        }
+        // Patch the shared cache row with the server-confirmed
+        // finding, then revalidate so the list converges to server
+        // truth (another device's later change wins on refresh --
+        // there is no overlay left to mask it). If the row is not in
+        // this cache, mutate declines and the refresh alone reconciles.
+        mutate((current) => (Array.isArray(current)
+          && current.some((finding) => finding.findingId === findingId)
+          ? current.map((finding) => (finding.findingId === findingId ? updated : finding))
+          : undefined));
         return refresh();
       })
       .catch((actionError) => setActionError(actionError.message))
       .finally(() => setPendingFindingId(null));
-  }, [refresh]);
+  }, [refresh, mutate]);
 
   const deterministic = visibleFindings.filter((finding) => finding.findingClass === "deterministic");
   const subjective = visibleFindings.filter((finding) => finding.findingClass === "subjective");

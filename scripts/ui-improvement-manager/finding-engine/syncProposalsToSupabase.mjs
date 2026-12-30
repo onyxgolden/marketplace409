@@ -16,7 +16,10 @@
 //
 // The RPC preserves each existing row's status, so re-running this
 // after a fresh finding-engine pass refreshes finding payloads without
-// resetting review decisions made in the panel. This CLI never edits
+// resetting review decisions made in the panel. A finding the server
+// has never seen always starts as 'new' (fix979): a status recorded
+// only in the local manifest is never imported as a review decision
+// -- decisions are made in the panel, by a programmer, or not at all. This CLI never edits
 // an application file, never touches Git, and cannot commit, push,
 // open a PR, merge, deploy, or migrate.
 
