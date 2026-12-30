@@ -33,10 +33,10 @@ function shellFacts() {
       ? "/?chooseWorkspace=1" : null,
     railAllAppsCount: (railSource.match(/href="\/\?chooseWorkspace=1"/g) || []).length,
     // #915: always-visible phone Apps button in the header.
-    phoneAllAppsVisible: source.includes('aria-label="Open workspace navigation"'),
+    // Tied to the actual button: label + onClick toggle in one element.
+    phoneAllAppsVisible: /aria-label="Open workspace navigation"[\s\S]{0,200}onClick=\{\(\) => setMobileOpen/.test(source),
     // #922: drawer nav scrolls instead of dead-ending.
-    drawerScrollable: source.includes('data-testid="mobile-nav-scroll"')
-      && source.includes("overflow-y-auto"),
+    drawerScrollable: /data-testid="mobile-nav-scroll"\s+className="[^"]*overflow-y-auto/.test(source),
   };
 }
 
