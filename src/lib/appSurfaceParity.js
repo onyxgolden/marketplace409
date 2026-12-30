@@ -6,6 +6,106 @@
 // Honest gate semantics: undeclared gate = violation (unproved);
 // this checker never lifts a gate and never requires a
 // programmer-only app to render for everybody.
+
+// --- Shell evidence extraction (row 180 third round, Dec 30) ---
+// Facts are extracted per shell from that shell's ACTUAL controls:
+// desktop aside, phone header, and mobile drawer are sliced as
+// separate regions and each must carry its own <Link> element with
+// the All-apps href. A bare href string anywhere (comment, inert
+// literal, the other shell) is not evidence. Comments are stripped
+// before extraction. Structural claim only.
+const ALL_APPS_HREF = "/?chooseWorkspace=1";
+
+function stripComments(source) {
+  return source
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/^\s*\/\/.*$/gm, "");
+}
+
+// Opening tags for `name`, scanned brace/quote-aware so arrow
+// functions in onClick props (which contain ">") do not end a tag.
+function openingTags(source, name) {
+  const tags = [];
+  const needle = `<${name}`;
+  let at = source.indexOf(needle);
+  while (at !== -1) {
+    const after = source[at + needle.length];
+    if (after && /[\s/>]/.test(after)) {
+      let depth = 0;
+      let quote = null;
+      let i = at + needle.length;
+      for (; i < source.length; i += 1) {
+        const ch = source[i];
+        if (quote) {
+          if (ch === quote) quote = null;
+        } else if (ch === '"' || ch === "'" || ch === "`") {
+          quote = ch;
+        } else if (ch === "{") {
+          depth += 1;
+        } else if (ch === "}") {
+          depth -= 1;
+        } else if (ch === ">" && depth === 0) {
+          break;
+        }
+      }
+      tags.push(source.slice(at, i + 1));
+    }
+    at = source.indexOf(needle, at + needle.length);
+  }
+  return tags;
+}
+
+function region(source, startMarker, endMarker) {
+  const start = source.indexOf(startMarker);
+  if (start === -1) return "";
+  if (!endMarker) return source.slice(start);
+  const end = source.indexOf(endMarker, start);
+  return end === -1 ? source.slice(start) : source.slice(start, end);
+}
+
+function hasAllAppsLink(regionSource) {
+  return openingTags(regionSource, "Link").some(
+    (tag) => tag.includes(`href="${ALL_APPS_HREF}"`));
+}
+
+function drawerScrollable(regionSource) {
+  return openingTags(regionSource, "div").some(
+    (tag) => tag.includes('data-testid="mobile-nav-scroll"')
+      && /className="[^"]*\boverflow-y-auto\b/.test(tag));
+}
+
+function phoneToggle(regionSource, label) {
+  return openingTags(regionSource, "button").some(
+    (tag) => tag.includes(`aria-label="${label}"`)
+      && /onClick=\{\(\)\s*=>\s*setMobileOpen/.test(tag));
+}
+
+export function extractShellFacts({ workspaceShellSource, forgeRailSource }) {
+  const workspace = stripComments(workspaceShellSource || "");
+  const rail = stripComments(forgeRailSource || "");
+  const wsDesktop = region(workspace, "data-workspace-app-switcher", "</aside>");
+  const wsHeader = region(workspace, "<header", "</header>");
+  const wsDrawer = region(workspace, 'aria-label="Workspace navigation"');
+  const railDesktop = region(rail, "data-forge-application-rail", "</aside>");
+  const railHeader = region(rail, "<header", "</header>");
+  const railDrawer = region(rail, 'aria-label="Forge navigation"');
+  return {
+    workspace: {
+      desktopAllApps: hasAllAppsLink(wsDesktop),
+      drawerAllApps: hasAllAppsLink(wsDrawer),
+      phoneToggleVisible: phoneToggle(wsHeader, "Open workspace navigation"),
+      drawerScrollable: drawerScrollable(wsDrawer),
+    },
+    forgeRail: {
+      desktopAllApps: hasAllAppsLink(railDesktop),
+      phoneHeaderAllApps: hasAllAppsLink(railHeader),
+      drawerAllApps: hasAllAppsLink(railDrawer),
+      phoneToggleVisible: phoneToggle(railHeader, "Open Forge navigation"),
+      drawerScrollable: drawerScrollable(railDrawer),
+    },
+  };
+}
+
 export function checkAppSurfaceParity({
   declarations, internalRoutes, routeHrefs, chooserHrefs, railHrefs, shell, chooserEntries,
 }) {
@@ -91,23 +191,31 @@ export function checkAppSurfaceParity({
     }
   }
 
-  // Shell facts: visible All-apps return, phone path not buried
-  // (#915 shape), drawer scrollable (#922 shape).
-  if (!shell || shell.allAppsHref !== "/?chooseWorkspace=1") {
-    violations.push("shell: All-apps back link missing or wrong href");
-  }
-  // Forge rail carries its own three All-apps links (desktop rail,
-  // phone header, mobile drawer); removing them must fail parity
-  // even though workspace-shell still has its link (ChatGPT Dec 30).
-  if (!shell || !(shell.railAllAppsCount >= 3)) {
-    violations.push(
-      `shell: Forge rail All-apps links missing (found ${shell?.railAllAppsCount ?? 0}, need 3: desktop/phone-header/drawer)`);
-  }
-  if (!shell || shell.phoneAllAppsVisible !== true) {
-    violations.push("shell: phone All-apps button buried/not always visible (#915)");
-  }
-  if (!shell || shell.drawerScrollable !== true) {
-    violations.push("shell: navigation drawer not scrollable (#922 dead-end)");
+  // Shell facts: each shell independently -- desktop/phone-header/
+  // drawer All-apps return bound to that control, phone toggle not
+  // buried (#915 shape), drawer scrollable (#922 shape). Evidence
+  // from one shell never substitutes for the other.
+  const shellChecks = [
+    ["workspace shell", shell?.workspace, [
+      ["desktopAllApps", "desktop All-apps link missing"],
+      ["drawerAllApps", "drawer All-apps link missing"],
+      ["phoneToggleVisible", "phone All-apps button buried/not always visible (#915)"],
+      ["drawerScrollable", "navigation drawer not scrollable (#922 dead-end)"],
+    ]],
+    ["Forge rail", shell?.forgeRail, [
+      ["desktopAllApps", "desktop All-apps link missing"],
+      ["phoneHeaderAllApps", "phone-header All-apps link missing"],
+      ["drawerAllApps", "drawer All-apps link missing"],
+      ["phoneToggleVisible", "phone All-apps button buried/not always visible (#915)"],
+      ["drawerScrollable", "navigation drawer not scrollable (#922 dead-end)"],
+    ]],
+  ];
+  for (const [label, facts, checks] of shellChecks) {
+    for (const [key, message] of checks) {
+      if (!facts || facts[key] !== true) {
+        violations.push(`shell: ${label} ${message}`);
+      }
+    }
   }
   return violations;
 }
