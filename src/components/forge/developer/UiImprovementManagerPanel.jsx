@@ -89,7 +89,7 @@ function FindingCard({ finding, onAction, actionPending }) {
         <button
           type="button"
           onClick={() => setExpanded((value) => !value)}
-          className="shrink-0 rounded-xl border border-slate-300 px-3 py-2 text-xs font-black text-slate-700 hover:bg-slate-50 dark:border-slate-600 dark:text-slate-300 dark:hover:bg-slate-800"
+          className="min-h-11 shrink-0 rounded-xl border border-slate-300 px-3 py-2 text-xs font-black text-slate-700 hover:bg-slate-50 dark:border-slate-600 dark:text-slate-300 dark:hover:bg-slate-800"
         >
           {expanded ? "Hide detail" : "Show detail"}
         </button>
@@ -116,7 +116,7 @@ function FindingCard({ finding, onAction, actionPending }) {
             type="button"
             disabled={actionPending}
             onClick={() => onAction(finding.findingId, action)}
-            className="rounded-xl border border-slate-300 px-3 py-2 text-xs font-black text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-600 dark:text-slate-300 dark:hover:bg-slate-800"
+            className="min-h-11 rounded-xl border border-slate-300 px-3 py-2 text-xs font-black text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-600 dark:text-slate-300 dark:hover:bg-slate-800"
           >
             {label}
           </button>
@@ -179,7 +179,7 @@ export default function UiImprovementManagerPanel() {
   const subjective = visibleFindings.filter((finding) => finding.findingClass === "subjective");
 
   return (
-    <main className="mx-auto max-w-5xl p-8">
+    <main className="mx-auto max-w-5xl p-4 sm:p-8">
       <div className="text-xs font-black uppercase tracking-[0.18em] text-amber-700">Private Programmer Tools</div>
       <h1 className="mt-2 text-2xl font-black">UI Improvement Manager — proposals</h1>
       <p className="mt-2 max-w-3xl text-sm font-semibold leading-6 text-slate-600 dark:text-slate-400">
@@ -212,7 +212,7 @@ export default function UiImprovementManagerPanel() {
         <div className="mt-6">
           <ForgeEmptyState
             headline="No findings yet."
-            guidance="Run the FB-UI-1 screenshot-evidence CLI, then the FB-UI-2 finding-engine CLI, against ui-improvement-manager/evidence/latest to populate this list."
+            guidance="Run the FB-UI-1 screenshot-evidence CLI, then the FB-UI-2 finding-engine CLI, then syncProposalsToSupabase.mjs against ui-improvement-manager/evidence/latest to populate this list."
           />
         </div>
       ) : null}
