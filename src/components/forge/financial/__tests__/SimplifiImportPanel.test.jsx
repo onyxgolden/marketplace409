@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 
-import SimplifiImportPanel, { approvableRowCount } from "../SimplifiImportPanel.jsx";
+import SimplifiImportPanel, { approvableRowCount, importButtonLabel } from "../SimplifiImportPanel.jsx";
 
 describe("SimplifiImportPanel", () => {
   it("presents a preview-first, bounded approval workflow", () => {
@@ -41,5 +41,17 @@ describe("approvableRowCount", () => {
       { classification: "already_imported", approvable: false },
     ];
     expect(approvableRowCount(rows)).toBe(1);
+  });
+});
+
+describe("importButtonLabel", () => {
+  it("only claims reviewed rows under the reviewed-only filter", () => {
+    expect(importButtonLabel("reviewed", 12)).toBe("Import next 12 reviewed rows");
+    expect(importButtonLabel("needs_review", 12)).toBe("Import next 12 rows needing review");
+    expect(importButtonLabel("all", 12)).toBe("Import next 12 rows");
+  });
+
+  it("caps the label at the 500-row batch limit", () => {
+    expect(importButtonLabel("reviewed", 11169)).toBe("Import next 500 reviewed rows");
   });
 });

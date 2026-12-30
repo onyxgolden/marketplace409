@@ -14,6 +14,7 @@ const HEADER_ALIASES = Object.freeze({
   check_number: ["check number", "check #", "check no"],
   status: ["status", "cleared", "state"],
   split_identity: ["split", "split id", "split identifier", "split number"],
+  reviewed: ["reviewed", "is reviewed"],
 });
 
 const REQUIRED_FIELDS = Object.freeze([
@@ -139,6 +140,23 @@ function bounded(value, maximum, label, rowNumber) {
   return result;
 }
 
+// Simplifi's Reviewed column: true = marked reviewed, false = in the export
+// but not marked reviewed (blank included), null = cannot tell (no column, or
+// a value we do not recognize -- never guessed as reviewed). Review state is
+// workflow metadata only: it is deliberately excluded from fingerprint and
+// evidence identity, so marking a row reviewed in Simplifi can never make an
+// already-imported transaction look new.
+const REVIEWED_TRUE = new Set(["yes", "y", "true", "1", "reviewed", "✓", "✔"]);
+const REVIEWED_FALSE = new Set(["no", "n", "false", "0", "unreviewed", "not reviewed", ""]);
+
+function parseReviewed(value, hasColumn) {
+  if (!hasColumn) return null;
+  const normalized = String(value ?? "").trim().toLowerCase();
+  if (REVIEWED_TRUE.has(normalized)) return true;
+  if (REVIEWED_FALSE.has(normalized)) return false;
+  return null;
+}
+
 function normalizeTags(value) {
   return Object.freeze(
     String(value ?? "")
@@ -219,6 +237,7 @@ export function parseSimplifiCsv(csv, options = {}) {
       notes: bounded(at(row, "notes"), 2_000, "notes", rowNumber),
       check_number: bounded(at(row, "check_number"), 100, "check number", rowNumber),
       status,
+      reviewed: parseReviewed(at(row, "reviewed"), fieldIndexes.reviewed !== undefined),
       split_identity: bounded(at(row, "split_identity"), 100, "split identity", rowNumber),
     });
   });
