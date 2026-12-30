@@ -14,7 +14,12 @@ export const REVIEW_FILTERS = Object.freeze([
   Object.freeze({ id: "all", label: "All rows" }),
 ]);
 
-export function summarizeReviewedInbox(rows) {
+// `options.hasReviewedColumn` is the actual header-presence bit from the
+// parser. It must travel separately: when every Reviewed value is
+// unrecognized, all rows are unknown and presence cannot be inferred
+// from known true/false rows (ChatGPT Dec 30 P2). Without the bit we
+// fall back to inference for legacy callers only.
+export function summarizeReviewedInbox(rows, options = {}) {
   const list = rows ?? [];
   const inbox = {
     row_count: list.length,
@@ -38,8 +43,9 @@ export function summarizeReviewedInbox(rows) {
       if (row?.approvable) inbox.approvable_unknown_count += 1;
     }
   }
-  inbox.has_reviewed_column =
-    inbox.reviewed_count + inbox.needs_review_count > 0;
+  inbox.has_reviewed_column = typeof options?.hasReviewedColumn === "boolean"
+    ? options.hasReviewedColumn
+    : inbox.reviewed_count + inbox.needs_review_count > 0;
   return Object.freeze(inbox);
 }
 
@@ -63,11 +69,48 @@ export function selectApprovableRows(rows, filter, limit = 500) {
 
 export function describeReviewedInbox(inbox) {
   if (!inbox?.has_reviewed_column) {
-    return "This export has no Reviewed column, so FORGE can't tell which transactions you already reviewed in Simplifi.";
+    const unknown = inbox?.unknown_count ?? 0;
+    const base = "This export has no Reviewed column, so FORGE can't tell which transactions you already reviewed in Simplifi.";
+    return unknown > 0
+      ? `${base} Review state is unknown for all ${unknown.toLocaleString()} transaction${unknown === 1 ? "" : "s"}; importing takes all rows.`
+      : base;
   }
-  if (inbox.needs_review_count === 0) {
+  const unknown = inbox.unknown_count ?? 0;
+  // Clear only when every row is actually marked reviewed -- unknown
+  // rows beside reviewed ones must never read as "nothing waiting".
+  if (inbox.needs_review_count === 0 && unknown === 0) {
+    if (inbox.row_count === 0) return "This export has a Reviewed column but no transactions.";
     return `Review inbox clear: all ${inbox.row_count.toLocaleString()} transactions are marked reviewed — nothing is waiting on review.`;
   }
+  const parts = [];
+  if (inbox.needs_review_count > 0) {
+    parts.push(`${inbox.needs_review_count.toLocaleString()} of ${inbox.row_count.toLocaleString()} transactions still need review in Simplifi`);
+  }
+  if (unknown > 0) {
+    parts.push(`${unknown.toLocaleString()} transaction${unknown === 1 ? " has" : "s have"} an unknown Reviewed value FORGE can't read`);
+  }
   const reviewedVerb = inbox.reviewed_count === 1 ? "is" : "are";
-  return `${inbox.needs_review_count.toLocaleString()} of ${inbox.row_count.toLocaleString()} transactions still need review in Simplifi; ${inbox.reviewed_count.toLocaleString()} ${reviewedVerb} marked reviewed.`;
+  parts.push(`${inbox.reviewed_count.toLocaleString()} ${reviewedVerb} marked reviewed`);
+  return `${parts.join("; ")}.`;
+}
+
+// Confirmation warning for the exact batch about to import. Known
+// unreviewed and unknown are counted separately, and unknown rows are
+// named even when no row is known-unreviewed -- silence here was the
+// consent gap (ChatGPT Dec 30 P2). Empty only when every selected row
+// is marked reviewed.
+export function describeImportWarning(batch, inbox) {
+  const list = batch ?? [];
+  const unreviewed = list.filter((row) => row?.reviewed === false).length;
+  const unknown = list.filter((row) => row?.reviewed !== true && row?.reviewed !== false).length;
+  const parts = [];
+  if (unreviewed > 0) {
+    parts.push(`${unreviewed.toLocaleString()} transaction${unreviewed === 1 ? "" : "s"} not marked reviewed in Simplifi`);
+  }
+  if (unknown > 0) {
+    parts.push(inbox?.has_reviewed_column
+      ? `${unknown.toLocaleString()} transaction${unknown === 1 ? "" : "s"} with an unknown Reviewed value FORGE can't read`
+      : `${unknown.toLocaleString()} transaction${unknown === 1 ? "" : "s"} whose review state is unknown (this export has no Reviewed column)`);
+  }
+  return parts.length ? ` This includes ${parts.join(" and ")}.` : "";
 }

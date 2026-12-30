@@ -119,8 +119,11 @@ export function buildSimplifiImportPreview(input) {
     preview_hash: previewHash,
     row_count: parsed.row_count,
     unknown_headers: parsed.unknown_headers,
+    has_reviewed_column: parsed.has_reviewed_column,
     accounts: summarizeAccounts(classified.rows),
-    reviewed_inbox: summarizeReviewedInbox(classified.rows),
+    reviewed_inbox: summarizeReviewedInbox(classified.rows, {
+      hasReviewedColumn: parsed.has_reviewed_column,
+    }),
     totals: classified.totals,
     can_approve: classified.can_approve,
     rows: classified.rows,

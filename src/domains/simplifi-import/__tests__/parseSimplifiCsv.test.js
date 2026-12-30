@@ -81,6 +81,11 @@ describe("parseSimplifiCsv", () => {
       "Account,Date,Payee,Amount,Reviewed\nChecking,8/1/2026,A,1.00,maybe",
     );
     expect(result.rows[0].reviewed).toBeNull();
+    expect(result.has_reviewed_column).toBe(true);
+  });
+
+  it("reports has_reviewed_column false when the header is absent", () => {
+    expect(parseSimplifiCsv(fixture).has_reviewed_column).toBe(false);
   });
 
   it("rejects explicit byte and row cap overflow rather than truncating", () => {
