@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FindingEngineCliError, parseArgs, runCli } from "../runFindingEngineCli.mjs";
+import { applyProposalAction, findingContentRevision, readProposals } from "../proposalStore.mjs";
 
 const CLEAN_SNAPSHOT = {
   documentMetrics: { scrollWidth: 1440, clientWidth: 1440, scrollHeight: 900, clientHeight: 900, colorScheme: "light" },
@@ -79,4 +80,26 @@ describe("runCli", () => {
     expect(manifest.findings.length).toBeGreaterThan(0);
     expect(manifest.findings.every((finding) => finding.application === "Custom App")).toBe(true);
   });
+  it("re-run publish preserves a decision on unchanged content (fix981 residual)", async () => {
+    writeFileSync(path.join(evidenceDir, "manifest.json"), JSON.stringify(screenshotManifest("home")));
+    const brokenSnapshot = { ...CLEAN_SNAPSHOT, documentMetrics: { ...CLEAN_SNAPSHOT.documentMetrics, scrollWidth: 2000 } };
+    const captureDiagnostics = vi.fn().mockResolvedValue([{ routeId: "home", routePath: "/", snapshots: { desktop: brokenSnapshot, tablet: CLEAN_SNAPSHOT, mobile: CLEAN_SNAPSHOT } }]);
+    const first = await runCli(["--base-url", "http://localhost:3000", "--evidence-dir", evidenceDir], { captureDiagnostics, citeSourceFiles: () => [] });
+    expect(first.findings.length).toBeGreaterThan(0);
+    const target = first.findings[0];
+    applyProposalAction(evidenceDir, target.findingId, "approve_preview", findingContentRevision(target));
+    const second = await runCli(["--base-url", "http://localhost:3000", "--evidence-dir", evidenceDir], { captureDiagnostics, citeSourceFiles: () => [] });
+    expect(second.findings.find((f) => f.findingId === target.findingId).status).toBe("preview_approved");
+    expect(readProposals(evidenceDir).findings.find((f) => f.findingId === target.findingId).status).toBe("preview_approved");
+  });
+
+  it("refuses to publish over a malformed existing findings manifest, leaving it untouched (fix981 residual)", async () => {
+    writeFileSync(path.join(evidenceDir, "manifest.json"), JSON.stringify(screenshotManifest("home")));
+    writeFileSync(path.join(evidenceDir, "findings-manifest.json"), "{not json");
+    const captureDiagnostics = vi.fn().mockResolvedValue([{ routeId: "home", routePath: "/", snapshots: { desktop: CLEAN_SNAPSHOT, tablet: CLEAN_SNAPSHOT, mobile: CLEAN_SNAPSHOT } }]);
+    await expect(runCli(["--base-url", "http://localhost:3000", "--evidence-dir", evidenceDir], { captureDiagnostics }))
+      .rejects.toThrow(/not valid JSON/);
+    expect(readFileSync(path.join(evidenceDir, "findings-manifest.json"), "utf8")).toBe("{not json");
+  });
+
 });

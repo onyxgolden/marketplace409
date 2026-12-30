@@ -16,10 +16,11 @@
 // exercise its argument parsing, fail-closed checks, and manifest-cross-referencing logic against an
 // injected `captureDiagnostics` function, without ever launching a real browser.
 
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { runDiagnosticsEvidenceCapture } from "./captureDiagnosticsEvidence.mjs";
 import { runFindingEngine } from "./findingEngine.mjs";
+import { publishFindingsManifest } from "./proposalStore.mjs";
 
 export function parseArgs(argv) {
   const args = { routeIds: [] };
@@ -73,9 +74,13 @@ export async function runCli(argv, { captureDiagnostics = runDiagnosticsEvidence
     };
   });
 
-  const manifest = runFindingEngine(routeEvidenceList, citeSourceFiles ? { citeSourceFiles } : {});
-  writeFileSync(path.join(args.evidenceDir, "findings-manifest.json"), JSON.stringify(manifest, null, 2));
-  return manifest;
+  const produced = runFindingEngine(routeEvidenceList, citeSourceFiles ? { citeSourceFiles } : {});
+  // Publish under the proposal store's manifest lock (fix981
+  // residual), never a bare writeFileSync: a panel decision being
+  // applied concurrently is serialized against this publish, and
+  // decisions on unchanged content survive the re-run while changed
+  // content resets to "new" (see publishFindingsManifest).
+  return publishFindingsManifest(args.evidenceDir, produced);
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
