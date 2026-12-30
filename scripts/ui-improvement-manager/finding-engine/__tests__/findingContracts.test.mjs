@@ -104,6 +104,13 @@ describe("validateFindingsManifest", () => {
     expect(manifest.findings.map((f) => f.findingId)).toEqual(["finding_aaa", "finding_zzz"]);
   });
 
+  it("rejects duplicate findingIds -- ambiguous identity never validates (fix982 residual)", () => {
+    const a = validDeterministicFinding();
+    const b = validDeterministicFinding({ explanation: "A different finding sharing the id." });
+    expect(() => validateFindingsManifest({ schemaVersion: "1.0", findings: [a, b] }))
+      .toThrow(/duplicate findingId "finding_abc123"/);
+  });
+
   it("rejects the wrong schema version", () => {
     expect(() => validateFindingsManifest({ schemaVersion: "9.9", findings: [] })).toThrow(/schemaVersion/);
   });

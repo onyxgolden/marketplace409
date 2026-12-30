@@ -28,7 +28,9 @@ export function parseArgs(argv) {
     const flag = argv[i];
     if (flag === "--base-url") args.baseUrl = argv[++i];
     else if (flag === "--evidence-dir") args.evidenceDir = argv[++i];
-    else if (flag === "--route") args.routeIds.push(argv[++i]);
+    // Repeated --route would capture the same route twice and
+    // produce duplicate findingIds; dedupe before any capture.
+    else if (flag === "--route") { const routeId = argv[++i]; if (!args.routeIds.includes(routeId)) args.routeIds.push(routeId); }
     else if (flag === "--application") args.application = argv[++i];
   }
   return args;

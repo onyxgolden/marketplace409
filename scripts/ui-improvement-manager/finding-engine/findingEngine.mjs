@@ -26,8 +26,14 @@ const PER_VIEWPORT_RULES = Object.freeze([
 const CROSS_VIEWPORT_RULES = Object.freeze([findBreakpointRegressions]);
 
 function findingId(draft) {
+  // Pair rules set identityDiscriminator (both elements, sorted);
+  // including it only when present keeps every non-pair finding's
+  // existing id unchanged, while pair findings get distinct ids
+  // per counterpart -- and a historical approval recorded under
+  // the old single-element id is never copied onto a pair id.
   const key = JSON.stringify({
     ruleId: draft.ruleId, routeId: draft.routeId, viewport: draft.viewport, affectedComponent: draft.affectedComponent,
+    ...(draft.identityDiscriminator ? { identityDiscriminator: draft.identityDiscriminator } : {}),
   });
   return `finding_${hashContent(key).slice(0, 16)}`;
 }
@@ -78,8 +84,9 @@ export function runFindingEngineForRoute(routeEvidence, { now = new Date().toISO
     // fallback when it doesn't -- a finding is never blocked or weakened by an empty/missing index.
     const queryText = [draft.routePath, draft.affectedComponent].filter(Boolean).join(" ");
     const citations = citeSourceFiles(queryText);
+    const { identityDiscriminator, ...draftContent } = draft;
     return validateUiFinding({
-      ...draft, findingId: findingId(draft), detectedAt: now,
+      ...draftContent, findingId: findingId(draft), detectedAt: now,
       probableSourceFiles: citations.length > 0 ? citations : draft.probableSourceFiles,
       affectedComponent: draft.affectedComponent ?? null,
     });

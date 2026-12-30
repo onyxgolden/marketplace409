@@ -289,6 +289,24 @@ describe("manifest lock coordination (fix981 residual)", () => {
     expect(existsSync(lockFile())).toBe(false);
   });
 
+  it("legacy duplicate manifest: read, apply and publish all refuse malformed, bytes untouched, lock released (fix982 residual)", () => {
+    // Pre-#982 CLI wrote engine output directly, so duplicates can
+    // already be on disk. No path may list or decide against them.
+    writeManifest([finding(), finding({ explanation: "second distinct finding, same id" })]);
+    const before = readFileSync(manifestFile(), "utf8");
+    expect(reasonCodeOf(() => readProposals(evidenceDir))).toBe("malformed");
+    expect(reasonCodeOf(() => applyProposalAction(
+      evidenceDir, "finding_abc123", "approve_preview", findingContentRevision(finding()),
+    ))).toBe("malformed");
+    expect(readFileSync(manifestFile(), "utf8")).toBe(before);
+    expect(existsSync(lockFile())).toBe(false);
+    expect(reasonCodeOf(() => publishFindingsManifest(
+      evidenceDir, { schemaVersion: "1.0", findings: [finding({ findingId: "finding_clean" })] },
+    ))).toBe("malformed");
+    expect(readFileSync(manifestFile(), "utf8")).toBe(before);
+    expect(existsSync(lockFile())).toBe(false);
+  });
+
   it("read error (manifest path is a directory): apply and publish refuse as read_error, lock released", () => {
     mkdirSync(manifestFile());
     expect(reasonCodeOf(() => readProposals(evidenceDir))).toBe("read_error");

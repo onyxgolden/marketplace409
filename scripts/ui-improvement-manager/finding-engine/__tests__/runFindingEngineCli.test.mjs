@@ -31,6 +31,11 @@ describe("parseArgs", () => {
     const args = parseArgs(["--base-url", "http://localhost:3000", "--route", "home", "--route", "forge-financial-overview"]);
     expect(args.routeIds).toEqual(["home", "forge-financial-overview"]);
   });
+
+  it("deduplicates repeated --route flags before capture (fix982 residual)", () => {
+    const args = parseArgs(["--route", "home", "--route", "other", "--route", "home"]);
+    expect(args.routeIds).toEqual(["home", "other"]);
+  });
 });
 
 describe("runCli", () => {
