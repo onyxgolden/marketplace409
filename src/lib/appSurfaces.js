@@ -54,4 +54,8 @@ export const INTERNAL_ROUTES = Object.freeze([
   { href: "/forge/charts", reason: "Forge internal sub-navigation (rail)" },
   { href: "/forge/download", reason: "utility download route, no app surface" },
   { href: "/forge/health", reason: "health/status route, no app surface" },
+  { href: "/forge/platform/external-accounts", reason: "owner/co-owner register, gated rail entry (Jason, Dec 31 2026)" },
+  { href: "/forge/platform/trials", reason: "platform trials utility, no app surface" },
+  { href: "/forge/accounts/add", reason: "nested account-add flow, no app surface" },
+  { href: "/forge/work-packages/[packageId]", reason: "nested work-package detail (takeoff), promoted workspace" },
 ].map((entry) => Object.freeze(entry)));

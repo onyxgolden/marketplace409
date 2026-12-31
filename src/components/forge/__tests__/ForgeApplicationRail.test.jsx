@@ -42,6 +42,7 @@ describe(
           "Budget",
           "Property",
           "Health",
+          "External Accounts",
           "Work Packages",
           "Cost Tracking",
           "CRM",
@@ -378,3 +379,18 @@ describe(
     );
   },
 );
+
+describe("ForgeApplicationRail gated entries", () => {
+  const render = (props) => renderToStaticMarkup(
+    <ThemeProvider><ForgeApplicationRail {...props}><main>x</main></ForgeApplicationRail></ThemeProvider>);
+  it("hides Health and External Accounts by default (fail closed)", () => {
+    const markup = render({});
+    expect(markup).not.toContain('href="/forge/health"');
+    expect(markup).not.toContain('href="/forge/platform/external-accounts"');
+  });
+  it("shows Health to health members and External Accounts to owner/co-owner", () => {
+    const markup = render({ isHealthMember: true, isOwnerOrCoOwner: true });
+    expect(markup).toContain('href="/forge/health"');
+    expect(markup).toContain('href="/forge/platform/external-accounts"');
+  });
+});

@@ -57,6 +57,17 @@ export const FORGE_APPLICATIONS =
       href: "/forge/health",
       label: "Health",
       shortLabel: "H",
+      // Membership-gated visibility (Jason + Brandy only), same as the
+      // retired cards-page tile; server layout supplies the boolean.
+      gate: "health",
+    }),
+    Object.freeze({
+      // Was reachable only from the retired cards page tile; owner/co-owner
+      // gated visibility, same as that tile.
+      href: "/forge/platform/external-accounts",
+      label: "External Accounts",
+      shortLabel: "EA",
+      gate: "owner",
     }),
     Object.freeze({
       href: "/forge/work",
@@ -250,7 +261,13 @@ export default function ForgeApplicationRail({
   // non-programmers); this prop only controls whether the rail advertises
   // the link at all.
   isProgrammer = false,
+  isHealthMember = false,
+  isOwnerOrCoOwner = false,
 }) {
+  const visibleApplications = FORGE_APPLICATIONS.filter((application) =>
+    application.gate === "health" ? isHealthMember
+    : application.gate === "owner" ? isOwnerOrCoOwner
+    : true);
   const pathname =
     usePathname();
   const [
@@ -406,6 +423,7 @@ export default function ForgeApplicationRail({
           <ForgeApplicationLinks
             pathname={pathname}
             expanded={expanded}
+            applications={visibleApplications}
           />
         </div>
       </aside>
@@ -534,6 +552,7 @@ export default function ForgeApplicationRail({
                   <ForgeApplicationLinks
                     pathname={pathname}
                     expanded
+                    applications={visibleApplications}
                     onNavigate={() =>
                       setMobileOpen(
                         false,

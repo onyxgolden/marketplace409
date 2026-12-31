@@ -3,6 +3,9 @@ import ForgeApplicationRail from "@/components/forge/ForgeApplicationRail";
 import {
   loadProgrammerAuthorization,
 } from "@/lib/supabase/loadProgrammerAuthorization";
+import { createClient } from "@/lib/supabase/server";
+import { isHealthWorkspaceMember } from "@/lib/supabase/isHealthWorkspaceMember";
+import { isOwnerOrActiveCoOwner } from "@/lib/supabase/isOwnerOrActiveCoOwner";
 
 // The developer page itself is still gated independently at the page level
 // (src/app/forge/developer/page.jsx calls loadProgrammerAuthorization()
@@ -14,6 +17,15 @@ import {
 // page they cannot open (the owner is deliberately not a programmer).
 // Fail closed: any authorization failure hides the link; it never grants
 // access, and the registry itself never leaves the server.
+//
+// Same fail-closed boolean plumbing for the Health rail entry
+// (health-workspace members only) and External Accounts (owner/co-owner
+// only) -- both were visibility-gated tiles on the retired Forge
+// applications cards page (Jason, Dec 31 2026: FORGE opens Financial
+// Position directly), so the rail entries keep that gating instead of
+// advertising private workspaces to everyone. Signed-out visitors get
+// neither: isOwnerOrActiveCoOwner reads "no membership row" as primary
+// owner, so it is only consulted for a signed-in user.
 export default async function ForgeLayout({
   children,
 }) {
@@ -25,8 +37,30 @@ export default async function ForgeLayout({
     isProgrammer = false;
   }
 
+  let isHealthMember = false;
+  let isOwnerOrCoOwner = false;
+  try {
+    const supabaseClient = await createClient();
+    const {
+      data: { user },
+    } = await supabaseClient.auth.getUser();
+    if (user) {
+      [isHealthMember, isOwnerOrCoOwner] = await Promise.all([
+        isHealthWorkspaceMember({ supabaseClient, actorUserId: user.id }),
+        isOwnerOrActiveCoOwner({ supabaseClient, actorUserId: user.id }).catch(() => false),
+      ]);
+    }
+  } catch {
+    isHealthMember = false;
+    isOwnerOrCoOwner = false;
+  }
+
   return (
-    <ForgeApplicationRail isProgrammer={isProgrammer}>
+    <ForgeApplicationRail
+      isProgrammer={isProgrammer}
+      isHealthMember={isHealthMember}
+      isOwnerOrCoOwner={isOwnerOrCoOwner}
+    >
       {children}
     </ForgeApplicationRail>
   );
