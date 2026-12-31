@@ -37,11 +37,12 @@ describe(
               label,
           ),
         ).toEqual([
-          "Workspace",
+          "Financial Position",
           "Inbox",
-          "Financial",
           "Budget",
           "Property",
+          "Health",
+          "External Accounts",
           "Work Packages",
           "Cost Tracking",
           "CRM",
@@ -89,9 +90,16 @@ describe(
         const byHref = (href) =>
           FORGE_APPLICATIONS.find((application) => application.href === href);
 
+        // Jason, Dec 31 2026: Forge opens Financial Position directly --
+        // the first rail entry is that destination, not the cards page.
+        expect(FORGE_APPLICATIONS[0].href).toBe("/forge/financial");
+        expect(FORGE_APPLICATIONS[0].label).toBe("Financial Position");
+        expect(
+          FORGE_APPLICATIONS.some((a) => a.href === "/forge"),
+        ).toBe(false);
         expect(
           isForgeApplicationActive(
-            "/forge",
+            "/forge/financial",
             FORGE_APPLICATIONS[0],
           ),
         ).toBe(true);
@@ -166,7 +174,7 @@ describe(
         expect(isForgeApplicationActive("/forge", work)).toBe(false);
         expect(isForgeApplicationActive("/forge/workspaces", work)).toBe(false);
         expect(
-          isForgeApplicationActive("/forge", byHref("/forge")),
+          isForgeApplicationActive("/forge/financial", byHref("/forge/financial")),
         ).toBe(true);
       },
     );
@@ -319,7 +327,9 @@ describe(
         expect(markup).toContain('href="/forge/rental"');
         expect(markup).toContain('href="/forge/scheduling"');
         expect(markup).toContain('href="/forge/designer"');
-        expect(markup).toContain('href="/forge"');
+        // Forge tile opens Financial Position directly (Jason, Dec 31 2026).
+        expect(markup).toContain('href="/forge/financial"');
+        expect(markup).not.toContain('href="/forge"');
       },
     );
 
@@ -369,3 +379,18 @@ describe(
     );
   },
 );
+
+describe("ForgeApplicationRail gated entries", () => {
+  const render = (props) => renderToStaticMarkup(
+    <ThemeProvider><ForgeApplicationRail {...props}><main>x</main></ForgeApplicationRail></ThemeProvider>);
+  it("hides Health and External Accounts by default (fail closed)", () => {
+    const markup = render({});
+    expect(markup).not.toContain('href="/forge/health"');
+    expect(markup).not.toContain('href="/forge/platform/external-accounts"');
+  });
+  it("shows Health to health members and External Accounts to owner/co-owner", () => {
+    const markup = render({ isHealthMember: true, isOwnerOrCoOwner: true });
+    expect(markup).toContain('href="/forge/health"');
+    expect(markup).toContain('href="/forge/platform/external-accounts"');
+  });
+});

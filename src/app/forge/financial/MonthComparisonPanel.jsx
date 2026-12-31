@@ -134,7 +134,7 @@ export default function MonthComparisonPanel() {
             {months.map((month, index) => (
               <label
                 key={index}
-                className="flex flex-col gap-1"
+                className="flex min-w-0 flex-1 flex-col gap-1 sm:flex-none"
               >
                 <span className={forgeTheme.labelSmall}>
                   Month {index + 1}
@@ -144,7 +144,7 @@ export default function MonthComparisonPanel() {
                   type="month"
                   value={month}
                   onChange={(event) => setMonthAt(index, event.target.value)}
-                  className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                  className="w-full min-w-0 rounded-xl border border-slate-200 bg-white px-2 py-2 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 sm:w-auto sm:px-3"
                 />
               </label>
             ))}
@@ -190,16 +190,16 @@ export default function MonthComparisonPanel() {
             )}
 
             {visible && hasActivity && (
-              <div className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800">
-                <table className="w-full border-collapse text-left">
+              <div data-month-comparison-table className="max-w-full overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800">
+                <table className="w-full table-fixed border-collapse text-left">
                   <thead className="bg-slate-100 text-xs uppercase tracking-wide text-slate-500 dark:bg-slate-800/60 dark:text-slate-400">
                     <tr>
-                      <th className="p-4">Account</th>
+                      <th className="w-[28%] px-2 py-3 sm:p-4">Account</th>
 
                       {visible.map((period) => (
                         <th
                           key={period.period.key}
-                          className="p-4 text-right"
+                          className="px-1.5 py-3 text-right sm:p-4"
                         >
                           {period.period.label}
                         </th>
@@ -207,7 +207,7 @@ export default function MonthComparisonPanel() {
                     </tr>
                   </thead>
 
-                  <tbody className="text-sm">
+                  <tbody className="text-xs sm:text-sm">
                     {[
                       { title: "Revenue", rows: revenueAccounts },
                       { title: "Expenses", rows: expenseAccounts },
@@ -217,7 +217,7 @@ export default function MonthComparisonPanel() {
                           <tr className="bg-slate-50 dark:bg-slate-800/40">
                             <td
                               colSpan={visible.length + 1}
-                              className="px-4 py-2 text-xs font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400"
+                              className="px-2 py-2 text-xs font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400 sm:px-4"
                             >
                               {title}
                             </td>
@@ -228,14 +228,14 @@ export default function MonthComparisonPanel() {
                               key={row.accountId}
                               className="border-t border-slate-100 dark:border-slate-800"
                             >
-                              <td className="p-4 text-slate-700 dark:text-slate-300">
+                              <td className="break-words px-2 py-3 text-slate-700 dark:text-slate-300 sm:p-4">
                                 {row.name}
                               </td>
 
                               {visible.map((period) => (
                                 <td
                                   key={period.period.key}
-                                  className="p-4 text-right tabular-nums text-slate-900 dark:text-slate-100"
+                                  className="whitespace-nowrap px-1.5 py-3 text-right tabular-nums text-slate-900 dark:text-slate-100 sm:p-4"
                                 >
                                   {ledgerMoney(amountFor(period, row.accountId))}
                                 </td>
@@ -266,7 +266,7 @@ export default function MonthComparisonPanel() {
                         className={`border-t-2 border-slate-200 dark:border-slate-700 ${strong ? "bg-slate-50 dark:bg-slate-800/40" : ""}`}
                       >
                         <td
-                          className={`p-4 ${strong ? "font-black text-slate-950 dark:text-white" : "font-bold text-slate-700 dark:text-slate-300"}`}
+                          className={`break-words px-2 py-3 sm:p-4 ${strong ? "font-black text-slate-950 dark:text-white" : "font-bold text-slate-700 dark:text-slate-300"}`}
                         >
                           {label}
                         </td>
@@ -278,7 +278,7 @@ export default function MonthComparisonPanel() {
                           return (
                             <td
                               key={period.period.key}
-                              className={`p-4 text-right tabular-nums ${strong ? "font-black" : "font-bold"} ${isNegative ? "text-red-600 dark:text-red-400" : "text-slate-950 dark:text-white"}`}
+                              className={`whitespace-nowrap px-1.5 py-3 text-right tabular-nums sm:p-4 ${strong ? "font-black" : "font-bold"} ${isNegative ? "text-red-600 dark:text-red-400" : "text-slate-950 dark:text-white"}`}
                             >
                               {ledgerMoney(amount)}
                             </td>

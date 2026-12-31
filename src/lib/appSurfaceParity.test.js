@@ -19,6 +19,16 @@ function routeInventory() {
     const hasPage = ["page.js", "page.jsx", "page.tsx"]
       .some((f) => existsSync(path.join(forgeDir, entry.name, f)));
     if (hasPage) hrefs.push(`/forge/${entry.name}`);
+    else {
+      // Nested route groups (e.g. platform/external-accounts, the gated
+      // rail entry added Dec 31 2026) are real destinations too.
+      for (const sub of readdirSync(path.join(forgeDir, entry.name), { withFileTypes: true })) {
+        if (!sub.isDirectory()) continue;
+        const subHasPage = ["page.js", "page.jsx", "page.tsx"]
+          .some((f) => existsSync(path.join(forgeDir, entry.name, sub.name, f)));
+        if (subHasPage) hrefs.push(`/forge/${entry.name}/${sub.name}`);
+      }
+    }
   }
   return hrefs;
 }

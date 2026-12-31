@@ -6,6 +6,10 @@ describe("WORKSPACES", () => {
     expect(WORKSPACES.map((w) => w.id)).toEqual(["marketplace", "rentals", "private-financing", "reservations", "forge", "scheduling", "work-packages", "designer", "cost", "crm", "doc-overview", "publishing", "timekeeper", "notifications", "dev"]);
   });
 
+  it("points Forge at Financial Position directly, not the applications cards page (Jason, Dec 31 2026)", () => {
+    expect(WORKSPACES.find((w) => w.id === "forge").href).toBe("/forge/financial");
+  });
+
   it("is frozen, and gives every workspace an id, name, href, iconName, and description", () => {
     expect(Object.isFrozen(WORKSPACES)).toBe(true);
     for (const workspace of WORKSPACES) {

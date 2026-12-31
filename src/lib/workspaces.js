@@ -33,7 +33,10 @@ export const WORKSPACES = Object.freeze([
   Object.freeze({
     id: "forge",
     name: "Forge",
-    href: "/forge",
+    // Jason, Dec 31 2026: clicking Forge opens Financial Position directly,
+    // not the Forge applications cards page (a duplicate of Choose a
+    // workspace). Other Forge apps stay reachable via Applications/All apps.
+    href: "/forge/financial",
     iconName: "Hammer",
     description: "Financial operations, properties, and connections.",
   }),
