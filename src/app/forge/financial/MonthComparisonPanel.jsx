@@ -190,7 +190,66 @@ export default function MonthComparisonPanel() {
             )}
 
             {visible && hasActivity && (
-              <div data-month-comparison-table className="max-w-full overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800">
+              <>
+              {/* Phone (Jason S26 Dec 31 + ChatGPT PR #990 P2): three month
+                  columns at 360px run amounts together / overlap, even
+                  five-digit ones. Stacked layout: account name, then one
+                  labeled line per month with the amount right-aligned on
+                  its own line -- full width per amount, clear separation,
+                  six/seven-digit negatives fit without clipping. */}
+              <div data-month-comparison-stacked className="overflow-hidden rounded-2xl border border-slate-200 dark:border-slate-800 sm:hidden">
+                {[
+                  { title: "Revenue", rows: revenueAccounts },
+                  { title: "Expenses", rows: expenseAccounts },
+                ].map(({ title, rows }) =>
+                  rows.length > 0 && (
+                    <Fragment key={`${title}-stacked`}>
+                      <div className="bg-slate-50 px-3 py-2 text-xs font-bold uppercase tracking-wide text-slate-500 dark:bg-slate-800/40 dark:text-slate-400">
+                        {title}
+                      </div>
+                      {rows.map((row) => (
+                        <div key={row.accountId} className="border-t border-slate-100 px-3 py-3 dark:border-slate-800">
+                          <div className="break-words text-sm font-semibold text-slate-700 dark:text-slate-300">{row.name}</div>
+                          <dl className="mt-2 space-y-1.5">
+                            {visible.map((period) => (
+                              <div key={period.period.key} className="flex items-baseline justify-between gap-4">
+                                <dt className="shrink-0 text-xs uppercase tracking-wide text-slate-500 dark:text-slate-400">{period.period.label}</dt>
+                                <dd className="whitespace-nowrap text-right text-sm tabular-nums text-slate-900 dark:text-slate-100">
+                                  {ledgerMoney(amountFor(period, row.accountId))}
+                                </dd>
+                              </div>
+                            ))}
+                          </dl>
+                        </div>
+                      ))}
+                    </Fragment>
+                  ),
+                )}
+                {[
+                  { label: "Total revenue", value: (period) => period.totals.revenue },
+                  { label: "Total expenses", value: (period) => period.totals.expenses },
+                  { label: "Net", value: (period) => period.totals.netIncome, strong: true },
+                ].map(({ label, value, strong }) => (
+                  <div key={label} className={`border-t-2 border-slate-200 px-3 py-3 dark:border-slate-700 ${strong ? "bg-slate-50 dark:bg-slate-800/40" : ""}`}>
+                    <div className={`break-words text-sm ${strong ? "font-black text-slate-950 dark:text-white" : "font-bold text-slate-700 dark:text-slate-300"}`}>{label}</div>
+                    <dl className="mt-2 space-y-1.5">
+                      {visible.map((period) => {
+                        const amount = value(period);
+                        const isNegative = Number(amount) < 0;
+                        return (
+                          <div key={period.period.key} className="flex items-baseline justify-between gap-4">
+                            <dt className="shrink-0 text-xs uppercase tracking-wide text-slate-500 dark:text-slate-400">{period.period.label}</dt>
+                            <dd className={`whitespace-nowrap text-right text-sm tabular-nums ${strong ? "font-black" : "font-bold"} ${isNegative ? "text-red-600 dark:text-red-400" : "text-slate-950 dark:text-white"}`}>
+                              {ledgerMoney(amount)}
+                            </dd>
+                          </div>
+                        );
+                      })}
+                    </dl>
+                  </div>
+                ))}
+              </div>
+              <div data-month-comparison-table className="hidden max-w-full overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800 sm:block">
                 <table className="w-full table-fixed border-collapse text-left">
                   <thead className="bg-slate-100 text-xs uppercase tracking-wide text-slate-500 dark:bg-slate-800/60 dark:text-slate-400">
                     <tr>
@@ -289,6 +348,7 @@ export default function MonthComparisonPanel() {
                   </tbody>
                 </table>
               </div>
+              </>
             )}
           </div>
         </>
