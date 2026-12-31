@@ -5,7 +5,7 @@ import {
 } from "@/lib/supabase/loadProgrammerAuthorization";
 import { createClient } from "@/lib/supabase/server";
 import { isHealthWorkspaceMember } from "@/lib/supabase/isHealthWorkspaceMember";
-import { isOwnerOrActiveCoOwner } from "@/lib/supabase/isOwnerOrActiveCoOwner";
+import { isRegisterHouseholdActor } from "@/domains/externalAccounts/externalAccountHouseholdGate";
 
 // The developer page itself is still gated independently at the page level
 // (src/app/forge/developer/page.jsx calls loadProgrammerAuthorization()
@@ -23,9 +23,11 @@ import { isOwnerOrActiveCoOwner } from "@/lib/supabase/isOwnerOrActiveCoOwner";
 // only) -- both were visibility-gated tiles on the retired Forge
 // applications cards page (Jason, Dec 31 2026: FORGE opens Financial
 // Position directly), so the rail entries keep that gating instead of
-// advertising private workspaces to everyone. Signed-out visitors get
-// neither: isOwnerOrActiveCoOwner reads "no membership row" as primary
-// owner, so it is only consulted for a signed-in user.
+// advertising private workspaces to everyone. External Accounts uses
+// the destination's own isRegisterHouseholdActor gate (ChatGPT PR #990
+// P2): the looser shared helper reads a suspended-only co-owner as
+// primary owner, advertising a rail link the destination then 404s.
+// Signed-out visitors get neither; failures fail closed to hidden.
 export default async function ForgeLayout({
   children,
 }) {
@@ -47,7 +49,7 @@ export default async function ForgeLayout({
     if (user) {
       [isHealthMember, isOwnerOrCoOwner] = await Promise.all([
         isHealthWorkspaceMember({ supabaseClient, actorUserId: user.id }),
-        isOwnerOrActiveCoOwner({ supabaseClient, actorUserId: user.id }).catch(() => false),
+        isRegisterHouseholdActor({ supabaseClient, actorUserId: user.id }).catch(() => false),
       ]);
     }
   } catch {
