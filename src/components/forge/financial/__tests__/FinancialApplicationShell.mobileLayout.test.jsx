@@ -79,14 +79,26 @@ describe("FinancialApplicationShell mobile layout", () => {
     expect(markup.indexOf('class="order-2 grid grid-cols-1')).toBeLessThan(markup.indexOf('class="order-1"'));
   });
 
-  it("renders the KPI surface as a 2-column grid on mobile", () => {
+  it("stacks KPI tiles one per row on phone so amounts cannot clip, 2-up from sm", () => {
     const markup = renderToStaticMarkup(
       <FinancialKpiSurface
         variant="workspace"
-        kpis={[{ id: "a", label: "Net worth", value: "$1.00" }, { id: "b", label: "Cash", value: "$2.00" }]}
+        kpis={[
+          { id: "a", label: "Net Worth / Equity", value: "$4,166,456.60" },
+          { id: "b", label: "Cash", value: "$2.00" },
+        ]}
       />,
     );
-    expect(markup).toContain("grid-cols-2");
+    // Regression (S26, Dec 31): grid-cols-2 at 360px clipped amounts at
+    // the tile's right edge. Phone is single-column; sm restores 2-up.
+    expect(markup).toContain(
+      'class="grid grid-cols-1 gap-3 sm:grid-cols-2 sm:gap-4 xl:grid-cols-4"',
+    );
     expect(markup).toContain("xl:grid-cols-4");
+    expect(markup).toContain("$4,166,456.60");
+    // Card guards: tiles can shrink and long values wrap instead of
+    // overflowing the tile.
+    expect(markup).toContain("min-w-0");
+    expect(markup).toContain("break-words");
   });
 });

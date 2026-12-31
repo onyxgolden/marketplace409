@@ -6,13 +6,13 @@ import { forgeTheme } from "@/components/forge/theme";
 // dead static text.
 export default function ForgeDashboardCard({ label, value, detail, href = null }) {
   const number = (
-    <div className="mt-3 text-3xl font-black text-slate-950 dark:text-white">
+    <div className="mt-3 min-w-0 break-words text-2xl font-black tabular-nums text-slate-950 dark:text-white sm:text-3xl">
       {value}
     </div>
   );
 
   return (
-    <div className={forgeTheme.cardCompact}>
+    <div className={`min-w-0 ${forgeTheme.cardCompact}`}>
       <div className={forgeTheme.labelSmall}>{label}</div>
       {href ? (
         <Link
@@ -26,7 +26,11 @@ export default function ForgeDashboardCard({ label, value, detail, href = null }
       ) : (
         number
       )}
-      {detail && <div className={`mt-2 ${forgeTheme.textSmall}`}>{detail}</div>}
+      {detail && (
+        <div className={`mt-2 min-w-0 break-words ${forgeTheme.textSmall}`}>
+          {detail}
+        </div>
+      )}
     </div>
   );
 }
