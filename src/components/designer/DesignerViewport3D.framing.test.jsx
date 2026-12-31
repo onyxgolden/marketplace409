@@ -58,12 +58,17 @@ const stubRenderLog = { viewports: [] };
 // real builder unless failBuilds is set, in which case it throws the
 // way a construction failure would — driving runOwnedBuild's onError
 // (noteBuildFailed + visible error/Retry) exactly as production does.
-const buildControl = vi.hoisted(() => ({ failBuilds: false }));
+const buildControl = vi.hoisted(() => ({ failBuilds: false, calls: [] }));
 vi.mock("@/domains/roomDesigner/designerThreeModel", async (importOriginal) => {
   const actual = await importOriginal();
   return {
     ...actual,
     buildThreeScene: (design) => {
+      // PR #851: record every build execution (by design identity)
+      // so the deferral tests can count hidden vs visible builds.
+      // Test-side expectedFit calls pass their own design objects;
+      // counts are taken as deltas per design identity.
+      buildControl.calls.push(design);
       if (buildControl.failBuilds) throw new Error("injected build failure (FR13 test)");
       return actual.buildThreeScene(design);
     },
@@ -198,6 +203,7 @@ beforeAll(() => {
 
 afterEach(() => {
   buildControl.failBuilds = false;
+  buildControl.calls.length = 0;
   for (const r of roots) act(() => r.root.unmount());
   roots = [];
   document.body.innerHTML = "";
@@ -299,6 +305,13 @@ async function waitFor(fn, timeoutMs = 9000) {
 
 const centeredOn = (onCenter, x, y) =>
   onCenter.mock.calls.some((c) => Math.abs(c[0].x - x) < 1 && Math.abs(c[0].y - y) < 1);
+
+// PR #851: build executions recorded by design identity (see the
+// buildThreeScene mock). Tests take baselines per design object so
+// test-side expectedFit calls never pollute component counts.
+const buildsOf = (design) => buildControl.calls.filter((d) => d === design).length;
+// The camera's creation pose before any framing lands.
+const CREATION_POSE = new THREE.Vector3(360, 360, 360);
 
 describe("orbitControlsEnabledFor", () => {
   it("enables OrbitControls only in orbit-driven modes while visible", () => {
@@ -1742,7 +1755,7 @@ const settle = (ms = 800) =>
   });
 
 describe("FR11 hidden-framing show refit (Jason acceptance FAIL)", () => {
-  it("framing lands hidden at fallback aspect; show at 430x790 frames the whole plant", { timeout: 30000 }, async () => {
+  it("first build defers while hidden; show at 430x790 builds once and frames the whole plant", { timeout: 30000 }, async () => {
     const design = buildFccuPlotPlan().levels[0].design;
     const built = buildThreeScene(design);
     const onCenter = vi.fn();
@@ -1751,21 +1764,29 @@ describe("FR11 hidden-framing show refit (Jason acceptance FAIL)", () => {
     const { mount, layout } = mountHiddenViewport(design, "fccu-fr11:level_1", onCenter);
     const camera = capturedCameras[capturedCameras.length - 1];
 
-    // The build commits while hidden: framing fits the 800/600
-    // fallback aspect (production hidden-mount path).
-    const hiddenFit = expectedFit(built, 800 / 600);
-    expect(
-      await waitFor(() => Math.abs(camDistTo(camera, hiddenFit.target) - hiddenFit.dist) < hiddenFit.dist * 0.02),
-    ).toBe(true);
+    // PR #851: the first build defers while hidden — no
+    // buildThreeScene execution, camera still at its creation
+    // pose (pre-#851 this build ran hidden and framed at the
+    // 800/600 fallback aspect; the show assertions below are the
+    // FR11 regression, unchanged).
+    const buildsAtMount = buildsOf(design);
+    await settle(1500);
+    expect(buildsOf(design)).toBe(buildsAtMount);
+    expect(camera.position.distanceTo(CREATION_POSE)).toBeLessThan(5);
 
     // 2D -> 3D switch into a half-window strip. The canvas rect is
     // still the stale 800x600 at ResizeObserver time.
     showPane(mount, layout, 430, 790);
-    await settle();
+    // Exactly one catch-up build on show (waited, not settled: the
+    // deferred build starts at the show, so under suite load it
+    // needs longer than a fixed settle).
+    expect(await waitFor(() => buildsOf(design) === buildsAtMount + 1)).toBe(true);
 
     const stripFit = expectedFit(built, 430 / 790);
     expect(camera.aspect).toBeCloseTo(430 / 790, 3);
-    expect(Math.abs(camDistTo(camera, stripFit.target) - stripFit.dist)).toBeLessThan(stripFit.dist * 0.02);
+    expect(
+      await waitFor(() => Math.abs(camDistTo(camera, stripFit.target) - stripFit.dist) < stripFit.dist * 0.02),
+    ).toBe(true);
     for (const ndc of boundsCornersNdc(camera, built)) {
       expect(Math.abs(ndc.x)).toBeLessThanOrEqual(1.001);
       expect(Math.abs(ndc.y)).toBeLessThanOrEqual(1.001);
@@ -1782,16 +1803,20 @@ describe("FR11 hidden-framing show refit (Jason acceptance FAIL)", () => {
     const { mount, layout } = mountHiddenViewport(design, "fccu-fr11-phone:level_1", onCenter);
     const camera = capturedCameras[capturedCameras.length - 1];
 
-    const hiddenFit = expectedFit(built, 800 / 600);
-    expect(
-      await waitFor(() => Math.abs(camDistTo(camera, hiddenFit.target) - hiddenFit.dist) < hiddenFit.dist * 0.02),
-    ).toBe(true);
+    // PR #851: first build defers while hidden (see the 430x790
+    // case); the phone-width entry assertions are unchanged.
+    const buildsAtMount = buildsOf(design);
+    await settle(1500);
+    expect(buildsOf(design)).toBe(buildsAtMount);
+    expect(camera.position.distanceTo(CREATION_POSE)).toBeLessThan(5);
 
     showPane(mount, layout, 360, 640);
-    await settle();
+    expect(await waitFor(() => buildsOf(design) === buildsAtMount + 1)).toBe(true);
 
     const phoneFit = expectedFit(built, 360 / 640);
-    expect(Math.abs(camDistTo(camera, phoneFit.target) - phoneFit.dist)).toBeLessThan(phoneFit.dist * 0.02);
+    expect(
+      await waitFor(() => Math.abs(camDistTo(camera, phoneFit.target) - phoneFit.dist) < phoneFit.dist * 0.02),
+    ).toBe(true);
     for (const ndc of boundsCornersNdc(camera, built)) {
       expect(Math.abs(ndc.x)).toBeLessThanOrEqual(1.001);
       expect(Math.abs(ndc.y)).toBeLessThanOrEqual(1.001);
@@ -1802,21 +1827,17 @@ describe("FR11 hidden-framing show refit (Jason acceptance FAIL)", () => {
     const onCenter = vi.fn();
     Object.defineProperty(window, "innerWidth", { value: 1024, configurable: true });
     Object.defineProperty(window, "innerHeight", { value: 768, configurable: true });
-    const { root, mount, layout } = mountHiddenViewport(roomDesign(), "fr11-bounds:level_1", onCenter);
+    const initial = roomDesign();
+    const { root, mount, layout } = mountHiddenViewport(initial, "fr11-bounds:level_1", onCenter);
     const camera = capturedCameras[capturedCameras.length - 1];
 
-    const roomFit = expectedFit(buildThreeScene(roomDesign()), 800 / 600);
-    // The creation pose (360,360,360) sits within 2% of this room's
-    // fit distance, so distance alone cannot prove framing landed:
-    // also require the camera to have MOVED to the framed pose.
-    const creationPose = new THREE.Vector3(360, 360, 360);
-    expect(
-      await waitFor(
-        () =>
-          camera.position.distanceTo(creationPose) > 5 &&
-          Math.abs(camDistTo(camera, roomFit.target) - roomFit.dist) < roomFit.dist * 0.02,
-      ),
-    ).toBe(true);
+    // PR #851: the first build defers while hidden — the camera
+    // never leaves its creation pose in 2D (pre-#851 it framed
+    // hidden at the fallback aspect; the entry assertions below
+    // are unchanged).
+    await settle(1500);
+    expect(buildsOf(initial)).toBe(0);
+    expect(camera.position.distanceTo(CREATION_POSE)).toBeLessThan(5);
 
     // Same identity, bounds-moving edit while still in 2D: a far wall
     // extends the floor from 0..240 to 0..2240 in x.
@@ -1827,10 +1848,12 @@ describe("FR11 hidden-framing show refit (Jason acceptance FAIL)", () => {
     const editedBuilt = buildThreeScene(edited);
     const newCx = (editedBuilt.floor.minX + editedBuilt.floor.maxX) / 2;
     const newCz = (editedBuilt.floor.minZ + editedBuilt.floor.maxZ) / 2;
+    const editedBuildsBefore = buildsOf(edited);
     act(() => {
       root.render(viewportEl(edited, "fr11-bounds:level_1", onCenter));
     });
-    await settle(2500); // rebuild commits while hidden; identity framing does not re-run
+    await settle(2500); // PR #851: the rebuild defers — no hidden build
+    expect(buildsOf(edited)).toBe(editedBuildsBefore);
 
     showPane(mount, layout, 1024, 640);
     // Entry must frame the CURRENT bounds: the orbit target moves to
@@ -1948,19 +1971,22 @@ describe("FR11 hidden-framing show refit (Jason acceptance FAIL)", () => {
     installLayout(canvas, mount, layout);
     fireResizeFor(mount, 0, 0);
     const camera = capturedCameras[capturedCameras.length - 1];
-    const hiddenFit = expectedFit(built, 800 / 600);
-    expect(
-      await waitFor(() => Math.abs(camDistTo(camera, hiddenFit.target) - hiddenFit.dist) < hiddenFit.dist * 0.02),
-    ).toBe(true);
+    // PR #851: mounted in 2D, the first build defers — no hidden
+    // build through the production view-switch composition either.
+    const buildsAtMount = buildsOf(design);
+    await settle(1500);
+    expect(buildsOf(design)).toBe(buildsAtMount);
+    expect(camera.position.distanceTo(CREATION_POSE)).toBeLessThan(5);
 
     act(() => {
       root.render(areaEl("3d"));
     });
     showPane(mount, layout, 430, 790);
-    await settle();
 
     const stripFit = expectedFit(built, 430 / 790);
-    expect(Math.abs(camDistTo(camera, stripFit.target) - stripFit.dist)).toBeLessThan(stripFit.dist * 0.02);
+    expect(
+      await waitFor(() => Math.abs(camDistTo(camera, stripFit.target) - stripFit.dist) < stripFit.dist * 0.02),
+    ).toBe(true);
     for (const ndc of boundsCornersNdc(camera, built)) {
       expect(Math.abs(ndc.x)).toBeLessThanOrEqual(1.001);
       expect(Math.abs(ndc.y)).toBeLessThanOrEqual(1.001);
@@ -1977,23 +2003,25 @@ describe("FR11 hidden-framing show refit (Jason acceptance FAIL)", () => {
     Object.defineProperty(window, "innerHeight", { value: 900, configurable: true });
     const { mount, layout } = mountHiddenViewport(design, "fccu-probe:level_1", onCenter);
     const camera = capturedCameras[capturedCameras.length - 1];
-    const hiddenFit = expectedFit(built, 800 / 600);
-    expect(
-      await waitFor(() => Math.abs(camDistTo(camera, hiddenFit.target) - hiddenFit.dist) < hiddenFit.dist * 0.02),
-    ).toBe(true);
+    // PR #851: first build defers while hidden.
+    const buildsAtMount = buildsOf(design);
+    await settle(1500);
+    expect(buildsOf(design)).toBe(buildsAtMount);
     const maxAbsX = () => Math.max(...boundsCornersNdc(camera, built).map((n) => Math.abs(n.x)));
     const stripFit = expectedFit(built, 430 / 790);
     // First entry must already be framed (pre-FR11 it cropped at
     // |x| 1.754 and only a second entry self-healed — Jason's
     // "zoom in on 2D first" sequence).
     showPane(mount, layout, 430, 790);
-    await settle();
-    expect(maxAbsX()).toBeLessThanOrEqual(1.001);
+    expect(await waitFor(() => maxAbsX() <= 1.001)).toBe(true);
     expect(Math.abs(camDistTo(camera, stripFit.target) - stripFit.dist)).toBeLessThan(stripFit.dist * 0.02);
+    expect(buildsOf(design)).toBe(buildsAtMount + 1);
     hidePane(mount, layout);
     await settle(300);
     showPane(mount, layout, 430, 790);
     await settle();
+    // PR #851: a show with no intervening edit builds nothing.
+    expect(buildsOf(design)).toBe(buildsAtMount + 1);
     expect(maxAbsX()).toBeLessThanOrEqual(1.001);
     expect(Math.abs(camDistTo(camera, stripFit.target) - stripFit.dist)).toBeLessThan(stripFit.dist * 0.02);
   });
@@ -2105,8 +2133,9 @@ describe("FR12 pending-build entry obligation (FR11 P2-1)", () => {
         onSceneBuildError={vi.fn()}
       />
     );
+    const initial = roomDesign();
     act(() => {
-      root.render(el(roomDesign()));
+      root.render(el(initial));
     });
     const canvas = container.querySelector("canvas");
     const mount = canvas.parentElement;
@@ -2114,15 +2143,22 @@ describe("FR12 pending-build entry obligation (FR11 P2-1)", () => {
     installLayout(canvas, mount, layout);
     fireResizeFor(mount, 0, 0);
     const camera = capturedCameras[capturedCameras.length - 1];
-    const roomFit = expectedFit(buildThreeScene(roomDesign()), 800 / 600);
-    const creationPose = new THREE.Vector3(360, 360, 360);
+    // PR #851: mounted hidden, the first build defers. Show once
+    // to land the framed room these scenarios start from, then
+    // hide again — the framed previous build is the FR12 premise.
+    await settle(1200);
+    expect(buildsOf(initial)).toBe(0);
+    showPane(mount, layout, 1024, 640);
+    const roomFit = expectedFit(buildThreeScene(roomDesign()), 1024 / 640);
     expect(
       await waitFor(
         () =>
-          camera.position.distanceTo(creationPose) > 5 &&
+          camera.position.distanceTo(CREATION_POSE) > 5 &&
           Math.abs(camDistTo(camera, roomFit.target) - roomFit.dist) < roomFit.dist * 0.02,
       ),
     ).toBe(true);
+    hidePane(mount, layout);
+    await settle(300);
     return { root, el, canvas, mount, layout, camera };
   }
 
@@ -2386,8 +2422,9 @@ describe("FR13 failed-build/Retry entry obligation (FR12 residual P2)", () => {
         onSceneBuildError={onError}
       />
     );
+    const initial = roomDesign();
     act(() => {
-      root.render(el(roomDesign()));
+      root.render(el(initial));
     });
     const canvas = container.querySelector("canvas");
     const mount = canvas.parentElement;
@@ -2395,30 +2432,62 @@ describe("FR13 failed-build/Retry entry obligation (FR12 residual P2)", () => {
     installLayout(canvas, mount, layout);
     fireResizeFor(mount, 0, 0);
     const camera = capturedCameras[capturedCameras.length - 1];
-    const roomFit = expectedFit(buildThreeScene(roomDesign()), 800 / 600);
-    const creationPose = new THREE.Vector3(360, 360, 360);
+    // PR #851: mounted hidden, the first build defers. Show once
+    // to land the framed room these scenarios start from, then
+    // hide again.
+    await settle(1200);
+    expect(buildsOf(initial)).toBe(0);
+    showPane(mount, layout, 1024, 640);
+    const roomFit = expectedFit(buildThreeScene(roomDesign()), 1024 / 640);
     expect(
       await waitFor(
         () =>
-          camera.position.distanceTo(creationPose) > 5 &&
+          camera.position.distanceTo(CREATION_POSE) > 5 &&
           Math.abs(camDistTo(camera, roomFit.target) - roomFit.dist) < roomFit.dist * 0.02,
       ),
     ).toBe(true);
+    hidePane(mount, layout);
+    await settle(300);
     return { root, el, canvas, mount, layout, camera };
   }
 
-  // Render a bounds-moving edit while hidden with builds failing;
-  // resolves with the production Retry handle from the error surface.
-  async function failHiddenEdit(root, el, edited, onError) {
+  const retryHandle = (onError) =>
+    [...onError.mock.calls].reverse().find((c) => typeof c[0]?.retry === "function")?.[0].retry;
+
+  // PR #851: a hidden edit's build defers, so its failure surfaces
+  // at the show that fires the deferred build. Renders the edit
+  // hidden (asserting no build and no error while hidden), shows,
+  // and resolves with the production Retry handle.
+  async function failEditAtShow(root, el, edited, mount, layout, onError) {
+    buildControl.failBuilds = true;
+    const buildsBefore = buildsOf(edited);
+    act(() => {
+      root.render(el(edited));
+    });
+    await settle(800);
+    expect(buildsOf(edited)).toBe(buildsBefore);
+    expect(retryHandle(onError)).toBeUndefined();
+    showPane(mount, layout, 1024, 640);
+    const failed = await waitFor(() => typeof retryHandle(onError) === "function");
+    expect(failed).toBe(true);
+    return retryHandle(onError);
+  }
+
+  // The FR13 scenario under deferral: a build that started visible
+  // is still in flight when the pane hides, and fails while
+  // hidden — the failed generation must stay unresolved so the
+  // next show records the entry obligation against it. Assumes
+  // the pane is visible on entry.
+  async function failEditInFlightHide(root, el, edited, mount, layout, onError) {
     buildControl.failBuilds = true;
     act(() => {
       root.render(el(edited));
     });
-    const failed = await waitFor(() =>
-      onError.mock.calls.some((c) => typeof c[0]?.retry === "function"),
-    );
+    await settle(200); // debounce fired; build is in its paint yield
+    hidePane(mount, layout);
+    const failed = await waitFor(() => typeof retryHandle(onError) === "function");
     expect(failed).toBe(true);
-    return [...onError.mock.calls].reverse().find((c) => typeof c[0]?.retry === "function")[0].retry;
+    return retryHandle(onError);
   }
 
   function expectFramed(camera, built, fit) {
@@ -2445,12 +2514,19 @@ describe("FR13 failed-build/Retry entry obligation (FR12 residual P2)", () => {
     );
     cameraRef = camera;
 
-    // Edit in 2D (bounds 0..240 -> 0..2240); the rebuild FAILS
-    // before any switch to 3D. The last good build stays on screen.
+    // Edit (bounds 0..240 -> 0..2240); the rebuild starts visible,
+    // the pane hides mid-flight, and the build FAILS while hidden
+    // (the FR13 failure-before-show path under PR #851 deferral).
+    // The last good build stays on screen.
     const edited = boundsMovingEdit(roomDesign());
     const editedBuilt = buildThreeScene(edited);
     const fit = expectedFit(editedBuilt, 1024 / 640);
-    const retry = await failHiddenEdit(root, el, edited, onError);
+    showPane(mount, layout, 1024, 640);
+    await settle(300);
+    // This show's first frame is the pre-failure room frame; the
+    // assertion below is about the recovery show's first frame.
+    firstFramePositions.length = 0;
+    const retry = await failEditInFlightHide(root, el, edited, mount, layout, onError);
     expect(centeredOn(onCenter, 1120, 120)).toBe(false);
 
     // Switch to 3D with the build failed: entry framing can only
@@ -2487,16 +2563,21 @@ describe("FR13 failed-build/Retry entry obligation (FR12 residual P2)", () => {
     const edited = boundsMovingEdit(roomDesign());
     const editedBuilt = buildThreeScene(edited);
     const fit = expectedFit(editedBuilt, 1024 / 640);
-    const retry = await failHiddenEdit(root, el, edited, onError);
+    showPane(mount, layout, 1024, 640);
+    await settle(300);
+    const retry = await failEditInFlightHide(root, el, edited, mount, layout, onError);
 
-    // Retry while still hidden, then switch to 3D before the
-    // recovery build commits: the show must recognize the
-    // unresolved current build and carry the obligation to its
-    // commit.
+    // Retry while still hidden: PR #851 routes the retry through
+    // the same fire-time check, so it defers instead of building
+    // hidden. The show then recognizes the unresolved current
+    // build and carries the obligation to its commit.
     buildControl.failBuilds = false;
+    const buildsBeforeRetry = buildsOf(edited);
     act(() => {
       retry();
     });
+    await settle(800);
+    expect(buildsOf(edited)).toBe(buildsBeforeRetry);
     showPane(mount, layout, 1024, 640);
 
     expect(await waitFor(() => centeredOn(onCenter, 1120, 120))).toBe(true);
@@ -2520,8 +2601,8 @@ describe("FR13 failed-build/Retry entry obligation (FR12 residual P2)", () => {
     Object.defineProperty(canvas, "clientHeight", { value: 640, configurable: true });
 
     const edited = boundsMovingEdit(roomDesign());
-    const retry = await failHiddenEdit(root, el, edited, onError);
-    showPane(mount, layout, 1024, 640);
+    // The deferred build fires at the show and fails there.
+    const retry = await failEditAtShow(root, el, edited, mount, layout, onError);
 
     // Pan while the build is still failed: the user's aim is
     // deliberate positioning the recovery commit must not yank.
@@ -2555,9 +2636,12 @@ describe("FR13 failed-build/Retry entry obligation (FR12 residual P2)", () => {
       onError,
     );
 
-    // Edit A (bounds to 2240, center 1120) fails while hidden.
+    // Edit A (bounds to 2240, center 1120) fails while hidden
+    // (in flight at the hide — the FR13 path under deferral).
     const editA = boundsMovingEdit(roomDesign());
-    await failHiddenEdit(root, el, editA, onError);
+    showPane(mount, layout, 1024, 640);
+    await settle(300);
+    await failEditInFlightHide(root, el, editA, mount, layout, onError);
     showPane(mount, layout, 1024, 640);
     await settle(300);
 
@@ -2578,5 +2662,249 @@ describe("FR13 failed-build/Retry entry obligation (FR12 residual P2)", () => {
     // A's bounds were never framed: its generation never committed.
     expect(centeredOn(onCenter, 1120, 120)).toBe(false);
     expectFramed(camera, builtB, fit);
+  });
+});
+
+// PR #851 (phone scroll freeze, Jason 2026-11-21): rebuilds
+// requested while the 3D pane is hidden defer until it shows —
+// exactly one catch-up build of the latest design. The render-loop
+// half of the original PR was subsumed by the D2 hidden-pane skip
+// and #850's paint gate; these tests cover the deferral wiring and
+// its composition with the FR11-FR13 framing/overlay contracts.
+// Negative controls (run on pre-transplant main): tests 1, 2, 3
+// fail there — builds run hidden; tests 4 and 5 are guards on the
+// #850 gate the transplant must preserve.
+describe("PR #851 hidden-pane rebuild deferral", () => {
+  function boundsMovingEdit(base, x0 = 2000) {
+    let edited = base;
+    edited = addWall(edited, { x: x0, y: 0 }, { x: x0 + 240, y: 0 });
+    edited = addWall(edited, { x: x0 + 240, y: 0 }, { x: x0 + 240, y: 240 });
+    edited = addWall(edited, { x: x0 + 240, y: 240 }, { x: x0, y: 240 });
+    return edited;
+  }
+
+  async function mountVisibleFramedRoom(key, onCenter, onError = vi.fn(), onFirstFrameRendered = vi.fn()) {
+    Object.defineProperty(window, "innerWidth", { value: 1024, configurable: true });
+    Object.defineProperty(window, "innerHeight", { value: 768, configurable: true });
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push({ root });
+    const el = (design) => (
+      <DesignerViewport3D
+        design={design}
+        autoFitKey={key}
+        selection={null}
+        multiSelection={[]}
+        dispatch={vi.fn()}
+        onFloorCenterChange={onCenter}
+        onFirstFrameRendered={onFirstFrameRendered}
+        onSceneBuildError={onError}
+      />
+    );
+    const initial = roomDesign();
+    act(() => {
+      root.render(el(initial));
+    });
+    const canvas = container.querySelector("canvas");
+    const mount = canvas.parentElement;
+    const layout = { hidden: false, left: 0, top: 0, mountW: 1024, mountH: 640 };
+    installLayout(canvas, mount, layout);
+    fireResizeFor(mount, 1024, 640);
+    expect(await waitFor(() => centeredOn(onCenter, 120, 120))).toBe(true);
+    const camera = capturedCameras[capturedCameras.length - 1];
+    // The mount's own first frame already fired; scenarios count
+    // signals from their own show onward.
+    onFirstFrameRendered.mockClear?.();
+    return { root, el, canvas, mount, layout, camera, initial };
+  }
+
+  it("hidden edit runs no build; show builds exactly once and frames the new bounds", { timeout: 30000 }, async () => {
+    const onCenter = vi.fn();
+    const { root, el, mount, layout, camera } = await mountVisibleFramedRoom("851-hidden-edit:level_1", onCenter);
+
+    hidePane(mount, layout);
+    const edited = boundsMovingEdit(roomDesign());
+    const editedBuilt = buildThreeScene(edited);
+    const buildsBefore = buildsOf(edited);
+    act(() => {
+      root.render(el(edited));
+    });
+    await settle(2000);
+    // No hidden build: the scroll path pays nothing.
+    expect(buildsOf(edited)).toBe(buildsBefore);
+    expect(centeredOn(onCenter, 1120, 120)).toBe(false);
+
+    showPane(mount, layout, 1024, 640);
+    expect(await waitFor(() => centeredOn(onCenter, 1120, 120))).toBe(true);
+    expect(buildsOf(edited)).toBe(buildsBefore + 1);
+    const fit = expectedFit(editedBuilt, 1024 / 640);
+    expect(Math.abs(camDistTo(camera, fit.target) - fit.dist)).toBeLessThan(fit.dist * 0.02);
+    for (const ndc of boundsCornersNdc(camera, editedBuilt)) {
+      expect(Math.abs(ndc.x)).toBeLessThanOrEqual(1.001);
+      expect(Math.abs(ndc.y)).toBeLessThanOrEqual(1.001);
+    }
+  });
+
+  it("burst of 5 hidden edits coalesces into one build of the latest design", { timeout: 30000 }, async () => {
+    const onCenter = vi.fn();
+    const { root, el, mount, layout } = await mountVisibleFramedRoom("851-burst:level_1", onCenter);
+
+    hidePane(mount, layout);
+    const edits = [];
+    let current = roomDesign();
+    for (let i = 0; i < 5; i += 1) {
+      current = boundsMovingEdit(current, 2000 + i * 1000);
+      edits.push(current);
+      act(() => {
+        root.render(el(current));
+      });
+      await settle(300);
+    }
+    await settle(1500);
+    for (const e of edits) expect(buildsOf(e)).toBe(0);
+
+    showPane(mount, layout, 1024, 640);
+    // Latest bounds: floor 0..6240 -> center 3120.
+    expect(await waitFor(() => centeredOn(onCenter, 3120, 120))).toBe(true);
+    await settle(800);
+    expect(buildsOf(edits[4])).toBe(1);
+    for (const e of edits.slice(0, 4)) expect(buildsOf(e)).toBe(0);
+  });
+
+  it("hide during the debounce defers; show during the debounce builds", { timeout: 30000 }, async () => {
+    const onCenter = vi.fn();
+    const { root, el, mount, layout } = await mountVisibleFramedRoom("851-debounce:level_1", onCenter);
+
+    // Edit visible, hide before the 120ms debounce fires: the
+    // fire-time check defers.
+    const edit1 = boundsMovingEdit(roomDesign());
+    act(() => {
+      root.render(el(edit1));
+    });
+    hidePane(mount, layout);
+    await settle(1500);
+    expect(buildsOf(edit1)).toBe(0);
+
+    showPane(mount, layout, 1024, 640);
+    expect(await waitFor(() => buildsOf(edit1) === 1)).toBe(true);
+    expect(await waitFor(() => centeredOn(onCenter, 1120, 120))).toBe(true);
+
+    // Edit hidden, show before the debounce fires: the fire-time
+    // check builds (visibility judged at fire time, both ways).
+    hidePane(mount, layout);
+    await settle(300);
+    const edit2 = boundsMovingEdit(edit1, 4000);
+    act(() => {
+      root.render(el(edit2));
+    });
+    showPane(mount, layout, 1024, 640);
+    expect(await waitFor(() => buildsOf(edit2) === 1)).toBe(true);
+    expect(await waitFor(() => centeredOn(onCenter, 2120, 120))).toBe(true);
+  });
+
+  it("deferred build commits before the first-frame signal (no stale-scene dismissal)", { timeout: 30000 }, async () => {
+    const onCenter = vi.fn();
+    const firstFrameEvidence = [];
+    let cameraRef = null;
+    let editedRef = null;
+    const onFirstFrameRendered = () => {
+      if (cameraRef && editedRef) {
+        firstFrameEvidence.push({
+          builds: buildsOf(editedRef),
+          pos: cameraRef.position.clone(),
+        });
+      }
+    };
+    const { root, el, mount, layout, camera } = await mountVisibleFramedRoom(
+      "851-gate:level_1",
+      onCenter,
+      vi.fn(),
+      onFirstFrameRendered,
+    );
+    cameraRef = camera;
+
+    hidePane(mount, layout);
+    const edited = boundsMovingEdit(roomDesign());
+    editedRef = edited;
+    const editedBuilt = buildThreeScene(edited);
+    const fit = expectedFit(editedBuilt, 1024 / 640);
+    const buildsBefore = buildsOf(edited);
+    firstFrameEvidence.length = 0;
+    act(() => {
+      root.render(el(edited));
+    });
+    await settle(1200);
+    expect(buildsOf(edited)).toBe(buildsBefore);
+    expect(firstFrameEvidence.length).toBe(0);
+
+    showPane(mount, layout, 1024, 640);
+    expect(await waitFor(() => firstFrameEvidence.length > 0)).toBe(true);
+    // At signal time the deferred build had committed and the
+    // camera already framed the current bounds.
+    expect(firstFrameEvidence[0].builds).toBe(buildsBefore + 1);
+    const firstDist = firstFrameEvidence[0].pos.distanceTo(
+      new THREE.Vector3(fit.target.x, fit.target.y, fit.target.z),
+    );
+    expect(Math.abs(firstDist - fit.dist)).toBeLessThan(fit.dist * 0.02);
+  });
+
+  it("deferred build failure keeps the gate closed; Retry discharges the framing", { timeout: 30000 }, async () => {
+    const onCenter = vi.fn();
+    const onError = vi.fn();
+    const onFirstFrameRendered = vi.fn();
+    const { root, el, mount, layout, camera } = await mountVisibleFramedRoom(
+      "851-fail:level_1",
+      onCenter,
+      onError,
+      onFirstFrameRendered,
+    );
+
+    hidePane(mount, layout);
+    const edited = boundsMovingEdit(roomDesign());
+    const editedBuilt = buildThreeScene(edited);
+    const fit = expectedFit(editedBuilt, 1024 / 640);
+    buildControl.failBuilds = true;
+    act(() => {
+      root.render(el(edited));
+    });
+    await settle(1000);
+    expect(onError.mock.calls.some((c) => typeof c[0]?.retry === "function")).toBe(false);
+
+    showPane(mount, layout, 1024, 640);
+    const failed = await waitFor(() =>
+      onError.mock.calls.some((c) => typeof c[0]?.retry === "function"),
+    );
+    expect(failed).toBe(true);
+    await settle(800);
+    // Gate stayed closed: no first-frame signal for the failed
+    // build, last good scene (room center) still the framed one.
+    expect(onFirstFrameRendered.mock.calls.length).toBe(0);
+    expect(centeredOn(onCenter, 1120, 120)).toBe(false);
+
+    buildControl.failBuilds = false;
+    const retry = [...onError.mock.calls].reverse().find((c) => typeof c[0]?.retry === "function")[0].retry;
+    act(() => {
+      retry();
+    });
+    expect(await waitFor(() => centeredOn(onCenter, 1120, 120))).toBe(true);
+    expect(Math.abs(camDistTo(camera, fit.target) - fit.dist)).toBeLessThan(fit.dist * 0.02);
+    expect(await waitFor(() => onFirstFrameRendered.mock.calls.length > 0)).toBe(true);
+  });
+
+  it("no renderer.render while hidden; rendering resumes on show", { timeout: 30000 }, async () => {
+    const onCenter = vi.fn();
+    const { mount, layout } = await mountVisibleFramedRoom("851-norender:level_1", onCenter);
+    await settle(500);
+    expect(stubRenderLog.viewports.length).toBeGreaterThan(0);
+
+    hidePane(mount, layout);
+    await settle(400); // let any in-flight frame land
+    const hiddenCount = stubRenderLog.viewports.length;
+    await settle(1000);
+    expect(stubRenderLog.viewports.length).toBe(hiddenCount);
+
+    showPane(mount, layout, 1024, 640);
+    expect(await waitFor(() => stubRenderLog.viewports.length > hiddenCount)).toBe(true);
   });
 });

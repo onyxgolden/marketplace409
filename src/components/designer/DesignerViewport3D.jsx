@@ -39,6 +39,9 @@ import { createFurnitureModelCache, furniturePartGeometry } from "./furnitureMod
 // one-shot visibility generation, fired from the actual render path — see
 // firstFrameSignal.js.
 import { createFirstFrameSignal } from "./firstFrameSignal";
+// PR #851 (phone scroll freeze): rebuilds requested while the 3D pane
+// is hidden defer until it shows — see hiddenPaneWork.js.
+import { createDeferredRebuild } from "./hiddenPaneWork";
 // Fix round 3 (PR #850, live-check defect 2026-12-12): the rebuild yields
 // for a paint before its synchronous heavy work and between construction
 // categories — see paintYield.js.
@@ -1445,6 +1448,14 @@ export default function DesignerViewport3D({
   // a late pointer event can never reach three.js's unguarded
   // setPointerCapture during a view switch.
   const paneVisibleRef = useRef(false);
+  // PR #851: rebuild deferral. deferredRebuildRef holds the
+  // hidden-pane policy (a build requested while hidden waits;
+  // becoming visible makes exactly one due). showBuildSeq bumps on
+  // a show with a rebuild due, re-running the rebuild effect so the
+  // catch-up build carries a fresh closure and generation — a
+  // superseded generation never resurrects.
+  const deferredRebuildRef = useRef(createDeferredRebuild());
+  const [showBuildSeq, setShowBuildSeq] = useState(0);
   const rebuildTimerRef = useRef(null);
   const builtRef = useRef(null); // last buildThreeScene descriptor, for reset-view
   // Records that the camera was just framed/posed on `built`:
@@ -2747,6 +2758,18 @@ export default function DesignerViewport3D({
         // opportunities elapsed — not that the scene reached the canvas.)
         wasHidden = false;
         firstFrameSignal.noteBecameVisible();
+        // PR #851: a rebuild deferred while hidden is due now —
+        // bump the sequence so the rebuild effect re-runs and
+        // builds the latest design exactly once. Ordered after
+        // noteBecameVisible above (the paint gate arms first; the
+        // effect's noteBuildRequested then keeps the overlay up
+        // until this build commits — never a stale-scene
+        // dismissal). The entry obligation recorded earlier in
+        // this block resolves at that commit (generation-bound,
+        // the surviving build discharges it).
+        if (deferredRebuildRef.current.noteBecameVisible()) {
+          setShowBuildSeq((seq) => seq + 1);
+        }
       }
     };
     const resizeObserver = new ResizeObserver((entries) => {
@@ -3481,6 +3504,19 @@ export default function DesignerViewport3D({
       const scene = sceneRef.current;
       const materialCache = materialCacheRef.current;
       if (!scene || !materialCache) return; // setup effect has not run yet (or has torn down)
+      // PR #851: visibility is judged at build-fire time, both
+      // directions — a hide inside the debounce window defers, a
+      // show inside it builds. Deferring leaves pendingBuildRef
+      // untouched: the build is still unresolved ("pending", or
+      // "failed" on a Retry that raced a hide), so the show
+      // transition records the FR12/FR13 entry obligation against
+      // it and the catch-up commit discharges it. The Retry path
+      // routes through this same check — a retry can never build
+      // hidden. A visible fire clears any stale deferred flag.
+      if (deferredRebuildRef.current.requestRebuild(paneVisibleRef.current) === "defer") {
+        rebuildTimerRef.current = null;
+        return;
+      }
       buildInFlight = true;
       // FR13: running the build mirrors it as pending again. On
       // the Retry path this restores the marker onError retained
@@ -3537,7 +3573,10 @@ export default function DesignerViewport3D({
         rebuildTimerRef.current = null;
       }
     };
-  }, [design, modelEpoch, autoFitKey]);
+    // showBuildSeq: bumped by the show transition when a deferred
+    // rebuild comes due (#851) — the re-run schedules the catch-up
+    // build with a fresh generation.
+  }, [design, modelEpoch, autoFitKey, showBuildSeq]);
 
   // ---- highlight: on selection change, cheap ----
   useEffect(() => {
