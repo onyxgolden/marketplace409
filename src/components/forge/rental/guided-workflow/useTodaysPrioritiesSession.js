@@ -104,9 +104,12 @@ export function useTodaysPrioritiesSession() {
   // completion is fenced out by the epoch check in applyProcessedPayload.
   // The mount effect never calls this (it initializes from the cache at epoch
   // 0); `restart` and the identity watcher are the only callers. The watcher
-  // passes { refresh: true }: the client's in-flight slot is not identity-aware,
-  // so a switch mid-fetch would otherwise hand the old account's pair to the
-  // new session -- refresh bypasses the slot and fetches under the new identity.
+  // passes { refresh: true } to force a fresh pair under the new identity.
+  // (FR2: the client's in-flight slot is now identity-aware — its dedup key
+  // carries the date, the identity epoch, and the invalidation generation —
+  // so a switch mid-fetch can no longer hand the old account's pair to the
+  // new session even without refresh; refresh stays as the explicit fresh
+  // fetch for this path.)
   const runInitialize = useCallback(({ refresh = false } = {}) => {
     const epoch = ++initEpochRef.current;
     setLoading(true);

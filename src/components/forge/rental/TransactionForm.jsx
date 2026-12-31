@@ -6,6 +6,7 @@ import AddTenantChargeForm from "./AddTenantChargeForm";
 import { goldControlClassName } from "@/components/forge/forgeMetallicTheme";
 import { MANUAL_FINANCIAL_EVENT_CATEGORIES } from "@/application/financial/manualFinancialEventCategories";
 import { useStaleWhileRevalidate } from "@/hooks/useStaleWhileRevalidate";
+import { invalidateRentalDashboardPayload } from "./useRentalDashboardPayload";
 
 const today = () => new Date().toISOString().slice(0, 10);
 const money = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
@@ -455,6 +456,9 @@ export default function TransactionForm({
           }
         }
       }
+      // Confirmed financial-event write (a Summary input): drop the cached
+      // dashboard payload so the next read refetches (FR1 P1.3).
+      invalidateRentalDashboardPayload();
       onSaved?.(savedEvent);
     } catch (caught) {
       setError(caught.message || "Unable to save the transaction.");

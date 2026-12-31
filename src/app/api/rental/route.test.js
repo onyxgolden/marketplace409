@@ -153,7 +153,7 @@ describe("Rental Manager route", () => {
   it("loads the persisted setup records needed by the lease form", async () => {
     const result = (data) => ({ data, error: null, select: vi.fn().mockReturnThis(), in: vi.fn().mockReturnThis(),
       eq: vi.fn().mockReturnThis(), maybeSingle: vi.fn().mockResolvedValue({ data, error: null }),
-      order: vi.fn().mockResolvedValue({ data, error: null }), range: vi.fn().mockResolvedValue({ data, error: null }) });
+      order: vi.fn().mockReturnThis(), range: vi.fn().mockResolvedValue({ data, error: null }) });
     const tables = { rental_tenant_credits: result([]), rent_charges: result([{ id: "charge_1" }]), rental_units: result([{ id: "unit_1" }]),
       rental_tenants: result([{ id: "tenant_1" }]), rent_schedules: result([{ id: "schedule_1", status: "draft" }]),
       rental_maintenance_requests: result([{ id: "request_1", status: "submitted" }]),
@@ -186,7 +186,7 @@ describe("Rental Manager route", () => {
   it("echoes the authenticated acting user and canonical (effective) owner id", async () => {
     const result = (data) => ({ data, error: null, select: vi.fn().mockReturnThis(), in: vi.fn().mockReturnThis(),
       eq: vi.fn().mockReturnThis(), maybeSingle: vi.fn().mockResolvedValue({ data, error: null }),
-      order: vi.fn().mockResolvedValue({ data, error: null }), range: vi.fn().mockResolvedValue({ data, error: null }) });
+      order: vi.fn().mockReturnThis(), range: vi.fn().mockResolvedValue({ data, error: null }) });
     const empty = result([]);
     const tables = { rental_tenant_credits: empty, rent_charges: empty, rental_units: empty, rental_tenants: empty, rent_schedules: empty,
       rental_maintenance_requests: empty, rental_notification_outbox: empty, rental_payments: empty,
@@ -211,7 +211,7 @@ describe("Rental Manager route", () => {
   it("never selects date_of_birth from rental_tenants", async () => {
     const result = (data) => ({ data, error: null, select: vi.fn().mockReturnThis(), in: vi.fn().mockReturnThis(),
       eq: vi.fn().mockReturnThis(), maybeSingle: vi.fn().mockResolvedValue({ data, error: null }),
-      order: vi.fn().mockResolvedValue({ data, error: null }), range: vi.fn().mockResolvedValue({ data, error: null }) });
+      order: vi.fn().mockReturnThis(), range: vi.fn().mockResolvedValue({ data, error: null }) });
     const empty = result([]);
     const tenantsQuery = result([]);
     const tables = { rental_tenant_credits: empty, rent_charges: empty, rental_units: empty, rental_tenants: tenantsQuery, rent_schedules: empty,
@@ -238,7 +238,7 @@ describe("Rental Manager route", () => {
   it("returns financial events beyond PostgREST's 1000-row default page cap, paginating through every page", async () => {
     const result = (data) => ({ data, error: null, select: vi.fn().mockReturnThis(), in: vi.fn().mockReturnThis(),
       eq: vi.fn().mockReturnThis(), maybeSingle: vi.fn().mockResolvedValue({ data, error: null }),
-      order: vi.fn().mockResolvedValue({ data, error: null }), range: vi.fn().mockResolvedValue({ data, error: null }) });
+      order: vi.fn().mockReturnThis(), range: vi.fn().mockResolvedValue({ data, error: null }) });
     const firstPage = Array.from({ length: 1000 }, (_, index) => ({
       event_date: "2025-01-01", amount: "1.00", transaction_kind: "income", source_system: "rentec_api",
       status: "active", is_deleted: false, __page: 1, __index: index,
@@ -246,6 +246,7 @@ describe("Rental Manager route", () => {
     const secondPage = [{ event_date: "2026-08-05", amount: "1500.00", transaction_kind: "income", source_system: "rentec_api", status: "active", is_deleted: false, __page: 2 }];
     const financialEventsChain = {
       select: vi.fn().mockReturnThis(), eq: vi.fn().mockReturnThis(),
+      order: vi.fn().mockReturnThis(),
       range: vi.fn().mockResolvedValueOnce({ data: firstPage, error: null }).mockResolvedValueOnce({ data: secondPage, error: null }),
     };
     const tables = { rental_tenant_credits: result([]), rent_charges: result([]), rental_units: result([]), rental_tenants: result([]), rent_schedules: result([]),
@@ -266,6 +267,10 @@ describe("Rental Manager route", () => {
     expect(response.status).toBe(200);
     expect(body.financialEvents).toHaveLength(1001);
     expect(body.financialEvents.some((event) => event.__page === 2)).toBe(true);
+    // FR3 (P1.1): the paginated read is id-ordered, so the oracle's
+    // first-seen category order follows min(id) — the same order the SQL
+    // aggregate's firstSeen provenance uses.
+    expect(financialEventsChain.order).toHaveBeenCalledWith("id", { ascending: true });
   });
   // The per-property performance section needs property attribution, category,
   // and the NOI/capitalization flags on every event row — the chart's old
@@ -274,10 +279,11 @@ describe("Rental Manager route", () => {
   it("selects property_id, normalized_category, affects_noi, and capitalized on financial events", async () => {
     const result = (data) => ({ data, error: null, select: vi.fn().mockReturnThis(), in: vi.fn().mockReturnThis(),
       eq: vi.fn().mockReturnThis(), maybeSingle: vi.fn().mockResolvedValue({ data, error: null }),
-      order: vi.fn().mockResolvedValue({ data, error: null }), range: vi.fn().mockResolvedValue({ data, error: null }) });
+      order: vi.fn().mockReturnThis(), range: vi.fn().mockResolvedValue({ data, error: null }) });
     const empty = result([]);
     const financialEventsChain = {
       select: vi.fn().mockReturnThis(), eq: vi.fn().mockReturnThis(),
+      order: vi.fn().mockReturnThis(),
       range: vi.fn().mockResolvedValue({ data: [], error: null }),
     };
     const tables = { rental_tenant_credits: empty, rent_charges: empty, rental_units: empty, rental_tenants: empty, rent_schedules: empty,
@@ -309,7 +315,7 @@ describe("Rental Manager route", () => {
   it("dashboard collectionSummary distinguishes FORGE-collectible from externally-managed open charges", async () => {
     const result = (data) => ({ data, error: null, select: vi.fn().mockReturnThis(), in: vi.fn().mockReturnThis(),
       eq: vi.fn().mockReturnThis(), maybeSingle: vi.fn().mockResolvedValue({ data, error: null }),
-      order: vi.fn().mockResolvedValue({ data, error: null }), range: vi.fn().mockResolvedValue({ data, error: null }) });
+      order: vi.fn().mockReturnThis(), range: vi.fn().mockResolvedValue({ data, error: null }) });
     const charges = [
       { id: "charge_forge", schedule_id: "schedule_forge", amount_cents: 20000, paid_amount_cents: 0 },
       { id: "charge_external", schedule_id: "schedule_external", amount_cents: 150000, paid_amount_cents: 0 },
@@ -341,7 +347,7 @@ describe("Rental Manager route", () => {
   it("attaches signed photo URLs to units and tenants that have one, and null otherwise", async () => {
     const result = (data) => ({ data, error: null, select: vi.fn().mockReturnThis(), in: vi.fn().mockReturnThis(),
       eq: vi.fn().mockReturnThis(), maybeSingle: vi.fn().mockResolvedValue({ data, error: null }),
-      order: vi.fn().mockResolvedValue({ data, error: null }), range: vi.fn().mockResolvedValue({ data, error: null }) });
+      order: vi.fn().mockReturnThis(), range: vi.fn().mockResolvedValue({ data, error: null }) });
     const tables = { rental_tenant_credits: result([]), rent_charges: result([]), rental_units: result([{ id: "unit_1", photo_bucket: "rental-photos", photo_object_path: "owner_1/units/unit_1/x.jpg" }]),
       rental_tenants: result([{ id: "tenant_1", photo_bucket: null, photo_object_path: null }]), rent_schedules: result([]),
       rental_maintenance_requests: result([]), rental_notification_outbox: result([]), rental_payments: result([]), rental_settlements: result([]),
@@ -363,7 +369,7 @@ describe("Rental Manager route", () => {
   it("computes conversation unread only from what the owner hasn't read of the tenant's own messages", async () => {
     const result = (data) => ({ data, error: null, select: vi.fn().mockReturnThis(), in: vi.fn().mockReturnThis(),
       eq: vi.fn().mockReturnThis(), maybeSingle: vi.fn().mockResolvedValue({ data, error: null }),
-      order: vi.fn().mockResolvedValue({ data, error: null }), range: vi.fn().mockResolvedValue({ data, error: null }) });
+      order: vi.fn().mockReturnThis(), range: vi.fn().mockResolvedValue({ data, error: null }) });
     const conversations = [
       { id: "conversation_unread", tenant_id: "tenant_1", last_message_at: "2026-09-05T11:00:00Z", last_message_body: "Heater is broken", last_message_sender_type: "tenant", owner_last_read_at: null, tenant_last_read_at: "2026-09-05T11:00:00Z" },
       { id: "conversation_read", tenant_id: "tenant_2", last_message_at: "2026-09-04T11:00:00Z", last_message_body: "Thanks!", last_message_sender_type: "tenant", owner_last_read_at: "2026-09-04T12:00:00Z", tenant_last_read_at: "2026-09-04T11:00:00Z" },

@@ -189,3 +189,56 @@ describe("buildRentalDashboardSummary", () => {
     expect(summary.awaitingDepositCents).toBe(160000);
   });
 });
+
+// FR1 (P1.3) — aggregate mode is selected by the PRESENCE of the
+// financialAggregate key, never by its truthiness. A malformed marker must
+// throw instead of falling through to legacy mode with an empty event list
+// (which would render an empty portfolio as if it were real).
+describe("buildRentalDashboardSummary — aggregate mode boundary", () => {
+  const VALID_AGGREGATE = {
+    schemaVersion: 1,
+    referenceDate: "2026-08-13",
+    totalEventCount: 0,
+    portfolioMonths: [],
+    propertyGroups: [],
+    pre2014: { eventCount: 0, incomeCents: 0, operatingExpensesCents: 0, propertyTaxCents: 0, capitalImprovementsCents: 0 },
+    diagnostics: { ineligibleEventCount: 0, setupEchoEventCount: 0, excludedAcquisitionEventCount: 0, excludedAcquisitionCents: 0 },
+  };
+
+  it("a valid aggregate selects aggregate mode: empty events, the aggregate rides through, property model builds", () => {
+    const summary = buildRentalDashboardSummary(
+      { units: [], financialAggregate: VALID_AGGREGATE },
+      null, "2026-08-13",
+    );
+    expect(summary.financialEvents).toEqual([]);
+    expect(summary.financialAggregate).toBe(VALID_AGGREGATE);
+    expect(summary.propertyPerformance).not.toBeNull();
+    expect(summary.propertyPerformance.properties).toEqual([]);
+  });
+
+  it("a malformed marker (false, 0, '', null, undefined, schema-invalid object) throws instead of rendering legacy zeros", () => {
+    const markers = [false, 0, "", null, undefined, { schemaVersion: 99 }, { ...VALID_AGGREGATE, totalEventCount: 5 }];
+    for (const marker of markers) {
+      expect(
+        () => buildRentalDashboardSummary({ units: [], financialAggregate: marker }, null, "2026-08-13"),
+        `marker ${String(marker)}`,
+      ).toThrow();
+    }
+  });
+
+  it("a date-mismatched aggregate renders propertyPerformance null, never stale windows", () => {
+    const summary = buildRentalDashboardSummary(
+      { units: [], financialAggregate: { ...VALID_AGGREGATE, referenceDate: "2026-08-12" } },
+      null, "2026-08-13",
+    );
+    expect(summary.propertyPerformance).toBeNull();
+    expect(summary.financialEvents).toEqual([]);
+  });
+
+  it("a missing financialAggregate key is legacy mode (events pass through, no aggregate field)", () => {
+    const events = [{ id: "e1" }];
+    const summary = buildRentalDashboardSummary({ units: [], financialEvents: events }, null, "2026-08-13");
+    expect(summary.financialEvents).toBe(events);
+    expect(summary).not.toHaveProperty("financialAggregate");
+  });
+});

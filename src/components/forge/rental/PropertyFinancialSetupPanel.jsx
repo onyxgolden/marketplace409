@@ -1,6 +1,7 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
 import { useStaleWhileRevalidate } from "@/hooks/useStaleWhileRevalidate";
+import { invalidateRentalDashboardPayload } from "./useRentalDashboardPayload";
 import { ForgeErrorState, ForgeLoadingState } from "@/components/forge/ForgeStates";
 import DepreciationAssetsPanel from "./DepreciationAssetsPanel";
 
@@ -93,6 +94,9 @@ export default function PropertyFinancialSetupPanel({ recordContext, onNavigate 
       // The saved state supersedes the cache -- drop it so the next visit
       // refetches rather than serving the pre-save snapshot.
       invalidate();
+      // Setup cash feeds the Summary's investmentCents: drop the cached
+      // dashboard payload too (FR1 P1.3).
+      invalidateRentalDashboardPayload();
       seededFor.current = null;
     } catch (saveException) {
       setSaveError(saveException.message);
