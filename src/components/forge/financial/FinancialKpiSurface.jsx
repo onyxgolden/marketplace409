@@ -6,8 +6,11 @@ import {
 } from "@/components/forge/financial/dashboardCardLayout";
 
 const surfaceVariants = Object.freeze({
+  // Phone: one tile per row. Two columns at 360px left ~116px of inner
+  // width per tile, so real amounts ($4,166,456.60) clipped at the right
+  // edge (S26 check, Dec 31). Two columns return at sm, four at xl.
   workspace:
-    "grid grid-cols-2 gap-4 md:grid-cols-2 xl:grid-cols-4",
+    "grid grid-cols-1 gap-3 sm:grid-cols-2 sm:gap-4 xl:grid-cols-4",
   embedded:
     "grid grid-cols-1 gap-3 sm:grid-cols-2",
 });
