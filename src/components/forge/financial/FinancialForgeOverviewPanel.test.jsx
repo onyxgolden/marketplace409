@@ -44,6 +44,15 @@ describe("FinancialForgeOverviewPanel", () => {
     expect(markup).toContain("Loading Financial FORGE activity");
   });
 
+  it("fits phone width: tables are table-fixed with nowrap amounts, no clipped numbers (Jason S26, Dec 31 2026)", () => {
+    const markup = renderToStaticMarkup(<FinancialForgeOverviewPanel loadState="ready" transactions={transactions} accounts={accounts} />);
+    expect(markup).toContain("data-expense-categories-table");
+    expect(markup).toContain("data-imported-activity-table");
+    expect(markup).toContain("table-fixed");
+    expect(markup).toContain("whitespace-nowrap");
+    expect(markup).toContain("min-w-0");
+  });
+
   it("defaults to the business scope and never shows personal category/account activity there", () => {
     const markup = renderToStaticMarkup(<FinancialForgeOverviewPanel loadState="ready" transactions={transactions} accounts={accounts} />);
     expect(markup).toContain("Utilities");

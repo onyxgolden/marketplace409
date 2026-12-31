@@ -20,7 +20,8 @@ export const APP_SURFACE_DECLARATIONS = Object.freeze([
   { id: "rentals", href: "/forge/rental", rail: "promoted", gate: "live" },
   { id: "private-financing", href: "/forge/private-financing", rail: "promoted", gate: "live" },
   { id: "reservations", href: "/forge/reservations", rail: "promoted", gate: "live" },
-  { id: "forge", href: "/forge", rail: "forge", gate: "live" },
+  // Jason, Dec 31 2026: Forge opens Financial Position directly.
+  { id: "forge", href: "/forge/financial", rail: "forge", gate: "live" },
   { id: "scheduling", href: "/forge/scheduling", rail: "promoted", gate: "live" },
   { id: "work-packages", href: "/forge/work", rail: "forge", gate: "live" },
   { id: "designer", href: "/forge/designer", rail: "promoted", gate: "live" },
@@ -41,7 +42,7 @@ export const APP_SURFACE_DECLARATIONS = Object.freeze([
 // declaration decision here.
 export const INTERNAL_ROUTES = Object.freeze([
   { href: "/forge/inbox", reason: "Forge internal sub-navigation (rail)" },
-  { href: "/forge/financial", reason: "Forge internal sub-navigation (rail)" },
+  { href: "/forge", reason: "redirects to Financial Position (Jason, Dec 31 2026)" },
   { href: "/forge/budget", reason: "Forge internal sub-navigation (rail)" },
   { href: "/forge/property", reason: "Forge internal sub-navigation (rail)" },
   { href: "/forge/connections", reason: "Forge internal sub-navigation (rail)" },

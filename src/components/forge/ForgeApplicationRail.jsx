@@ -29,20 +29,17 @@ import CommandPaletteHost, { CommandPaletteTrigger } from "@/components/forge/Co
 export const FORGE_APPLICATIONS =
   Object.freeze([
     Object.freeze({
-      href: "/forge",
-      label: "Workspace",
-      shortLabel: "W",
-      exact: true,
+      // Jason, Dec 31 2026: Forge opens Financial Position directly; the
+      // applications cards page was a duplicate chooser. /forge redirects
+      // here too, so this entry names the destination honestly.
+      href: "/forge/financial",
+      label: "Financial Position",
+      shortLabel: "FP",
     }),
     Object.freeze({
       href: "/forge/inbox",
       label: "Inbox",
       shortLabel: "Q",
-    }),
-    Object.freeze({
-      href: "/forge/financial",
-      label: "Financial",
-      shortLabel: "$",
     }),
     Object.freeze({
       href: "/forge/budget",
@@ -53,6 +50,13 @@ export const FORGE_APPLICATIONS =
       href: "/forge/property",
       label: "Property",
       shortLabel: "P",
+    }),
+    Object.freeze({
+      // Was reachable only from the retired cards page tile; the page
+      // itself gates on health-workspace membership.
+      href: "/forge/health",
+      label: "Health",
+      shortLabel: "H",
     }),
     Object.freeze({
       href: "/forge/work",
@@ -311,7 +315,7 @@ export default function ForgeApplicationRail({
         >
           {expanded && (
             <Link
-              href="/forge"
+              href="/forge/financial"
               className="min-w-0"
             >
               <div className="text-lg font-black tracking-[0.18em]">
@@ -415,14 +419,15 @@ export default function ForgeApplicationRail({
           <div className="flex min-w-0 items-center gap-2">
             <Link
               href="/?chooseWorkspace=1"
-              className="flex min-h-11 shrink-0 items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-2.5 text-sm font-black text-slate-950 dark:border-slate-700 dark:bg-slate-900 dark:text-white"
+              aria-label="All apps"
+              className="flex min-h-11 min-w-11 shrink-0 items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-2.5 text-sm font-black text-slate-950 dark:border-slate-700 dark:bg-slate-900 dark:text-white"
             >
               <LayoutGrid aria-hidden="true" className="h-4 w-4" />
-              All apps
+              <span className="hidden min-[430px]:inline">All apps</span>
             </Link>
             <Link
-              href="/forge"
-              className="truncate font-black tracking-[0.16em] text-slate-950 dark:text-white"
+              href="/forge/financial"
+              className="shrink-0 font-black tracking-[0.16em] text-slate-950 dark:text-white"
             >
               FORGE
             </Link>
@@ -439,11 +444,13 @@ export default function ForgeApplicationRail({
                its hover tooltip must hang left into the viewport (D13). */}
             <CommandPaletteTrigger tone="light" tooltipSide="left" />
 
-            <ThemeToggle
-              compact
-              menuAlign="bottom-right"
-              variant="onLight"
-            />
+            <span className="hidden min-[430px]:contents">
+              <ThemeToggle
+                compact
+                menuAlign="bottom-right"
+                variant="onLight"
+              />
+            </span>
 
             <button
               type="button"
@@ -457,7 +464,7 @@ export default function ForgeApplicationRail({
                     !current,
                 )
               }
-              className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm font-black dark:border-slate-700 dark:bg-slate-900 dark:text-white"
+              className="min-h-11 shrink-0 rounded-xl border border-slate-300 bg-white px-2.5 py-2 text-sm font-black dark:border-slate-700 dark:bg-slate-900 dark:text-white"
             >
               Applications
             </button>
