@@ -272,3 +272,36 @@ describe("property-values route round 2 copy", () => {
     expect(body.message).not.toMatch(/\d+ of 50 free requests left/);
   });
 });
+
+describe("property-values route round 3 (PR #995 post-merge)", () => {
+  it("clear-override conflict copy beats needs-refresh and estimate-back copy", async () => {
+    configureGateOn();
+    authenticateAs();
+    mocks.clearManualOverride.mockResolvedValue({
+      effective: null, needsRefresh: true, valueConflict: true,
+      estimateAddress: "1900 W Decker, Orange, TX 77630",
+      currentAddress: "1900 W Decker, Orange, TX 77630",
+    });
+    const res = await POST(post({ operation: "clear-override", propertyId: "1900-w-decker" }));
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.message).toMatch(/still conflict/);
+    expect(body.message).toMatch(/not counted/);
+    expect(body.message).not.toMatch(/back in use|different address/);
+  });
+
+  it("superseded refresh reports not-applied, never value updated", async () => {
+    configureGateOn();
+    authenticateAs();
+    mocks.refreshProperty.mockResolvedValue({
+      effective: { valueCents: 35000000, source: "manual" },
+      superseded: true, quotaRemaining: 49,
+    });
+    const res = await POST(post({ operation: "refresh", propertyId: "p9", address: "1 Main St, Orange, TX 77630" }));
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.superseded).toBe(true);
+    expect(body.message).toMatch(/not applied/);
+    expect(body.message).not.toMatch(/Value updated/);
+  });
+});

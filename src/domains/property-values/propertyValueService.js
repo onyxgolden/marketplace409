@@ -37,6 +37,21 @@
 // - Batch quota: remaining is re-read from the authoritative
 //   counter after the batch (failures included); a failed
 //   re-read reports unknown, never an invented number.
+//
+// Round-3 invariants (ChatGPT PR #995 post-merge NEEDS CHANGES):
+// - Correction race fence: a refresh captures the canonical
+//   group's addressRevision at dispatch and persistence is a
+//   compare-and-set on it. A manual set/clear (or another
+//   completed refresh) while the provider call is in flight
+//   bumps the revision, so the stale response is recorded in
+//   history only -- it never overwrites the newer confirmed
+//   address, and a later clear cannot revive it. The quota
+//   reservation stays charged; the outcome reports superseded.
+// - Conflicting clear: clearing a manual value returns the
+//   complete canonical group's assessed state (atomic RPC
+//   records in SQL, reconciled group in memory), never one
+//   representative row presented as effective. A still-
+//   conflicted alias estimate stays excluded and flagged.
 
 import {
   AtomicQuotaCounter,
@@ -115,6 +130,21 @@ export class InMemoryPropertyValueRepository {
   ownerRecords(ownerId) {
     return [...this.records.values()].filter(
       (record) => record.ownerId === ownerId,
+    );
+  }
+
+  groupRevision(ownerId, canonical) {
+    return Math.max(
+      0,
+      ...this.ownerRecords(ownerId)
+        .filter(
+          (record) => canonicalPropertyValueId(record.propertyId) === canonical,
+        )
+        .map((record) =>
+          Number.isSafeInteger(record.addressRevision)
+            ? record.addressRevision
+            : 0,
+        ),
     );
   }
 
@@ -224,7 +254,7 @@ export class InMemoryPropertyValueRepository {
     };
   }
 
-  async saveEstimate(ownerId, actor, propertyId, address, estimate, isCorrection = false) {
+  async saveEstimate(ownerId, actor, propertyId, address, estimate, isCorrection = false, expectedAddressRevision = null) {
     const canonical = requireCanonicalPropertyId(propertyId);
     const property = this.assertWritableProperty(ownerId, actor, canonical);
     const existing = await this.get(ownerId, canonical);
@@ -245,6 +275,38 @@ export class InMemoryPropertyValueRepository {
     if (!Number.isSafeInteger(estimate?.valueCents) || estimate.valueCents < 0) {
       throw new Error("invalid property value estimate");
     }
+    // Compare-and-set fence: a confirmed-state edit after this
+    // refresh was dispatched (manual set/clear, another refresh)
+    // supersedes the in-flight response. History keeps the
+    // provenance; the current record/address are untouched.
+    const currentRevision = this.groupRevision(ownerId, canonical);
+    if (
+      expectedAddressRevision !== null &&
+      expectedAddressRevision !== currentRevision
+    ) {
+      this.history.push({
+        ownerId,
+        propertyId: canonical,
+        ...estimate,
+        address: bound.address,
+        superseded: true,
+      });
+      const current = await this.get(ownerId, canonical);
+      return Object.freeze({
+        ...(current ?? {
+          ownerId,
+          propertyId: canonical,
+          address: null,
+          estimateValueCents: null,
+          estimateAddress: null,
+          manualValueCents: null,
+          manualAddress: null,
+          valueConflict: false,
+        }),
+        addressRevision: currentRevision,
+        superseded: true,
+      });
+    }
     const base = this.supersedeAliasRecords(ownerId, canonical) ?? {
       ownerId,
       manualValueCents: null,
@@ -263,7 +325,9 @@ export class InMemoryPropertyValueRepository {
       estimateRetrievedAt: estimate.retrievedAt,
       estimateAddress: bound.address,
       estimateRawPayload: estimate.rawPayload ?? null,
+      addressRevision: currentRevision + 1,
     };
+    delete record.superseded;
     delete record.valueConflict;
     delete record.sourcePropertyIds;
     delete record.canonicalPropertyId;
@@ -306,6 +370,7 @@ export class InMemoryPropertyValueRepository {
       boundAddress = existing?.address ?? null;
     }
     void isCorrection;
+    const currentRevision = this.groupRevision(ownerId, canonical);
     const base = this.supersedeAliasRecords(ownerId, canonical) ?? {
       ownerId,
       estimateValueCents: null,
@@ -326,7 +391,9 @@ export class InMemoryPropertyValueRepository {
       manualValueCents: valueCents,
       manualSetAt: setAt,
       manualAddress: boundAddress,
+      addressRevision: currentRevision + 1,
     };
+    delete record.superseded;
     delete record.valueConflict;
     delete record.sourcePropertyIds;
     delete record.canonicalPropertyId;
@@ -358,7 +425,14 @@ export class InMemoryPropertyValueRepository {
         manualValueCents: null,
         manualSetAt: null,
         manualAddress: null,
+        // Clearing is a confirmed-state edit: it fences any
+        // refresh dispatched before the clear.
+        addressRevision:
+          (Number.isSafeInteger(stored.addressRevision)
+            ? stored.addressRevision
+            : 0) + 1,
       };
+      delete cleared.superseded;
       if (group.length === 1 && stored.propertyId !== canonical) {
         this.records.delete(`${ownerId}:${stored.propertyId}`);
         cleared.propertyId = canonical;
@@ -455,6 +529,11 @@ export function createPropertyValueService({
       addressAmbiguous: rosterProperty.addressAmbiguous === true,
       conflictingAddresses: rosterProperty.conflictingAddresses ?? [],
     });
+    const expectedAddressRevision = Number.isSafeInteger(
+      existing?.addressRevision,
+    )
+      ? existing.addressRevision
+      : 0;
     const reservation = await repository.reserveQuota(
       owner,
       quotaMonthKey(clock()),
@@ -469,11 +548,13 @@ export function createPropertyValueService({
       bound.address,
       estimate,
       bound.isCorrection,
+      expectedAddressRevision,
     );
     const freshRosterProperty = await rosterPropertyOrThrow(owner, property);
     return Object.freeze({
       record,
       effective: assessFor(freshRosterProperty, record).effective,
+      superseded: record?.superseded === true,
       quotaUsed: reservation.used,
       quotaRemaining: reservation.remaining,
     });
@@ -505,6 +586,7 @@ export function createPropertyValueService({
     let failed = 0;
     let needsAddress = 0;
     let conflicts = 0;
+    let superseded = 0;
     let quotaExceeded = false;
     const failures = [];
     for (const property of roster) {
@@ -535,8 +617,18 @@ export function createPropertyValueService({
         continue;
       }
       try {
-        await refreshProperty(owner, propertyId, null, actor);
-        updated += 1;
+        const result = await refreshProperty(owner, propertyId, null, actor);
+        if (result.superseded) {
+          superseded += 1;
+          failures.push({
+            propertyId,
+            message:
+              "A newer confirmed value or address was saved while " +
+              "refreshing, so this estimate was not applied.",
+          });
+        } else {
+          updated += 1;
+        }
       } catch (error) {
         if (error instanceof RentCastQuotaExceededError) {
           quotaExceeded = true;
@@ -573,6 +665,7 @@ export function createPropertyValueService({
       failed,
       needsAddress,
       conflicts,
+      superseded,
       quotaRemaining: remaining,
       failures: Object.freeze(failures),
       summary: refreshSummary({

@@ -122,9 +122,14 @@ export async function POST(request) {
         return NextResponse.json({
           success: true,
           effective: result.effective,
+          superseded: result.superseded === true,
           quotaRemaining: result.quotaRemaining,
           quotaWarning: quotaWarning(result.quotaRemaining),
-          message: `Value updated. ${result.quotaRemaining} of 50 free requests left this month.`,
+          message: result.superseded
+            ? "A newer confirmed value or address was saved while " +
+              "refreshing, so this estimate was not applied. " +
+              `${result.quotaRemaining} of 50 free requests left this month.`
+            : `Value updated. ${result.quotaRemaining} of 50 free requests left this month.`,
         });
       }
       case "refresh-all": {
@@ -138,6 +143,7 @@ export async function POST(request) {
           failed: result.failed,
           needsAddress: result.needsAddress,
           conflicts: result.conflicts ?? 0,
+          superseded: result.superseded ?? 0,
           quotaRemaining: result.quotaRemaining,
           message: result.summary,
         });
@@ -172,15 +178,15 @@ export async function POST(request) {
         return NextResponse.json({
           success: true,
           effective: result.effective,
-          message: result.effective
-            ? "Manual value cleared. The latest RentCast estimate is back in use."
-            : result.needsRefresh
-              ? "Manual value cleared. The cached estimate was for a " +
-                "different address, so it is not counted — refresh the " +
-                "estimate for the current address."
-              : result.valueConflict
-                ? "Manual value cleared. Saved values still conflict " +
-                  "under this property's aliases and are not counted."
+          message: result.valueConflict
+            ? "Manual value cleared. Saved values still conflict " +
+              "under this property's aliases and are not counted."
+            : result.effective
+              ? "Manual value cleared. The latest RentCast estimate is back in use."
+              : result.needsRefresh
+                ? "Manual value cleared. The cached estimate was for a " +
+                  "different address, so it is not counted — refresh the " +
+                  "estimate for the current address."
                 : "Manual value cleared. No estimate is cached yet.",
         });
       }

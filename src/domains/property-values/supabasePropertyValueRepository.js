@@ -17,6 +17,12 @@
 // separately from the current address; alias collisions are
 // reconciled (conflict-flagged) on read and superseded on an
 // explicit resolving write in SQL.
+// Round 3: estimate persistence carries the dispatch-time
+// addressRevision as a compare-and-set fence (a manual set/clear
+// during the provider call supersedes the stale response --
+// history only, current address untouched), and clear returns
+// the complete canonical group's records atomically so a
+// still-conflicted alias estimate is flagged, never selected.
 // The 50/month cap is hardcoded in SQL against the single
 // billing-scope counter; caller-supplied owner/limit is never
 // trusted as authorization (the #918 lesson) -- owner/actor args
@@ -59,6 +65,8 @@ export function mapPropertyValueRow(row) {
     manualValueCents:
       row.manual_value_cents == null ? null : Number(row.manual_value_cents),
     manualSetAt: row.manual_set_at ?? null,
+    addressRevision:
+      row.address_revision == null ? 0 : Number(row.address_revision),
     updatedAt: row.updated_at ?? null,
   });
 }
@@ -89,6 +97,37 @@ export function groupRosterUnits(units) {
     });
   }
   return mergePropertyRoster(entries);
+}
+
+// Atomic canonical-group payload from the round-3 RPCs:
+// { records: [row, ...] } (clear) or
+// { superseded: true, records: [row, ...] } (fenced estimate).
+// Returns the reconciled group record -- valueConflict included
+// -- or null when the payload is not a group payload.
+function reconcileRpcGroup(data, canonical) {
+  if (!data || !Array.isArray(data.records)) return null;
+  if (data.records.length === 0) {
+    return Object.freeze({
+      propertyId: canonical,
+      canonicalPropertyId: canonical,
+      address: null,
+      estimateValueCents: null,
+      estimateAddress: null,
+      manualValueCents: null,
+      manualAddress: null,
+      addressRevision: 0,
+      valueConflict: false,
+      ...(data.superseded === true ? { superseded: true } : {}),
+    });
+  }
+  const { record } = reconcilePropertyValueRecords(
+    data.records.map(mapPropertyValueRow),
+    canonical,
+  );
+  if (!record) return null;
+  return data.superseded === true
+    ? Object.freeze({ ...record, superseded: true })
+    : record;
 }
 
 function throwRpcError(error) {
@@ -189,7 +228,7 @@ export class SupabasePropertyValueRepository {
     ).record;
   }
 
-  async saveEstimate(ownerId, actor, propertyId, address, estimate, isCorrection = false) {
+  async saveEstimate(ownerId, actor, propertyId, address, estimate, isCorrection = false, expectedAddressRevision = null) {
     const { data, error } = await this.service.rpc(
       "forge_property_value_record_estimate",
       {
@@ -203,10 +242,12 @@ export class SupabasePropertyValueRepository {
         p_range_high_cents: estimate.rangeHighCents,
         p_retrieved_at: estimate.retrievedAt,
         p_raw_payload: estimate.rawPayload ?? null,
+        p_expected_address_revision: expectedAddressRevision,
       },
     );
     if (error) throwRpcError(error);
-    return mapPropertyValueRow(data);
+    const canonical = canonicalPropertyValueId(propertyId) ?? propertyId;
+    return reconcileRpcGroup(data, canonical) ?? mapPropertyValueRow(data);
   }
 
   async setManualOverride(ownerId, actor, propertyId, valueCents, setAt, address, isCorrection = false) {
@@ -227,14 +268,22 @@ export class SupabasePropertyValueRepository {
   }
 
   async clearManualOverride(ownerId, actor, propertyId) {
-    void ownerId;
     void actor;
+    const canonical = canonicalPropertyValueId(propertyId) ?? propertyId;
     const { data, error } = await this.supabase.rpc(
       "forge_property_value_clear_override",
-      { p_property_id: canonicalPropertyValueId(propertyId) ?? propertyId },
+      { p_property_id: canonical },
     );
     if (error) throwRpcError(error);
-    return mapPropertyValueRow(data);
+    if (data == null) return null;
+    // Complete canonical group, assessed as a whole: a clear
+    // that leaves incompatible alias estimates returns the
+    // conflict, never one representative row as effective.
+    const group = reconcileRpcGroup(data, canonical);
+    if (group) return group;
+    // Legacy single-row payload (pre-round-3 RPC): re-read the
+    // complete group rather than presenting the row alone.
+    return (await this.get(ownerId, canonical)) ?? mapPropertyValueRow(data);
   }
 }
 
