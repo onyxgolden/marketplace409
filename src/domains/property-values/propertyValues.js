@@ -787,6 +787,7 @@ export function refreshSummary({
   failed,
   needsAddress = 0,
   conflicts = 0,
+  superseded = 0,
   remaining,
 }) {
   const parts = [
@@ -805,6 +806,11 @@ export function refreshSummary({
   if (conflicts > 0) {
     parts.push(
       `${conflicts} ${conflicts === 1 ? "has" : "have"} conflicting saved values to resolve first`,
+    );
+  }
+  if (superseded > 0) {
+    parts.push(
+      `${superseded} ${superseded === 1 ? "was" : "were"} not applied because a newer confirmed value or address was saved while refreshing (the request still counts)`,
     );
   }
   if (failed > 0) parts.push(`${failed} could not be updated`);
