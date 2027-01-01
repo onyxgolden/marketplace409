@@ -415,7 +415,27 @@ export class InMemoryPropertyValueRepository {
     const group = this.ownerRecords(ownerId).filter(
       (record) => canonicalPropertyValueId(record.propertyId) === canonical,
     );
-    if (group.length === 0) return null;
+    if (group.length === 0) {
+      // First clear on an absent group persists a revision
+      // witness (mirrors the SQL RPC) so a pending first
+      // estimate dispatched at revision 0 is fenced.
+      this.records.set(`${ownerId}:${canonical}`, {
+        ownerId,
+        propertyId: canonical,
+        address: null,
+        estimateValueCents: null,
+        estimateRangeLowCents: null,
+        estimateRangeHighCents: null,
+        estimateSource: null,
+        estimateRetrievedAt: null,
+        estimateAddress: null,
+        manualValueCents: null,
+        manualSetAt: null,
+        manualAddress: null,
+        addressRevision: 1,
+      });
+      return this.get(ownerId, canonical);
+    }
     // One override path: clearing by canonical or alias clears
     // the manual value on every alias row. Estimate provenance
     // and the current address stay exactly as they were.
@@ -674,6 +694,7 @@ export function createPropertyValueService({
         failed,
         needsAddress,
         conflicts,
+        superseded,
         remaining,
       }),
     });

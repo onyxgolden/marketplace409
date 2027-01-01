@@ -1093,3 +1093,65 @@ describe("round 3 P2-B conflicting clear (PR #995 post-merge)", () => {
     expect(record.address).toBe("22 Other St, Orange, TX 77630");
   });
 });
+
+describe("round 4 first-clear witness + batch superseded summary (PR #996 post-merge)", () => {
+  const A = "1 Main St, Orange, TX 77630";
+  const noCanonical = [
+    { ownerId: "owner", propertyId: "p9", name: "House", canonicalAddress: null },
+  ];
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  function deferredClient(price = 250000) {
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    return {
+      release,
+      client: {
+        fetchValueEstimate: vi.fn(async () => {
+          await gate;
+          return parseRentCastValueEstimate({ price }, NOW.toISOString());
+        }),
+      },
+    };
+  }
+
+  it("clear on an absent group persists a witness that fences the pending first estimate", async () => {
+    const { client, release } = deferredClient();
+    const { svc, repository } = service({ roster: noCanonical, client });
+    const refresh = svc.refreshProperty("owner", "p9", A, OWNER_ACTOR);
+    await tick(); await tick();
+    const cleared = await svc.clearManualOverride("owner", "p9", OWNER_ACTOR);
+    expect(cleared.record.addressRevision).toBe(1);
+    expect(cleared.effective).toBeNull();
+    release();
+    const result = await refresh;
+    expect(result.superseded).toBe(true);
+    expect(result.effective).toBeNull();
+    expect(result.record.address).toBeNull();
+    expect(repository.quotaRemaining("2027-01")).toBe(49);
+    const listed = await svc.listEffective("owner");
+    expect(listed.properties[0].value).toBeNull();
+    expect(listed.total.valuedCount).toBe(0);
+  });
+
+  it("batch summary names superseded count and reason, charge kept", async () => {
+    const roster = [
+      { ownerId: "owner", propertyId: "p1", name: "Main St house", canonicalAddress: A },
+    ];
+    const { client, release } = deferredClient();
+    const { svc } = service({ roster, client });
+    const batch = svc.refreshAll("owner", OWNER_ACTOR);
+    await tick(); await tick(); await tick();
+    await svc.setManualOverride("owner", "p1", 35000000, A, OWNER_ACTOR);
+    release();
+    const result = await batch;
+    expect(result.updated).toBe(0);
+    expect(result.superseded).toBe(1);
+    expect(result.quotaRemaining).toBe(49);
+    expect(result.summary).toContain("Updated 0 properties");
+    expect(result.summary).toContain(
+      "1 was not applied because a newer confirmed value or address was saved while refreshing (the request still counts)",
+    );
+    expect(result.summary).toContain("49 of 50 free requests left this month");
+  });
+});
