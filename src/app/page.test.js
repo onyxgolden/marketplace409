@@ -5,6 +5,7 @@ import React from "react";
 const mocks = vi.hoisted(() => ({
   getUser: vi.fn(),
   loadProgrammerAuthorization: vi.fn(),
+  isHealthWorkspaceMember: vi.fn(),
   redirect: vi.fn((href) => { throw new Error(`NEXT_REDIRECT:${href}`); }),
   useRouter: vi.fn(() => ({ refresh: vi.fn() })),
   favoriteWorkspaceId: null,
@@ -64,6 +65,10 @@ vi.mock("@/lib/supabase/loadProgrammerAuthorization", () => ({
   loadProgrammerAuthorization: mocks.loadProgrammerAuthorization,
 }));
 
+vi.mock("@/lib/supabase/isHealthWorkspaceMember", () => ({
+  isHealthWorkspaceMember: mocks.isHealthWorkspaceMember,
+}));
+
 import HubPage from "./page.jsx";
 
 describe("HubPage (Choose a workspace)", () => {
@@ -73,6 +78,9 @@ describe("HubPage (Choose a workspace)", () => {
     mocks.loadProgrammerAuthorization.mockReset();
     // Default: not a developer.
     mocks.loadProgrammerAuthorization.mockResolvedValue({ ok: true, authorized: false, user: null });
+    mocks.isHealthWorkspaceMember.mockReset();
+    // Default: not a health-workspace member.
+    mocks.isHealthWorkspaceMember.mockResolvedValue(false);
   });
 
   it("shows the Work Packages tile, linking to /forge/work, to an ordinary authenticated user", async () => {
@@ -84,21 +92,41 @@ describe("HubPage (Choose a workspace)", () => {
     expect(markup).toContain("Work package planner");
   });
 
-  it("shows no Health tile to anyone -- the health shortcut was removed from the hub", async () => {
+  // Jason, Dec 31 2026: "My health card is missing from the Choose
+  // Workspace please replace it." Membership-gated, fail closed.
+  it("shows the Health card, linking to /forge/health, to a health-workspace member", async () => {
     mocks.getUser.mockResolvedValue({ data: { user: { id: "owner-1" } } });
+    mocks.isHealthWorkspaceMember.mockResolvedValue(true);
+    const markup = renderToStaticMarkup(await HubPage());
+
+    expect(markup).toContain("Health");
+    expect(markup).toContain('href="/forge/health"');
+    expect(markup).toContain("Private household health records");
+  });
+
+  it("shows no Health card to a signed-in non-member", async () => {
+    mocks.getUser.mockResolvedValue({ data: { user: { id: "staff-1" } } });
+    mocks.isHealthWorkspaceMember.mockResolvedValue(false);
     const markup = renderToStaticMarkup(await HubPage());
 
     expect(markup).toContain("Marketplace");
-    expect(markup).not.toContain("Health");
     expect(markup).not.toContain("/forge/health");
+  });
+
+  it("shows no Health card to an anonymous visitor, and never checks membership for one", async () => {
+    mocks.getUser.mockResolvedValue({ data: { user: null } });
+    const markup = renderToStaticMarkup(await HubPage());
+
+    expect(markup).not.toContain("/forge/health");
+    expect(mocks.isHealthWorkspaceMember).not.toHaveBeenCalled();
   });
 
   it("redirects a fresh visit straight to the saved favorite workspace", async () => {
     mocks.getUser.mockResolvedValue({ data: { user: { id: "owner-1" } } });
     mocks.favoriteWorkspaceId = "forge";
 
-    await expect(HubPage()).rejects.toThrow("NEXT_REDIRECT:/forge");
-    expect(mocks.redirect).toHaveBeenCalledWith("/forge");
+    await expect(HubPage()).rejects.toThrow("NEXT_REDIRECT:/forge/financial");
+    expect(mocks.redirect).toHaveBeenCalledWith("/forge/financial");
   });
 
   it("shows the picker instead of redirecting when the All apps link's chooseWorkspace param is present, even with a saved favorite", async () => {
@@ -112,13 +140,22 @@ describe("HubPage (Choose a workspace)", () => {
     expect(markup).toContain("Choose a workspace");
   });
 
-  it("falls back to the picker when the saved favorite is a removed workspace id", async () => {
+  it("falls back to the picker when the saved favorite is Health but the actor is no longer a member", async () => {
     mocks.getUser.mockResolvedValue({ data: { user: { id: "owner-1" } } });
     mocks.favoriteWorkspaceId = "health";
+    mocks.isHealthWorkspaceMember.mockResolvedValue(false);
 
     const markup = renderToStaticMarkup(await HubPage());
     expect(mocks.redirect).not.toHaveBeenCalled();
     expect(markup).toContain("Choose a workspace");
+  });
+
+  it("redirects to /forge/health from a saved Health favorite when the actor IS a member", async () => {
+    mocks.getUser.mockResolvedValue({ data: { user: { id: "owner-1" } } });
+    mocks.favoriteWorkspaceId = "health";
+    mocks.isHealthWorkspaceMember.mockResolvedValue(true);
+
+    await expect(HubPage()).rejects.toThrow("NEXT_REDIRECT:/forge/health");
   });
 
   it("shows the picker, not a redirect, for an anonymous visitor even if a stale favorite cookie somehow existed", async () => {

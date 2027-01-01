@@ -11,7 +11,9 @@
 // reachability proof.
 //
 // gate: "live" = shipped to its role; "programmer-only" = must NOT
-// render for non-programmers (access never weakened by this test).
+// render for non-programmers; "health-member" = must NOT render for
+// non-members of the private health workspace (access never weakened
+// by this test).
 // rail: "forge" = ForgeApplicationRail entry required;
 //       "promoted" = own layout/workspace-shell supplies navigation;
 //       "shell" = workspace-shell nav entry (Marketplace).
@@ -31,6 +33,7 @@ export const APP_SURFACE_DECLARATIONS = Object.freeze([
   { id: "publishing", href: "/forge/publishing", rail: "forge", gate: "live" },
   { id: "timekeeper", href: "/forge/timekeeper", rail: "forge", gate: "live" },
   { id: "notifications", href: "/forge/notifications", rail: "forge", gate: "live" },
+  { id: "health", href: "/forge/health", rail: "forge", gate: "health-member" },
   { id: "dev", href: "/forge/developer", rail: "promoted", gate: "programmer-only" },
 ].map((entry) => Object.freeze({
   ...entry, chooser: true, phoneAllApps: true, backToAllApps: true,
@@ -53,7 +56,6 @@ export const INTERNAL_ROUTES = Object.freeze([
   { href: "/forge/call-shield", reason: "Forge internal sub-navigation (rail)" },
   { href: "/forge/charts", reason: "Forge internal sub-navigation (rail)" },
   { href: "/forge/download", reason: "utility download route, no app surface" },
-  { href: "/forge/health", reason: "health/status route, no app surface" },
   { href: "/forge/platform/external-accounts", reason: "owner/co-owner register, gated rail entry (Jason, Dec 31 2026)" },
   { href: "/forge/platform/trials", reason: "platform trials utility, no app surface" },
   { href: "/forge/accounts/add", reason: "nested account-add flow, no app surface" },

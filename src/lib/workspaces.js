@@ -107,6 +107,18 @@ export const WORKSPACES = Object.freeze([
     iconName: "Bell",
     description: "Inbox, subscribers, preferences, and delivery log.",
   }),
+  // Private household Health (Jason, Dec 31 2026: card back in Choose a
+  // workspace). Registry entry only -- visibility is membership-gated
+  // everywhere it renders (chooser filters on health-workspace
+  // membership, WorkspaceLinks on showHealth, rail on isHealthMember),
+  // fail closed like Dev. Records stay behind /forge/health RLS.
+  Object.freeze({
+    id: "health",
+    name: "Health",
+    href: "/forge/health",
+    iconName: "HeartPulse",
+    description: "Private household health records — conditions, medications, and labs.",
+  }),
   Object.freeze({
     id: "dev",
     name: "Dev",
@@ -120,7 +132,7 @@ export const WORKSPACES = Object.freeze([
 // sibling workspace (see that file's PROMOTED_PREFIXES) -- "Forge" must not
 // read as active on any of these even though they share the /forge/* URL
 // prefix, or the wrong tile would highlight.
-const PROMOTED_OUT_OF_FORGE = ["/forge/rental", "/forge/developer", "/forge/scheduling", "/forge/designer", "/forge/private-financing", "/forge/reservations", "/forge/work", "/forge/work-packages", "/forge/cost", "/forge/crm", "/forge/doc-overview", "/forge/publishing", "/forge/timekeeper", "/forge/notifications"];
+const PROMOTED_OUT_OF_FORGE = ["/forge/rental", "/forge/developer", "/forge/scheduling", "/forge/designer", "/forge/private-financing", "/forge/reservations", "/forge/work", "/forge/work-packages", "/forge/cost", "/forge/crm", "/forge/doc-overview", "/forge/publishing", "/forge/timekeeper", "/forge/notifications", "/forge/health"];
 
 export function isWorkspaceActive(pathname, workspace) {
   if (!pathname) return false;

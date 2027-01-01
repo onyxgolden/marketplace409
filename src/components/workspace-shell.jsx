@@ -14,6 +14,7 @@ import {
   FileSearch,
   GanttChart,
   Hammer,
+  HeartPulse,
   Landmark,
   LayoutGrid,
   Menu,
@@ -35,11 +36,18 @@ import ThemeToggle from "@/components/theme/ThemeToggle";
 import { WORKSPACES, isWorkspaceActive } from "@/lib/workspaces";
 import CommandPaletteHost, { CommandPaletteTrigger } from "@/components/forge/CommandPalette";
 
-const WORKSPACE_ICONS = { Store, Building2, Hammer, GanttChart, DraftingCompass, Code2, Landmark, Tent, ClipboardList, Clock, Bell, Calculator, Users, FileSearch, Newspaper };
+const WORKSPACE_ICONS = { Store, Building2, Hammer, GanttChart, DraftingCompass, Code2, Landmark, Tent, ClipboardList, Clock, Bell, Calculator, Users, FileSearch, Newspaper, HeartPulse };
 
 // Named export so ForgeApplicationRail can render the identical
 // cross-workspace switcher above its own Forge-internal sub-nav, instead
 // of duplicating this markup.
+//
+// showHealth (default false — fail closed): the Health tile points at
+// the private household workspace (/forge/health, membership-gated).
+// Callers must pass the server-checked membership boolean explicitly;
+// omitting it hides the tile instead of advertising a private surface.
+// Jason, Dec 31 2026: Health card back in Choose a workspace, members
+// only -- the switcher follows the same gate.
 //
 // showDeveloper (default false — fail closed): the Dev tile points at
 // /forge/developer, whose page 404s for anyone who is not an authorized
@@ -48,10 +56,10 @@ const WORKSPACE_ICONS = { Store, Building2, Hammer, GanttChart, DraftingCompass,
 // tile instead of advertising a page the viewer cannot open. The Forge
 // rail and WorkspaceShell both pass it — no caller may rely on the default
 // to show Dev.
-export function WorkspaceLinks({ pathname, expanded, onNavigate, showDeveloper = false }) {
-  const visibleWorkspaces = showDeveloper
-    ? WORKSPACES
-    : WORKSPACES.filter((workspace) => workspace.href !== "/forge/developer");
+export function WorkspaceLinks({ pathname, expanded, onNavigate, showDeveloper = false, showHealth = false }) {
+  const visibleWorkspaces = WORKSPACES.filter((workspace) =>
+    (workspace.href !== "/forge/developer" || showDeveloper) &&
+    (workspace.href !== "/forge/health" || showHealth));
 
   return (
     <nav aria-label="Workspaces" className="space-y-2">
@@ -312,7 +320,7 @@ export function WorkspaceRightRail({ showCommandPalette = false }) {
 // platform owner, who is deliberately not a programmer — never see a link
 // to a page they cannot open, while authorized programmers keep the Dev
 // tile everywhere, including inside the developer subtree itself.
-export default function WorkspaceShell({ children, forgeCommandPalette = false, isProgrammer = false }) {
+export default function WorkspaceShell({ children, forgeCommandPalette = false, isProgrammer = false, isHealthMember = false }) {
   const pathname = usePathname();
   const [expanded, setExpanded] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
@@ -518,7 +526,7 @@ export default function WorkspaceShell({ children, forgeCommandPalette = false, 
           )}
         </Link>
 
-        <WorkspaceLinks pathname={pathname} expanded={expanded} showDeveloper={isProgrammer} />
+        <WorkspaceLinks pathname={pathname} expanded={expanded} showDeveloper={isProgrammer} showHealth={isHealthMember} />
       </aside>
 
       {/* The content column fills the viewport below the sticky mobile
@@ -645,7 +653,7 @@ export default function WorkspaceShell({ children, forgeCommandPalette = false, 
                 data-testid="mobile-nav-scroll"
                 className="min-h-0 flex-1 overflow-y-auto overscroll-contain"
               >
-                <WorkspaceLinks pathname={pathname} expanded onNavigate={() => setMobileOpen(false)} showDeveloper={isProgrammer} />
+                <WorkspaceLinks pathname={pathname} expanded onNavigate={() => setMobileOpen(false)} showDeveloper={isProgrammer} showHealth={isHealthMember} />
               </div>
             </aside>
           </div>
