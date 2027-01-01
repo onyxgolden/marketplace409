@@ -117,7 +117,7 @@ export function buildFinancialActiveSurface({
     case "properties":
       return (
         <div className="min-w-0 space-y-6">
-          <PropertyValueCard title="Property values (counts toward net worth)" />
+          <PropertyValueCard title="Property values (not included in net worth yet)" />
           <RentalPortfolioPerformance
           loadState={loadState}
           portfolio={portfolio}

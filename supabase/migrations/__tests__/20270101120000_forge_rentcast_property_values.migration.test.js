@@ -1,3 +1,10 @@
+// SUPERSEDED by 20270101180000 (see its header + test for the
+// final contract: billing-scope quota, service-role provider
+// RPCs, write-right/roster/address checks). This file still
+// proves the original migration in isolation, including the
+// per-owner quota behavior the fix-forward replaces; it does not
+// describe the shipped contract on its own.
+//
 // RentCast property values migration (file-only): installs the
 // SQL in PGlite with the real resolve_effective_owner_id contract
 // and proves the quota hard stop (49->50 passes, 51st refused, no
