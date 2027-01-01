@@ -6,8 +6,8 @@
 // persists a revision witness that fences a pending first
 // estimate, and the witness is valueless in the effective view.
 //
-// The deterministic two-connection PostgreSQL regression runs
-// when FORGE_PG_TEST_URL points at a scratch database (PGlite
+// The deterministic two-connection PostgreSQL regression spawns
+// its own throwaway cluster in a fresh temp directory (PGlite
 // cannot model two sessions): hold a manual first insert
 // uncommitted, start estimate persistence at expected revision
 // 0 (it must wait on the advisory lock), commit the manual set,
@@ -17,9 +17,31 @@
 // and independent properties not blocking each other. On main
 // (190000 SQL) the first scenario overwrites B with A at
 // revision 1 -- the negative control.
-import { readFileSync } from "node:fs";
+//
+// Target isolation (PR #997 post-merge P2): no external database
+// URL is ever accepted. FORGE_PG_TEST_URL is refused before any
+// connection; the only target is the harness-spawned cluster
+// (Unix socket in the temp dir, TCP disabled, uniquely named
+// database), identity-verified with SELECT-only queries before
+// any fixture DDL. See forgeDisposablePgHarness.js.
+import { execFileSync, spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import {
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { PGlite } from "@electric-sql/pglite";
+import {
+  assertNoExternalPgUrl,
+  prepareDisposablePgDatabase,
+  verifyDisposablePgTarget,
+} from "./forgeDisposablePgHarness.js";
 
 const sql = (name) =>
   readFileSync(new URL(`../${name}`, import.meta.url), "utf8");
@@ -48,7 +70,6 @@ const SETUP_SQL = `
   create or replace function auth.uid() returns uuid language sql stable as $fn$
     select nullif(current_setting('test.uid', true), '')::uuid
   $fn$;
-  drop table if exists public.workspace_members cascade;
   create table public.workspace_members (
     owner_id text not null,
     member_user_id uuid not null,
@@ -56,7 +77,6 @@ const SETUP_SQL = `
     role text not null default 'read_only',
     permission_overrides jsonb not null default '{}'::jsonb
   );
-  drop table if exists public.rental_units cascade;
   create table public.rental_units (
     owner_id text not null,
     id text not null,
@@ -199,17 +219,139 @@ describe("forge_rentcast_property_values fix996 migration (PGlite)", () => {
   });
 });
 
-const PG_URL = process.env.FORGE_PG_TEST_URL;
+// --- Disposable-cluster harness (PR #997 P2) ---------------------
+// Same throwaway-cluster pattern as costIntegrity897: spawn a
+// private PostgreSQL in a fresh temp dir, socket-only. Skips only
+// when no PostgreSQL server binaries exist on this machine; an
+// external URL is never a substitute (refused, see below).
+function findPgBin() {
+  const candidates = [];
+  if (process.env.PG_BIN) candidates.push(process.env.PG_BIN);
+  const which = spawnSync("which", ["initdb"], { encoding: "utf8" });
+  if (which.status === 0 && which.stdout.trim()) {
+    candidates.push(dirname(which.stdout.trim()));
+  }
+  try {
+    for (const version of readdirSync("/usr/lib/postgresql").sort().reverse()) {
+      candidates.push(join("/usr/lib/postgresql", version, "bin"));
+    }
+  } catch {
+    // No packaged PostgreSQL on this machine.
+  }
+  return candidates.find(
+    (dir) => existsSync(join(dir, "initdb")) && existsSync(join(dir, "pg_ctl")),
+  );
+}
 
-describe.skipIf(!PG_URL)(
+const PG_BIN = findPgBin();
+// initdb refuses to run as root; on the VM the suite runs as root
+// and the postgres system user owns the throwaway cluster instead.
+const RUN_AS_POSTGRES =
+  typeof process.getuid === "function" &&
+  process.getuid() === 0 &&
+  spawnSync("id", ["postgres"], { encoding: "utf8" }).status === 0;
+const CAN_RUN_PG =
+  Boolean(PG_BIN) && (process.getuid?.() !== 0 || RUN_AS_POSTGRES);
+
+function runPgTool(args) {
+  const [tool, ...rest] = args;
+  const command = join(PG_BIN, tool);
+  if (RUN_AS_POSTGRES) {
+    const quoted = [command, ...rest]
+      .map((part) => `'${String(part).replaceAll("'", "'\\''")}'`)
+      .join(" ");
+    return execFileSync("su", ["postgres", "-s", "/bin/bash", "-c", quoted], {
+      encoding: "utf8",
+      timeout: 60000,
+    });
+  }
+  return execFileSync(command, rest, { encoding: "utf8", timeout: 60000 });
+}
+
+describe("forge_rentcast_property_values fix996 PG target isolation", () => {
+  it("refuses an external FORGE_PG_TEST_URL before any connection", () => {
+    expect(() =>
+      assertNoExternalPgUrl({
+        FORGE_PG_TEST_URL: "postgres://prod.example.invalid/forge",
+      }),
+    ).toThrow(/not supported/);
+    expect(() => assertNoExternalPgUrl({})).not.toThrow();
+    expect(() => assertNoExternalPgUrl({ FORGE_PG_TEST_URL: "" })).not.toThrow();
+  });
+
+  it("mock connector: non-disposable target is refused with zero DDL", async () => {
+    const queries = [];
+    const mockClient = {
+      query: async (sqlText) => {
+        queries.push(sqlText);
+        return {
+          rows: [
+            {
+              database_name: "postgres",
+              data_directory: "/var/lib/postgresql/16/main",
+              socket_directories: "/var/run/postgresql",
+              listen_addresses: "*",
+            },
+          ],
+        };
+      },
+    };
+    await expect(
+      prepareDisposablePgDatabase({
+        client: mockClient,
+        expected: {
+          databaseName: "forge_rentcast_997_deadbeef",
+          workDir: "/tmp/forge-rentcast-997-xyz",
+        },
+        setupSql: SETUP_SQL,
+        migrations: MIGRATIONS,
+      }),
+    ).rejects.toThrow(/Refusing non-disposable PostgreSQL target/);
+    // Only the SELECT identity proof ran: no DROP / TRUNCATE /
+    // CREATE OR REPLACE / migration SQL reached the connector.
+    expect(queries).toHaveLength(1);
+    expect(queries[0]).toMatch(/current_database\(\)/);
+    for (const sqlText of queries) {
+      expect(sqlText).not.toMatch(
+        /\b(drop|truncate|create\s+or\s+replace|create\s+table|alter\s+table)\b/i,
+      );
+    }
+  });
+
+  it("mock connector: ambiguous expected identity is refused with zero queries", async () => {
+    const queries = [];
+    const mockClient = {
+      query: async (sqlText) => {
+        queries.push(sqlText);
+        return { rows: [{}] };
+      },
+    };
+    await expect(
+      verifyDisposablePgTarget(mockClient, {}),
+    ).rejects.toThrow(/refusing ambiguous target/);
+    expect(queries).toHaveLength(0);
+  });
+});
+
+describe.skipIf(!CAN_RUN_PG)(
   "forge_rentcast_property_values fix996 two-connection PostgreSQL",
   () => {
     let Client;
     let admin;
+    let workDir;
+    let port;
+    let databaseName;
+    const clients = [];
 
-    async function connect() {
-      const client = new Client({ connectionString: PG_URL });
+    async function connect(database = databaseName) {
+      const client = new Client({
+        host: workDir,
+        port,
+        user: "postgres",
+        database,
+      });
       await client.connect();
+      clients.push(client);
       return client;
     }
 
@@ -233,34 +375,87 @@ describe.skipIf(!PG_URL)(
         .then((result) => result.rows[0].payload);
     }
 
-    async function expectPending(promise, ms = 400) {
-      const outcome = await Promise.race([
-        promise.then(() => "settled", () => "settled"),
-        new Promise((resolve) => setTimeout(() => resolve("pending"), ms)),
-      ]);
-      expect(outcome).toBe("pending");
+    // Deterministic lock-wait proof (not a sleep): poll pg_locks
+    // until the waiting session shows an ungranted advisory lock.
+    async function expectAdvisoryLockWait(waitingClient) {
+      // The waiting client is busy running the estimate query (pg
+      // queues per-client), so its pid is captured before dispatch
+      // via capturePid; never query the waiting client here.
+      const pid = waitingClient.__pid;
+      if (!pid) throw new Error("capturePid must run before dispatch");
+      const deadline = Date.now() + 10000;
+      for (;;) {
+        const locks = await admin.query(
+          `select pid, granted from pg_locks
+            where locktype = 'advisory' and not granted
+              and database = (select oid from pg_database where datname = current_database())
+              and ($1::int is null or pid = $1)`,
+          [pid ?? null],
+        );
+        if (locks.rows.length > 0) return locks.rows[0];
+        if (Date.now() > deadline) {
+          throw new Error(
+            "timed out waiting for ungranted advisory lock in pg_locks",
+          );
+        }
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+    }
+
+    async function capturePid(client) {
+      const result = await client.query(`select pg_backend_pid() as pid`);
+      client.__pid = result.rows[0].pid;
+      return client;
     }
 
     beforeAll(async () => {
+      // Fail closed: an external URL is refused, never used.
+      assertNoExternalPgUrl();
       ({ Client } = await import("pg"));
+      workDir = mkdtempSync(join(tmpdir(), "forge-rentcast-997-pg-"));
+      port = 21000 + Math.floor(Math.random() * 20000);
+      databaseName = `forge_rentcast_997_${randomBytes(6).toString("hex")}`;
+      if (RUN_AS_POSTGRES) {
+        execFileSync("chown", ["-R", "postgres:postgres", workDir]);
+      }
+      runPgTool([
+        "initdb", "-D", join(workDir, "data"), "-U", "postgres",
+        "--auth=trust", "--encoding=UTF8", "--locale=C.UTF-8",
+      ]);
+      runPgTool([
+        "pg_ctl", "-D", join(workDir, "data"),
+        "-o", `-k ${workDir} -p ${port} -c listen_addresses=''`,
+        "-l", join(workDir, "server.log"), "-w", "start",
+      ]);
+      const bootstrap = await connect("postgres");
+      await bootstrap.query(`create database "${databaseName}"`);
       admin = await connect();
-      // Scratch DB may be reused: reset to a clean slate so the
-      // migration chain applies in production order every run.
-      await admin.query(`
-        drop view if exists public.forge_property_values_effective cascade;
-        drop table if exists public.forge_property_values cascade;
-        drop table if exists public.forge_property_value_history cascade;
-        drop table if exists public.forge_rentcast_quota_months cascade;
-        drop table if exists public.forge_rentcast_quota_billing_months cascade;
-        drop table if exists public.forge_rentcast_quota_owner_months cascade;
-      `);
-      await admin.query(SETUP_SQL);
-      for (const migration of MIGRATIONS) await admin.query(migration);
-    }, 60000);
+      // Identity-verified before any fixture DDL; fresh database,
+      // so no reset drops are needed or performed.
+      await prepareDisposablePgDatabase({
+        client: admin,
+        expected: { databaseName, workDir },
+        setupSql: SETUP_SQL,
+        migrations: MIGRATIONS,
+      });
+    }, 120000);
 
     afterAll(async () => {
-      await admin?.end();
-    });
+      for (const client of clients.splice(0)) {
+        await client.end().catch(() => {});
+      }
+      if (workDir) {
+        try {
+          runPgTool([
+            "pg_ctl", "-D", join(workDir, "data"),
+            "-m", "immediate", "-w", "stop",
+          ]);
+        } catch {
+          // Already down; temp-dir removal is the cleanup.
+        }
+        rmSync(workDir, { recursive: true, force: true });
+      }
+    }, 120000);
 
     it("uncommitted manual first insert fences estimate at expected 0; clear cannot expose A", async () => {
       await admin.query(
@@ -275,8 +470,9 @@ describe.skipIf(!PG_URL)(
         expect(Number(manual.address_revision)).toBe(1);
         // Estimate persistence dispatched at revision 0 must wait
         // for the manual transaction, not read an absent group.
+        await capturePid(e);
         const pending = estimate(e, "p9", A, 25000000, 0);
-        await expectPending(pending);
+        await expectAdvisoryLockWait(e);
         await m.query("commit");
         const result = await pending;
         expect(result.superseded).toBe(true);
@@ -323,8 +519,9 @@ describe.skipIf(!PG_URL)(
         const first = await estimate(e1, "p11", A, 25000000, 0);
         expect(first.superseded).toBeUndefined();
         expect(Number(first.address_revision)).toBe(1);
+        await capturePid(e2);
         const pending = estimate(e2, "p11", A, 26000000, 0);
-        await expectPending(pending);
+        await expectAdvisoryLockWait(e2);
         await e1.query("commit");
         const second = await pending;
         expect(second.superseded).toBe(true);
@@ -356,8 +553,9 @@ describe.skipIf(!PG_URL)(
         expect(
           Number(cleared.rows[0].payload.records[0].address_revision),
         ).toBe(1);
+        await capturePid(e);
         const pending = estimate(e, "p12", A, 25000000, 0);
-        await expectPending(pending);
+        await expectAdvisoryLockWait(e);
         await c.query("commit");
         const result = await pending;
         expect(result.superseded).toBe(true);
