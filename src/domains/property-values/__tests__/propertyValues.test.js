@@ -891,3 +891,205 @@ describe("round 2 Supabase repository canonical reads", () => {
     expect(effectivePropertyValue(record)).toBeNull();
   });
 });
+
+describe("round 3 P2-A correction race fence (PR #995 post-merge)", () => {
+  const A = "1 Main St, Orange, TX 77630";
+  const B = "22 Other St, Orange, TX 77630";
+  const noCanonical = [
+    { ownerId: "owner", propertyId: "p9", name: "House", canonicalAddress: null },
+  ];
+
+  function deferredClient(price = 250000) {
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    return {
+      release,
+      client: {
+        fetchValueEstimate: vi.fn(async () => {
+          await gate;
+          return parseRentCastValueEstimate({ price }, NOW.toISOString());
+        }),
+      },
+    };
+  }
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  it("in-flight A correction + manual B + clear never revives A", async () => {
+    const { client, release } = deferredClient();
+    const { svc, repository } = service({ roster: noCanonical, client });
+    const refresh = svc.refreshProperty("owner", "p9", A, OWNER_ACTOR);
+    await tick(); await tick();
+    expect(client.fetchValueEstimate).toHaveBeenCalledWith(A);
+    const manual = await svc.setManualOverride("owner", "p9", 35000000, B, OWNER_ACTOR);
+    expect(manual.effective).toMatchObject({ valueCents: 35000000, source: "manual" });
+    release();
+    const result = await refresh;
+    expect(result.superseded).toBe(true);
+    expect(result.effective).toMatchObject({ valueCents: 35000000, source: "manual" });
+    expect(result.record.address).toBe(B);
+    expect(result.record.manualAddress).toBe(B);
+    // Quota reservation stayed charged.
+    expect(repository.quotaRemaining("2027-01")).toBe(49);
+    const cleared = await svc.clearManualOverride("owner", "p9", OWNER_ACTOR);
+    expect(cleared.effective).toBeNull();
+    expect(cleared.currentAddress).toBe(B);
+    expect(cleared.needsRefresh).toBe(false);
+    const listed = await svc.listEffective("owner");
+    expect(listed.properties[0].value).toBeNull();
+    expect(listed.total.valuedCount).toBe(0);
+    // Superseded estimate provenance kept in history only.
+    expect(repository.history).toEqual(expect.arrayContaining([
+      expect.objectContaining({ source: "rentcast", address: A, superseded: true }),
+    ]));
+  });
+
+  it("clear before the provider finishes also fences the stale response", async () => {
+    const { client, release } = deferredClient();
+    const { svc, repository } = service({ roster: noCanonical, client });
+    const refresh = svc.refreshProperty("owner", "p9", A, OWNER_ACTOR);
+    await tick(); await tick();
+    await svc.setManualOverride("owner", "p9", 35000000, B, OWNER_ACTOR);
+    const clearedFirst = await svc.clearManualOverride("owner", "p9", OWNER_ACTOR);
+    expect(clearedFirst.effective).toBeNull();
+    expect(clearedFirst.currentAddress).toBe(B);
+    release();
+    const result = await refresh;
+    expect(result.superseded).toBe(true);
+    expect(result.effective).toBeNull();
+    const listed = await svc.listEffective("owner");
+    expect(listed.properties[0]).toMatchObject({ value: null, currentAddress: B });
+    expect(repository.quotaRemaining("2027-01")).toBe(49);
+  });
+
+  it("same-address manual update during flight fences, clear does not revive", async () => {
+    const { client, release } = deferredClient();
+    const { svc } = service({ roster: noCanonical, client });
+    await svc.setManualOverride("owner", "p9", 30000000, B, OWNER_ACTOR);
+    const refresh = svc.refreshProperty("owner", "p9", A, OWNER_ACTOR);
+    await tick(); await tick();
+    await svc.setManualOverride("owner", "p9", 35000000, B, OWNER_ACTOR);
+    release();
+    const result = await refresh;
+    expect(result.superseded).toBe(true);
+    expect(result.effective).toMatchObject({ valueCents: 35000000, source: "manual" });
+    const cleared = await svc.clearManualOverride("owner", "p9", OWNER_ACTOR);
+    expect(cleared.effective).toBeNull();
+    expect(cleared.currentAddress).toBe(B);
+  });
+
+  it("ordinary same-address refresh and explicit new correction still apply", async () => {
+    const { svc } = service({ roster: noCanonical });
+    const first = await svc.refreshProperty("owner", "p9", A, OWNER_ACTOR);
+    expect(first.superseded).toBe(false);
+    expect(first.effective).toMatchObject({ valueCents: 25000000, source: "rentcast" });
+    const again = await svc.refreshProperty("owner", "p9", null, OWNER_ACTOR);
+    expect(again.superseded).toBe(false);
+    expect(again.record.estimateAddress).toBe(A);
+    // Explicit new correction with no intervening edit applies.
+    const corrected = await svc.refreshProperty("owner", "p9", B, OWNER_ACTOR);
+    expect(corrected.superseded).toBe(false);
+    expect(corrected.record.address).toBe(B);
+    expect(corrected.record.estimateAddress).toBe(B);
+    expect(corrected.effective).toMatchObject({ valueCents: 25000000, source: "rentcast" });
+  });
+});
+
+describe("round 3 P2-B conflicting clear (PR #995 post-merge)", () => {
+  const DECKER = "1900 W Decker, Orange, TX 77630";
+  const aliasRoster = [
+    { ownerId: "owner", propertyId: "1900-w-decker", name: "Decker", canonicalAddress: DECKER },
+  ];
+  const row = (propertyId, estimateCents, manualCents = null) => ({
+    ownerId: "owner", propertyId, address: DECKER,
+    estimateValueCents: estimateCents, estimateAddress: DECKER,
+    estimateSource: "rentcast", estimateRetrievedAt: NOW.toISOString(),
+    manualValueCents: manualCents,
+    manualAddress: manualCents == null ? null : DECKER,
+    manualSetAt: manualCents == null ? null : NOW.toISOString(),
+  });
+
+  it("direct clear on conflicting alias estimates returns the conflict, agreeing with GET", async () => {
+    const { svc } = service({
+      roster: aliasRoster,
+      records: [row("1900-w-decker", 10000000, 15000000), row("1900-west-decker", 20000000)],
+    });
+    const before = await svc.listEffective("owner");
+    expect(before.properties[0]).toMatchObject({ value: null, valueConflict: true });
+    const cleared = await svc.clearManualOverride("owner", "1900-w-decker", OWNER_ACTOR);
+    expect(cleared.effective).toBeNull();
+    expect(cleared.valueConflict).toBe(true);
+    const after = await svc.listEffective("owner");
+    expect(after.properties[0]).toMatchObject({ value: null, valueConflict: true });
+    expect(after.total).toMatchObject({ valuedCount: 0, conflictCount: 1 });
+  });
+
+  it("clear that truly resolves a manual-only conflict returns the estimate", async () => {
+    const { svc } = service({
+      roster: aliasRoster,
+      records: [row("1900-w-decker", 10000000, 15000000), row("1900-west-decker", 10000000)],
+    });
+    const cleared = await svc.clearManualOverride("owner", "1900-w-decker", OWNER_ACTOR);
+    expect(cleared.valueConflict).toBe(false);
+    expect(cleared.effective).toMatchObject({ valueCents: 10000000, source: "rentcast" });
+  });
+
+  it("Supabase repository clear assesses the atomic group payload, not one row", async () => {
+    const sqlRow = (propertyId, estimateCents) => ({
+      owner_id: "owner", property_id: propertyId, address: DECKER,
+      estimate_address: DECKER, manual_address: null,
+      estimate_value_cents: estimateCents, estimate_range_low_cents: null,
+      estimate_range_high_cents: null, estimate_source: "rentcast",
+      estimate_retrieved_at: NOW.toISOString(),
+      manual_value_cents: null, manual_set_at: null,
+      address_revision: 3, updated_at: null,
+    });
+    const repo = new SupabasePropertyValueRepository({
+      supabaseClient: {
+        rpc: async () => ({
+          data: { records: [sqlRow("1900-w-decker", 10000000), sqlRow("1900-west-decker", 20000000)] },
+          error: null,
+        }),
+      },
+      serviceClient: {},
+    });
+    const record = await repo.clearManualOverride("owner", OWNER_ACTOR, "1900-w-decker");
+    expect(record.valueConflict).toBe(true);
+    expect(record.addressRevision).toBe(3);
+    expect(effectivePropertyValue(record)).toBeNull();
+  });
+
+  it("Supabase repository saveEstimate passes the fence and surfaces superseded", async () => {
+    const calls = [];
+    const repo = new SupabasePropertyValueRepository({
+      supabaseClient: {},
+      serviceClient: {
+        rpc: async (name, args) => {
+          calls.push([name, args]);
+          return {
+            data: {
+              superseded: true,
+              records: [{
+                owner_id: "owner", property_id: "p9", address: "22 Other St, Orange, TX 77630",
+                estimate_address: null, manual_address: "22 Other St, Orange, TX 77630",
+                estimate_value_cents: null, estimate_range_low_cents: null,
+                estimate_range_high_cents: null, estimate_source: null,
+                estimate_retrieved_at: null, manual_value_cents: 35000000,
+                manual_set_at: NOW.toISOString(), address_revision: 1, updated_at: null,
+              }],
+            },
+            error: null,
+          };
+        },
+      },
+    });
+    const record = await repo.saveEstimate(
+      "owner", OWNER_ACTOR, "p9", "1 Main St, Orange, TX 77630",
+      { valueCents: 25000000, rangeLowCents: null, rangeHighCents: null, retrievedAt: NOW.toISOString(), rawPayload: null },
+      true, 0,
+    );
+    expect(calls[0][1].p_expected_address_revision).toBe(0);
+    expect(record.superseded).toBe(true);
+    expect(record.manualValueCents).toBe(35000000);
+    expect(record.address).toBe("22 Other St, Orange, TX 77630");
+  });
+});

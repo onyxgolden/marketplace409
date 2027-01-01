@@ -304,6 +304,19 @@ export function reconcilePropertyValueRecords(records, canonicalId) {
     ...base,
     propertyId: canonicalId,
     canonicalPropertyId: canonicalId,
+    // Fence witness for an in-flight refresh: the newest
+    // confirmed-state revision anywhere in the canonical group.
+    // A manual set/clear or a completed estimate save bumps it,
+    // so a provider response dispatched before that edit can be
+    // recognised as superseded at persistence.
+    addressRevision: Math.max(
+      0,
+      ...group.map((entry) =>
+        Number.isSafeInteger(entry.addressRevision)
+          ? entry.addressRevision
+          : 0,
+      ),
+    ),
     address: base.address ?? addressFallback,
     estimateAddress: base.estimateAddress ?? null,
     manualAddress: base.manualAddress ?? null,
