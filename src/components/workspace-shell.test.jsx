@@ -270,7 +270,33 @@ describe("WorkspaceLinks developer tile gating", () => {
     expect(container.querySelector('a[href="/forge/rental"]')).not.toBeNull();
     expect(container.querySelector('a[href="/forge/scheduling"]')).not.toBeNull();
     expect(container.querySelector('a[href="/forge/designer"]')).not.toBeNull();
-    expect(container.querySelector('a[href="/forge"]')).not.toBeNull();
+    expect(container.querySelector('a[href="/forge/financial"]')).not.toBeNull();
+  });
+});
+
+describe("WorkspaceLinks health tile gating (Jason, Dec 31 2026)", () => {
+  function mountLinks(props) {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    act(() => {
+      root.render(<WorkspaceLinks pathname="/forge/health" expanded {...props} />);
+    });
+    mounted = { container, root };
+    return container;
+  }
+
+  it("hides the Health link by default — fail closed for non-members", () => {
+    const container = mountLinks({});
+    expect(container.querySelector('a[href="/forge/health"]')).toBeNull();
+    expect(container.querySelector('a[href="/forge/rental"]')).not.toBeNull();
+  });
+
+  it("shows the Health link when showHealth is true, marked active on /forge/health", () => {
+    const container = mountLinks({ showHealth: true });
+    const link = container.querySelector('a[href="/forge/health"]');
+    expect(link).not.toBeNull();
+    expect(link.getAttribute("aria-current")).toBe("page");
   });
 });
 
@@ -308,7 +334,7 @@ describe("WorkspaceShell programmer gating (P1 fix round)", () => {
     expect(switcher.querySelector('a[href="/forge/rental"]')).not.toBeNull();
     expect(switcher.querySelector('a[href="/forge/scheduling"]')).not.toBeNull();
     expect(switcher.querySelector('a[href="/forge/designer"]')).not.toBeNull();
-    expect(switcher.querySelector('a[href="/forge"]')).not.toBeNull();
+    expect(switcher.querySelector('a[href="/forge/financial"]')).not.toBeNull();
   });
 
   it("desktop: shows the Dev link for an authorized programmer", async () => {

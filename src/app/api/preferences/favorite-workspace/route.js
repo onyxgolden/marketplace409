@@ -4,12 +4,13 @@ import { WORKSPACES } from "@/lib/workspaces";
 
 // Derived from the registry so a new workspace tile can be favorited the
 // day it ships (the old hardcoded list silently rejected newer tiles).
-// "health" is a dashboard tile, not a workspace, so it stays explicit.
+// Health joined the registry Dec 31 2026 (membership-gated tile); its
+// id was already in the DB CHECK, so no widening migration is owed.
 // NOTE: the database CHECK must allow the same set -- a registry addition
 // needs a widening migration (see 20261228170000_widen_favorite_workspace_check.sql).
 // Until that migration is applied the database rejects newer ids; PATCH
 // below turns that check-violation into a plain-words refusal, not a 500.
-const VALID_WORKSPACE_IDS = new Set([...WORKSPACES.map((workspace) => workspace.id), "health"]);
+const VALID_WORKSPACE_IDS = new Set(WORKSPACES.map((workspace) => workspace.id));
 
 const FAVORITE_CHECK_CONSTRAINT = "user_workspace_preferences_favorite_workspace_id_check";
 

@@ -120,7 +120,7 @@ export function checkAppSurfaceParity({
       violations.push(`duplicate declaration for ${app.href}`);
     }
     declaredHrefs.add(app.href);
-    if (!["live", "programmer-only"].includes(app.gate)) {
+    if (!["live", "programmer-only", "health-member"].includes(app.gate)) {
       violations.push(`${app.id}: gate state unknown/undeclared (${app.gate}, unproved)`);
     }
     if (!routes.has(app.href)) {

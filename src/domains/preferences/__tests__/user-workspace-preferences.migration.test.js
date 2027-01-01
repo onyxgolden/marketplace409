@@ -10,8 +10,9 @@ const widenSqlRaw = readFileSync(resolve(process.cwd(), "supabase/migrations/202
 const baseSqlRaw = readFileSync(resolve(process.cwd(), "supabase/migrations/20260902000100_add_user_workspace_preferences.sql"), "utf8");
 const workPackagesSqlRaw = readFileSync(resolve(process.cwd(), "supabase/migrations/20261108220000_add_work_packages_favorite_workspace.sql"), "utf8");
 
-// Every id the favorite API accepts: the registry plus the explicit health tile.
-const REGISTERED_FAVORITES = [...WORKSPACES.map((workspace) => workspace.id), "health"];
+// Every id the favorite API accepts: the registry (Health joined it
+// Dec 31 2026; its id was already in the DB CHECK).
+const REGISTERED_FAVORITES = WORKSPACES.map((workspace) => workspace.id);
 const OLD_FAVORITES = ["marketplace", "rentals", "forge", "scheduling", "dev", "health", "work-packages"];
 
 describe("user workspace preferences migration", () => {

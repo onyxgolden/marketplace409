@@ -95,8 +95,11 @@ describe("app-surface parity (row 180)", () => {
       routeHrefs: [...routeInventory(), "/forge/brand-new-app"],
     }));
     expect(violations.some((v) => v.includes("brand-new-app"))).toBe(true);
-    // /forge/health is declared internal in the live set (parity above).
-    expect(INTERNAL_ROUTES.some((r) => r.href === "/forge/health")).toBe(true);
+    // /forge/health is a declared app since Dec 31 2026 (Jason: card
+    // back in Choose a workspace), membership-gated -- not internal.
+    expect(INTERNAL_ROUTES.some((r) => r.href === "/forge/health")).toBe(false);
+    const health = APP_SURFACE_DECLARATIONS.find((d) => d.id === "health");
+    expect(health).toMatchObject({ href: "/forge/health", rail: "forge", gate: "health-member" });
   });
 
   it("missing rail entry, buried phone All-apps, scroll dead-end, undeclared gate fail", () => {
@@ -216,6 +219,16 @@ describe("app-surface parity (row 180)", () => {
       chooserEntries: WORKSPACES.map((w) =>
         w.id === "crm" ? { id: w.id, href: "/forge/cost" } : { id: w.id, href: w.href }),
     })).some((v) => v.includes("swapped target"))).toBe(true);
+  });
+
+  it("health-member Health is declared, not required for everybody", () => {
+    const shell = readFileSync(
+      path.join(process.cwd(), "src/components/workspace-shell.jsx"), "utf8");
+    // Role-appropriate rendering stays: Health filtered unless member.
+    expect(shell).toContain('workspace.href !== "/forge/health"');
+    const chooser = readFileSync(
+      path.join(process.cwd(), "src/app/page.jsx"), "utf8");
+    expect(chooser).toContain('workspace.id !== "health" || isHealthMember');
   });
 
   it("programmer-only Dev is declared, not required for everybody", () => {

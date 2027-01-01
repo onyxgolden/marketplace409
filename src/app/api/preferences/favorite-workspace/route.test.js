@@ -81,9 +81,10 @@ describe("PATCH /api/preferences/favorite-workspace", () => {
     expect((await response.json()).favoriteWorkspaceId).toBeNull();
   });
 
-  // Every registered tile (plus the explicit health tile) must pass app
-  // validation -- the #921/#924 regression was newer tiles reaching the DB.
-  it.each([...WORKSPACES.map((workspace) => workspace.id), "health"])(
+  // Every registered tile (Health included since Dec 31 2026) must pass
+  // app validation -- the #921/#924 regression was newer tiles reaching
+  // the DB.
+  it.each(WORKSPACES.map((workspace) => workspace.id))(
     "accepts registered favorite %s when the database allows it",
     async (favoriteWorkspaceId) => {
       mocks.createClient.mockResolvedValue(fakeSupabase({}));

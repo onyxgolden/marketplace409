@@ -3,7 +3,7 @@ import { WORKSPACES, findActiveWorkspace, isWorkspaceActive } from "./workspaces
 
 describe("WORKSPACES", () => {
   it("lists Marketplace, Rentals, Private Financing, Reservations, Forge, Scheduling, Work Packages, Designer, then Dev, in that order", () => {
-    expect(WORKSPACES.map((w) => w.id)).toEqual(["marketplace", "rentals", "private-financing", "reservations", "forge", "scheduling", "work-packages", "designer", "cost", "crm", "doc-overview", "publishing", "timekeeper", "notifications", "dev"]);
+    expect(WORKSPACES.map((w) => w.id)).toEqual(["marketplace", "rentals", "private-financing", "reservations", "forge", "scheduling", "work-packages", "designer", "cost", "crm", "doc-overview", "publishing", "timekeeper", "notifications", "health", "dev"]);
   });
 
   it("points Forge at Financial Position directly, not the applications cards page (Jason, Dec 31 2026)", () => {
@@ -109,6 +109,13 @@ describe("findActiveWorkspace", () => {
     for (const route of ["/forge/cost", "/forge/crm", "/forge/doc-overview", "/forge/publishing", "/forge/timekeeper", "/forge/notifications"]) {
       expect(isWorkspaceActive(route, forge)).toBe(false);
     }
+  });
+
+  it("finds Health for /forge/health, not Forge (Jason, Dec 31 2026: card back in Choose a workspace)", () => {
+    expect(findActiveWorkspace("/forge/health")?.id).toBe("health");
+    const forge = WORKSPACES.find((w) => w.id === "forge");
+    expect(isWorkspaceActive("/forge/health", forge)).toBe(false);
+    expect(WORKSPACES.find((w) => w.id === "health").href).toBe("/forge/health");
   });
 
   it("finds Forge for an ordinary Forge route", () => {

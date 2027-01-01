@@ -408,6 +408,7 @@ export default function ForgeApplicationRail({
             pathname={pathname}
             expanded={expanded}
             showDeveloper={isProgrammer}
+            showHealth={isHealthMember}
           />
         </div>
 
@@ -542,6 +543,7 @@ export default function ForgeApplicationRail({
                     expanded
                     onNavigate={() => setMobileOpen(false)}
                     showDeveloper={isProgrammer}
+                    showHealth={isHealthMember}
                   />
                 </div>
 
