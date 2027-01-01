@@ -1,11 +1,29 @@
 // Supabase repository for the shared property value record.
-// Writes go through security-definer RPCs that derive the owner
-// from auth.uid() (resolve_effective_owner_id) and hardcode the
-// 50/month quota cap in SQL -- caller-supplied owner or limit is
-// never trusted (the #918 lesson). Migration is file-only until
-// Jason's apply word; with the gate off none of this runs.
+//
+// Trust split (#994 fix-forward):
+// - Provider estimate persistence + quota reservation go through
+//   SERVICE-ROLE-ONLY RPCs via the service client. Authenticated
+//   callers cannot execute them, so provider provenance cannot be
+//   fabricated by a direct RPC with invented value/date/property.
+//   The RPCs still re-verify the actor's write right, roster
+//   property, and address binding server-side.
+// - Manual override set/clear go through authenticated RPCs that
+//   derive the owner from auth.uid() and require the explicit
+//   properties.manage write right + roster property in SQL.
+// - Reads (values, roster) use the user client under RLS.
+// The 50/month cap is hardcoded in SQL against the single
+// billing-scope counter; caller-supplied owner/limit is never
+// trusted as authorization (the #918 lesson) -- owner/actor args
+// to the service RPCs are verified against workspace_members and
+// rental_units inside SQL. Migration is file-only until Jason's
+// apply word; with the gate off none of this runs.
 
-import { RentCastQuotaExceededError } from "./propertyValues";
+import {
+  RENTCAST_BILLING_SCOPE,
+  RENTCAST_MONTHLY_QUOTA,
+  RentCastQuotaExceededError,
+  composeCanonicalAddress,
+} from "./propertyValues";
 
 export function mapPropertyValueRow(row) {
   if (!row) return null;
@@ -32,24 +50,70 @@ export function mapPropertyValueRow(row) {
   });
 }
 
+// Authoritative roster: distinct rental_units.property_id for the
+// owner. Name from the first unit label; canonical address from
+// the first unit carrying a complete structured address.
+export function groupRosterUnits(units) {
+  const byProperty = new Map();
+  for (const unit of units ?? []) {
+    const propertyId =
+      typeof unit?.property_id === "string" ? unit.property_id.trim() : "";
+    if (!propertyId || propertyId === "unassigned") continue;
+    const canonicalAddress = composeCanonicalAddress({
+      addressStreet: unit.address_street,
+      addressCity: unit.address_city,
+      addressState: unit.address_state,
+      addressZip: unit.address_zip,
+    });
+    const existing = byProperty.get(propertyId);
+    if (!existing) {
+      byProperty.set(propertyId, {
+        propertyId,
+        name: unit.label || propertyId,
+        canonicalAddress,
+      });
+    } else if (!existing.canonicalAddress && canonicalAddress) {
+      existing.canonicalAddress = canonicalAddress;
+    }
+  }
+  return [...byProperty.values()].sort((a, b) =>
+    a.propertyId.localeCompare(b.propertyId),
+  );
+}
+
+function throwRpcError(error) {
+  const message = String(error?.message || "");
+  if (message.includes("rentcast_quota_exceeded")) {
+    throw new RentCastQuotaExceededError();
+  }
+  throw error;
+}
+
 export class SupabasePropertyValueRepository {
-  constructor({ supabaseClient } = {}) {
+  constructor({ supabaseClient, serviceClient } = {}) {
     if (!supabaseClient) {
       throw new Error("SupabasePropertyValueRepository requires a client.");
     }
+    if (!serviceClient) {
+      throw new Error(
+        "SupabasePropertyValueRepository requires the server-trusted service client.",
+      );
+    }
     this.supabase = supabaseClient;
+    this.service = serviceClient;
   }
 
-  async reserveQuota() {
-    const { data, error } = await this.supabase.rpc(
+  async reserveQuota(ownerId, monthKey, actor, propertyId) {
+    void monthKey; // SQL derives the authoritative month.
+    const { data, error } = await this.service.rpc(
       "forge_rentcast_reserve_quota",
+      {
+        p_owner_id: ownerId,
+        p_actor_user_id: actor.userId,
+        p_property_id: propertyId,
+      },
     );
-    if (error) {
-      if (String(error.message || "").includes("rentcast_quota_exceeded")) {
-        throw new RentCastQuotaExceededError();
-      }
-      throw error;
-    }
+    if (error) throwRpcError(error);
     return {
       month: data.month,
       used: Number(data.used),
@@ -57,16 +121,31 @@ export class SupabasePropertyValueRepository {
     };
   }
 
-  async quotaRemaining(ownerId, monthKey) {
-    const { data, error } = await this.supabase
-      .from("forge_rentcast_quota_months")
+  // Billing-scope remaining (shared across owners), read through
+  // the service client: the counter table grants nothing to
+  // authenticated callers.
+  async quotaRemaining(monthKey) {
+    const { data, error } = await this.service
+      .from("forge_rentcast_quota_billing_months")
       .select("requests_used")
-      .eq("owner_id", ownerId)
+      .eq("billing_scope", RENTCAST_BILLING_SCOPE)
       .eq("month", monthKey)
       .maybeSingle();
     if (error) throw error;
     const used = Number(data?.requests_used ?? 0);
-    return Math.max(0, 50 - used);
+    return Math.max(0, RENTCAST_MONTHLY_QUOTA - used);
+  }
+
+  async listRoster(ownerId) {
+    const { data, error } = await this.supabase
+      .from("rental_units")
+      .select(
+        "property_id, label, address_street, address_city, address_state, address_zip",
+      )
+      .eq("owner_id", ownerId)
+      .order("label", { ascending: true });
+    if (error) throw error;
+    return groupRosterUnits(data ?? []);
   }
 
   async list(ownerId) {
@@ -90,12 +169,15 @@ export class SupabasePropertyValueRepository {
     return mapPropertyValueRow(data);
   }
 
-  async saveEstimate(ownerId, propertyId, address, estimate) {
-    const { data, error } = await this.supabase.rpc(
+  async saveEstimate(ownerId, actor, propertyId, address, estimate, isCorrection = false) {
+    const { data, error } = await this.service.rpc(
       "forge_property_value_record_estimate",
       {
+        p_owner_id: ownerId,
+        p_actor_user_id: actor.userId,
         p_property_id: propertyId,
         p_address: address,
+        p_address_is_correction: isCorrection === true,
         p_value_cents: estimate.valueCents,
         p_range_low_cents: estimate.rangeLowCents,
         p_range_high_cents: estimate.rangeHighCents,
@@ -103,29 +185,35 @@ export class SupabasePropertyValueRepository {
         p_raw_payload: estimate.rawPayload ?? null,
       },
     );
-    if (error) throw error;
+    if (error) throwRpcError(error);
     return mapPropertyValueRow(data);
   }
 
-  async setManualOverride(ownerId, propertyId, valueCents, setAt, address) {
+  async setManualOverride(ownerId, actor, propertyId, valueCents, setAt, address, isCorrection = false) {
+    void ownerId; // SQL derives the owner from auth.uid().
+    void actor; // SQL re-checks the write right from auth.uid().
+    void setAt; // SQL stamps now().
     const { data, error } = await this.supabase.rpc(
       "forge_property_value_set_override",
       {
         p_property_id: propertyId,
         p_value_cents: valueCents,
         p_address: address ?? null,
+        p_address_is_correction: isCorrection === true,
       },
     );
-    if (error) throw error;
+    if (error) throwRpcError(error);
     return mapPropertyValueRow(data);
   }
 
-  async clearManualOverride(ownerId, propertyId) {
+  async clearManualOverride(ownerId, actor, propertyId) {
+    void ownerId;
+    void actor;
     const { data, error } = await this.supabase.rpc(
       "forge_property_value_clear_override",
       { p_property_id: propertyId },
     );
-    if (error) throw error;
+    if (error) throwRpcError(error);
     return mapPropertyValueRow(data);
   }
 }

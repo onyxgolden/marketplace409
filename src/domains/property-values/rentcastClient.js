@@ -9,28 +9,29 @@
 // with quota counting semantics and storage/redistribution terms,
 // before Jason flips the gate. No signup has been performed.
 
-import { RentCastGateOffError, rentCastConfig } from "./propertyValues";
+import {
+  RentCastGateOffError,
+  parsePropertyValueDollars,
+  rentCastConfig,
+} from "./propertyValues";
 
 export const RENTCAST_VALUE_ENDPOINT = "https://api.rentcast.io/v1/avm/value";
 
+// Strict parsing (#994 null-as-zero): price null / "" / whitespace /
+// false must reject, never become a recorded $0 estimate. An
+// explicit provider 0 is a valid zero. Range fields are optional
+// provenance: missing/malformed range becomes null, never 0.
 function dollarsToCents(value, field) {
-  const amount = Number(value);
-  if (!Number.isFinite(amount) || amount < 0) {
+  const cents = parsePropertyValueDollars(value);
+  if (cents === null) {
     throw new Error(`RentCast response is missing a valid ${field}.`);
-  }
-  const cents = Math.round(amount * 100);
-  if (!Number.isSafeInteger(cents)) {
-    throw new Error(`RentCast ${field} exceeds the supported range.`);
   }
   return cents;
 }
 
 function optionalDollarsToCents(value) {
   if (value == null) return null;
-  const amount = Number(value);
-  if (!Number.isFinite(amount) || amount < 0) return null;
-  const cents = Math.round(amount * 100);
-  return Number.isSafeInteger(cents) ? cents : null;
+  return parsePropertyValueDollars(value);
 }
 
 // Parse one /avm/value payload into the cached estimate shape.

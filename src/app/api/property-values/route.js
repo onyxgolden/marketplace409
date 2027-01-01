@@ -1,46 +1,71 @@
 import { NextResponse } from "next/server";
 
 import {
+  PROPERTY_VALUE_WRITE_PERMISSION,
+  PropertyValueForbiddenError,
+  PropertyValueNotFoundError,
   RentCastGateOffError,
   RentCastQuotaExceededError,
-  isRentCastGateEnabled,
+  isPropertyValuesConfigured,
+  parsePropertyValueDollars,
   quotaWarning,
 } from "@/domains/property-values/propertyValues";
 import { createPropertyValueService } from "@/domains/property-values/propertyValueService";
 import { createRentCastClient } from "@/domains/property-values/rentcastClient";
 import { SupabasePropertyValueRepository } from "@/domains/property-values/supabasePropertyValueRepository";
 import { createAuthenticatedForgeApplication } from "@/lib/supabase/createAuthenticatedForgeApplication";
+import { createPropertyValuesServiceClient } from "@/lib/supabase/createPropertyValuesServiceClient";
+import { requireRentalPermission } from "@/lib/rental/teamAuthorization";
 
-// RentCast property values API (gate OFF by default). Gate off:
-// GET reports enabled:false (shared card renders nothing) and POST
-// 404s -- zero RentCast calls, zero table writes, before auth or
-// body parsing. Gate on (Jason's flip after signup + migration):
-// owner is the authenticated effective owner, never caller input;
-// quota reserves atomically in SQL before every RentCast request.
+// RentCast property values API (gate OFF by default).
+//
+// Fail-closed config: flag off, flag on without RENTCAST_API_KEY,
+// or missing server-trusted persistence path => GET reports
+// enabled:false and POST 404s, before auth, body parsing, DB,
+// quota, or network work. The key is never exposed to clients.
+//
+// Gate on (Jason's flip after signup + migration): reads use the
+// authenticated effective owner (read-only staff may view);
+// every mutation additionally requires the explicit
+// properties.manage write right at this route AND in the DB RPCs.
+// Provider quota/estimate persistence is service-role only.
+// Property values are not included in net worth yet (double-count
+// audit hold) -- copy must not claim otherwise.
 
 function gateOffResponse() {
   return NextResponse.json({ error: "Not found." }, { status: 404 });
 }
 
 async function authenticatedService() {
+  const serviceClient = createPropertyValuesServiceClient();
+  if (!serviceClient) return { response: gateOffResponse() };
   const authenticated = await createAuthenticatedForgeApplication();
   if (authenticated.response) return authenticated;
   const service = createPropertyValueService({
     repository: new SupabasePropertyValueRepository({
       supabaseClient: authenticated.supabaseClient,
+      serviceClient,
     }),
     rentCastClient: createRentCastClient(),
   });
-  return { service, ownerId: authenticated.effectiveOwnerId };
+  return { service, ownerId: authenticated.effectiveOwnerId, authenticated };
 }
 
 export async function GET() {
-  if (!isRentCastGateEnabled()) {
+  if (!isPropertyValuesConfigured()) {
     return NextResponse.json({
       success: true,
       enabled: false,
+      properties: [],
       values: [],
-      total: { totalCents: 0, valuedCount: 0, missingCount: 0 },
+      total: {
+        totalCents: null,
+        valuedCount: 0,
+        eligibleCount: 0,
+        missingCount: 0,
+        unknownRowCount: 0,
+        complete: false,
+      },
       quotaRemaining: null,
       quotaWarning: null,
     });
@@ -52,6 +77,7 @@ export async function GET() {
     return NextResponse.json({
       success: true,
       enabled: true,
+      properties: result.properties,
       values: result.values,
       total: result.total,
       quotaRemaining: result.quotaRemaining,
@@ -66,10 +92,21 @@ export async function GET() {
 }
 
 export async function POST(request) {
-  if (!isRentCastGateEnabled()) return gateOffResponse();
+  if (!isPropertyValuesConfigured()) return gateOffResponse();
   try {
-    const { service, ownerId, response } = await authenticatedService();
+    const { service, ownerId, authenticated, response } =
+      await authenticatedService();
     if (response) return response;
+    // Explicit write right before body parsing or any mutation:
+    // read-only/revoked staff and preview sessions are denied with
+    // no writes, no history, and no provider call.
+    const gate = await requireRentalPermission({
+      authenticated,
+      request,
+      permission: PROPERTY_VALUE_WRITE_PERMISSION,
+    });
+    if (gate.response) return gate.response;
+    const actor = { userId: authenticated.user.id, canWrite: true };
     const body = await request.json().catch(() => null);
     if (!body || typeof body !== "object") {
       return badRequest("A JSON body is required.");
@@ -79,7 +116,8 @@ export async function POST(request) {
         const result = await service.refreshProperty(
           ownerId,
           body.propertyId,
-          body.address,
+          body.address ?? null,
+          actor,
         );
         return NextResponse.json({
           success: true,
@@ -90,40 +128,45 @@ export async function POST(request) {
         });
       }
       case "refresh-all": {
-        if (!Array.isArray(body.properties) || body.properties.length > 100) {
-          return badRequest("properties must be a list of at most 100.");
-        }
-        const result = await service.refreshAll(ownerId, body.properties);
+        // Roster-driven server-side; any caller-supplied property
+        // list is ignored so arbitrary IDs cannot burn quota.
+        const result = await service.refreshAll(ownerId, actor);
         return NextResponse.json({
           success: true,
           updated: result.updated,
           skippedManual: result.skippedManual,
           failed: result.failed,
+          needsAddress: result.needsAddress,
           quotaRemaining: result.quotaRemaining,
           message: result.summary,
         });
       }
       case "set-override": {
-        const valueCents = dollarsToCents(body.valueDollars);
-        if (valueCents == null) {
+        const valueCents = parsePropertyValueDollars(body.valueDollars);
+        if (valueCents === null) {
           return badRequest("valueDollars must be a non-negative amount.");
         }
         const result = await service.setManualOverride(
           ownerId,
           body.propertyId,
           valueCents,
-          body.address,
+          body.address ?? null,
+          actor,
         );
         return NextResponse.json({
           success: true,
           effective: result.effective,
-          message: "Manual value saved. It wins over the RentCast estimate everywhere, including net worth.",
+          message:
+            "Manual value saved. It wins over the RentCast estimate on " +
+            "property value screens. Property values are not included " +
+            "in net worth yet.",
         });
       }
       case "clear-override": {
         const result = await service.clearManualOverride(
           ownerId,
           body.propertyId,
+          actor,
         );
         return NextResponse.json({
           success: true,
@@ -141,14 +184,6 @@ export async function POST(request) {
   }
 }
 
-function dollarsToCents(value) {
-  const amount =
-    typeof value === "string" ? Number(value.replace(/[$,\s]/g, "")) : Number(value);
-  if (!Number.isFinite(amount) || amount < 0) return null;
-  const cents = Math.round(amount * 100);
-  return Number.isSafeInteger(cents) ? cents : null;
-}
-
 function badRequest(message) {
   return NextResponse.json({ error: message }, { status: 400 });
 }
@@ -161,9 +196,23 @@ function errorResponse(error, fallback) {
       { status: 429 },
     );
   }
+  if (error instanceof PropertyValueForbiddenError) {
+    return NextResponse.json({ error: error.message }, { status: 403 });
+  }
+  if (error instanceof PropertyValueNotFoundError) {
+    return NextResponse.json({ error: error.message }, { status: 404 });
+  }
   const message = error instanceof Error ? error.message : fallback;
+  if (/write permission required/i.test(message)) {
+    return NextResponse.json(
+      { error: new PropertyValueForbiddenError().message },
+      { status: 403 },
+    );
+  }
   const isValidation =
-    /required|too long|non-negative|must be/.test(message);
+    /required|too long|non-negative|must be|does not match|full property address|no address on file|not on this workspace|invalid (manual|property)/i.test(
+      message,
+    );
   if (!isValidation) console.error("Property values API error", error);
   return NextResponse.json(
     { error: isValidation ? message : fallback },

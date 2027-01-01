@@ -570,7 +570,7 @@ export default function PropertyValuationPanel() {
           </div>
 
           <div className="mt-5 max-w-3xl">
-            <PropertyValueCard properties={properties} />
+            <PropertyValueCard />
           </div>
 
           <PropertyValuationWorkflowChooser

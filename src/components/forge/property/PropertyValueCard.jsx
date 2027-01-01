@@ -2,20 +2,29 @@
 
 // Shared RentCast property values card (Jason Jan 1, 2027). One
 // value record per property, read by Rental Manager, the property
-// screen, and FORGE Financial. Gate OFF (the default): renders
+// screen, and FORGE Financial -- all three render the same
+// authoritative owner roster left-joined with values by the API,
+// so first use and partial coverage look identical everywhere and
+// unknown is never shown as $0. Gate OFF (the default): renders
 // nothing and fetches nothing. Visibility reads the NEXT_PUBLIC
-// mirror flag; the server gate (FORGE_RENTCAST_PROPERTY_VALUES_
-// ENABLED + key) stays authoritative -- Jason's flip sets both,
-// and any divergence fails safe (API enabled:false/404, card
-// hidden). Estimates are labeled with
-// source + date + range, never as live or as an appraisal; a
-// manual value always wins, including in net worth.
+// mirror flag via a STATIC process.env access (Next only inlines
+// static NEXT_PUBLIC references into browser JS); the server gate
+// (flag + key + trusted path) stays authoritative -- Jason's flip
+// sets both, and any divergence fails safe (API enabled:false/404,
+// card hidden). Estimates are labeled with source + date + range,
+// never as live or as an appraisal; a manual value wins over the
+// estimate on property value screens. Property values are NOT
+// included in net worth yet (double-count audit hold).
 
 import { useState } from "react";
 
 import { useStaleWhileRevalidate } from "@/hooks/useStaleWhileRevalidate";
 
-import { propertyValueLabel, quotaWarning } from "@/domains/property-values/propertyValues";
+import {
+  parsePropertyValueDollars,
+  propertyValueLabel,
+  quotaWarning,
+} from "@/domains/property-values/propertyValues";
 
 function formatCents(cents) {
   if (cents == null) return "—";
@@ -34,11 +43,16 @@ async function readJson(response) {
   return payload;
 }
 
-export function isPropertyValueCardVisible(env = process.env) {
-  return env?.NEXT_PUBLIC_FORGE_RENTCAST_PROPERTY_VALUES_ENABLED === "true";
+export function isPropertyValueCardVisible() {
+  // Static member access only: Next inlines this exact reference
+  // at build time. An env alias / dynamic key would not inline
+  // and the enabled card would never render in the browser.
+  return (
+    process.env.NEXT_PUBLIC_FORGE_RENTCAST_PROPERTY_VALUES_ENABLED === "true"
+  );
 }
 
-export default function PropertyValueCard({ properties = [], title = "Property values" }) {
+export default function PropertyValueCard({ title = "Property values" }) {
   const visible = isPropertyValueCardVisible();
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
@@ -55,21 +69,8 @@ export default function PropertyValueCard({ properties = [], title = "Property v
 
   if (!visible || !data?.enabled) return null;
 
-  const valuesByProperty = new Map(
-    (data.values ?? []).map((value) => [value.propertyId, value]),
-  );
-  const rows =
-    properties.length > 0
-      ? properties.map((property) => ({
-          id: property.id,
-          name: property.name || property.address || property.id,
-          address: property.address || "",
-        }))
-      : (data.values ?? []).map((value) => ({
-          id: value.propertyId,
-          name: value.address || value.propertyId,
-          address: value.address || "",
-        }));
+  const rows = data.properties ?? [];
+  const total = data.total ?? {};
   const warning = data.quotaWarning ?? quotaWarning(data.quotaRemaining ?? 50);
 
   async function act(propertyId, operation, extra) {
@@ -102,20 +103,31 @@ export default function PropertyValueCard({ properties = [], title = "Property v
         <div className="min-w-0">
           <h3 className="text-lg font-black text-slate-950 dark:text-slate-50">{title}</h3>
           <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
-            Monthly RentCast estimates. A manual value you set always wins,
-            including in net worth.
+            Monthly RentCast estimates. A manual value you set wins over
+            the estimate here. Property values are not included in net
+            worth yet.
           </p>
         </div>
         <div className="text-right">
           <div className="text-[11px] font-black uppercase tracking-wide text-slate-500 dark:text-slate-400">
-            Total property value
+            {total.complete ? "Total property value" : "Known property value (partial)"}
           </div>
           <div className="text-xl font-black tabular-nums text-slate-950 dark:text-slate-50">
-            {formatCents(data.total?.totalCents ?? 0)}
+            {total.totalCents == null ? "—" : formatCents(total.totalCents)}
           </div>
-          {data.total?.missingCount > 0 ? (
-            <div className="text-xs font-bold text-slate-500 dark:text-slate-400">
-              {data.total.missingCount} without a value yet
+          <div className="text-xs font-bold text-slate-500 dark:text-slate-400">
+            {total.eligibleCount > 0
+              ? `${total.valuedCount ?? 0} of ${total.eligibleCount} properties valued`
+              : "No properties on the roster yet"}
+            {total.missingCount > 0
+              ? ` · ${total.missingCount} without a value yet (unknown, not $0)`
+              : ""}
+          </div>
+          {total.unknownRowCount > 0 ? (
+            <div className="text-xs font-bold text-amber-700 dark:text-amber-300">
+              {total.unknownRowCount} saved value
+              {total.unknownRowCount === 1 ? "" : "s"} for properties no
+              longer on the roster are not counted.
             </div>
           ) : null}
         </div>
@@ -139,12 +151,17 @@ export default function PropertyValueCard({ properties = [], title = "Property v
 
       <ul className="mt-4 space-y-3">
         {rows.map((row) => {
-          const value = valuesByProperty.get(row.id);
-          const address = addresses[row.id] ?? value?.address ?? row.address;
-          const busy = busyId === row.id;
+          const value = row.value ?? null;
+          const hasCanonical = Boolean(row.canonicalAddress);
+          const address =
+            addresses[row.propertyId] ?? row.address ?? "";
+          const busy = busyId === row.propertyId;
+          const manualValid =
+            parsePropertyValueDollars(manualValues[row.propertyId] ?? "") !==
+            null;
           return (
             <li
-              key={row.id}
+              key={row.propertyId}
               className="min-w-0 rounded-xl border border-slate-200 p-3 dark:border-slate-800"
             >
               <div className="flex flex-wrap items-start justify-between gap-2">
@@ -156,7 +173,7 @@ export default function PropertyValueCard({ properties = [], title = "Property v
                     {value ? formatCents(value.valueCents) : "No value yet"}
                   </div>
                   <div className="text-xs font-bold text-slate-500 dark:text-slate-400">
-                    {propertyValueLabel(value ?? null)}
+                    {propertyValueLabel(value)}
                   </div>
                   {value?.rangeLowCents != null && value?.rangeHighCents != null ? (
                     <div className="text-xs tabular-nums text-slate-500 dark:text-slate-400">
@@ -166,22 +183,38 @@ export default function PropertyValueCard({ properties = [], title = "Property v
                 </div>
               </div>
 
-              <label className="mt-3 block text-sm font-bold text-slate-700 dark:text-slate-300">
-                Full address for the estimate
-                <input
-                  value={address}
-                  onChange={(event) =>
-                    setAddresses((current) => ({ ...current, [row.id]: event.target.value }))
-                  }
-                  placeholder="Street, City, TX ZIP"
-                  className="mt-1 min-h-11 w-full min-w-0 rounded-xl border border-slate-300 px-3 py-2 font-normal dark:border-slate-700 dark:bg-slate-950"
-                />
-              </label>
+              {hasCanonical ? (
+                <p className="mt-3 text-sm text-slate-600 dark:text-slate-400">
+                  Address on file:{" "}
+                  <span className="font-bold text-slate-800 dark:text-slate-100">
+                    {row.canonicalAddress}
+                  </span>
+                </p>
+              ) : (
+                <label className="mt-3 block text-sm font-bold text-slate-700 dark:text-slate-300">
+                  Full address for the estimate (no address on file yet)
+                  <input
+                    value={address}
+                    onChange={(event) =>
+                      setAddresses((current) => ({
+                        ...current,
+                        [row.propertyId]: event.target.value,
+                      }))
+                    }
+                    placeholder="Street, City, TX ZIP"
+                    className="mt-1 min-h-11 w-full min-w-0 rounded-xl border border-slate-300 px-3 py-2 font-normal dark:border-slate-700 dark:bg-slate-950"
+                  />
+                </label>
+              )}
               <div className="mt-2 flex flex-wrap gap-2">
                 <button
                   type="button"
-                  disabled={busy || !address.trim()}
-                  onClick={() => act(row.id, "refresh", { address })}
+                  disabled={busy || (!hasCanonical && !address.trim())}
+                  onClick={() =>
+                    act(row.propertyId, "refresh", {
+                      address: hasCanonical ? undefined : address,
+                    })
+                  }
                   className="min-h-11 rounded-xl bg-slate-950 px-4 py-2 text-sm font-black text-white disabled:opacity-50 dark:bg-slate-50 dark:text-slate-950"
                 >
                   {busy ? "Working…" : "Refresh estimate (uses 1 of 50)"}
@@ -192,9 +225,12 @@ export default function PropertyValueCard({ properties = [], title = "Property v
                 Manual value (wins over the estimate)
                 <input
                   inputMode="decimal"
-                  value={manualValues[row.id] ?? ""}
+                  value={manualValues[row.propertyId] ?? ""}
                   onChange={(event) =>
-                    setManualValues((current) => ({ ...current, [row.id]: event.target.value }))
+                    setManualValues((current) => ({
+                      ...current,
+                      [row.propertyId]: event.target.value,
+                    }))
                   }
                   placeholder="e.g. 250000"
                   className="mt-1 min-h-11 w-full min-w-0 rounded-xl border border-slate-300 px-3 py-2 font-normal dark:border-slate-700 dark:bg-slate-950"
@@ -203,11 +239,11 @@ export default function PropertyValueCard({ properties = [], title = "Property v
               <div className="mt-2 flex flex-wrap gap-2">
                 <button
                   type="button"
-                  disabled={busy || !(manualValues[row.id] ?? "").trim()}
+                  disabled={busy || !manualValid}
                   onClick={() =>
-                    act(row.id, "set-override", {
-                      valueDollars: manualValues[row.id],
-                      address: address || undefined,
+                    act(row.propertyId, "set-override", {
+                      valueDollars: manualValues[row.propertyId],
+                      address: hasCanonical ? undefined : address || undefined,
                     })
                   }
                   className="min-h-11 rounded-xl border border-slate-300 px-4 py-2 text-sm font-black text-slate-800 disabled:opacity-50 dark:border-slate-700 dark:text-slate-100"
@@ -218,7 +254,7 @@ export default function PropertyValueCard({ properties = [], title = "Property v
                   <button
                     type="button"
                     disabled={busy}
-                    onClick={() => act(row.id, "clear-override", {})}
+                    onClick={() => act(row.propertyId, "clear-override", {})}
                     className="min-h-11 rounded-xl border border-slate-300 px-4 py-2 text-sm font-black text-slate-800 disabled:opacity-50 dark:border-slate-700 dark:text-slate-100"
                   >
                     Clear manual value
@@ -231,7 +267,8 @@ export default function PropertyValueCard({ properties = [], title = "Property v
       </ul>
       {rows.length === 0 ? (
         <p className="mt-3 text-sm text-slate-600 dark:text-slate-400">
-          No properties yet. Values appear here after the first monthly refresh.
+          No properties on the roster yet. Add a property in Rental
+          Manager and it will appear here with its first value action.
         </p>
       ) : null}
     </section>
