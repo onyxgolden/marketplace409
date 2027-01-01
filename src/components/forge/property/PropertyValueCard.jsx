@@ -71,7 +71,7 @@ export default function PropertyValueCard({ title = "Property values" }) {
 
   const rows = data.properties ?? [];
   const total = data.total ?? {};
-  const warning = data.quotaWarning ?? quotaWarning(data.quotaRemaining ?? 50);
+  const warning = data.quotaWarning ?? quotaWarning(data.quotaRemaining ?? null);
 
   async function act(propertyId, operation, extra) {
     setBusyId(propertyId);
@@ -123,6 +123,21 @@ export default function PropertyValueCard({ title = "Property values" }) {
               ? ` · ${total.missingCount} without a value yet (unknown, not $0)`
               : ""}
           </div>
+          {total.needsRefreshCount > 0 ? (
+            <div className="text-xs font-bold text-amber-700 dark:text-amber-300">
+              {total.needsRefreshCount} estimate
+              {total.needsRefreshCount === 1 ? "" : "s"} for a previous
+              address {total.needsRefreshCount === 1 ? "is" : "are"} not
+              counted — refresh needed.
+            </div>
+          ) : null}
+          {total.conflictCount > 0 ? (
+            <div className="text-xs font-bold text-amber-700 dark:text-amber-300">
+              {total.conflictCount} propert
+              {total.conflictCount === 1 ? "y has" : "ies have"} conflicting
+              saved values under property aliases — not counted.
+            </div>
+          ) : null}
           {total.unknownRowCount > 0 ? (
             <div className="text-xs font-bold text-amber-700 dark:text-amber-300">
               {total.unknownRowCount} saved value
@@ -170,10 +185,22 @@ export default function PropertyValueCard({ title = "Property values" }) {
                 </div>
                 <div className="text-right">
                   <div className="font-black tabular-nums text-slate-950 dark:text-slate-50">
-                    {value ? formatCents(value.valueCents) : "No value yet"}
+                    {value
+                      ? formatCents(value.valueCents)
+                      : row.valueConflict
+                        ? "Conflicting values"
+                        : row.needsRefresh
+                          ? "Needs refresh"
+                          : "No value yet"}
                   </div>
                   <div className="text-xs font-bold text-slate-500 dark:text-slate-400">
-                    {propertyValueLabel(value)}
+                    {value
+                      ? propertyValueLabel(value)
+                      : row.valueConflict
+                        ? "Saved values conflict under this property's aliases — not counted. Set a manual value or refresh to resolve."
+                        : row.needsRefresh
+                          ? `Estimate was for ${row.estimateAddress || "a previous address"}; current address is ${row.currentAddress || row.address || "changed"}, so it is not counted. Refresh for the current address.`
+                          : propertyValueLabel(value)}
                   </div>
                   {value?.rangeLowCents != null && value?.rangeHighCents != null ? (
                     <div className="text-xs tabular-nums text-slate-500 dark:text-slate-400">
@@ -183,6 +210,17 @@ export default function PropertyValueCard({ title = "Property values" }) {
                 </div>
               </div>
 
+              {row.addressAmbiguous ? (
+                <p role="status" className="mt-3 rounded-xl bg-amber-50 px-3 py-2 text-sm font-bold text-amber-800 dark:bg-amber-950/30 dark:text-amber-200">
+                  Units show different addresses on file
+                  {row.conflictingAddresses?.length
+                    ? `: ${row.conflictingAddresses.join(" vs ")}`
+                    : ""}
+                  . Confirm the property address on the property record
+                  before refreshing — no request is sent until then. A
+                  manual value needs the confirmed full address below.
+                </p>
+              ) : null}
               {hasCanonical ? (
                 <p className="mt-3 text-sm text-slate-600 dark:text-slate-400">
                   Address on file:{" "}
@@ -192,7 +230,9 @@ export default function PropertyValueCard({ title = "Property values" }) {
                 </p>
               ) : (
                 <label className="mt-3 block text-sm font-bold text-slate-700 dark:text-slate-300">
-                  Full address for the estimate (no address on file yet)
+                  {row.addressAmbiguous
+                    ? "Confirmed full address for a manual value"
+                    : "Full address for the estimate (no address on file yet)"}
                   <input
                     value={address}
                     onChange={(event) =>
@@ -209,7 +249,7 @@ export default function PropertyValueCard({ title = "Property values" }) {
               <div className="mt-2 flex flex-wrap gap-2">
                 <button
                   type="button"
-                  disabled={busy || (!hasCanonical && !address.trim())}
+                  disabled={busy || row.addressAmbiguous || (!hasCanonical && !address.trim())}
                   onClick={() =>
                     act(row.propertyId, "refresh", {
                       address: hasCanonical ? undefined : address,
@@ -250,7 +290,7 @@ export default function PropertyValueCard({ title = "Property values" }) {
                 >
                   Save manual value
                 </button>
-                {value?.isOverride ? (
+                {value?.isOverride || row.hasManualValue ? (
                   <button
                     type="button"
                     disabled={busy}

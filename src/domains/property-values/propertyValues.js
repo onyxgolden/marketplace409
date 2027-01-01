@@ -32,8 +32,31 @@
 //      never client-callable.
 //   4. Manual override wins over the cached estimate on every
 //      property-value surface; clearing it falls back to the
-//      latest cached estimate. (Net-worth inclusion is held, see
-//      above -- override does not feed net worth yet either.)
+//      latest cached estimate ONLY when that estimate was made
+//      for the property's current address. (Net-worth inclusion
+//      is held, see above -- override does not feed net worth
+//      yet either.)
+//   8. Address provenance is immutable per value: the provider
+//      estimate keeps the exact address it was queried for
+//      (estimateAddress) and a manual value keeps the address it
+//      was set for (manualAddress), separate from the current /
+//      correction address. A material address change excludes
+//      the old estimate from the effective value and total until
+//      a new estimate (or an applicable manual value) exists --
+//      an explicit needs-refresh state, never a price silently
+//      re-attached to a different address. Old records whose
+//      estimate provenance cannot be verified are excluded the
+//      same way (conservative).
+//   9. Property identity is canonical: raw roster IDs resolve
+//      through src/domains/property/propertyAliases.js (explicit
+//      alias map, no fuzzy matching, owner-scoped) at read,
+//      reserve, manual, provider, and storage boundaries, so a
+//      physical property under two known aliases is one
+//      property, one count, one override/refresh path. Existing
+//      alias collisions with incompatible values are excluded
+//      and flagged, never silently summed or selected. Units
+//      disagreeing on the complete address are ambiguous: no
+//      quota is spent until the property address is confirmed.
 //   5. Migration is file-only until Jason's separate apply word.
 //   6. Coverage is roster-based: every surface left-joins values
 //      onto the same authoritative owner property roster
@@ -44,6 +67,13 @@
 //   7. Amounts are strict: null / boolean / blank / currency-only
 //      input is rejected with no mutation; an explicit valid zero
 //      is a real value and is stored as zero.
+
+import {
+  canonicalPropertySlug,
+  propertySlugsResolvingTo,
+} from "../property/propertyAliases";
+
+export { propertySlugsResolvingTo };
 
 export const RENTCAST_GATE_FLAG = "FORGE_RENTCAST_PROPERTY_VALUES_ENABLED";
 export const RENTCAST_MONTHLY_QUOTA = 50;
@@ -203,15 +233,137 @@ function centsOrNull(value) {
   return Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
 
-// Resolve the one effective value for a shared record. Manual
-// override wins over any estimate, however fresh; clearing the
-// override (manualValueCents null) falls back to the estimate.
-// Returns null when the record carries no value at all.
-export function effectivePropertyValue(record) {
-  if (!record || typeof record !== "object") return null;
-  const manual = centsOrNull(record.manualValueCents);
-  if (manual !== null) {
+// Canonical property identity for value records. Returns null
+// for missing/blank/'unassigned' IDs (never a real property);
+// otherwise the explicit alias map's canonical slug. Owner
+// scoping is the caller's job: canonicalization never crosses
+// owners and never fuzzy-matches.
+export function canonicalPropertyValueId(value) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed === "unassigned") return null;
+  return canonicalPropertySlug(trimmed);
+}
+
+export function addressesMatch(a, b) {
+  if (typeof a !== "string" || typeof b !== "string") return false;
+  const left = normalizeAddress(a);
+  return left !== "" && left === normalizeAddress(b);
+}
+
+function recordSignature(record) {
+  return JSON.stringify([
+    centsOrNull(record.manualValueCents),
+    record.manualAddress ? normalizeAddress(record.manualAddress) : null,
+    centsOrNull(record.estimateValueCents),
+    record.estimateAddress ? normalizeAddress(record.estimateAddress) : null,
+    record.estimateSource ?? null,
+    record.estimateRetrievedAt ?? null,
+  ]);
+}
+
+function recordHasValue(record) {
+  return (
+    centsOrNull(record?.manualValueCents) !== null ||
+    centsOrNull(record?.estimateValueCents) !== null
+  );
+}
+
+// Reconcile every stored record resolving to one canonical
+// property. Empty rows never compete with a valued row; identical
+// valued duplicates collapse to one; incompatible valued rows
+// (different manual/estimate value or bound address) are a
+// conflict -- flagged and excluded by callers, never summed and
+// never silently selected. Deterministic representative:
+// canonical-ID row first, then raw ID order.
+export function reconcilePropertyValueRecords(records, canonicalId) {
+  const group = (records ?? [])
+    .filter(
+      (record) =>
+        record && canonicalPropertyValueId(record.propertyId) === canonicalId,
+    )
+    .sort((a, b) => {
+      const aCanon = a.propertyId === canonicalId ? 0 : 1;
+      const bCanon = b.propertyId === canonicalId ? 0 : 1;
+      return aCanon - bCanon || String(a.propertyId).localeCompare(String(b.propertyId));
+    });
+  if (group.length === 0) {
     return Object.freeze({
+      record: null,
+      valueConflict: false,
+      sourcePropertyIds: Object.freeze([]),
+    });
+  }
+  const valued = group.filter(recordHasValue);
+  const signatures = new Set(valued.map(recordSignature));
+  const valueConflict = valued.length > 1 && signatures.size > 1;
+  const base = valued[0] ?? group[0];
+  const addressFallback =
+    group.find((record) => record.address)?.address ?? null;
+  const record = Object.freeze({
+    ...base,
+    propertyId: canonicalId,
+    canonicalPropertyId: canonicalId,
+    address: base.address ?? addressFallback,
+    estimateAddress: base.estimateAddress ?? null,
+    manualAddress: base.manualAddress ?? null,
+    valueConflict,
+    sourcePropertyIds: Object.freeze(
+      [...new Set(group.map((entry) => entry.propertyId))].sort(),
+    ),
+  });
+  return Object.freeze({
+    record,
+    valueConflict,
+    sourcePropertyIds: record.sourcePropertyIds,
+  });
+}
+
+// Assess one (reconciled) record against the property's current
+// address state. The estimate is effective only when its
+// immutable provenance address matches the current address; a
+// manual value only when its bound address (if any) matches --
+// or, under unit-address ambiguity, when the manual value was
+// explicitly confirmed for one of the conflicting addresses.
+// Legacy estimates with no provenance address are unverified and
+// excluded (needs-refresh), however plausible the stored
+// address looks: the shared legacy column may have been
+// overwritten by a later manual correction.
+export function assessPropertyValue(record, context = {}) {
+  const canonicalAddress = context.canonicalAddress ?? null;
+  const addressAmbiguous = context.addressAmbiguous === true;
+  const conflictingAddresses = context.conflictingAddresses ?? [];
+  const valueConflict =
+    context.valueConflict === true || record?.valueConflict === true;
+  const currentAddress = addressAmbiguous
+    ? null
+    : canonicalAddress ??
+      record?.manualAddress ??
+      record?.address ??
+      record?.estimateAddress ??
+      null;
+  const manual = record ? centsOrNull(record.manualValueCents) : null;
+  const estimate = record ? centsOrNull(record.estimateValueCents) : null;
+  const manualApplicable =
+    !valueConflict &&
+    manual !== null &&
+    (!record.manualAddress ||
+      (addressAmbiguous
+        ? conflictingAddresses.some((address) =>
+            addressesMatch(address, record.manualAddress),
+          )
+        : currentAddress !== null &&
+          addressesMatch(record.manualAddress, currentAddress)));
+  const estimateApplicable =
+    !valueConflict &&
+    estimate !== null &&
+    Boolean(record.estimateAddress) &&
+    !addressAmbiguous &&
+    currentAddress !== null &&
+    addressesMatch(record.estimateAddress, currentAddress);
+  let effective = null;
+  if (manualApplicable) {
+    effective = Object.freeze({
       propertyId: record.propertyId,
       valueCents: manual,
       source: "manual",
@@ -219,11 +371,10 @@ export function effectivePropertyValue(record) {
       rangeLowCents: null,
       rangeHighCents: null,
       isOverride: true,
+      address: record.manualAddress ?? currentAddress,
     });
-  }
-  const estimate = centsOrNull(record.estimateValueCents);
-  if (estimate !== null) {
-    return Object.freeze({
+  } else if (estimateApplicable) {
+    effective = Object.freeze({
       propertyId: record.propertyId,
       valueCents: estimate,
       source: record.estimateSource || "rentcast",
@@ -231,52 +382,188 @@ export function effectivePropertyValue(record) {
       rangeLowCents: centsOrNull(record.estimateRangeLowCents),
       rangeHighCents: centsOrNull(record.estimateRangeHighCents),
       isOverride: false,
+      address: record.estimateAddress,
     });
   }
-  return null;
+  return Object.freeze({
+    effective,
+    currentAddress,
+    canonicalAddress,
+    addressAmbiguous,
+    conflictingAddresses: Object.freeze([...conflictingAddresses]),
+    valueConflict,
+    manualApplicable,
+    estimateApplicable,
+    // An estimate exists but cannot be shown for the current
+    // address (changed, ambiguous, conflicted, or unverified
+    // legacy provenance) and no applicable manual value covers
+    // it: explicit needs-refresh, excluded from totals.
+    needsRefresh: estimate !== null && !estimateApplicable && !manualApplicable,
+    estimateAddress: record?.estimateAddress ?? null,
+    manualAddress: record?.manualAddress ?? null,
+  });
+}
+
+// Resolve the one effective value for a shared record. Manual
+// override wins over any applicable estimate; clearing the
+// override falls back to the estimate only when the estimate's
+// provenance address is the current address. Without roster
+// context the current address is the record's own current /
+// manual / stored address, so an A-estimate + B-manual record
+// cleared back to B yields null (needs-refresh), never the
+// A price at B. Returns null when nothing applicable exists.
+export function effectivePropertyValue(record, context = {}) {
+  if (!record || typeof record !== "object") return null;
+  return assessPropertyValue(record, context).effective;
+}
+
+// Merge roster entries (raw IDs allowed) into canonical
+// properties. Distinct complete addresses across a canonical
+// property's units make it ambiguous (canonicalAddress null,
+// conflictingAddresses listed) instead of silently taking the
+// first; equal labels / input order never change the outcome.
+export function mergePropertyRoster(entries) {
+  const byCanonical = new Map();
+  for (const entry of entries ?? []) {
+    const canonicalId = canonicalPropertyValueId(entry?.propertyId);
+    if (!canonicalId) continue;
+    const group = byCanonical.get(canonicalId) ?? [];
+    group.push(entry);
+    byCanonical.set(canonicalId, group);
+  }
+  const roster = [];
+  for (const [canonicalId, group] of byCanonical) {
+    const addressByNormalized = new Map();
+    for (const entry of group) {
+      const candidates = [
+        entry.canonicalAddress,
+        ...(entry.conflictingAddresses ?? []),
+      ];
+      for (const candidate of candidates) {
+        if (typeof candidate !== "string" || !candidate.trim()) continue;
+        const normalized = normalizeAddress(candidate);
+        const existing = addressByNormalized.get(normalized);
+        if (!existing || candidate < existing) {
+          addressByNormalized.set(normalized, candidate);
+        }
+      }
+    }
+    const distinctAddresses = [...addressByNormalized.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([, address]) => address);
+    const addressAmbiguous =
+      distinctAddresses.length > 1 ||
+      group.some((entry) => entry.addressAmbiguous === true);
+    const nameEntry = [...group].sort((a, b) => {
+      const aCanon = a.propertyId === canonicalId ? 0 : 1;
+      const bCanon = b.propertyId === canonicalId ? 0 : 1;
+      return (
+        aCanon - bCanon ||
+        String(a.name || a.propertyId).localeCompare(
+          String(b.name || b.propertyId),
+        ) ||
+        String(a.propertyId).localeCompare(String(b.propertyId))
+      );
+    })[0];
+    roster.push(
+      Object.freeze({
+        propertyId: canonicalId,
+        name: nameEntry.name || canonicalId,
+        canonicalAddress:
+          !addressAmbiguous && distinctAddresses.length === 1
+            ? distinctAddresses[0]
+            : null,
+        addressAmbiguous,
+        conflictingAddresses: Object.freeze(
+          addressAmbiguous ? distinctAddresses : [],
+        ),
+        sourcePropertyIds: Object.freeze(
+          [
+            ...new Set(
+              group.flatMap((entry) => [
+                entry.propertyId,
+                ...(entry.sourcePropertyIds ?? []),
+              ]),
+            ),
+          ].sort(),
+        ),
+      }),
+    );
+  }
+  return roster.sort((a, b) => a.propertyId.localeCompare(b.propertyId));
 }
 
 // Roster-based coverage: left-join value records onto the
-// authoritative owner roster. Every roster property appears
-// exactly once (value null when unknown -- never $0). Records for
-// properties not on the roster (removed/unknown rows) are excluded
-// from the total and counted separately so they cannot pollute it.
-// totalCents is null when nothing is valued (unknown, not zero);
-// an explicit zero value counts as valued and can make a real $0.
+// authoritative owner roster, canonicalizing both sides. Every
+// canonical roster property appears exactly once (value null
+// when unknown / needs-refresh / conflicted -- never $0 and
+// never a price for a different address). Records for
+// properties not on the roster are excluded from the total and
+// counted separately. totalCents is null when nothing is
+// valued; an explicit zero counts as valued.
 export function buildPropertyValueCoverage(roster, records) {
-  const recordByProperty = new Map(
-    (records ?? []).map((record) => [record.propertyId, record]),
-  );
-  const rosterIds = new Set();
+  const mergedRoster = mergePropertyRoster(roster);
+  const rosterIds = new Set(mergedRoster.map((property) => property.propertyId));
   const rows = [];
   let totalCents = 0;
   let valuedCount = 0;
-  for (const property of roster ?? []) {
-    if (!property?.propertyId || rosterIds.has(property.propertyId)) continue;
-    rosterIds.add(property.propertyId);
-    const record = recordByProperty.get(property.propertyId) ?? null;
-    const effective = record ? effectivePropertyValue(record) : null;
-    if (effective) {
-      totalCents += effective.valueCents;
+  let needsRefreshCount = 0;
+  let conflictCount = 0;
+  let ambiguousCount = 0;
+  for (const property of mergedRoster) {
+    const { record, valueConflict } = reconcilePropertyValueRecords(
+      records,
+      property.propertyId,
+    );
+    const assessment = assessPropertyValue(record, {
+      canonicalAddress: property.canonicalAddress,
+      addressAmbiguous: property.addressAmbiguous,
+      conflictingAddresses: property.conflictingAddresses,
+      valueConflict,
+    });
+    if (assessment.effective) {
+      totalCents += assessment.effective.valueCents;
       valuedCount += 1;
     }
+    if (assessment.needsRefresh) needsRefreshCount += 1;
+    if (valueConflict) conflictCount += 1;
+    if (property.addressAmbiguous) ambiguousCount += 1;
     rows.push(
       Object.freeze({
         propertyId: property.propertyId,
-        name: property.name || property.propertyId,
-        canonicalAddress: property.canonicalAddress ?? null,
+        name: property.name,
+        canonicalAddress: property.canonicalAddress,
+        addressAmbiguous: property.addressAmbiguous,
+        conflictingAddresses: property.conflictingAddresses,
+        sourcePropertyIds: property.sourcePropertyIds,
         storedAddress: record?.address ?? null,
-        address: property.canonicalAddress ?? record?.address ?? null,
-        value: effective
-          ? Object.freeze({ ...effective, address: record?.address ?? null })
-          : null,
+        currentAddress: assessment.currentAddress,
+        estimateAddress: assessment.estimateAddress,
+        manualAddress: assessment.manualAddress,
+        address:
+          assessment.currentAddress ??
+          property.canonicalAddress ??
+          record?.address ??
+          null,
+        needsRefresh: assessment.needsRefresh,
+        hasManualValue: centsOrNull(record?.manualValueCents) !== null,
+        valueConflict,
+        value: assessment.effective,
       }),
     );
   }
   const eligibleCount = rows.length;
-  const unknownRowCount = (records ?? []).filter(
-    (record) => !rosterIds.has(record.propertyId),
-  ).length;
+  const unknownGroups = new Set();
+  let unknownRowCount = 0;
+  for (const record of records ?? []) {
+    const canonicalId = canonicalPropertyValueId(record?.propertyId);
+    if (!canonicalId) {
+      unknownRowCount += 1;
+    } else if (!rosterIds.has(canonicalId) && !unknownGroups.has(canonicalId)) {
+      unknownGroups.add(canonicalId);
+      unknownRowCount += 1;
+    }
+  }
   const missingCount = eligibleCount - valuedCount;
   return Object.freeze({
     rows: Object.freeze(rows),
@@ -286,20 +573,38 @@ export function buildPropertyValueCoverage(roster, records) {
       eligibleCount,
       missingCount,
       unknownRowCount,
+      needsRefreshCount,
+      conflictCount,
+      ambiguousCount,
       complete: eligibleCount > 0 && missingCount === 0,
     }),
   });
 }
 
 // Legacy record-only total, kept for callers that already hold a
-// roster-filtered record set. New surfaces use
+// roster-filtered record set. Canonicalizes and reconciles
+// alias records (one physical property counted once, conflicts
+// and wrong-address estimates excluded). New surfaces use
 // buildPropertyValueCoverage so missing roster properties count.
 export function totalEffectivePropertyValueCents(records) {
+  const canonicalIds = [
+    ...new Set(
+      (records ?? [])
+        .map((record) => canonicalPropertyValueId(record?.propertyId))
+        .filter(Boolean),
+    ),
+  ].sort();
   let totalCents = 0;
   let valuedCount = 0;
   let missingCount = 0;
-  for (const record of records ?? []) {
-    const effective = effectivePropertyValue(record);
+  for (const canonicalId of canonicalIds) {
+    const { record, valueConflict } = reconcilePropertyValueRecords(
+      records,
+      canonicalId,
+    );
+    const effective = record
+      ? effectivePropertyValue(record, { valueConflict })
+      : null;
     if (effective) {
       totalCents += effective.valueCents;
       valuedCount += 1;
@@ -355,6 +660,9 @@ export function resolvePropertyAddress({
   canonicalAddress = null,
   storedAddress = null,
   suppliedAddress = null,
+  addressAmbiguous = false,
+  conflictingAddresses = [],
+  allowAmbiguousCorrection = false,
 } = {}) {
   const supplied =
     typeof suppliedAddress === "string" && suppliedAddress.trim() !== ""
@@ -362,6 +670,38 @@ export function resolvePropertyAddress({
       : null;
   if (supplied && supplied.length > 300) {
     throw new Error("Property address is too long.");
+  }
+  if (addressAmbiguous) {
+    // Units disagree on the complete address: never pick one
+    // silently and never spend quota on a guess. A manual value
+    // may explicitly confirm one full address; a provider
+    // refresh may not proceed until the property record agrees.
+    if (
+      allowAmbiguousCorrection &&
+      supplied &&
+      isValidatedAddressCorrection(supplied)
+    ) {
+      if (
+        conflictingAddresses.length > 0 &&
+        !conflictingAddresses.some((address) =>
+          addressesMatch(address, supplied),
+        )
+      ) {
+        throw new Error(
+          "That address does not match any address on file for this " +
+            "property. Confirm one of the addresses on the property " +
+            "record, or fix the property record first.",
+        );
+      }
+      return Object.freeze({ address: supplied, isCorrection: true });
+    }
+    const listed = conflictingAddresses.length
+      ? ` (${conflictingAddresses.join(" vs ")})`
+      : "";
+    throw new Error(
+      `This property's units show different addresses on file${listed}. ` +
+        "Confirm the property address on the property record first, then refresh.",
+    );
   }
   if (canonicalAddress) {
     if (supplied && normalizeAddress(supplied) !== normalizeAddress(canonicalAddress)) {
@@ -416,6 +756,9 @@ export function propertyValueLabel(effective, now = new Date()) {
 }
 
 export function quotaWarning(remaining) {
+  if (remaining == null || !Number.isFinite(remaining)) {
+    return "Free RentCast requests left this month is unknown right now.";
+  }
   if (remaining <= 0) {
     return `No free RentCast requests left this month (${RENTCAST_MONTHLY_QUOTA} of ${RENTCAST_MONTHLY_QUOTA} used).`;
   }
@@ -430,6 +773,7 @@ export function refreshSummary({
   skippedManual,
   failed,
   needsAddress = 0,
+  conflicts = 0,
   remaining,
 }) {
   const parts = [
@@ -445,9 +789,18 @@ export function refreshSummary({
       `${needsAddress} need${needsAddress === 1 ? "s" : ""} an address on file first`,
     );
   }
+  if (conflicts > 0) {
+    parts.push(
+      `${conflicts} ${conflicts === 1 ? "has" : "have"} conflicting saved values to resolve first`,
+    );
+  }
   if (failed > 0) parts.push(`${failed} could not be updated`);
-  parts.push(
-    `${remaining} of ${RENTCAST_MONTHLY_QUOTA} free requests left this month`,
-  );
+  if (remaining == null || !Number.isFinite(remaining)) {
+    parts.push("free requests left this month is unknown right now");
+  } else {
+    parts.push(
+      `${remaining} of ${RENTCAST_MONTHLY_QUOTA} free requests left this month`,
+    );
+  }
   return `${parts.join(", ")}.`;
 }

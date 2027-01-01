@@ -11,6 +11,12 @@
 //   derive the owner from auth.uid() and require the explicit
 //   properties.manage write right + roster property in SQL.
 // - Reads (values, roster) use the user client under RLS.
+// Canonical identity + address provenance (round 2): roster
+// grouping, reads, and every RPC argument canonicalize through
+// propertyAliases.js; estimate/manual provenance addresses map
+// separately from the current address; alias collisions are
+// reconciled (conflict-flagged) on read and superseded on an
+// explicit resolving write in SQL.
 // The 50/month cap is hardcoded in SQL against the single
 // billing-scope counter; caller-supplied owner/limit is never
 // trusted as authorization (the #918 lesson) -- owner/actor args
@@ -22,7 +28,11 @@ import {
   RENTCAST_BILLING_SCOPE,
   RENTCAST_MONTHLY_QUOTA,
   RentCastQuotaExceededError,
+  canonicalPropertyValueId,
   composeCanonicalAddress,
+  mergePropertyRoster,
+  propertySlugsResolvingTo,
+  reconcilePropertyValueRecords,
 } from "./propertyValues";
 
 export function mapPropertyValueRow(row) {
@@ -30,7 +40,10 @@ export function mapPropertyValueRow(row) {
   return Object.freeze({
     ownerId: row.owner_id,
     propertyId: row.property_id,
+    canonicalPropertyId: canonicalPropertyValueId(row.property_id),
     address: row.address ?? null,
+    estimateAddress: row.estimate_address ?? null,
+    manualAddress: row.manual_address ?? null,
     estimateValueCents:
       row.estimate_value_cents == null ? null : Number(row.estimate_value_cents),
     estimateRangeLowCents:
@@ -50,35 +63,32 @@ export function mapPropertyValueRow(row) {
   });
 }
 
-// Authoritative roster: distinct rental_units.property_id for the
-// owner. Name from the first unit label; canonical address from
-// the first unit carrying a complete structured address.
+// Authoritative roster: distinct canonical properties for the
+// owner. Raw unit property_ids resolve through the explicit
+// alias map (1900-west-decker and 1900-w-decker are one
+// property); 'unassigned'/missing IDs are excluded. Distinct
+// complete addresses across a property's units make it
+// address-ambiguous instead of silently taking the first;
+// name/address selection is deterministic regardless of unit
+// order or equal labels.
 export function groupRosterUnits(units) {
-  const byProperty = new Map();
+  const entries = [];
   for (const unit of units ?? []) {
-    const propertyId =
+    const rawId =
       typeof unit?.property_id === "string" ? unit.property_id.trim() : "";
-    if (!propertyId || propertyId === "unassigned") continue;
-    const canonicalAddress = composeCanonicalAddress({
-      addressStreet: unit.address_street,
-      addressCity: unit.address_city,
-      addressState: unit.address_state,
-      addressZip: unit.address_zip,
+    if (!canonicalPropertyValueId(rawId)) continue;
+    entries.push({
+      propertyId: rawId,
+      name: unit.label || rawId,
+      canonicalAddress: composeCanonicalAddress({
+        addressStreet: unit.address_street,
+        addressCity: unit.address_city,
+        addressState: unit.address_state,
+        addressZip: unit.address_zip,
+      }),
     });
-    const existing = byProperty.get(propertyId);
-    if (!existing) {
-      byProperty.set(propertyId, {
-        propertyId,
-        name: unit.label || propertyId,
-        canonicalAddress,
-      });
-    } else if (!existing.canonicalAddress && canonicalAddress) {
-      existing.canonicalAddress = canonicalAddress;
-    }
   }
-  return [...byProperty.values()].sort((a, b) =>
-    a.propertyId.localeCompare(b.propertyId),
-  );
+  return mergePropertyRoster(entries);
 }
 
 function throwRpcError(error) {
@@ -110,7 +120,7 @@ export class SupabasePropertyValueRepository {
       {
         p_owner_id: ownerId,
         p_actor_user_id: actor.userId,
-        p_property_id: propertyId,
+        p_property_id: canonicalPropertyValueId(propertyId) ?? propertyId,
       },
     );
     if (error) throwRpcError(error);
@@ -143,7 +153,8 @@ export class SupabasePropertyValueRepository {
         "property_id, label, address_street, address_city, address_state, address_zip",
       )
       .eq("owner_id", ownerId)
-      .order("label", { ascending: true });
+      .order("label", { ascending: true })
+      .order("property_id", { ascending: true });
     if (error) throw error;
     return groupRosterUnits(data ?? []);
   }
@@ -159,14 +170,23 @@ export class SupabasePropertyValueRepository {
   }
 
   async get(ownerId, propertyId) {
+    const canonical = canonicalPropertyValueId(propertyId);
+    if (!canonical) return null;
+    // Fetch every stored slug resolving to the canonical
+    // property so an alias-saved value is found after a rename
+    // and incompatible alias collisions surface as a conflict
+    // instead of one row being silently selected.
     const { data, error } = await this.supabase
       .from("forge_property_values")
       .select("*")
       .eq("owner_id", ownerId)
-      .eq("property_id", propertyId)
-      .maybeSingle();
+      .in("property_id", propertySlugsResolvingTo(canonical))
+      .order("property_id", { ascending: true });
     if (error) throw error;
-    return mapPropertyValueRow(data);
+    return reconcilePropertyValueRecords(
+      (data ?? []).map(mapPropertyValueRow),
+      canonical,
+    ).record;
   }
 
   async saveEstimate(ownerId, actor, propertyId, address, estimate, isCorrection = false) {
@@ -175,7 +195,7 @@ export class SupabasePropertyValueRepository {
       {
         p_owner_id: ownerId,
         p_actor_user_id: actor.userId,
-        p_property_id: propertyId,
+        p_property_id: canonicalPropertyValueId(propertyId) ?? propertyId,
         p_address: address,
         p_address_is_correction: isCorrection === true,
         p_value_cents: estimate.valueCents,
@@ -196,7 +216,7 @@ export class SupabasePropertyValueRepository {
     const { data, error } = await this.supabase.rpc(
       "forge_property_value_set_override",
       {
-        p_property_id: propertyId,
+        p_property_id: canonicalPropertyValueId(propertyId) ?? propertyId,
         p_value_cents: valueCents,
         p_address: address ?? null,
         p_address_is_correction: isCorrection === true,
@@ -211,7 +231,7 @@ export class SupabasePropertyValueRepository {
     void actor;
     const { data, error } = await this.supabase.rpc(
       "forge_property_value_clear_override",
-      { p_property_id: propertyId },
+      { p_property_id: canonicalPropertyValueId(propertyId) ?? propertyId },
     );
     if (error) throwRpcError(error);
     return mapPropertyValueRow(data);

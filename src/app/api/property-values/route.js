@@ -137,6 +137,7 @@ export async function POST(request) {
           skippedManual: result.skippedManual,
           failed: result.failed,
           needsAddress: result.needsAddress,
+          conflicts: result.conflicts ?? 0,
           quotaRemaining: result.quotaRemaining,
           message: result.summary,
         });
@@ -173,7 +174,14 @@ export async function POST(request) {
           effective: result.effective,
           message: result.effective
             ? "Manual value cleared. The latest RentCast estimate is back in use."
-            : "Manual value cleared. No estimate is cached yet.",
+            : result.needsRefresh
+              ? "Manual value cleared. The cached estimate was for a " +
+                "different address, so it is not counted — refresh the " +
+                "estimate for the current address."
+              : result.valueConflict
+                ? "Manual value cleared. Saved values still conflict " +
+                  "under this property's aliases and are not counted."
+                : "Manual value cleared. No estimate is cached yet.",
         });
       }
       default:
@@ -210,7 +218,7 @@ function errorResponse(error, fallback) {
     );
   }
   const isValidation =
-    /required|too long|non-negative|must be|does not match|full property address|no address on file|not on this workspace|invalid (manual|property)/i.test(
+    /required|too long|non-negative|must be|does not match|full property address|no address on file|different addresses|confirmed full address|not on this workspace|invalid (manual|property)/i.test(
       message,
     );
   if (!isValidation) console.error("Property values API error", error);

@@ -206,3 +206,110 @@ describe("PropertyValueCard", () => {
     expect(save.disabled).toBe(false);
   });
 });
+
+describe("PropertyValueCard round 2 states", () => {
+  it("needs-refresh estimate shows no price and is disclosed in the total", async () => {
+    process.env.NEXT_PUBLIC_FORGE_RENTCAST_PROPERTY_VALUES_ENABLED = "true";
+    const needsRefreshRow = {
+      ...row("p1", "Main St house", null, "22 Other St, Orange, TX 77630"),
+      needsRefresh: true,
+      estimateAddress: "1 Main St, Orange, TX 77630",
+      currentAddress: "22 Other St, Orange, TX 77630",
+      hasManualValue: false,
+      valueConflict: false,
+      addressAmbiguous: false,
+      conflictingAddresses: [],
+    };
+    const { container } = await mount({
+      enabled: true,
+      properties: [needsRefreshRow],
+      values: [],
+      total: { totalCents: null, valuedCount: 0, eligibleCount: 1, missingCount: 1, unknownRowCount: 0, needsRefreshCount: 1, conflictCount: 0, complete: false },
+      quotaRemaining: null,
+      quotaWarning: "Free RentCast requests left this month is unknown right now.",
+    });
+    const text = container.textContent;
+    expect(text).toContain("Needs refresh");
+    expect(text).toContain("Estimate was for 1 Main St, Orange, TX 77630");
+    expect(text).toContain("not counted");
+    expect(text).not.toContain("$250,000");
+    expect(text).toContain("unknown right now");
+  });
+
+  it("alias conflict and ambiguous units are explicit; refresh disabled when ambiguous", async () => {
+    process.env.NEXT_PUBLIC_FORGE_RENTCAST_PROPERTY_VALUES_ENABLED = "true";
+    const conflictRow = {
+      ...row("1900-w-decker", "Decker", null, "1900 W Decker, Orange, TX 77630"),
+      valueConflict: true, needsRefresh: false, hasManualValue: false,
+      addressAmbiguous: false, conflictingAddresses: [],
+    };
+    const ambiguousRow = {
+      ...row("p1", "Main St house", null, null),
+      address: "",
+      valueConflict: false, needsRefresh: false, hasManualValue: false,
+      addressAmbiguous: true,
+      conflictingAddresses: ["1 Main St, Orange, TX 77630", "22 Other St, Orange, TX 77630"],
+    };
+    const { container } = await mount({
+      enabled: true,
+      properties: [conflictRow, ambiguousRow],
+      values: [],
+      total: { totalCents: null, valuedCount: 0, eligibleCount: 2, missingCount: 2, unknownRowCount: 0, needsRefreshCount: 0, conflictCount: 1, complete: false },
+      quotaRemaining: 50,
+      quotaWarning: null,
+    });
+    const text = container.textContent;
+    expect(text).toContain("Conflicting values");
+    expect(text).toContain("Units show different addresses on file");
+    expect(text).toContain("1 Main St, Orange, TX 77630 vs 22 Other St, Orange, TX 77630");
+    const refreshButtons = [...container.querySelectorAll("button")].filter(
+      (el) => el.textContent.includes("Refresh estimate"),
+    );
+    expect(refreshButtons).toHaveLength(2);
+    expect(refreshButtons[1].disabled).toBe(true);
+  });
+});
+
+describe("PropertyValueCard A->B manual/clear sequence", () => {
+  it("manual $350k at B, then cleared row shows needs-refresh with no $250k estimate", async () => {
+    process.env.NEXT_PUBLIC_FORGE_RENTCAST_PROPERTY_VALUES_ENABLED = "true";
+    const manualRow = {
+      ...row("p9", "House", {
+        propertyId: "p9", valueCents: 35000000, source: "manual",
+        retrievedAt: "2027-01-15T00:00:00.000Z", rangeLowCents: null,
+        rangeHighCents: null, isOverride: true,
+        address: "22 Other St, Orange, TX 77630",
+      }, null),
+      address: "22 Other St, Orange, TX 77630",
+      needsRefresh: false, valueConflict: false, hasManualValue: true,
+      addressAmbiguous: false, conflictingAddresses: [],
+      estimateAddress: "1 Main St, Orange, TX 77630",
+      manualAddress: "22 Other St, Orange, TX 77630",
+      currentAddress: "22 Other St, Orange, TX 77630",
+    };
+    const first = await mount({
+      enabled: true, properties: [manualRow], values: [manualRow.value],
+      total: { totalCents: 35000000, valuedCount: 1, eligibleCount: 1, missingCount: 0, unknownRowCount: 0, needsRefreshCount: 0, conflictCount: 0, complete: true },
+      quotaRemaining: 49, quotaWarning: null,
+    });
+    expect(first.container.textContent).toContain("$350,000");
+    expect(first.container.textContent).toContain("Clear manual value");
+
+    clearSWRCache();
+    document.body.innerHTML = "";
+    const clearedRow = {
+      ...manualRow, value: null, needsRefresh: true, hasManualValue: false,
+      manualAddress: null,
+    };
+    const second = await mount({
+      enabled: true, properties: [clearedRow], values: [],
+      total: { totalCents: null, valuedCount: 0, eligibleCount: 1, missingCount: 1, unknownRowCount: 0, needsRefreshCount: 1, conflictCount: 0, complete: false },
+      quotaRemaining: 49, quotaWarning: null,
+    });
+    const text = second.container.textContent;
+    expect(text).toContain("Needs refresh");
+    expect(text).not.toContain("$250,000");
+    expect(text).not.toContain("$350,000");
+    expect(text).toContain("22 Other St, Orange, TX 77630");
+  });
+});

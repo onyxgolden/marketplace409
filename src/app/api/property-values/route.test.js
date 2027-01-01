@@ -238,3 +238,37 @@ describe("property-values route amounts + copy", () => {
     expect(body.quotaRemaining).toBe(0);
   });
 });
+
+describe("property-values route round 2 copy", () => {
+  it("clear-override needs-refresh message never claims the estimate is back", async () => {
+    configureGateOn();
+    authenticateAs();
+    mocks.clearManualOverride.mockResolvedValue({
+      effective: null, needsRefresh: true, valueConflict: false,
+      estimateAddress: "1 Main St, Orange, TX 77630",
+      currentAddress: "22 Other St, Orange, TX 77630",
+    });
+    const res = await POST(post({ operation: "clear-override", propertyId: "p1" }));
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.message).toMatch(/different address/);
+    expect(body.message).toMatch(/not counted/);
+    expect(body.message).not.toMatch(/back in use/);
+  });
+
+  it("refresh-all passes conflicts and unknown quota through truthfully", async () => {
+    configureGateOn();
+    authenticateAs();
+    mocks.refreshAll.mockResolvedValue({
+      updated: 0, skippedManual: 0, failed: 1, needsAddress: 0, conflicts: 1,
+      quotaRemaining: null,
+      summary: "Updated 0 properties, 1 has conflicting saved values to resolve first, 1 could not be updated, free requests left this month is unknown right now.",
+    });
+    const res = await POST(post({ operation: "refresh-all" }));
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body).toMatchObject({ conflicts: 1, quotaRemaining: null });
+    expect(body.message).toMatch(/unknown/);
+    expect(body.message).not.toMatch(/\d+ of 50 free requests left/);
+  });
+});
