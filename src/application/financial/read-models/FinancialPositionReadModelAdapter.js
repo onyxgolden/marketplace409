@@ -36,6 +36,17 @@ function sumCashAssets(assets) {
   );
 }
 
+// Shared property values (RentCast estimate or manual override, one
+// record per property) feed net worth only when the caller supplies
+// them -- gate off / not yet wired means position.propertyValueTotalCents
+// is absent and every figure below is unchanged. Wiring the live
+// total into the position is part of Jason's gate flip, after the
+// double-count audit against existing real-estate accounts.
+function propertyValueDollars(position) {
+  const cents = Number(position.propertyValueTotalCents);
+  return Number.isSafeInteger(cents) && cents > 0 ? cents / 100 : 0;
+}
+
 function buildBalanceSheetLines(position) {
   const assetLines = position.assets.map((asset) => ({
     accountId: `asset:${asset.id}`,
@@ -51,8 +62,18 @@ function buildBalanceSheetLines(position) {
     }),
   );
 
+  const propertyDollars = propertyValueDollars(position);
+  const propertyLines = propertyDollars > 0
+    ? [{
+        accountId: "property-values:total",
+        accountName: "Property values (estimate or manual)",
+        amount: propertyDollars,
+      }]
+    : [];
+
   return freezeLines([
     ...assetLines,
+    ...propertyLines,
     ...liabilityLines,
   ]);
 }
@@ -83,13 +104,13 @@ export class FinancialPositionReadModelAdapter {
     const cash = sumCashAssets(position.assets);
     const totalAssets = Number(
       position.netWorth.totalAssets || 0,
-    );
+    ) + propertyValueDollars(position);
     const totalLiabilities = Number(
       position.netWorth.totalLiabilities || 0,
     );
     const equity = Number(
       position.netWorth.netWorth || 0,
-    );
+    ) + propertyValueDollars(position);
 
     // Position KPIs stay in DOLLARS here -- that is the adapter's documented contract
     // (see formatMoney.js on the Financial page). The Workspace tile presenter converts each

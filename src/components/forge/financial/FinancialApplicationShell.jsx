@@ -14,6 +14,7 @@ import {
   FINANCIAL_SECTION_CARD_TITLES,
 } from "@/components/forge/financial/dashboardCardLayout";
 import RentalPortfolioPerformance from "@/components/forge/property/RentalPortfolioPerformance";
+import PropertyValueCard from "@/components/forge/property/PropertyValueCard";
 import SimplifiImportPanel from "@/components/forge/financial/SimplifiImportPanel";
 import FinancialAssetsPanel from "@/components/forge/financial/FinancialAssetsPanel";
 import InvestmentAccountsPanel from "@/components/forge/financial/InvestmentAccountsPanel";
@@ -115,7 +116,9 @@ export function buildFinancialActiveSurface({
 
     case "properties":
       return (
-        <RentalPortfolioPerformance
+        <div className="min-w-0 space-y-6">
+          <PropertyValueCard title="Property values (counts toward net worth)" />
+          <RentalPortfolioPerformance
           loadState={loadState}
           portfolio={portfolio}
           periodOptions={
@@ -135,7 +138,8 @@ export function buildFinancialActiveSurface({
           recentTransactions={
             transactions
           }
-        />
+          />
+        </div>
       );
 
     case "assets":

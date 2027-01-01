@@ -26,6 +26,7 @@ import {
 import PropertyValuationWorkflowChooser, {
   PropertyValuationWorkflowHeader,
 } from "./PropertyValuationWorkflowChooser";
+import PropertyValueCard from "./PropertyValueCard";
 
 export {
   buildPropertyPortfolioProperties as buildValuationProperties,
@@ -566,6 +567,10 @@ export default function PropertyValuationPanel() {
                 Could not refresh — showing the last saved valuations.
               </p>
             ) : null}
+          </div>
+
+          <div className="mt-5 max-w-3xl">
+            <PropertyValueCard properties={properties} />
           </div>
 
           <PropertyValuationWorkflowChooser

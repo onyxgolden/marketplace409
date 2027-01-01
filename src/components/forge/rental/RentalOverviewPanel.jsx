@@ -9,6 +9,7 @@ import { useRentalDashboardPayload } from "./useRentalDashboardPayload";
 import { RentalExceptionAlerts, RentalQuickAccess } from "./RentalExceptionAlerts";
 import { dashboardValueSizeClass } from "./dashboardCardSizing";
 import RentalPropertyPerformancePanel from "./RentalPropertyPerformancePanel";
+import PropertyValueCard from "@/components/forge/property/PropertyValueCard";
 import RentalTodaysPrioritiesPanel from "./guided-workflow/RentalTodaysPrioritiesPanel";
 
 const money = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
@@ -231,6 +232,7 @@ export default function RentalOverviewPanel({ onNavigate, initialData = null, in
         <RentalTodaysPrioritiesPanel onNavigate={onNavigate} />
       </section>
 
+      <PropertyValueCard />
       <RentalPropertyPerformancePanel performance={summary.propertyPerformance} onNavigate={onNavigate} />
     </section>
   );
